@@ -1,0 +1,166 @@
+/// Python's rules for values whose type only the project file decides: `d["k"]`, `d.get("k")`, `len(x)`, `a > b`...
+/// A broken project fails with the same exception as the Python harness.
+namespace blender
+
+fn type_name(v: kit.Value) -> str {
+    match v { .Null => "NoneType", .Bool(_) => "bool", .Int(_) | .Big(_) => "int", .Float(_) => "float", .Str(_) => "str", .List(_) => "list", .Dict(_) => "dict" }
+}
+fn type_error(message: str) -> kit.Fail { kit.Fail { kind: "TypeError", message: message.clone() } }
+fn no_attribute(v: kit.Value, name: str) -> kit.Fail { kit.Fail { kind: "AttributeError", message: "'${type_name(v)}' object has no attribute '$name'" } }
+fn key_error(key: str) -> kit.Fail { kit.Fail { kind: "KeyError", message: kit.str_repr(key) } }
+
+/// A constant written as JSON.
+fn lit(json: str) -> kit.Value { kit.loads(json) ?? .Null }
+
+/// `v.get(key, default)`
+fn get(v: kit.Value, key: str, default: kit.Value = kit.Value.Null) -> kit.Value fails { kit.Fail } {
+    if !(v is .Dict(_)) { fail no_attribute(v, "get") }
+    if v.has(key) { v.at(key) } else { default.clone() }
+}
+/// `v[key]`
+fn need(v: kit.Value, key: str) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Dict(d) => if d.has(key) { v.at(key) } else { fail key_error(key) },
+        .List(_) => fail type_error("list indices must be integers or slices, not str"),
+        .Str(_) => fail type_error("string indices must be integers, not 'str'"),
+        _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
+    }
+}
+/// `v[i]`
+fn nth(v: kit.Value, i: u64) -> kit.Value fails { kit.Fail } {
+    match v {
+        .List(items) => if i < items.len() { items[i].clone() } else { fail kit.index_error("list index out of range") },
+        .Str(_) => { let all = each(v)?; if i < all.len() { all[i].clone() } else { fail kit.index_error("string index out of range") } },
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "$i" },
+        _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
+    }
+}
+/// `len(v)`
+fn size(v: kit.Value) -> u64 fails { kit.Fail } {
+    if v is .List(_) | .Dict(_) | .Str(_) { v.len() } else { fail type_error("object of type '${type_name(v)}' has no len()") }
+}
+/// `list(v)`: a dict gives its keys and a string its characters.
+fn each(v: kit.Value) -> Vec<kit.Value> fails { kit.Fail } {
+    match v {
+        .List(items) => items.clone(),
+        .Dict(d) => d.keys.map({ k => kit.text(k) }),
+        .Str(s) => { let out: Vec<kit.Value> = []; for c in s.chars() { out.push(kit.text(std.text.from_scalar(c))) }; out },
+        _ => fail type_error("'${type_name(v)}' object is not iterable"),
+    }
+}
+/// `v[key] = value`
+fn put(mut v: kit.Value, key: str, move value: kit.Value) fails { kit.Fail } {
+    if v is .List(_) { fail type_error("list indices must be integers or slices, not str") }
+    if !(v is .Dict(_)) { fail type_error("'${type_name(v)}' object does not support item assignment") }
+    v.set(key, move value)
+}
+/// `v[key].append(item)`
+fn append(mut v: kit.Value, key: str, move item: kit.Value) fails { kit.Fail } {
+    let items = need(v, key)?
+    if !(items is .List(_)) { fail no_attribute(items, "append") }
+    items.push(move item)
+    v.set(key, move items)
+}
+/// Puts `item` back at `v[key][i]`, where it was read from.
+fn put_item(mut v: kit.Value, key: str, i: u64, item: kit.Value) { v.edit(key) { mut items => items.edit_item(i) { mut x => x = item.clone() } } }
+
+/// `key in v`
+fn contains(v: kit.Value, key: str) -> bool fails { kit.Fail } {
+    match v {
+        .Dict(d) => d.has(key),
+        .Str(s) => s.contains(key),
+        .List(items) => items.any({ x => x is .Str(s) && s == key }),
+        _ => fail type_error("argument of type '${type_name(v)}' is not iterable"),
+    }
+}
+
+fn is_number(v: kit.Value) -> bool { v is .Int(_) | .Big(_) | .Float(_) | .Bool(_) }
+/// `a == b`: 1, 1.0 and True are equal.
+fn same(a: kit.Value, b: kit.Value) -> bool {
+    if a is .Int(x) && b is .Int(y) { return x == y }
+    if is_number(a) && is_number(b) { a.as_f64() == b.as_f64() } else { a == b }
+}
+/// `a < b`; `sign` is the operator as written, for the error.
+fn less(a: kit.Value, b: kit.Value, sign: str = "<") -> bool fails { kit.Fail } {
+    if a is .Int(x) && b is .Int(y) { return x < y }
+    if is_number(a) && is_number(b) { return a.as_f64() < b.as_f64() }
+    if a is .Str(x) && b is .Str(y) { return x < y }
+    // `a > b` is asked as `less(b, a, ">")`: the message names the sides as written.
+    if sign == ">" { fail type_error("'>' not supported between instances of '${type_name(b)}' and '${type_name(a)}'") }
+    fail type_error("'$sign' not supported between instances of '${type_name(a)}' and '${type_name(b)}'")
+}
+fn more(a: kit.Value, b: kit.Value) -> bool fails { kit.Fail } { less(b, a, ">")? }
+
+/// `float(v)`
+fn to_float(v: kit.Value) -> f64 fails { kit.Fail } {
+    if v is .Str(s) {
+        let .Some(x) = kit.parse_float(s) else { fail kit.value_error("could not convert string to float: ${kit.str_repr(s)}") }
+        return x
+    }
+    if is_number(v) { v.as_f64() } else { fail type_error("float() argument must be a string or a real number, not '${type_name(v)}'") }
+}
+/// `int(v)`
+fn to_int(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Int(_) | .Big(_) => v.clone(),
+        .Bool(b) => kit.int(if b { 1 } else { 0 }),
+        .Float(x) => {
+            if std.f64.is_nan(x) { fail kit.value_error("cannot convert float NaN to integer") }
+            if std.f64.is_infinite(x) { fail kit.Fail { kind: "OverflowError", message: "cannot convert float infinity to integer" } }
+            if std.f64.abs(x) < 9e18 { kit.int(x.to_i64()) } else { kit.Value.Big { digits: kit.fixed(x, 0) } }
+        },
+        .Str(s) => {
+            let .Some(n) = kit.parse_int(s) else { fail kit.value_error("invalid literal for int() with base 10: ${kit.str_repr(s)}") }
+            n
+        },
+        _ => fail type_error("int() argument must be a string, a bytes-like object or a real number, not '${type_name(v)}'"),
+    }
+}
+/// `str(v).lower() in ("true", "1", "yes")`
+fn is_yes(v: kit.Value) -> bool { let s = std.text.lower(kit.show(v)); s == "true" || s == "1" || s == "yes" }
+/// `a or b`
+fn or(a: kit.Value, b: kit.Value) -> kit.Value { if a.truthy() { a.clone() } else { b.clone() } }
+
+/// `[float(x) for x in s.split(",")]`
+fn vector(s: str) -> kit.Value fails { kit.Fail } {
+    let out: Vec<kit.Value> = []
+    for part in s.split(",") { out.push(kit.float(to_float(kit.text(part))?)) }
+    kit.list(move out)
+}
+/// The vector of an option, Null when it wasn't given or is empty.
+fn opt_vector(inv: kit.Invocation, name: str) -> kit.Value fails { kit.Fail } {
+    let s = inv.text(name)
+    if s.is_empty() { .Null } else { vector(s)? }
+}
+/// `key=value` options: whole numbers and numbers with a point are converted, the rest stays text.
+fn key_values(inv: kit.Invocation, name: str) -> kit.Value fails { kit.Fail } {
+    let out = kit.dict([])
+    for given in inv.texts(name) {
+        let p = given.split_once("=") catch { std.NotFound { .. } => fail kit.value_error("Invalid param format: '$given'. Use key=value.") }
+        out.set(p.before, number_or_text(p.after))
+    }
+    out
+}
+fn number_or_text(s: str) -> kit.Value {
+    let n: Option<kit.Value> = if s.contains(".") { if kit.parse_float(s) is .Some(x) { .Some(kit.float(x)) } else { .None } } else { kit.parse_int(s) }
+    n ?? kit.text(s)
+}
+
+/// Fails unless `v`, when given, has exactly three components.
+fn three(v: kit.Value, message: str) fails { kit.Fail } {
+    if !v.is_null() && v.len() != 3 { fail kit.value_error("$message, got ${v.len()}") }
+}
+/// Fails unless every component is between 0 and 1.
+fn unit_range(v: kit.Value) fails { kit.Fail } {
+    let i: u64 = 0
+    for c in v.items() {
+        let x = c.as_f64()
+        if !(x >= 0.0 && x <= 1.0) { fail kit.value_error("Color component $i must be 0.0-1.0, got ${kit.show(c)}") }
+        i += 1
+    }
+}
+
+/// The exception for a failed file operation.
+fn io_fail(e: std.sys.IoError) -> kit.Fail {
+    kit.Fail { kind: match e.kind { .NotFound => "FileNotFoundError", .Denied | .NotPermitted => "PermissionError", .Exists => "FileExistsError", .NotDir => "NotADirectoryError", .IsDir => "IsADirectoryError", _ => "OSError" }, message: kit.os_error(e) }
+}

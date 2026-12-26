@@ -1,0 +1,8 @@
+Package {
+    name: "blender"
+    version: "1.0.0"
+    entry: "blender.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

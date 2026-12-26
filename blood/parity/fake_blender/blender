@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for Blender: the "picture" is the script it was given, so the comparison sees every line of it.
+# FAKE_BLENDER: fail, none (no file), numbered (adds the frame number, as Blender does).
+[ "$1" = --version ] && { echo "Blender 5.3.1"; exit 0; }
+out=$(sed -n "s/^scene.render.filepath = '\(.*\)'$/\1/p" "$3")
+case "$FAKE_BLENDER" in
+  fail) printf 'ñ%.0s' $(seq 600) >&2; echo " no GPU" >&2; exit 3;;
+  none) echo "nothing to do"; exit 0;;
+  numbered) out="${out%.png}0001.png";;
+esac
+cp "$3" "$out"

@@ -1,0 +1,192 @@
+/// The scene file: a JSON project with objects, materials, cameras and lights. Opening, saving and what they share.
+namespace blender
+
+/// name: [resolution_x, resolution_y, engine, samples, fps]
+const PROFILES: str = r#"{"default": [1920, 1080, "CYCLES", 128, 24], "preview": [960, 540, "EEVEE", 16, 24], "hd720p": [1280, 720, "CYCLES", 64, 24],
+ "hd1080p": [1920, 1080, "CYCLES", 128, 24], "4k": [3840, 2160, "CYCLES", 256, 24], "instagram_square": [1080, 1080, "EEVEE", 64, 30],
+ "youtube_short": [1080, 1920, "EEVEE", 64, 30], "product_render": [2048, 2048, "CYCLES", 512, 24],
+ "animation_preview": [1280, 720, "EEVEE", 16, 24], "print_a4_300dpi": [2480, 3508, "CYCLES", 256, 24]}"#
+
+/// What one command works on. `project` is Null until a scene is loaded; `modified` asks for a save at the end.
+struct Session { project: kit.Value = kit.Value.Null, path: Option<str> = .None, modified: bool = false }
+
+fn Session.loaded(s: Session) fails { kit.Fail } {
+    if s.project.is_null() { fail kit.runtime_error("No scene loaded. Use 'scene new' or 'scene open' first.") }
+}
+/// Call before changing the project.
+fn Session.change(mut s: Session) fails { kit.Fail } { s.loaded()?; s.modified = true }
+/// The path, unless there is none or it is empty.
+fn Session.file(s: Session) -> Option<str> { if s.path is .Some(p) { if !p.is_empty() { return .Some(p.clone()) } }; .None }
+
+fn read_json(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail io_fail(std.sys.IoError { kind, path: path.clone() }),
+        std.Malformed { .. } => fail kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $path" },
+    }
+    kit.loads(raw) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+fn open_scene(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Scene file not found: $path") }
+    let p = read_json(path)?
+    if !contains(p, "version")? || !contains(p, "scene")? { fail kit.value_error("Invalid scene file: $path") }
+    p
+}
+fn save_project(mut p: kit.Value, path: str, sorted: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let meta = need(p, "metadata")?
+    put(mut meta, "modified", kit.text(kit.now_iso()))?
+    p.set("metadata", move meta)
+    if kit.is_dir(path) { fail io_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
+    kit.save_project(kit.abspath(path), kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail io_fail(e) }
+}
+/// `save_session`: to `path`, or where the project came from.
+fn Session.save(mut s: Session, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    if s.project.is_null() { fail kit.runtime_error("No scene to save.") }
+    let .Some(to) = (if path.is_empty() { s.file() } else { Option.Some(path.clone()) }) else { fail kit.value_error("No save path specified.") }
+    save_project(mut s.project, to, true)?
+    s.path = .Some(to.clone())
+    s.modified = false
+    to
+}
+
+fn new_scene(inv: kit.Invocation) -> kit.Value needs { std.sys.Clock } fails { kit.Fail } {
+    let a = inv.args.clone()
+    let profile = lit(PROFILES).at(inv.text("profile"))
+    if !profile.is_null() {
+        let i: u64 = 0
+        for key in ["resolution_x", "resolution_y", "engine", "samples", "fps"] { a.set(key, profile.item(i)); i += 1 }
+    }
+    let one = kit.int(1)
+    if less(a.at("resolution_x"), one)? || less(a.at("resolution_y"), one)? { fail kit.value_error("Resolution must be positive: ${size_text(a)?}") }
+    if less(a.at("samples"), one)? { fail kit.value_error("Samples must be positive: ${kit.show(a.at("samples"))}") }
+    if less(a.at("fps"), one)? { fail kit.value_error("FPS must be positive: ${kit.show(a.at("fps"))}") }
+    let p = lit(r#"{"version": "1.0", "name": "",
+        "scene": {"unit_system": "metric", "unit_scale": 1.0, "frame_start": 1, "frame_end": 250, "frame_current": 1, "fps": 24},
+        "render": {"engine": "", "resolution_x": 0, "resolution_y": 0, "resolution_percentage": 100, "samples": 0, "use_denoising": true, "film_transparent": false, "output_format": "PNG", "output_path": "./render/"},
+        "world": {"background_color": [0.05, 0.05, 0.05], "use_hdri": false, "hdri_path": null, "hdri_strength": 1.0},
+        "objects": [], "materials": [], "cameras": [], "lights": [],
+        "collections": [{"id": 0, "name": "Collection", "objects": [], "visible": true}],
+        "metadata": {"created": "", "modified": "", "software": "blender-cli 1.0"}}"#)
+    p.set("name", a.at("name"))
+    p.edit("scene") { mut s => s.set("fps", a.at("fps")) }
+    p.edit("render") { mut r => for key in ["engine", "resolution_x", "resolution_y", "samples"] { r.set(key, a.at(key)) } }
+    let now = kit.now_iso()
+    p.edit("metadata") { mut m => { m.set("created", kit.text(now)); m.set("modified", kit.text(now)) } }
+    p
+}
+
+/// "1920x1080" of render settings.
+fn size_text(render: kit.Value) -> str fails { kit.Fail } {
+    "${kit.show(get(render, "resolution_x", kit.int(1920))?)}x${kit.show(get(render, "resolution_y", kit.int(1080))?)}"
+}
+fn frame_range(scene: kit.Value) -> str fails { kit.Fail } {
+    "${kit.show(get(scene, "frame_start", kit.int(1))?)}-${kit.show(get(scene, "frame_end", kit.int(250))?)}"
+}
+
+/// One row per item: its index (if asked), id and name, then the members named in `fields`, a JSON dict of defaults.
+fn rows(items: kit.Value, what: str, indexed: bool, fields: str) -> Vec<kit.Value> fails { kit.Fail } {
+    let defaults = lit(fields)
+    let out: Vec<kit.Value> = []
+    let i: u64 = 0
+    for item in each(items)? {
+        let row = kit.dict([])
+        if indexed { row.set("index", kit.uint(i)) }
+        row.set("id", get(item, "id", kit.uint(i))?)
+        row.set("name", get(item, "name", kit.text("$what $i"))?)
+        if defaults is .Dict(d) { for k in 0..d.len() { row.set(d.keys[k], get(item, d.keys[k], d.values[k].clone())?) } }
+        out.push(move row)
+        i += 1
+    }
+    out
+}
+
+fn scene_info(p: kit.Value) -> kit.Value fails { kit.Fail } {
+    let none = kit.dict([])
+    let scene = get(p, "scene", none)?
+    let render = get(p, "render", none)?
+    let counts = kit.dict([])
+    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, get(p, key, kit.list([]))?) }
+    let info = kit.dict([
+        ("name", get(p, "name", kit.text("untitled"))?),
+        ("version", get(p, "version", kit.text("unknown"))?),
+        ("scene", kit.dict([
+            ("unit_system", get(scene, "unit_system", kit.text("metric"))?),
+            ("frame_range", kit.text(frame_range(scene)?)),
+            ("fps", get(scene, "fps", kit.int(24))?),
+            ("current_frame", get(scene, "frame_current", kit.int(1))?),
+        ])),
+        ("render", kit.dict([
+            ("engine", get(render, "engine", kit.text("CYCLES"))?),
+            ("resolution", kit.text(size_text(render)?)),
+            ("samples", get(render, "samples", kit.int(128))?),
+            ("output_format", get(render, "output_format", kit.text("PNG"))?),
+        ])),
+    ])
+    let objects = counts.at("objects")
+    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, kit.uint(size(counts.at(key))?)) }
+    info.set("counts", move counts)
+    info.set("objects", kit.list(rows(objects, "Object", false, r#"{"type": "MESH", "mesh_type": "unknown", "visible": true}"#)?))
+    info.set("metadata", get(p, "metadata", none)?)
+    info
+}
+
+fn profiles() -> kit.Value {
+    let out: Vec<kit.Value> = []
+    if lit(PROFILES) is .Dict(d) {
+        for i in 0..d.len() {
+            let v = d.values[i].clone()
+            out.push(kit.dict([("name", kit.text(d.keys[i])), ("resolution", kit.text("${kit.show(v.item(0))}x${kit.show(v.item(1))}")), ("engine", v.item(2)), ("samples", v.item(3)), ("fps", v.item(4))]))
+        }
+    }
+    kit.list(move out)
+}
+
+/// One more than the largest id of the list `key`.
+fn next_id(p: kit.Value, key: str) -> kit.Value fails { kit.Fail } {
+    let top = Option<kit.Value>.None
+    for item in each(get(p, key, kit.list([]))?)? {
+        let id = get(item, "id", kit.int(0))?
+        if top is .Some(best) { if more(id, best)? { top = .Some(move id) } } else { top = .Some(move id) }
+    }
+    let .Some(best) = top else { return kit.int(0) }
+    match best {
+        .Int(n) => kit.int(n + 1),
+        .Bool(_) => kit.int(best.as_i64() + 1),
+        .Float(x) => kit.float(x + 1.0),
+        .Str(_) => fail type_error("can only concatenate str (not \"int\") to str"),
+        .List(_) => fail type_error("can only concatenate list (not \"int\") to list"),
+        _ => fail type_error("unsupported operand type(s) for +: '${type_name(best)}' and 'int'"),
+    }
+}
+/// `base`, or `base.001` and on while the list `key` has that name.
+fn unique_name(p: kit.Value, key: str, base: str) -> kit.Value fails { kit.Fail } {
+    let taken: Vec<kit.Value> = []
+    for item in each(get(p, key, kit.list([]))?)? {
+        let name = get(item, "name", kit.text(""))?
+        if name is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(name)}'") }
+        taken.push(move name)
+    }
+    let name = kit.text(base)
+    let n: u64 = 0
+    while taken.contains(name) {
+        n += 1
+        name = kit.text("$base.${std.text.repeat("0", 3 - std.num.min("$n".len(), 3))}$n")
+    }
+    name
+}
+
+/// The position `index` names in a list of `count`; `limits` adds the valid range to the error.
+fn position(index: kit.Value, count: u64, what: str, limits: bool = true) -> u64 fails { kit.Fail } {
+    let i = index.as_i64()
+    if i < 0 || i.to_u64() >= count { fail kit.index_error("$what index ${kit.show(index)} out of range${if limits { " (0-${count.to_i64() - 1})" } else { "" }}") }
+    i.to_u64()
+}
+/// The item of the list `key` that `index` names.
+fn pick(p: kit.Value, key: str, index: kit.Value, what: str) -> kit.Value fails { kit.Fail } {
+    let items = get(p, key, kit.list([]))?
+    nth(items, position(index, size(items)?, what)?)?
+}
+/// Adds to the list `key`, which may not exist yet.
+fn add_item(mut p: kit.Value, key: str, item: kit.Value) fails { kit.Fail } {
+    if !contains(p, key)? { put(mut p, key, kit.list([]))? }
+    append(mut p, key, item.clone())?
+}

@@ -1,0 +1,144 @@
+/// Modifiers of an object: the registry of what each one takes, and adding, changing and removing them.
+namespace blender
+
+const MODIFIERS: str = r#"{
+ "subdivision_surface": {"category": "generate", "description": "Subdivide mesh for smoother appearance", "bpy_type": "SUBSURF", "params": {
+    "levels": {"type": "int", "default": 1, "min": 0, "max": 6, "description": "Subdivision levels for viewport"},
+    "render_levels": {"type": "int", "default": 2, "min": 0, "max": 6, "description": "Subdivision levels for render"},
+    "use_creases": {"type": "bool", "default": false, "description": "Use edge crease weights"}}},
+ "mirror": {"category": "generate", "description": "Mirror mesh across an axis", "bpy_type": "MIRROR", "params": {
+    "use_axis_x": {"type": "bool", "default": true, "description": "Mirror on X axis"},
+    "use_axis_y": {"type": "bool", "default": false, "description": "Mirror on Y axis"},
+    "use_axis_z": {"type": "bool", "default": false, "description": "Mirror on Z axis"},
+    "use_clip": {"type": "bool", "default": true, "description": "Prevent vertices from crossing the mirror plane"},
+    "merge_threshold": {"type": "float", "default": 0.001, "min": 0.0, "max": 1.0, "description": "Distance within which mirrored vertices are merged"}}},
+ "array": {"category": "generate", "description": "Create array of object copies", "bpy_type": "ARRAY", "params": {
+    "count": {"type": "int", "default": 2, "min": 1, "max": 1000, "description": "Number of array copies"},
+    "relative_offset_x": {"type": "float", "default": 1.0, "min": -100.0, "max": 100.0, "description": "Relative offset on X axis"},
+    "relative_offset_y": {"type": "float", "default": 0.0, "min": -100.0, "max": 100.0, "description": "Relative offset on Y axis"},
+    "relative_offset_z": {"type": "float", "default": 0.0, "min": -100.0, "max": 100.0, "description": "Relative offset on Z axis"}}},
+ "bevel": {"category": "generate", "description": "Bevel edges of mesh", "bpy_type": "BEVEL", "params": {
+    "width": {"type": "float", "default": 0.1, "min": 0.0, "max": 100.0, "description": "Bevel width"},
+    "segments": {"type": "int", "default": 1, "min": 1, "max": 100, "description": "Number of bevel segments"},
+    "limit_method": {"type": "str", "default": "NONE", "description": "Limit method: NONE, ANGLE, WEIGHT, VGROUP"},
+    "angle_limit": {"type": "float", "default": 0.523599, "min": 0.0, "max": 3.14159, "description": "Angle limit in radians (for ANGLE method)"}}},
+ "solidify": {"category": "generate", "description": "Add thickness to mesh surface", "bpy_type": "SOLIDIFY", "params": {
+    "thickness": {"type": "float", "default": 0.01, "min": -10.0, "max": 10.0, "description": "Thickness of solidified surface"},
+    "offset": {"type": "float", "default": -1.0, "min": -1.0, "max": 1.0, "description": "Offset direction (-1=outward, 1=inward)"},
+    "use_even_offset": {"type": "bool", "default": false, "description": "Maintain even thickness"}}},
+ "decimate": {"category": "generate", "description": "Reduce polygon count", "bpy_type": "DECIMATE", "params": {
+    "ratio": {"type": "float", "default": 0.5, "min": 0.0, "max": 1.0, "description": "Ratio of faces to keep"},
+    "decimate_type": {"type": "str", "default": "COLLAPSE", "description": "Method: COLLAPSE, UNSUBDIV, DISSOLVE"}}},
+ "boolean": {"category": "generate", "description": "Boolean operation with another object", "bpy_type": "BOOLEAN", "params": {
+    "operation": {"type": "str", "default": "DIFFERENCE", "description": "Operation: DIFFERENCE, UNION, INTERSECT"},
+    "operand_object": {"type": "str", "default": "", "description": "Name of the operand object"},
+    "solver": {"type": "str", "default": "EXACT", "description": "Solver: EXACT, FAST"}}},
+ "smooth": {"category": "deform", "description": "Smooth mesh vertices", "bpy_type": "SMOOTH", "params": {
+    "factor": {"type": "float", "default": 0.5, "min": -10.0, "max": 10.0, "description": "Smoothing factor"},
+    "iterations": {"type": "int", "default": 1, "min": 0, "max": 1000, "description": "Number of smoothing iterations"},
+    "use_x": {"type": "bool", "default": true, "description": "Smooth on X axis"},
+    "use_y": {"type": "bool", "default": true, "description": "Smooth on Y axis"},
+    "use_z": {"type": "bool", "default": true, "description": "Smooth on Z axis"}}}}"#
+
+fn available(category: str) -> kit.Value {
+    let out: Vec<kit.Value> = []
+    if lit(MODIFIERS) is .Dict(d) {
+        for i in 0..d.len() {
+            let m = d.values[i].clone()
+            if !category.is_empty() && m.at("category").as_text() != category { continue }
+            out.push(kit.dict([("name", kit.text(d.keys[i])), ("category", m.at("category")), ("description", m.at("description")), ("bpy_type", m.at("bpy_type")), ("param_count", kit.uint(m.at("params").len()))]))
+        }
+    }
+    kit.list(move out)
+}
+fn modifier_info(name: str) -> kit.Value fails { kit.Fail } {
+    let all = lit(MODIFIERS)
+    if !all.has(name) { fail kit.value_error("Unknown modifier: $name. Use 'modifier list-available' to see options.") }
+    let info = kit.dict([("name", kit.text(name))])
+    if all.at(name) is .Dict(d) { for i in 0..d.len() { info.set(d.keys[i], d.values[i].clone()) } }
+    info
+}
+
+/// Every parameter of the modifier `name`: the given ones converted and checked, the rest with their defaults.
+fn checked_params(name: str, given: kit.Value) -> kit.Value fails { kit.Fail } {
+    let spec = lit(MODIFIERS).at(name).at("params")
+    let out = kit.dict([])
+    if spec is .Dict(d) {
+        for i in 0..d.len() {
+            let key = d.keys[i].clone()
+            let rule = d.values[i].clone()
+            if !given.has(key) { out.set(key, rule.at("default")); continue }
+            let v = given.at(key)
+            let typed = match rule.at("type").as_text() {
+                "float" => kit.float(to_float(v)?),
+                "int" => to_int(v)?,
+                "bool" => kit.boolean(is_yes(v)),
+                _ => kit.text(kit.show(v)),
+            }
+            within("Parameter", key, typed, rule.at("min"), rule.at("max"))?
+            out.set(key, move typed)
+        }
+    }
+    if given is .Dict(d) {
+        let unknown = d.keys.filter { k => !spec.has(k) }
+        // Python prints a set here: with several unknown names its order changes on every run.
+        if !unknown.is_empty() { fail kit.value_error("Unknown parameters for modifier '$name': {${std.text.join(unknown.map({ k => kit.str_repr(k) }), ", ")}}") }
+    }
+    out
+}
+
+/// "subdivision_surface" as "Subdivision Surface".
+fn title(name: str) -> str { std.text.join(name.split("_").map({ w => capitalized(w) }), " ") }
+
+fn add_modifier(mut p: kit.Value, kind: str, object: kit.Value, name: str, params: kit.Value) -> kit.Value fails { kit.Fail } {
+    let obj = pick(p, "objects", object, "Object")?
+    let rule = lit(MODIFIERS).at(kind)
+    if rule.is_null() { fail kit.value_error("Unknown modifier: $kind") }
+    let checked = checked_params(kind, params)?
+    let m = kit.dict([("type", kit.text(kind)), ("name", kit.text(if name.is_empty() { title(kind) } else { name })), ("bpy_type", rule.at("bpy_type")), ("params", move checked)])
+    add_item(mut obj, "modifiers", m)?
+    put_item(mut p, "objects", object.as_i64().to_u64(), obj)
+    m
+}
+
+/// The object `object` names, its modifiers, and its position.
+fn modified_object(p: kit.Value, object: kit.Value) -> (kit.Value, kit.Value, u64) fails { kit.Fail } {
+    let objects = get(p, "objects", kit.list([]))?
+    let o = position(object, size(objects)?, "Object", false)?
+    let obj = nth(objects, o)?
+    let mods = get(obj, "modifiers", kit.list([]))?
+    (move obj, move mods, o)
+}
+fn remove_modifier(mut p: kit.Value, index: kit.Value, object: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (obj, mods, o) = modified_object(p, object)?
+    let i = position(index, size(mods)?, "Modifier")?
+    if !(mods is .List(_)) { fail no_attribute(mods, "pop") }
+    let gone = mods.remove_item(i) ?? .Null
+    obj.set("modifiers", move mods)
+    put_item(mut p, "objects", o, obj)
+    gone
+}
+fn set_modifier(mut p: kit.Value, index: kit.Value, param: str, value: kit.Value, object: kit.Value) fails { kit.Fail } {
+    let (obj, mods, o) = modified_object(p, object)?
+    let i = position(index, size(mods)?, "Modifier", false)?
+    let m = nth(mods, i)?
+    let kind = kit.show(need(m, "type")?)
+    let spec = need(lit(MODIFIERS), kind)?.at("params")
+    if !spec.has(param) { fail kit.value_error("Unknown parameter '$param' for modifier '$kind'. Valid: ${keys_repr(spec)}") }
+    let params = need(m, "params")?
+    params.set(param, value.clone())
+    m.set("params", checked_params(kind, params)?)
+    obj.edit("modifiers") { mut all => all.edit_item(i) { mut x => x = m.clone() } }
+    put_item(mut p, "objects", o, obj)
+}
+fn list_modifiers(p: kit.Value, object: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (_, mods, _) = modified_object(p, object)?
+    let out: Vec<kit.Value> = []
+    for m in each(mods)? {
+        let kind = need(m, "type")?
+        let known = lit(MODIFIERS).at(kind.as_text())
+        out.push(kit.dict([("index", kit.uint(out.len())), ("type", kind.clone()), ("name", get(m, "name", kind)?), ("bpy_type", get(m, "bpy_type", kit.text("UNKNOWN"))?), ("params", need(m, "params")?),
+            ("category", if known.is_null() { kit.text("unknown") } else { known.at("category") })]))
+    }
+    kit.list(move out)
+}

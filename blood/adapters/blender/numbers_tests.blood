@@ -1,0 +1,13 @@
+namespace blender
+
+test "percentages of numbers beyond 64 bits" {
+    let cases: Vec<(str, i64, str)> = [("99999999999999999999", 100, "99999999999999999999"), ("99999999999999999999", 33, "32999999999999999999"), ("99999999999999999999", 99, "98999999999999999999"), ("10000000000000000001", 1, "100000000000000000"), ("1999999999999999999950", 50, "999999999999999999975")]
+    for c in cases { assert scaled(kit.Value.Big { digits: c.0.clone() }, kit.int(c.1))? == c.2 }
+    assert scaled(kit.int(333), kit.int(33))? == "109"
+    assert scaled(kit.int(9_000_000_000_000_000_000), kit.int(100))? == "9000000000000000000"
+}
+
+test "relative paths" {
+    assert relative("/a/b/quick/x", "/a/b/live/s") == "../../quick/x"
+    assert relative("/z", "/a") == "../z"
+}

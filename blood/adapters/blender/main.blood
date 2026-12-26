@@ -1,0 +1,264 @@
+/// cli-anything-blender: a scene kept as JSON, edited from the command line and turned into scripts Blender renders.
+///
+/// One module per topic; this one opens the project, runs a command, prints, and saves what the command changed.
+namespace blender
+
+/// What a command answers: a message and data, or text as it is.
+enum Answer { Data { message: str, data: kit.Value }, Raw { text: str } }
+fn said(message: str, move data: kit.Value) -> Answer { Answer.Data { message: message.clone(), data } }
+
+/// The place options of `inv`, converted, as a dict of vectors. They are read before the scene is looked at.
+fn vectors(inv: kit.Invocation, names: Vec<str>) -> kit.Value fails { kit.Fail } {
+    let out = kit.dict([])
+    for n in names { out.set(n, opt_vector(inv, n)?) }
+    out
+}
+/// "set" commands echo what they stored.
+fn echo(what: str, inv: kit.Invocation, value: kit.Value) -> kit.Value {
+    kit.dict([(what.clone(), inv.args.at("index")), ("property", inv.args.at("prop")), ("value", value.clone())])
+}
+
+fn run(inv: kit.Invocation, mut s: Session) -> Answer
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let index = inv.args.at("index")
+    let shown = kit.show(index)
+    let object = inv.args.at("object_index")
+    let name = inv.text("name")
+    let prop = inv.text("prop")
+    let value = inv.text("value")
+    match inv.path {
+        "scene new" => {
+            let p = new_scene(inv)?
+            let out = inv.text("output")
+            if !out.is_empty() { save_project(mut p, out, false)? }
+            let info = scene_info(p)?
+            s = Session { project: move p, path: inv.opt_text("output") }
+            said("Created scene: $name", move info)
+        },
+        "scene open" => {
+            let path = inv.text("path")
+            s = Session { project: open_scene(path)?, path: .Some(path.clone()) }
+            said("Opened: $path", scene_info(s.project)?)
+        },
+        "scene save" => { let saved = s.save(inv.text("path"))?; said("Saved to: $saved", kit.dict([("saved", kit.text(saved))])) },
+        "scene info" => { s.loaded()?; said("", scene_info(s.project)?) },
+        "scene profiles" => said("Available profiles:", profiles()),
+        "scene json" => { s.loaded()?; Answer.Raw { text: "${kit.dumps(s.project, .{ indent: 2 })}\n" } },
+
+        "object add" => {
+            let kind = inv.text("mesh_type")
+            let place = vectors(inv, ["location", "rotation", "scale"])?
+            let params = key_values(inv, "param")?
+            s.change()?
+            let o = add_object(mut s.project, kind, inv, place, params)?
+            said("Added $kind: ${kit.show(o.at("name"))}", move o)
+        },
+        "object remove" => { s.change()?; let o = remove_object(mut s.project, index)?; said("Removed object $shown: ${kit.show(get(o, "name", kit.text(""))?)}", move o) },
+        "object duplicate" => { s.change()?; said("Duplicated object $shown", duplicate_object(mut s.project, index)?) },
+        "object transform" => {
+            let by = vectors(inv, ["translate", "rotate", "scale"])?
+            s.change()?
+            let o = transform_object(mut s.project, index, by)?
+            said("Transformed object $shown: ${kit.show(need(o, "name")?)}", move o)
+        },
+        "object set" => {
+            let v = if is_vector(prop) { vector(value)? } else { kit.text(value) }
+            s.change()?
+            set_object(mut s.project, index, prop, v)?
+            said("Set object $shown $prop = ${kit.show(v)}", echo("object", inv, v))
+        },
+        "object list" => { s.loaded()?; said("Objects:", list_objects(s.project)?) },
+        "object get" => { s.loaded()?; said("", pick(s.project, "objects", index, "Object")?) },
+
+        "material create" => {
+            let color = opt_vector(inv, "color")?
+            s.change()?
+            let m = create_material(mut s.project, inv, color)?
+            said("Created material: ${kit.show(m.at("name"))}", move m)
+        },
+        "material assign" => {
+            s.change()?
+            let r = assign_material(mut s.project, inv.args.at("material_index"), object)?
+            said("Assigned ${kit.show(r.at("material"))} to ${kit.show(r.at("object"))}", move r)
+        },
+        "material set" => {
+            let v = material_value(prop, value)?
+            s.change()?
+            set_material(mut s.project, index, prop, v)?
+            said("Set material $shown $prop", echo("material", inv, v))
+        },
+        "material list" => { s.loaded()?; said("Materials:", list_materials(s.project)?) },
+        "material get" => { s.loaded()?; said("", pick(s.project, "materials", index, "Material")?) },
+
+        "modifier list-available" => said("Available modifiers:", available(inv.text("category"))),
+        "modifier info" => said("", modifier_info(name)?),
+        "modifier add" => {
+            let params = key_values(inv, "param")?
+            s.change()?
+            let m = add_modifier(mut s.project, inv.text("modifier_type"), object, name, params)?
+            said("Added modifier: ${kit.show(m.at("name"))}", move m)
+        },
+        "modifier remove" => { s.change()?; let i = inv.args.at("modifier_index"); said("Removed modifier ${kit.show(i)}", remove_modifier(mut s.project, i, object)?) },
+        "modifier set" => {
+            let v = number_or_text(value)
+            let i = inv.args.at("modifier_index")
+            let param = inv.text("param")
+            s.change()?
+            set_modifier(mut s.project, i, param, v, object)?
+            said("Set modifier ${kit.show(i)} $param = ${kit.show(v)}", kit.dict([("modifier", i.clone()), ("param", kit.text(param)), ("value", v.clone())]))
+        },
+        "modifier list" => { s.loaded()?; said("Modifiers on object ${kit.show(object)}:", list_modifiers(s.project, object)?) },
+
+        "camera add" => {
+            let place = vectors(inv, ["location", "rotation"])?
+            s.change()?
+            let c = add_camera(mut s.project, name, place, inv.text("camera_type"), inv.float("focal_length"), inv.flag("active"))?
+            said("Added camera: ${kit.show(c.at("name"))}", move c)
+        },
+        "camera set" => {
+            let v = if prop == "location" || prop == "rotation" { vector(value)? } else { kit.text(value) }
+            s.change()?
+            set_camera(mut s.project, index, prop, v)?
+            said("Set camera $shown $prop", echo("camera", inv, v))
+        },
+        "camera set-active" => { s.change()?; let r = set_active_camera(mut s.project, index)?; said("Active camera: ${kit.show(r.at("active_camera"))}", move r) },
+        "camera list" => { s.loaded()?; said("Cameras:", list_cameras(s.project)?) },
+
+        "light add" => {
+            let kind = inv.text("light_type")
+            let place = vectors(inv, ["location", "rotation", "color"])?
+            s.change()?
+            let l = add_light(mut s.project, std.text.upper(kind), name, place, inv.args.at("power"))?
+            said("Added $kind light: ${kit.show(l.at("name"))}", move l)
+        },
+        "light set" => {
+            let v = if prop == "location" || prop == "rotation" || prop == "color" { vector(value)? } else { kit.text(value) }
+            s.change()?
+            set_light(mut s.project, index, prop, v)?
+            said("Set light $shown $prop", echo("light", inv, v))
+        },
+        "light list" => { s.loaded()?; said("Lights:", list_lights(s.project)?) },
+
+        "animation keyframe" => {
+            let v = if is_vector(prop) { vector(value)? } else { kit.text(value) }
+            let frame = inv.args.at("frame")
+            s.change()?
+            said("Keyframe set at frame ${kit.show(frame)}", add_keyframe(mut s.project, object, frame, prop, v, inv.text("interpolation"))?)
+        },
+        "animation remove-keyframe" => {
+            let frame = inv.args.at("frame")
+            s.change()?
+            let gone = remove_keyframe(mut s.project, object, frame, inv.opt_text("prop"))?
+            said("Removed ${gone.len()} keyframe(s) at frame ${kit.show(frame)}", move gone)
+        },
+        "animation frame-range" => {
+            let start = inv.args.at("start")
+            let end = inv.args.at("end")
+            s.change()?
+            said("Frame range: ${kit.show(start)}-${kit.show(end)}", set_frame_range(mut s.project, start, end)?)
+        },
+        // The Python harness reports the new speed but forgets to save it.
+        "animation fps" => { s.change()?; let fps = inv.args.at("fps"); said("FPS set to ${kit.show(fps)}", set_fps(mut s.project, fps)?) },
+        "animation list-keyframes" => { s.loaded()?; said("Keyframes for object ${kit.show(object)}:", list_keyframes(s.project, object, inv.opt_text("prop"))?) },
+
+        "render settings" => {
+            s.change()?
+            let want = kit.dict([])
+            for pair in [("engine", "engine"), ("resolution_x", "resolution_x"), ("resolution_y", "resolution_y"), ("resolution_percentage", "resolution_percentage"), ("samples", "samples"), ("use_denoising", "denoising"), ("film_transparent", "transparent"), ("output_format", "output_format"), ("output_path", "output_path")] { want.set(pair.0, inv.args.at(pair.1)) }
+            said("Render settings updated", set_render(mut s.project, inv.text("preset"), want)?)
+        },
+        "render info" => { s.loaded()?; said("", render_info(s.project)?) },
+        "render presets" => said("Render presets:", presets()),
+        "render execute" => {
+            s.loaded()?
+            let r = render_scene(s.project, inv.text("output_path"), inv.args.at("frame"), inv.flag("animation"), inv.flag("overwrite"))?
+            said("Render script generated: ${r.at("script_path").as_text()}", move r)
+        },
+        "render script" => { s.loaded()?; Answer.Raw { text: "${script(s.project, inv.text("output_path"), inv.args.at("frame"), inv.flag("animation"))?}\n" } },
+
+        "session status" => said("", kit.dict([("has_project", kit.boolean(!s.project.is_null())), ("project_path", kit.opt_text(s.path)), ("modified", kit.boolean(s.modified)), ("undo_count", kit.int(0)), ("redo_count", kit.int(0)),
+            ("scene_name", if s.project.truthy() { get(s.project, "name", kit.text("untitled"))? } else { .Null })])),
+        // History lives in memory: a process that runs one command never has any.
+        "session undo" => fail kit.runtime_error("Nothing to undo."),
+        "session redo" => fail kit.runtime_error("Nothing to redo."),
+        "session history" => said("Undo history:", kit.list([])),
+        _ => preview(inv, s)?,
+    }
+}
+
+fn preview(inv: kit.Invocation, s: Session) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let recipe = inv.text("recipe")
+    let given = inv.text("root_dir")
+    let root: Option<str> = if given.is_empty() { .None } else { .Some(given) }
+    let force = inv.flag("force")
+    let refresh = inv.args.at("poll_ms")
+    let command = "cli-anything-blender --project ${s.file() ?? ""} ${inv.path} --recipe $recipe"
+    match inv.path {
+        "preview recipes" => said("Preview recipes:", recipes()),
+        "preview capture" => {
+            let m = capture(s, recipe, force, root, kit.strip(command))?
+            said("${if m.at("cached").truthy() { "Reused" } else { "Created" }} preview bundle: ${m.at("_bundle_dir").as_text()}", move m)
+        },
+        "preview latest" => {
+            let m = latest(s, if recipe.is_empty() { .None } else { .Some(recipe) }, root)?
+            said("Latest preview bundle: ${m.at("_bundle_dir").as_text()}", move m)
+        },
+        "preview live start" => {
+            let v = live_start(s, Live { recipe, root, force, refresh: refresh.clone(), mode: inv.text("mode"), poll: inv.args.at("source_poll_ms"), command: kit.strip(command), reason: "live-start" })?
+            let dir = v.at("_session_dir").as_text()
+            if v.at("live_mode").as_text() == "poll" && !v.at("poller").at("running").truthy() { v.set("poller", spawn_poller(dir)?) }
+            if inv.flag("open_window") { v.set("viewer", spawn_viewer(dir, refresh)?) }
+            said("Started live preview session: $dir", move v)
+        },
+        "preview live push" => { let v = live_push(s, Live { recipe, root, force, refresh, mode: "manual", poll: .Null, command: kit.strip(command), reason: "manual-push" })?; said("Updated live preview session: ${v.at("_session_dir").as_text()}", move v) },
+        "preview live status" => { let v = live_status(s, recipe, root)?; said("Live preview session: ${v.at("_session_dir").as_text()}", move v) },
+        "preview live stop" => { let v = live_stop(s, recipe, root)?; said("Stopped live preview session: ${v.at("_session_dir").as_text()}", move v) },
+        "preview live monitor" => said("", monitor(inv.text("session_dir"))?),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// Errors the Python harness reports, with their name in JSON; the rest are the ones it crashes on.
+fn reported(kind: str) -> Option<str> {
+    match kind {
+        "FileNotFoundError" => .Some("file_not_found"), "FileExistsError" => .Some("file_exists"),
+        "ValueError" | "IndexError" | "RuntimeError" | "JSONDecodeError" | "UnicodeDecodeError" => .Some(kind.clone()),
+        _ => .None,
+    }
+}
+/// An exception nobody catches, as Python prints it.
+fn crash(f: kit.Fail) -> kit.Exit {
+    let name = match f.kind { "JSONDecodeError" => "json.decoder.JSONDecodeError", "TimeoutExpired" => "subprocess.TimeoutExpired", k => k.clone() }
+    kit.Exit { code: 1, err: "Traceback (most recent call last):\n$name: ${f.message}\n" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let inv = kit.parse(SPEC, std.os.args())?
+            let js = inv.root.at("use_json").truthy()
+            let s = Session {}
+            let path = inv.root.at("project_path").as_text()
+            // A project that can't be opened crashes the Python harness, whatever the command.
+            if !path.is_empty() { s = Session { project: open_scene(path) catch { e => fail crash(e) }, path: .Some(path) } }
+            inv.ready()?
+            let answer = run(inv, mut s) catch {
+                kit.Fail { kind, message } => {
+                    let f = kit.Fail { kind: kind.clone(), message: message.clone() }
+                    let .Some(label) = reported(kind) else { fail crash(f) }
+                    if js { fail kit.Exit { code: 1, out: "${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n" } }
+                    fail kit.Exit { code: 1, err: "Error: $message\n" }
+                },
+                kit.Exit { code, out, err } => fail kit.Exit { code, out: out.clone(), err: err.clone() },
+            }
+            std.sys.Stdio.write_out(match answer { .Data { message, data } => kit.render(data, message, js), .Raw { text } => text.clone() })?
+            if s.modified && !inv.root.at("dry_run").truthy() && s.file().is_some() {
+                let _ = s.save("") catch { e => { std.sys.Stdio.eprintln("Warning: Auto-save failed: ${e.message}"); "" } }
+            }
+            0
+        } catch {
+            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

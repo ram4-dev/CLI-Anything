@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for an installed cli-anything-blender or cli-hub: says how it was called and leaves.
+echo "$(basename "$0") $*"

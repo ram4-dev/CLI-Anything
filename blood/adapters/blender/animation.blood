@@ -1,0 +1,95 @@
+/// Keyframes, frame range and speed of a scene.
+namespace blender
+
+const ANIMATABLE: str = r#"["location", "rotation", "scale", "visible", "material.color", "material.metallic", "material.roughness", "material.alpha", "material.emission_strength"]"#
+
+fn is_vector(prop: str) -> bool { prop == "location" || prop == "rotation" || prop == "scale" }
+
+fn add_keyframe(mut p: kit.Value, object: kit.Value, frame: kit.Value, prop: str, value: kit.Value, interpolation: str) -> kit.Value fails { kit.Fail } {
+    let obj = pick(p, "objects", object, "Object")?
+    if !lit(ANIMATABLE).items().contains(kit.text(prop)) { fail kit.value_error("Cannot animate property '$prop'. Valid: ${kit.repr(lit(ANIMATABLE))}") }
+    let start = get(get(p, "scene", kit.dict([]))?, "frame_start", kit.int(0))?
+    if less(frame, start)? { fail kit.value_error("Frame ${kit.show(frame)} is before scene start (${kit.show(start)})") }
+    if is_vector(prop) && value.len() != 3 { fail kit.value_error("Property '$prop' requires 3 components [x, y, z]") }
+    let stored = if is_vector(prop) { value.clone() } else if prop == "visible" { kit.boolean(is_yes(value)) } else { kit.float(to_float(value)?) }
+    if !contains(obj, "keyframes")? { put(mut obj, "keyframes", kit.list([]))? }
+    let frames = each(need(obj, "keyframes")?)?
+    let result = kit.dict([("frame", frame.clone()), ("property", kit.text(prop)), ("value", stored.clone()), ("interpolation", kit.text(interpolation))])
+    let found = false
+    for i in 0..frames.len() {
+        if same(need(frames[i], "frame")?, frame) && need(frames[i], "property")? == kit.text(prop) {
+            frames[i].set("value", move stored)
+            frames[i].set("interpolation", kit.text(interpolation))
+            result = frames[i].clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        // Kept sorted by property, then frame: the new one goes after those it doesn't come before.
+        frames.push(result.clone())
+        sort_keyframes(mut frames)?
+    }
+    obj.set("keyframes", kit.list(move frames))
+    put_item(mut p, "objects", object.as_i64().to_u64(), obj)
+    result
+}
+fn sort_keyframes(mut frames: Vec<kit.Value>) fails { kit.Fail } {
+    for i in 1..frames.len() {
+        let k = i
+        while k > 0 && comes_before(frames[k], frames[k - 1])? { frames.swap(k, k - 1); k -= 1 }
+    }
+}
+fn comes_before(a: kit.Value, b: kit.Value) -> bool fails { kit.Fail } {
+    let x = need(a, "property")?
+    let y = need(b, "property")?
+    if same(x, y) { less(need(a, "frame")?, need(b, "frame")?)? } else { less(x, y)? }
+}
+
+fn remove_keyframe(mut p: kit.Value, object: kit.Value, frame: kit.Value, prop: Option<str>) -> kit.Value fails { kit.Fail } {
+    let obj = pick(p, "objects", object, "Object")?
+    let gone: Vec<kit.Value> = []
+    let kept: Vec<kit.Value> = []
+    for k in each(get(obj, "keyframes", kit.list([]))?)? {
+        let hit = same(need(k, "frame")?, frame) && (if prop is .Some(name) { need(k, "property")? == kit.text(name) } else { true })
+        if hit { gone.push(k.clone()) } else { kept.push(k.clone()) }
+    }
+    if gone.is_empty() {
+        let which = if prop is .Some(name) { if name.is_empty() { "" } else { " for property '$name'" } } else { "" }
+        fail kit.value_error("No keyframe found at frame ${kit.show(frame)}$which")
+    }
+    obj.set("keyframes", kit.list(move kept))
+    put_item(mut p, "objects", object.as_i64().to_u64(), obj)
+    kit.list(move gone)
+}
+
+fn list_keyframes(p: kit.Value, object: kit.Value, prop: Option<str>) -> kit.Value fails { kit.Fail } {
+    let obj = pick(p, "objects", object, "Object")?
+    let out: Vec<kit.Value> = []
+    for k in each(get(obj, "keyframes", kit.list([]))?)? {
+        if prop is .Some(name) { if need(k, "property")? != kit.text(name) { continue } }
+        out.push(kit.dict([("frame", need(k, "frame")?), ("property", need(k, "property")?), ("value", need(k, "value")?), ("interpolation", get(k, "interpolation", kit.text("BEZIER"))?)]))
+    }
+    kit.list(move out)
+}
+
+fn set_frame_range(mut p: kit.Value, start: kit.Value, end: kit.Value) -> kit.Value fails { kit.Fail } {
+    if less(start, kit.int(0))? { fail kit.value_error("Frame start must be non-negative: ${kit.show(start)}") }
+    if less(end, start)? { fail kit.value_error("Frame end (${kit.show(end)}) must be >= frame start (${kit.show(start)})") }
+    let scene = get(p, "scene", kit.dict([]))?
+    let old = frame_range(scene)?
+    put(mut scene, "frame_start", start.clone())?
+    scene.set("frame_end", end.clone())
+    let now = get(scene, "frame_current", start.clone())?
+    if less(now, start)? { scene.set("frame_current", start.clone()) } else if more(now, end)? { scene.set("frame_current", end.clone()) }
+    p.set("scene", move scene)
+    kit.dict([("old_range", kit.text(old)), ("new_range", kit.text("${kit.show(start)}-${kit.show(end)}"))])
+}
+fn set_fps(mut p: kit.Value, fps: kit.Value) -> kit.Value fails { kit.Fail } {
+    if less(fps, kit.int(1))? { fail kit.value_error("FPS must be positive: ${kit.show(fps)}") }
+    let scene = get(p, "scene", kit.dict([]))?
+    let old = get(scene, "fps", kit.int(24))?
+    put(mut scene, "fps", fps.clone())?
+    p.set("scene", move scene)
+    kit.dict([("old_fps", move old), ("new_fps", fps.clone())])
+}
