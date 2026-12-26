@@ -17,6 +17,8 @@ parity/run.sh NAME [-k TEXT] [-v]      # needs uv
 ```
 The package cache (`BLOOD_PKG_CACHE`) must be outside this checkout.
 
+`parity/blender_real.py` renders with real Blender through both versions and compares pixels.
+
 Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md).
 
 ## Porting a harness

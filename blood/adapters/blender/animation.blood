@@ -15,16 +15,14 @@ fn add_keyframe(mut p: kit.Value, object: kit.Value, frame: kit.Value, prop: str
     if !contains(obj, "keyframes")? { put(mut obj, "keyframes", kit.list([]))? }
     let frames = each(need(obj, "keyframes")?)?
     let result = kit.dict([("frame", frame.clone()), ("property", kit.text(prop)), ("value", stored.clone()), ("interpolation", kit.text(interpolation))])
-    let found = false
-    for i in 0..frames.len() {
+    let found = for i in 0..frames.len() {
         if same(need(frames[i], "frame")?, frame) && need(frames[i], "property")? == kit.text(prop) {
             frames[i].set("value", move stored)
             frames[i].set("interpolation", kit.text(interpolation))
             result = frames[i].clone()
-            found = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !found {
         // Kept sorted by property, then frame: the new one goes after those it doesn't come before.
         frames.push(result.clone())
@@ -80,7 +78,7 @@ fn set_frame_range(mut p: kit.Value, start: kit.Value, end: kit.Value) -> kit.Va
     let old = frame_range(scene)?
     put(mut scene, "frame_start", start.clone())?
     scene.set("frame_end", end.clone())
-    let now = get(scene, "frame_current", start.clone())?
+    let now = get(scene, "frame_current", start)?
     if less(now, start)? { scene.set("frame_current", start.clone()) } else if more(now, end)? { scene.set("frame_current", end.clone()) }
     p.set("scene", move scene)
     kit.dict([("old_range", kit.text(old)), ("new_range", kit.text("${kit.show(start)}-${kit.show(end)}"))])

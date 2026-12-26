@@ -29,8 +29,7 @@ fn ensure_rig(mut p: kit.Value) -> Vec<str> fails { kit.Fail } {
         let _ = add_camera(mut p, "PreviewCamera", lit(r#"{"location": [6.5, -6.5, 4.75], "rotation": [63.0, 0.0, 46.0]}"#), "PERSP", 45.0, true)?
         notes.push("No camera found; injected PreviewCamera for bundle capture.")
     } else {
-        let active = false
-        for c in each(cams)? { if get(c, "is_active")?.truthy() { active = true; break } }
+        let active = for c in each(cams)? { if get(c, "is_active")?.truthy() { break true } } else { false }
         if !active {
             let first = nth(cams, 0)?
             put(mut first, "is_active", kit.boolean(true))?

@@ -20,7 +20,7 @@ fn Session.file(s: Session) -> Option<str> { if s.path is .Some(p) { if !p.is_em
 
 fn read_json(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
     let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, path } => fail io_fail(std.sys.IoError { kind, path: path.clone() }),
+        std.sys.IoError { kind, .. } => fail io_fail(std.sys.IoError { kind, path: path.clone() }),
         std.Malformed { .. } => fail kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $path" },
     }
     kit.loads(raw) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
