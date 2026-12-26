@@ -1,0 +1,1 @@
+Package { name: "mcpcheck", entry: "mcpcheck.main", deps: [Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }, Dep { name: "mcp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }] }

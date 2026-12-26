@@ -1,0 +1,19 @@
+/// Tries the MCP client on any stdio server: `mcpcheck TOOL COMMAND ARGS...` lists its tools and calls TOOL without
+/// arguments. TOOL may be `-` to only list.
+namespace mcpcheck
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: mcpcheck TOOL COMMAND ARGS..."); return 2 }
+    try {
+        let c = mcp.connect(mcp.Server { command: args[1].clone(), args: args.slice(2, args.len()), show_stderr: true })?
+        defer mcp.Client.close(move c)
+        std.sys.Stdio.write_out("server ${mcp.Client.pid(c)}: ${kit.dumps(c.server.at("serverInfo"), .{ ascii: false })}, protocol ${c.server.at("protocolVersion").as_text()}\n")?
+        for t in mcp.Client.list_tools(mut c)? { std.sys.Stdio.write_out("- ${t.at("name").as_text()}\n")? }
+        if args[0] != "-" { std.sys.Stdio.write_out("${mcp.text_of(mcp.Client.call_tool(mut c, args[0], kit.dict([]))?)}\n")? }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        e => { std.sys.Stdio.eprintln(mcp.Error.message(e)); 1 },
+    }
+}

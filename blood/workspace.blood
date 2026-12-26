@@ -1,5 +1,5 @@
 Workspace {
-    members: ["kit", "net", "adapters/*", "tools/kitcheck"]
+    members: ["kit", "net", "mcp", "adapters/*", "tools/kitcheck", "tools/mcpcheck"]
     toolchain: "0.0.24"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
