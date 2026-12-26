@@ -1,6 +1,7 @@
 from _server import start
 import urllib.request
 PORT = start("fake_obsidian.py"); U = f"http://127.0.0.1:{PORT}"
+SERIAL = True
 RESET = ("call", lambda: urllib.request.urlopen(U + "/reset").read())
 H = ["--host", U, "--api-key", "k"]; both = lambda *a: [H + list(a), ["--json"] + H + list(a)]
 CASES = [

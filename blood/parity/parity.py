@@ -10,6 +10,7 @@ Generated ids that other places refer to are matched by its IDS [regex] instead:
 "<id 1>" wherever it appears, and a later step can use it as "{id 1}".
 ACCEPTED {title: reason, or (reason, check)} names cases that differ on purpose; check(python, blood) gets the (log, files) of
 each side and must say whether the difference is exactly the one meant. BINARY = "bytes" compares binary files whole.
+SERIAL = True ignores -j: for cases that share one stand-in server and reset it.
 TRACEBACKS = True keeps the tracebacks in stderr, for the checks to judge, instead of only their last line.
 -j runs that many cases at once: only for modules without a shared server that remembers things, and its times are inflated."""
 import argparse, concurrent.futures, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
@@ -89,7 +90,7 @@ def main():
         elif problems: said.append(f"≈ {title}: {accepted}")
         else: said.append(f"✔ {title}")
         print("\n".join(said), flush=True)
-    with concurrent.futures.ThreadPoolExecutor(a.j) as pool: list(pool.map(one, [c for c in m.CASES if a.k in c[0]]))
+    with concurrent.futures.ThreadPoolExecutor(1 if getattr(m, "SERIAL", False) else a.j) as pool: list(pool.map(one, [c for c in m.CASES if a.k in c[0]]))
     total = len([1 for t, _ in m.CASES if a.k in t])
     print(f"{total - failed}/{total} cases, {steps} commands compared" + (f"; python {spent['python']/max(steps,1)*1000:.0f} ms, blood {spent['blood']/max(steps,1)*1000:.0f} ms per command" if steps else ""))
     sys.exit(bool(failed))
