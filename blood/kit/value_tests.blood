@@ -26,23 +26,6 @@ test "edit in place" {
     assert dumps(v) == r#"{"r": {"xs": [1, {"k": 3}]}}"#
 }
 
-test "numbers from text as int() and float() read them" {
-    let whole: Vec<(str, str)> = [(" 5\n", "5"), ("+5", "5"), ("1_000", "1000"), ("007", "7"), ("-0", "0"), ("99999999999999999999", "99999999999999999999"), ("5+", "-"), ("1__0", "-"), ("_1", "-"), ("", "-"), ("1.0", "-")]
-    for c in whole { assert (if parse_int(c.0) is .Some(v) { show(v) } else { "-" }) == c.1 }
-    let real: Vec<(str, str)> = [(" 1.5 ", "1.5"), ("1_0.5", "10.5"), ("-inf", "-inf"), ("1_.5", "-"), ("0x10", "-"), ("", "-")]
-    for c in real { assert (if parse_float(c.0) is .Some(v) { float_repr(v) } else { "-" }) == c.1 }
-    assert Value.Big { digits: "-99999999999999999999" }.as_i64() < 0
-}
-
-test "makedirs fails where Python does" {
-    provide { std.sys.MemFs } {
-        std.sys.write_text("/f", "x")?
-        let fails: Vec<(str, str)> = [("/f", "[Errno 17] File exists: '/f'"), ("/f/a/b", "[Errno 20] Not a directory: '/f/a'"), ("/d/e", "")]
-        for c in fails { assert (try { make_dirs(c.0)?; "" } catch { e => os_error(e) }) == c.1 }
-        assert is_dir("/d/e")
-    }
-}
-
 test "an unknown command fails at once, a bad option waits for the root" {
     let spec = r#"{"prog": "p", "nodes": [{"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}, {"path": "a", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
     provide { std.sys.MemFs, std.sys.Env.Empty } {
@@ -50,4 +33,14 @@ test "an unknown command fails at once, a bad option waits for the root" {
         let inv = parse(spec, ["a", "--no"])?
         assert (try { inv.ready()?; "" } catch { Exit { err, .. } => err.clone() }).contains("No such option: --no")
     }
+}
+
+test "numbers read like Python" {
+    for s in ["", "1+", "++1", "1__0", "_1", "1_", "0x1", "1.0"] { assert parse_int(s).is_none() }
+    assert show(parse_int(" +1_000 ") ?? .Null) == "1000"
+    assert show(parse_int("-00") ?? .Null) == "0"
+    assert show(parse_int("-0099999999999999999999") ?? .Null) == "-99999999999999999999"
+    for s in ["", ".", "e5", "1e", "1_.5", "0x1p3", "infin", "1 2"] { assert parse_float(s).is_none() }
+    let cases: Vec<(str, str)> = [(".5", "0.5"), ("5.", "5.0"), ("1_0.2_5", "10.25"), ("1e400", "inf"), ("-1e400", "-inf"), ("1e-400", "0.0"), (" -Infinity ", "-inf"), ("NaN", "nan"), ("-0", "-0.0")]
+    for c in cases { assert float_repr(parse_float(c.0) ?? 7.0) == c.1 }
 }

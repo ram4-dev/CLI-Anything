@@ -1,0 +1,75 @@
+/// Export through the draw.io desktop app, which does the rendering.
+namespace drawio
+
+const MAC_APP: str = "/Applications/draw.io.app/Contents/MacOS/draw.io"
+const HOW_TO_INSTALL: str = "draw.io desktop app is not installed. Install it with:\n  macOS:   brew install --cask drawio\n  Linux:   snap install drawio\n  Windows: winget install JGraph.Draw"
+
+fn export_formats() -> kit.Value {
+    let known: Vec<(str, str)> = [("pdf", "PDF document"), ("png", "PNG image (raster)"), ("svg", "SVG vector image"), ("vsdx", "Microsoft Visio format"), ("xml", "Uncompressed draw.io XML")]
+    kit.list(known.map({ f => kit.dict([("name", kit.text(f.0)), ("ext", kit.text(".${f.0}")), ("description", kit.text(f.1))]) }))
+}
+fn find_app() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    for name in ["draw.io", "drawio", "draw.io.exe"] { if kit.which(name) is .Some(path) { return path } }
+    if kit.is_file(MAC_APP) { return MAC_APP }
+    fail kit.runtime_error(HOW_TO_INSTALL)
+}
+fn last_500(s: str) -> str {
+    let extra = s.char_count()
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() { if i + 500 >= extra { std.text.push_scalar(mut out, c) }; i += 1 }
+    out
+}
+
+/// A new file in the temporary folder with the diagram.
+fn write_temporary(file: kit.Element) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { kit.Fail, std.os.Errno } {
+    let folder = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let path = "${kit.abspath(folder)}/tmp${kit.uuid_hex()?[0..8]}.drawio"
+    write_file(file, path)?
+    path
+}
+
+/// Asks the app to render `source`, a file, to `target`.
+fn render_with_app(inv: kit.Invocation, source: str, target: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = [find_app()?, "--export", source.clone(), "--output", target.clone(), "--format", inv.text("fmt")]
+    kit.make_dirs(kit.parent(target)) catch { std.sys.IoError { kind, path } => fail os_failure(std.sys.io(kind, path)) }
+    for (name, flag) in [("page_index", "--page-index"), ("scale", "--scale"), ("width", "--width"), ("height", "--height")] {
+        if !inv.args.at(name).is_null() { argv.push(flag.clone()); argv.push(kit.show(inv.args.at(name))) }
+    }
+    for (name, flag) in [("transparent", "--transparent"), ("crop", "--crop")] { if inv.flag(name) { argv.push(flag.clone()) } }
+    let ran = kit.run(argv, 60) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, argv[0])) }
+    if ran.timed_out { fail kit.Fail { kind: "TimeoutExpired", message: "Command '${kit.repr(kit.texts(argv))}' timed out after 60 seconds" } }
+    if ran.code != 0 { fail kit.runtime_error("draw.io export failed (exit ${ran.code}):\n  stderr: ${last_500(ran.stderr)}") }
+    if !kit.exists(target) { fail kit.runtime_error("draw.io produced no output file.\n  Expected: $target\n  stdout: ${last_500(ran.stdout)}") }
+    kit.dict([("output", kit.text(target)), ("format", inv.args.at("fmt")), ("method", kit.text("draw.io-cli")), ("file_size", kit.int(kit.file_size(target))), ("action", kit.text("export"))])
+}
+
+fn taken(path: str) -> kit.Fail { kit.Fail { kind: "FileExistsError", message: "Output file already exists: $path. Use --overwrite to replace." } }
+
+/// `export render`. Without the app it leaves a .drawio file next to the output and says how to go on.
+fn export_render(inv: kit.Invocation, s: Session) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { kit.Fail, std.os.Errno } {
+    let file = s.opened()?
+    let given = inv.text("output_path")
+    let target = kit.abspath(given)
+    if kit.exists(target) && !inv.flag("overwrite") { fail taken(target) }
+    if inv.text("fmt") == "xml" {
+        write_file(file, target)?
+        return kit.dict([("action", kit.text("export")), ("output", kit.text(target)), ("format", kit.text("xml")), ("method", kit.text("direct-write")), ("file_size", kit.int(kit.file_size(target)))])
+    }
+    let source = write_temporary(file)?
+    defer { let _ = try std.sys.Fs.remove(source) }
+    render_with_app(inv, source, target) catch {
+        kit.Fail { kind, message } => {
+            if kind != "RuntimeError" || !message.contains("not installed") { fail kit.Fail { kind: kind.clone(), message: message.clone() } }
+            let beside = "${given[0..given.len() - kit.extension(given).len()]}.drawio"
+            let path = kit.abspath(beside)
+            // The Python harness overwrites it: another diagram, if one has the output's name.
+            if kit.exists(path) && !inv.flag("overwrite") && path != (s.path.clone() ?? "") { fail taken(path) }
+            write_file(file, path)?
+            kit.dict([
+                ("action", kit.text("export_fallback")), ("drawio_file", kit.text(path)), ("target_output", kit.text(given)), ("target_format", inv.args.at("fmt")),
+                ("note", kit.text("draw.io CLI not found. Open the .drawio file in draw.io to export manually.")), ("install_hint", kit.text(message)),
+            ])
+        },
+    }
+}

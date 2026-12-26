@@ -1,0 +1,59 @@
+/// Style strings ("rounded=1;whiteSpace=wrap;") and the presets the CLI names.
+namespace drawio
+
+const SHAPES: [(str, str); 15] = [
+    ("actor", "shape=mxgraph.basic.person;whiteSpace=wrap;html=1;"),
+    ("callout", "shape=callout;whiteSpace=wrap;html=1;perimeter=calloutPerimeter;size=30;position=0.5;"),
+    ("cloud", "ellipse;shape=cloud;whiteSpace=wrap;html=1;"),
+    ("cylinder", "shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;"),
+    ("diamond", "rhombus;whiteSpace=wrap;html=1;"),
+    ("document", "shape=document;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=0.27;"),
+    ("ellipse", "ellipse;whiteSpace=wrap;html=1;"),
+    ("hexagon", "shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;"),
+    ("note", "shape=note;whiteSpace=wrap;html=1;backgroundOutline=1;size=15;"),
+    ("parallelogram", "shape=parallelogram;perimeter=parallelogramPerimeter;whiteSpace=wrap;html=1;"),
+    ("process", "shape=process;whiteSpace=wrap;html=1;backgroundOutline=1;"),
+    ("rectangle", "rounded=0;whiteSpace=wrap;html=1;"),
+    ("rounded", "rounded=1;whiteSpace=wrap;html=1;"),
+    ("text", "text;html=1;align=center;verticalAlign=middle;resizable=0;points=[];autosize=1;"),
+    ("triangle", "triangle;whiteSpace=wrap;html=1;"),
+]
+const EDGES: [(str, str); 4] = [
+    ("curved", "edgeStyle=orthogonalEdgeStyle;curved=1;rounded=1;"),
+    ("entity-relation", "edgeStyle=entityRelationEdgeStyle;"),
+    ("orthogonal", "edgeStyle=orthogonalEdgeStyle;rounded=0;"),
+    ("straight", "edgeStyle=none;"),
+]
+
+fn listing(presets: [(str, str)]) -> kit.Value {
+    let d = kit.dict([])
+    for p in presets { d.set(p.0, kit.text(p.1)) }
+    d
+}
+/// The preset called `name`, or `name` itself as a style.
+fn style_of(presets: [(str, str)], name: str) -> str {
+    for p in presets { if p.0 == name { return p.1.clone() } }
+    if name.contains(";") { name.clone() } else { "$name;" }
+}
+
+/// Words without a value, such as "ellipse", are keys with an empty one.
+fn parse_style(style: str) -> kit.Dict {
+    let d = kit.Dict.new()
+    for part in style.split(";") {
+        let word = kit.strip(part)
+        if word.is_empty() { continue }
+        if (try word.split_once("=")) is .Ok(p) { d.set(p.before, kit.text(p.after)) } else { d.set(word, kit.text("")) }
+    }
+    d
+}
+/// `style` with `key` set to `value`.
+fn with_property(style: str, key: str, value: str) -> str {
+    let d = parse_style(style)
+    d.set(key, kit.text(value))
+    let parts: Vec<str> = []
+    for i in 0..d.len() {
+        let v = d.values[i].as_text()
+        parts.push(if v.is_empty() { d.keys[i].clone() } else { "${d.keys[i]}=$v" })
+    }
+    "${std.text.join(parts, ";")};"
+}

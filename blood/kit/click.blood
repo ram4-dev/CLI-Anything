@@ -342,8 +342,7 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
     }
     if p.path is .Some(rule) {
-        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(s)
-        if st is .Some(found) {
+        if stat(s) is .Some(found) {
             if !rule.file && !(found.kind is .Dir) { wrong = "is a file" }
             if !rule.dir && found.kind is .Dir { wrong = "is a directory" }
         } else if rule.exists { wrong = "does not exist" }

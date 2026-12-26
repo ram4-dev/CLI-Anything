@@ -4,7 +4,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
 | `net/` | One buffered HTTP request, over `pkg/http` |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files |
@@ -24,7 +24,7 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
 2. Write `main.blood`: `kit.parse(SPEC, argv)`, the root callback's work, `inv.ready()?`, then `match inv.path`. Order matters: Click runs the root callback before it reads the subcommand.
-3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs.
+3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct.
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `DIFFERENCES.md`.
 
 ### Blood notes learned here

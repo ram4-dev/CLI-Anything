@@ -13,7 +13,7 @@ CASES = [
     ("write", [RESET, ("write", "f.md", "de archivo ñ\n")] + both("vault", "create", "n.md", "-c", "uno") + both("vault", "read", "n.md") + both("vault", "append", "n.md", "-c", "\ndos") + both("vault", "append", "n.md", "-c", "cero\n", "-p", "beginning") + both("vault", "read", "n.md") + both("vault", "update", "n.md", "-f", "f.md") + both("vault", "read", "n.md") + both("vault", "delete", "n.md") + both("vault", "append", "n.md", "-c", "x")),
     ("commands", both("command", "execute", "a:b")),
     ("down", [["--host", "http://127.0.0.1:1", "--api-key", "k", "vault", "list"], ["--json", "--host", "http://127.0.0.1:1", "--api-key", "k", "server", "status"]]),
-    ("note open", [RESET, H + ["--json", "note", "open", "Atlas/Plan.md"], H + ["note", "active"], H + ["vault", "read", "Inicio.md"]]),
+    ("note open", [RESET, H + ["--json", "note", "open", "Atlas/Plan.md"], H + ["note", "active"], H + ["vault", "read", "Inicio.md"], H + ["note", "open", "no.md"], H + ["note", "open", "a#b.md"]]),
     ("odd paths", [RESET, H + ["vault", "create", "Nota #1.md", "-c", "1"], H + ["vault", "list"], H + ["vault", "read", "../commands/"]]),
 ]
 ACCEPTED = {"note open": "Python overwrites the active note with the path; Blood opens the note", "odd paths": "Python truncates at '#' and lets '..' out of /vault/"}
