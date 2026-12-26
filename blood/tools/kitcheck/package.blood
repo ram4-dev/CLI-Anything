@@ -1,0 +1,1 @@
+Package { name: "kitcheck", entry: "kitcheck.main", deps: [Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }] }

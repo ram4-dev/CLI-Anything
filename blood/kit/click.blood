@@ -1,0 +1,383 @@
+/// Interprets the spec tools/gen_spec.py extracts from a Click program, with Click's parsing rules, conversions,
+/// messages and exit codes. An adapter does its root work (open the project), calls `inv.ready()?`, then matches
+/// on `inv.path`.
+namespace kit
+
+@derive(std.Json)
+pub struct Range { min: Option<f64> = .None, max: Option<f64> = .None, min_open: bool, max_open: bool, text: str }
+@derive(std.Json)
+pub struct PathRule { exists: bool, file: bool, dir: bool, label: str }
+@derive(std.Json)
+pub struct Param {
+    name: str, kind: str, opts: Vec<str>, off: Vec<str>, flag: str,
+    ty: str,
+    required: bool, default: Option<str> = .None, multiple: bool, nargs: i64,
+    is_flag: bool, count: bool, help: Option<str> = .None,
+    hint: str, missing: str, envvar: Option<str> = .None, flag_value: Option<str> = .None,
+    prompt: Option<str> = .None, choices: Vec<str> = [], case_sensitive: bool = true,
+    range: Option<Range> = .None, path: Option<PathRule> = .None,
+}
+@derive(std.Json)
+pub struct Node {
+    path: str, group: bool, hidden: bool, help: str, help_text: str, usage: str,
+    no_args: bool, alone: bool, loose: bool, extra: bool,
+    help_opts: Vec<str>, params: Vec<Param>,
+}
+@derive(std.Json)
+pub struct Spec { prog: str, nodes: Vec<Node> }
+
+/// Stop now: print `out` and `err` as they are and leave with `code`.
+pub struct Exit { code: u8, out: str = "", err: str = "" }
+
+/// A parsed command line. `root` and `args` are dicts by parameter name; an absent option is its default or Null.
+pub struct Invocation {
+    pub prog: str,
+    /// The command words, such as "object add". Empty when none was given.
+    pub path: str,
+    pub root: Value,
+    pub args: Value,
+    /// Parameters given on the command line, not defaulted.
+    pub given: Vec<str>,
+    /// Arguments left for a command that takes any.
+    pub rest: Vec<str>,
+    priv later: Option<Exit>,
+}
+
+/// Raises what was wrong after the root options: Click reports it only once the root callback has run.
+pub fn Invocation.ready(inv: Invocation) fails { Exit } {
+    if inv.later is .Some(e) { fail Exit { code: e.code, out: e.out.clone(), err: e.err.clone() } }
+}
+pub fn Invocation.text(inv: Invocation, name: str) -> str { inv.args.at(name).as_text() }
+pub fn Invocation.opt_text(inv: Invocation, name: str) -> Option<str> { let v = inv.args.at(name); if v is .Str(s) { .Some(s.clone()) } else { .None } }
+pub fn Invocation.int(inv: Invocation, name: str) -> i64 { inv.args.at(name).as_i64() }
+pub fn Invocation.opt_int(inv: Invocation, name: str) -> Option<i64> { let v = inv.args.at(name); if v.is_null() { .None } else { .Some(v.as_i64()) } }
+pub fn Invocation.float(inv: Invocation, name: str) -> f64 { inv.args.at(name).as_f64() }
+pub fn Invocation.opt_float(inv: Invocation, name: str) -> Option<f64> { let v = inv.args.at(name); if v.is_null() { .None } else { .Some(v.as_f64()) } }
+pub fn Invocation.flag(inv: Invocation, name: str) -> bool { inv.args.at(name).truthy() }
+pub fn Invocation.texts(inv: Invocation, name: str) -> Vec<str> { inv.args.at(name).items().map({ v => v.as_text() }) }
+
+priv fn usage(node: Node, spec: Spec, message: str) -> Exit {
+    let where = if node.path.is_empty() { spec.prog.clone() } else { "${spec.prog} ${node.path}" }
+    Exit { code: 2, err: "${node.usage}\nTry '$where --help' for help.\n\nError: $message\n" }
+}
+
+/// Click raises a badly used option without its command, so no usage line.
+priv fn bare(message: str) -> Exit { Exit { code: 2, err: "Error: $message\n" } }
+
+/// One option or argument met on the command line, in order.
+priv struct Hit { param: u64, on: bool, values: Vec<str> }
+priv struct Level { hits: Vec<Hit>, loose: Vec<str>, rest: Vec<str>, help: bool }
+
+/// Parses `argv` (without the program name) against `source`, the generated `SPEC`.
+pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.sys.Env } fails { Exit } {
+    let spec = std.json.decode<Spec>(source) catch { std.json.Bad { at, .. } => fail Exit { code: 70, err: "bad spec at $at\n" } }
+    if argv.len() == 1 && argv[0] == "--describe" { fail Exit { code: 0, out: "${dumps(describe(spec), .{ indent: 1, ascii: false })}\n" } }
+    let inv = Invocation { prog: spec.prog.clone(), path: "", root: .Null, args: .Null, given: [], rest: [], later: .None }
+    let top = spec.nodes[0]
+    let given: Vec<str> = []
+    let (root, rest) = level(spec, top, argv, mut given)?
+    inv.root = move root
+    if rest.is_empty() { return inv }
+    // From here on errors wait for `ready`.
+    match (try descend(spec, move rest)) {
+        .Ok(found) => {
+            inv.path = found.path.clone()
+            inv.args = found.args.clone()
+            inv.given = found.given.clone()
+            inv.rest = found.rest.clone()
+        },
+        .Err(e) => { inv.later = .Some(Exit { code: e.code, out: e.out.clone(), err: e.err.clone() }) },
+    }
+    inv
+}
+
+priv struct Found { path: str, args: Value, given: Vec<str>, rest: Vec<str> }
+
+priv fn descend(spec: Spec, move words: Vec<str>) -> Found needs { std.sys.Fs, std.sys.Env } fails { Exit } {
+    let at = ""
+    let owner: u64 = 0
+    while true {
+        let name = words[0].clone()
+        let path = if at.is_empty() { name.clone() } else { "$at $name" }
+        let found: Option<u64> = .None
+        for i in 0..spec.nodes.len() { if spec.nodes[i].path == path { found = .Some(i) } }
+        let .Some(i) = found else { fail usage(spec.nodes[owner], spec, "No such command ${str_repr(name)}.") }
+        let given: Vec<str> = []
+        let (args, rest) = level(spec, spec.nodes[i], words.slice(1, words.len()), mut given)?
+        if !spec.nodes[i].group { return Found { path, args, given, rest } }
+        if rest.is_empty() {
+            if spec.nodes[i].alone { return Found { path, args, given, rest } }
+            fail usage(spec.nodes[i], spec, "Missing command.")
+        }
+        at = path.clone()
+        owner = i
+        words = move rest
+    }
+    fail Exit { code: 70 }
+}
+
+/// Parses the options and arguments of one command and converts them.
+priv fn level(spec: Spec, node: Node, argv: Vec<str>, mut given: Vec<str>) -> (Value, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { Exit } {
+    if node.group && argv.is_empty() && node.no_args { fail Exit { code: 2, err: "${node.help_text}\n" } }
+    let lv = scan(spec, node, argv)?
+    if lv.help { fail Exit { code: 0, out: "${node.help_text}\n" } }
+    let left = lv.loose.clone()
+    for r in lv.rest { left.push(r.clone()) }
+    // Arguments take from the left; one with nargs -1 takes what the ones after it don't need.
+    let taken: Vec<Option<Vec<str>>> = []
+    if !node.group {
+        let at: u64 = 0
+        for i in 0..node.params.len() {
+            if node.params[i].kind != "argument" { taken.push(.None); continue }
+            let after: u64 = 0
+            for j in i + 1..node.params.len() { if node.params[j].kind == "argument" { after += std.num.max(node.params[j].nargs, 0).to_u64() } }
+            let have = left.len() - at
+            let want = if node.params[i].nargs < 0 { if have > after { have - after } else { 0 } } else { node.params[i].nargs.to_u64() }
+            let n = std.num.min(want, have)
+            if n > 0 && n < want { fail usage(node, spec, "Argument ${node.params[i].hint} takes $want values.") }
+            taken.push(if n == 0 { .None } else { .Some(left.slice(at, at + n)) })
+            at += n
+        }
+        left = left.slice(at, left.len())
+    } else { for _ in 0..node.params.len() { taken.push(.None) } }
+    // Click converts what was given first, in the order given, then the rest in the order declared.
+    let order: Vec<u64> = []
+    for h in lv.hits { if !order.contains(h.param) { order.push(h.param) } }
+    for i in 0..node.params.len() { if !order.contains(i) && taken[i].is_some() { order.push(i) } }
+    for i in 0..node.params.len() { if !order.contains(i) { order.push(i) } }
+    let values = Dict.new()
+    for i in 0..node.params.len() { values.set(node.params[i].name, .Null) }
+    for i in order {
+        let p = node.params[i]
+        let present = taken[i].is_some() || lv.hits.any({ h => h.param == i })
+        if present { given.push(p.name.clone()) }
+        let v = resolve(spec, node, p, i, lv.hits, taken[i])?
+        values.set(p.name, move v)
+    }
+    if !node.group && !left.is_empty() && !node.extra {
+        let list = std.text.join(left, " ")
+        fail usage(node, spec, if left.len() == 1 { "Got unexpected extra argument ($list)" } else { "Got unexpected extra arguments ($list)" })
+    }
+    (Value.Dict { dict: move values }, move left)
+}
+
+/// Splits `argv` into options and loose words, as Click's option parser does.
+priv fn scan(spec: Spec, node: Node, argv: Vec<str>) -> Level fails { Exit } {
+    let lv = Level { hits: [], loose: [], rest: [], help: false }
+    let queue: std.VecDeque<str> = std.VecDeque.new()
+    for a in argv { queue.push_back(a.clone()) }
+    while queue.pop_front() is .Some(arg) {
+        if arg == "--" { break }
+        if !arg.starts_with("-") || arg.len() < 2 {
+            if node.group { queue.push_front(arg.clone()); break }
+            lv.loose.push(arg.clone())
+            continue
+        }
+        let name = arg.clone()
+        let inline: Option<str> = .None
+        if (try arg.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = .Some(p.after.clone()) }
+        let short = !arg.starts_with("--") && name.char_count() == 2
+        if !short && node.help_opts.contains(name) { lv.help = true; continue }
+        if !short && find_option(node, name) is .Some(hit) {
+            let (i, on) = hit
+            if takes_value(node.params[i]) {
+                if inline is .Some(v) { queue.push_front(v.clone()) }
+                lv.hits.push(Hit { param: i, on, values: pull(node.params[i], name, mut queue)? })
+            } else if inline.is_some() {
+                fail bare("Option ${str_repr(name)} does not take a value.")
+            } else { lv.hits.push(Hit { param: i, on, values: [] }) }
+            continue
+        }
+        if arg.starts_with("--") {
+            if !node.loose { fail usage(node, spec, unknown(node, name)) }
+            lv.loose.push(arg.clone())
+            continue
+        }
+        // Bundled short options: -abVALUE
+        let at: u64 = 1
+        let strange = ""
+        while at < arg.len() {
+            let width = std.text.scalar_len(arg.byte(at))
+            let opt = "-${arg[at..at + width]}"
+            at += width
+            if node.help_opts.contains(opt) { lv.help = true; continue }
+            let .Some(hit) = find_option(node, opt) else {
+                if node.loose { strange.push(opt[1..opt.len()]); continue }
+                fail usage(node, spec, unknown(node, opt))
+            }
+            let (i, on) = hit
+            if takes_value(node.params[i]) {
+                if at < arg.len() { queue.push_front(arg[at..arg.len()].clone()) }
+                lv.hits.push(Hit { param: i, on, values: pull(node.params[i], opt, mut queue)? })
+                break
+            }
+            lv.hits.push(Hit { param: i, on, values: [] })
+        }
+        if !strange.is_empty() { lv.loose.push("-$strange") }
+    }
+    while queue.pop_front() is .Some(arg) { lv.rest.push(arg.clone()) }
+    lv
+}
+
+priv fn takes_value(p: Param) -> bool { !p.is_flag && !p.count }
+priv fn find_option(node: Node, name: str) -> Option<(u64, bool)> {
+    for i in 0..node.params.len() {
+        if node.params[i].opts.contains(name) { return .Some((i, true)) }
+        if node.params[i].off.contains(name) { return .Some((i, false)) }
+    }
+    .None
+}
+priv fn pull(p: Param, name: str, mut queue: std.VecDeque<str>) -> Vec<str> fails { Exit } {
+    let out: Vec<str> = []
+    let n = std.num.max(p.nargs, 1).to_u64()
+    if queue.len() < n {
+        fail bare(if n == 1 { "Option ${str_repr(name)} requires an argument." } else { "Option ${str_repr(name)} requires $n arguments." })
+    }
+    for _ in 0..n { if queue.pop_front() is .Some(v) { out.push(v.clone()) } }
+    out
+}
+
+/// "No such option", with the near misses Click suggests.
+priv fn unknown(node: Node, name: str) -> str {
+    let near: Vec<str> = []
+    for p in node.params { for o in p.opts { if o.starts_with("--") && similar(name, o) { near.push(o.clone()) } } }
+    if similar(name, "--help") { near.push("--help") }
+    near.sort()
+    if near.is_empty() { return "No such option: $name" }
+    if near.len() == 1 { return "No such option: $name Did you mean ${near[0]}?" }
+    "No such option: $name (Possible options: ${std.text.join(near, ", ")})"
+}
+/// `difflib.SequenceMatcher(...).ratio() >= 0.6`
+priv fn similar(a: str, b: str) -> bool {
+    let total = (a.len() + b.len()).to_f64()
+    total > 0.0 && 2.0 * matching(b, a).to_f64() / total >= 0.6
+}
+priv fn matching(a: str, b: str) -> u64 {
+    let best: u64 = 0
+    let best_i: u64 = 0
+    let best_j: u64 = 0
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let k: u64 = 0
+            while i + k < a.len() && j + k < b.len() && a.byte(i + k) == b.byte(j + k) { k += 1 }
+            if k > best { best = k; best_i = i; best_j = j }
+        }
+    }
+    if best == 0 || !a.is_char_boundary(best_i) || !b.is_char_boundary(best_j) { return 0 }
+    best + matching(a[0..best_i], b[0..best_j]) + matching(a[best_i + best..a.len()], b[best_j + best..b.len()])
+}
+
+priv fn resolve(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, taken: Option<Vec<str>>) -> Value needs { std.sys.Fs, std.sys.Env } fails { Exit } {
+    let raw: Vec<Vec<str>> = []
+    let flags: u64 = 0
+    let on = true
+    for h in hits { if h.param == index { raw.push(h.values.clone()); flags += 1; on = h.on } }
+    if p.count && flags > 0 { return uint(flags) }
+    if p.is_flag && flags > 0 {
+        if p.flag_value is .Some(v) { return text(v) }
+        return boolean(on)
+    }
+    if taken is .Some(words) {
+        if p.nargs == 1 { return convert(spec, node, p, words[0])? }
+        let items: Vec<Value> = []
+        for w in words { items.push(convert(spec, node, p, w)?) }
+        return list(move items)
+    }
+    if !raw.is_empty() {
+        let items: Vec<Value> = []
+        for group in raw {
+            if p.nargs == 1 { items.push(convert(spec, node, p, group[0])?) } else {
+                let parts: Vec<Value> = []
+                for w in group { parts.push(convert(spec, node, p, w)?) }
+                items.push(list(move parts))
+            }
+        }
+        if p.multiple { return list(move items) }
+        return items[items.len() - 1].clone()
+    }
+    if p.envvar is .Some(name) {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() {
+                if p.is_flag { return boolean(is_yes(std.text.lower(v))) }
+                if !p.multiple { return convert(spec, node, p, v)? }
+                let items: Vec<Value> = []
+                for w in std.text.split_whitespace(v) { items.push(convert(spec, node, p, w)?) }
+                return list(move items)
+            }
+        }
+    }
+    if p.default is .Some(d) {
+        let v = loads(d) ?? .Null
+        // Click converts defaults too: an int default of a float option is a float.
+        if (p.ty == "Float" || p.ty == "FloatRange") && v is .Int(n) { return float(n.to_f64()) }
+        if !(v is .List(xs) && xs.is_empty() && p.required) { return v }
+    }
+    if p.required { fail usage(node, spec, p.missing) }
+    if p.multiple || p.nargs < 0 { return list([]) }
+    .Null
+}
+
+priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.sys.Fs } fails { Exit } {
+    let wrong = ""
+    if p.ty == "Int" || p.ty == "IntRange" {
+        let n: Option<i64> = try std.num.parse_i64(std.text.trim_matches(s.trim(), "+").replace("_", ""))
+        let .Some(v) = n else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid integer.") }
+        if p.range is .Some(r) { if outside(v.to_f64(), r) { fail usage(node, spec, "Invalid value for ${p.hint}: $v is not in the range ${r.text}.") } }
+        return int(v)
+    }
+    if p.ty == "Float" || p.ty == "FloatRange" {
+        let n: Option<f64> = try std.num.parse_f64(s.trim())
+        let .Some(v) = n else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid float.") }
+        if p.range is .Some(r) { if outside(v, r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${float_repr(v)} is not in the range ${r.text}.") } }
+        return float(v)
+    }
+    if p.ty == "Bool" {
+        let low = std.text.lower(s.trim())
+        if is_yes(low) { return boolean(true) }
+        if low.is_empty() || low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return boolean(false) }
+        fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid boolean. Recognized values: '', '0', '1', 'f', 'false', 'n', 'no', 'off', 'on', 't', 'true', 'y', 'yes'")
+    }
+    if p.ty == "Choice" {
+        for c in p.choices { if c == s || (!p.case_sensitive && std.text.lower(c) == std.text.lower(s)) { return text(c) } }
+        let all = std.text.join(p.choices.map({ c => str_repr(c) }), ", ")
+        fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
+    }
+    if p.path is .Some(rule) {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(s)
+        if st is .Some(found) {
+            if !rule.file && !(found.kind is .Dir) { wrong = "is a file" }
+            if !rule.dir && found.kind is .Dir { wrong = "is a directory" }
+        } else if rule.exists { wrong = "does not exist" }
+        if !wrong.is_empty() { fail usage(node, spec, "Invalid value for ${p.hint}: ${rule.label} ${str_repr(s)} $wrong.") }
+    }
+    text(s)
+}
+priv fn is_yes(s: str) -> bool { s == "1" || s == "true" || s == "t" || s == "yes" || s == "y" || s == "on" }
+priv fn outside(v: f64, r: Range) -> bool {
+    if r.min is .Some(lo) { if v < lo || (r.min_open && v == lo) { return true } }
+    if r.max is .Some(hi) { if v > hi || (r.max_open && v == hi) { return true } }
+    false
+}
+
+/// The commands and parameters as data, for runtimes that expose them to agents (`--describe`).
+priv fn describe(spec: Spec) -> Value {
+    let commands: Vec<Value> = []
+    for n in spec.nodes {
+        if n.group { continue }
+        commands.push(dict([("path", text(n.path)), ("help", text(n.help)), ("hidden", boolean(n.hidden)), ("params", describe_params(n))]))
+    }
+    dict([("mechanism", text("--describe")), ("distribution", text(spec.prog)), ("rootParams", describe_params(spec.nodes[0])), ("commands", list(move commands))])
+}
+priv fn describe_params(n: Node) -> Value {
+    let out: Vec<Value> = []
+    for p in n.params {
+        let d: Value = match p.default { .Some(t) => loads(t) ?? .Null, .None => .Null }
+        out.push(dict([
+            ("name", text(p.name)), ("kind", text(p.kind)), ("flag", text(p.flag)), ("type", text(p.ty)),
+            ("choices", if p.choices.is_empty() { .Null } else { texts(p.choices) }), ("required", boolean(p.required)),
+            ("default", if d is .List(_) { .Null } else { d }), ("multiple", boolean(p.multiple || p.nargs != 1)),
+            ("isFlag", boolean(p.is_flag)), ("help", opt_text(p.help)),
+        ]))
+    }
+    list(move out)
+}

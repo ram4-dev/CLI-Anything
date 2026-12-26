@@ -1,0 +1,10 @@
+Package {
+    name: "obsidian"
+    version: "1.1.0"
+    entry: "obsidian.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

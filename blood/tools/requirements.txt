@@ -1,0 +1,5 @@
+click==8.3.1
+requests==2.32.5
+prompt-toolkit==3.0.52
+defusedxml==0.7.1
+mcp==1.26.0

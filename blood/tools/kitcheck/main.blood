@@ -1,0 +1,28 @@
+/// Lets tools/fuzz_kit.py compare the kit with Python: one JSON request per line on stdin, one answer per line.
+namespace kitcheck
+
+fn answer(line: str) -> str {
+    let q = kit.loads(line) ?? kit.Value.Null
+    let s = q.at("s").as_text()
+    match q.at("op").as_text() {
+        "json" => try { let v = kit.loads(s)?; kit.dumps(kit.texts([kit.dumps(v), kit.dumps(v, .{ indent: 2, sort_keys: true, ascii: false }), kit.show(v)])) } catch { kit.BadJson { message } => kit.dumps(kit.text(message)) },
+        "fixed" => { let x = q.at("x").as_f64(); kit.dumps(kit.list([kit.text(kit.fixed(x, q.at("n").as_i64().to_u64())), kit.float(kit.round(x, q.at("n").as_i64().to_u64()))])) },
+        "xml" => try {
+            let e = kit.parse_xml(s)?
+            let plain = e.to_xml([("svg", "urn:svg")])
+            e.indent("  ")
+            kit.dumps(kit.texts([plain, e.to_document([("svg", "urn:svg")])]))
+        } catch { kit.BadXml { .. } => "\"bad\"" },
+        _ => kit.dumps(kit.text(kit.iso(q.at("x").as_i64()))),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?.view_of())
+        let out = ""
+        for line in input.split("\n") { if !line.is_empty() { out.push(answer(line)); out.push("\n") } }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}

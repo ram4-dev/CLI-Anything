@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Runs the same commands through the Python harness and the Blood port and compares stdout, stderr, exit code and
+every file they leave. Each case is a list of steps run in one fresh folder per implementation.
+
+  parity.py NAME [-k TEXT] [-v]     cases come from cases/NAME.py: a list CASES of (title, [steps])
+A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, or ("call", function).
+Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides."""
+import argparse, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+COMMON = [(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?", "<TIME>")]
+# Known and accepted: the interactive mode is not ported, so the root help differs.
+def drop_repl(s): return re.sub(r"\n\n\n+", "\n\n", "\n".join(l for l in s.split("\n") if not l.startswith("  repl ") and "REPL" not in l))
+
+def load(name):
+    sys.path.insert(0, str(HERE / "cases"))
+    spec = importlib.util.spec_from_file_location(name, HERE / "cases" / f"{name}.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+
+def main():
+    a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("--time", action="store_true"); a = a.parse_args()
+    m = load(a.name); mod = a.name.replace("-", "_")
+    impls = {
+        "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; from cli_anything.{mod}.{mod}_cli import main; main()"],
+        "blood": [str(HERE.parent / "dist" / f"cli-anything-{a.name}")],
+    }
+    harness = REPO / a.name / "agent-harness"
+    failed = steps = 0; spent = {"python": 0.0, "blood": 0.0}; covered = set()
+    for title, script in m.CASES:
+        if a.k and a.k not in title: continue
+        seen = {}
+        for impl, cmd in impls.items():
+            box = pathlib.Path(tempfile.mkdtemp(prefix="parity-", dir="/tmp")).resolve(); work = box / "work"; home = box / "home"; work.mkdir(); home.mkdir()
+            env = {"PATH": getattr(m, "PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"), "HOME": str(home), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80",
+                   "PYTHONPATH": str(harness) if impl == "python" else "", "PYTHONDONTWRITEBYTECODE": "1", **getattr(m, "ENV", {})}
+            def mask(s):
+                s = s.replace(str(work), "<WORK>").replace(str(box), "<BOX>").replace(str(harness), "<HARNESS>")
+                for pat, to in COMMON + getattr(m, "MASKS", []): s = re.sub(pat, to, s)
+                return drop_repl(s)
+            log = []
+            for step in script:
+                if step[0] == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_text(step[2]); continue
+                if step[0] == "call": step[1](); continue
+                if step[0] == "env": env.update(step[1]); continue
+                args = [str(x).replace("{WORK}", str(work)) for x in step]
+                t = time.perf_counter()
+                p = subprocess.run(cmd + args, cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=getattr(m, "TIMEOUT", 300))
+                spent[impl] += time.perf_counter() - t
+                err = p.stderr.decode("utf8", "replace")
+                # A Python traceback is a crash, not a contract: only its last line counts.
+                if "Traceback (most recent call last)" in err: err = "CRASH " + err.strip().split("\n")[-1] + "\n"
+                log.append((args, p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
+                covered.add(" ".join(x for x in step if re.fullmatch(r"[a-z][a-z0-9-]*", str(x)))[:40])
+            files = {}
+            for f in sorted(box.rglob("*")):
+                if f.is_file() and "/Library/Caches" not in str(f):
+                    b = f.read_bytes()
+                    try: files[mask(str(f))] = mask(b.decode())
+                    except UnicodeDecodeError: files[mask(str(f))] = f"<binary {b[:4]!r}>" if getattr(m, "BINARY", "head") == "head" else b
+            seen[impl] = (log, files); shutil.rmtree(box)
+        (pl, pf), (bl, bf) = seen["python"], seen["blood"]; problems = []
+        for (args, *p), (_, *b) in zip(pl, bl):
+            steps += 1
+            for label, x, y in zip(("exit", "stdout", "stderr"), p, b):
+                if x != y: problems.append((args, label, x, y))
+        for f in sorted(set(pf) | set(bf)):
+            if pf.get(f) != bf.get(f): problems.append((["file", f], "content", pf.get(f, "<missing>"), bf.get(f, "<missing>")))
+        accepted = [k for k in getattr(m, "ACCEPTED", {}) if k == title]
+        if problems and not accepted:
+            failed += 1; print(f"✖ {title}")
+            for args, label, x, y in problems[: None if a.v else 4]:
+                print("   ", " ".join(map(str, args))[:200], "·", label)
+                d = list(difflib.unified_diff(str(x).splitlines(), str(y).splitlines(), "python", "blood", lineterm="", n=1))[2:]
+                print("\n".join("      " + l[:220] for l in d[: 60 if a.v else 14]))
+        elif problems: print(f"≈ {title}: {m.ACCEPTED[title]}")
+        else: print(f"✔ {title}")
+    total = len([1 for t, _ in m.CASES if a.k in t])
+    print(f"{total - failed}/{total} cases, {steps} commands compared" + (f"; python {spent['python']/max(steps,1)*1000:.0f} ms, blood {spent['blood']/max(steps,1)*1000:.0f} ms per command" if steps else ""))
+    sys.exit(bool(failed))
+main()

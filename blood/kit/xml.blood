@@ -1,0 +1,228 @@
+/// An editable XML tree that reads and writes like Python's `xml.etree.ElementTree`: `{uri}name` tags, `text` and
+/// `tail`, comments and processing instructions dropped, and byte-identical serialization.
+namespace kit
+
+pub struct Element {
+    tag: str,
+    attrs: Vec<(str, str)> = [],
+    /// Text before the first child. Empty and absent are the same.
+    text: str = "",
+    /// Text after this element's end tag.
+    tail: str = "",
+    children: Vec<Element> = [],
+}
+pub struct BadXml { message: str }
+
+pub fn Element.new(tag: str) -> Element { Element { tag: tag.clone() } }
+pub fn Element.with(tag: str, attrs: Vec<(str, str)>) -> Element { Element { tag: tag.clone(), attrs: attrs.clone() } }
+pub fn Element.get(e: Element, name: str) -> Option<str> {
+    for a in e.attrs { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+/// The attribute, or `other` when absent.
+pub fn Element.get_or(e: Element, name: str, other: str) -> str { e.get(name) ?? other.clone() }
+pub fn Element.set(mut e: Element, name: str, value: str) {
+    for i in 0..e.attrs.len() { if e.attrs[i].0 == name { e.attrs[i] = (name.clone(), value.clone()); return } }
+    e.attrs.push((name.clone(), value.clone()))
+}
+/// `del e.attrib[name]`
+pub fn Element.unset(mut e: Element, name: str) { e.attrs.retain({ a => a.0 != name }) }
+/// Index of the first child with `tag`; `e.children[i]` edits it in place.
+pub fn Element.index(e: Element, tag: str) -> Option<u64> { e.nth(tag, 0) }
+/// Index among the children of the `n`th one with `tag`.
+pub fn Element.nth(e: Element, tag: str, n: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..e.children.len() { if e.children[i].tag == tag { if seen == n { return .Some(i) }; seen += 1 } }
+    .None
+}
+/// Indices of the children with `tag`: `findall(tag)`.
+pub fn Element.all(e: Element, tag: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..e.children.len() { if e.children[i].tag == tag { out.push(i) } }
+    out
+}
+pub fn Element.count(e: Element, tag: str) -> u64 { e.all(tag).len() }
+/// Appends `child` and returns its index.
+pub fn Element.append(mut e: Element, move child: Element) -> u64 { e.children.push(move child); e.children.len() - 1 }
+pub fn Element.remove_at(mut e: Element, i: u64) { let _ = try e.children.remove(i) }
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+/// `defusedxml.ElementTree.fromstring`: refuses entity declarations.
+pub fn parse_xml(source: str) -> Element fails { BadXml } {
+    let s = source.replace("\r\n", "\n").replace("\r", "\n")
+    if s.starts_with("\u{feff}") { s = s[3..s.len()].clone() }
+    let scanner = xml.Scanner.new()
+    scanner.try_push(s) catch { e => fail bad_xml(e) }
+    scanner.finish()
+    let stack: Vec<Element> = []
+    // Namespace declarations in force, innermost last, with the depth that made them.
+    let scopes: Vec<(u64, str, str)> = [(0, "xml", "http://www.w3.org/XML/1998/namespace")]
+    let root: Option<Element> = .None
+    while true {
+        let step = scanner.next() catch { e => fail bad_xml(e) }
+        let token = match step { .Token(t) => t, _ => break }
+        let raw = scanner.buffer()
+        match token.kind {
+            .Text => {
+                let t = std.text.from_utf8_lossy(token.content(raw))
+                if stack.is_empty() { if !t.trim().is_empty() { fail BadXml { message: "syntax error" } } } else { put_text(mut stack, unescape(t)?) }
+            },
+            .Cdata => put_text(mut stack, std.text.from_utf8_lossy(token.content(raw))),
+            .StartTag | .EmptyTag => {
+                if root.is_some() { fail BadXml { message: "junk after document element" } }
+                let depth = stack.len() + 1
+                let given: Vec<(str, str)> = []
+                let it = token.attrs(raw)
+                while it.next(raw) is .Some(a) {
+                    let name = std.text.from_utf8_lossy(a.qualified(raw))
+                    let value = unescape(std.text.from_utf8_lossy(a.raw_value(raw)).replace("\n", " ").replace("\t", " "))?
+                    if name == "xmlns" { scopes.push((depth, "", value)) }
+                    else if name.starts_with("xmlns:") { scopes.push((depth, name[6..name.len()].clone(), value)) }
+                    else { given.push((name, value)) }
+                }
+                let e = Element.new(expand(scopes, std.text.from_utf8_lossy(token.qualified(raw)), true)?)
+                for g in given { e.attrs.push((expand(scopes, g.0, false)?, g.1.clone())) }
+                stack.push(move e)
+                if token.kind is .EmptyTag { close(mut stack, mut root, mut scopes) }
+            },
+            .EndTag => {
+                if stack.is_empty() { fail BadXml { message: "not well-formed (invalid token)" } }
+                if expand(scopes, std.text.from_utf8_lossy(token.qualified(raw)), true)? != stack[stack.len() - 1].tag { fail BadXml { message: "mismatched tag" } }
+                close(mut stack, mut root, mut scopes)
+            },
+            .Declaration => { if std.text.from_utf8_lossy(token.content(raw)).contains("<!ENTITY") { fail BadXml { message: "EntitiesForbidden" } } },
+            _ => (),
+        }
+    }
+    if !stack.is_empty() { fail BadXml { message: "no element found" } }
+    if move root is .Some(e) { return move e }
+    fail BadXml { message: "no element found" }
+}
+priv fn bad_xml(e: xml.Error) -> BadXml { BadXml { message: "not well-formed (invalid token)" } }
+priv fn close(mut stack: Vec<Element>, mut root: Option<Element>, mut scopes: Vec<(u64, str, str)>) {
+    let depth = stack.len()
+    scopes.retain({ s => s.0 < depth })
+    if (try stack.pop()) is .Ok(done) {
+        let n = stack.len()
+        if n == 0 { root = .Some(done.clone()) } else { stack[n - 1].children.push(done.clone()) }
+    }
+}
+priv fn put_text(mut stack: Vec<Element>, t: str) {
+    let n = stack.len()
+    if n == 0 { return }
+    let k = stack[n - 1].children.len()
+    if k == 0 { stack[n - 1].text.push(t) } else { stack[n - 1].children[k - 1].tail.push(t) }
+}
+priv fn expand(scopes: Vec<(u64, str, str)>, name: str, element: bool) -> str fails { BadXml } {
+    let prefix = ""
+    let local = name.clone()
+    if (try name.split_once(":")) is .Ok(p) { prefix = p.before.clone(); local = p.after.clone() }
+    if local.is_empty() || local.contains(":") || (prefix.is_empty() && name.starts_with(":")) { fail BadXml { message: "not well-formed (invalid token)" } }
+    if prefix.is_empty() && !element { return local }
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if scopes[i].1 == prefix { return if scopes[i].2.is_empty() { local } else { "{${scopes[i].2}}$local" } }
+    }
+    if prefix.is_empty() { return local }
+    fail BadXml { message: "unbound prefix" }
+}
+priv fn unescape(s: str) -> str fails { BadXml } {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    while (try s.find_from("&", from)) is .Ok(at) {
+        out.push(s[from..at])
+        let end = s.find_from(";", at) catch { std.NotFound { .. } => fail BadXml { message: "not well-formed (invalid token)" } }
+        let name = s[at + 1..end].clone()
+        if name == "amp" { out.push("&") } else if name == "lt" { out.push("<") } else if name == "gt" { out.push(">") }
+        else if name == "quot" { out.push("\"") } else if name == "apos" { out.push("'") }
+        else if name.starts_with("#") {
+            let n: Option<u64> = if name.starts_with("#x") { try std.num.parse_u64_radix(name[2..name.len()], 16) } else { try std.num.parse_u64(name[1..name.len()]) }
+            let .Some(c) = n else { fail BadXml { message: "not well-formed (invalid token)" } }
+            if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xfffe || c == 0xffff || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { fail BadXml { message: "reference to invalid character number" } }
+            std.text.push_scalar(mut out, c.to_u32())
+        } else { fail BadXml { message: "undefined entity &$name;" } }
+        from = end + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+// ── Writing ──────────────────────────────────────────────────────────────────
+
+/// `ET.indent(e, space)`
+pub fn Element.indent(mut e: Element, space: str) { if !e.children.is_empty() { indent_children(mut e, space, "\n") } }
+priv fn indent_children(mut e: Element, space: str, outer: str) {
+    let inner = "$outer$space"
+    if strip(e.text).is_empty() { e.text = inner.clone() }
+    let n = e.children.len()
+    for i in 0..n {
+        if !e.children[i].children.is_empty() { indent_children(mut e.children[i], space, inner) }
+        if strip(e.children[i].tail).is_empty() { e.children[i].tail = if i + 1 == n { outer.clone() } else { inner.clone() } }
+    }
+}
+
+/// `ET.tostring(e, encoding="unicode")`. `prefixes` are the registered namespaces, as (prefix, uri).
+pub fn Element.to_xml(e: Element, prefixes: Vec<(str, str)> = []) -> str {
+    // (uri, prefix) in order of first use, as ElementTree numbers them.
+    let used: Vec<(str, str)> = []
+    collect(e, prefixes, mut used)
+    let out = ""
+    write_element(e, used, true, mut out)
+    out.push(escape_text(e.tail))
+    out
+}
+/// The file `ElementTree.write(path, xml_declaration=True, encoding="utf-8")` makes.
+pub fn Element.to_document(e: Element, prefixes: Vec<(str, str)> = []) -> str { "<?xml version='1.0' encoding='utf-8'?>\n${e.to_xml(prefixes)}" }
+
+priv fn collect(e: Element, prefixes: Vec<(str, str)>, mut used: Vec<(str, str)>) {
+    note(e.tag, prefixes, mut used)
+    for a in e.attrs { note(a.0, prefixes, mut used) }
+    for c in e.children { collect(c, prefixes, mut used) }
+}
+priv fn uri_of(name: str) -> Option<str> {
+    if !name.starts_with("{") { return .None }
+    if (try name.split_once("}")) is .Ok(p) { .Some(p.before[1..p.before.len()].clone()) } else { .None }
+}
+priv fn note(name: str, prefixes: Vec<(str, str)>, mut used: Vec<(str, str)>) {
+    let .Some(uri) = uri_of(name) else { return }
+    if uri == "http://www.w3.org/XML/1998/namespace" || used.any({ u => u.0 == uri }) { return }
+    for p in prefixes { if p.1 == uri { used.push((uri, p.0.clone())); return } }
+    // The prefixes Python registers out of the box.
+    let known: Vec<(str, str)> = [("html", "http://www.w3.org/1999/xhtml"), ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"), ("wsdl", "http://schemas.xmlsoap.org/wsdl/"), ("xs", "http://www.w3.org/2001/XMLSchema"), ("xsi", "http://www.w3.org/2001/XMLSchema-instance"), ("dc", "http://purl.org/dc/elements/1.1/")]
+    for p in known { if p.1 == uri { used.push((uri, p.0.clone())); return } }
+    let n = used.len()
+    used.push((uri, "ns$n"))
+}
+priv fn qualify(name: str, used: Vec<(str, str)>) -> str {
+    let .Some(uri) = uri_of(name) else { return name.clone() }
+    let local = name[uri.len() + 2..name.len()].clone()
+    if uri == "http://www.w3.org/XML/1998/namespace" { return "xml:$local" }
+    for u in used { if u.0 == uri { return if u.1.is_empty() { local } else { "${u.1}:$local" } } }
+    local
+}
+priv fn write_element(e: Element, used: Vec<(str, str)>, top: bool, mut out: str) {
+    let name = qualify(e.tag, used)
+    out.push("<")
+    out.push(name)
+    if top {
+        let sorted = used.clone()
+        sorted.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => std.text.cmp(a.1, b.1) })
+        for u in sorted { out.push(if u.1.is_empty() { " xmlns=\"${escape_attr(u.0)}\"" } else { " xmlns:${u.1}=\"${escape_attr(u.0)}\"" }) }
+    }
+    for a in e.attrs { out.push(" ${qualify(a.0, used)}=\"${escape_attr(a.1)}\"") }
+    if e.text.is_empty() && e.children.is_empty() { out.push(" />"); return }
+    out.push(">")
+    out.push(escape_text(e.text))
+    for c in e.children {
+        write_element(c, used, false, mut out)
+        out.push(escape_text(c.tail))
+    }
+    out.push("</")
+    out.push(name)
+    out.push(">")
+}
+priv fn escape_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn escape_attr(s: str) -> str { escape_text(s).replace("\"", "&quot;").replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#09;") }

@@ -1,0 +1,27 @@
+namespace kit
+
+test "floats print like Python" {
+    let cases: Vec<(f64, str)> = [(1.0, "1.0"), (0.1, "0.1"), (-2.5, "-2.5"), (1e16, "1e+16"), (123456789012345680.0, "1.2345678901234568e+17"), (1e15, "1000000000000000.0"), (0.0001, "0.0001"), (0.00001, "1e-05"), (1.5e-7, "1.5e-07"), (1e100, "1e+100"), (0.30000000000000004, "0.30000000000000004"), (100.0, "100.0")]
+    for c in cases { assert float_repr(c.0) == c.1 }
+}
+
+test "json round trip keeps order, ints, floats and escapes" {
+    let src = r#"{"b": 1, "a": 1.0, "s": "\u00f1 \ud83d\uddfa \"x\"\n", "l": [], "d": {}, "n": null, "big": 123456789012345678901234567890, "t": [true, -0.5]}"#
+    assert dumps(loads(src)?) == src
+    assert dumps(loads("{\"b\":[1,2],\"a\":\"ñ\"}")?, .{ indent: 2, sort_keys: true, ascii: false }) == "{\n  \"a\": \"ñ\",\n  \"b\": [\n    1,\n    2\n  ]\n}"
+}
+
+test "json errors carry Python's text" {
+    let msg = try { let _ = loads("{\"a\": 1,\n \"b\" 2}")?; "" } catch { BadJson { message } => message.clone() }
+    assert msg == "Expecting ':' delimiter: line 2 column 6 (char 14)"
+}
+
+test "repr of nested values" {
+    assert repr(loads(r#"{"a": [1.0, null, true, "it's"]}"#)?) == r#"{'a': [1.0, None, True, "it's"]}"#
+}
+
+test "edit in place" {
+    let v = loads(r#"{"r": {"xs": [1, {"k": 2}]}}"#)?
+    v.edit("r") { mut r => r.edit("xs") { mut xs => xs.edit_item(1) { mut x => x.set("k", int(3)) } } }
+    assert dumps(v) == r#"{"r": {"xs": [1, {"k": 3}]}}"#
+}

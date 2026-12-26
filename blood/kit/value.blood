@@ -1,0 +1,509 @@
+/// Dynamic values with Python's semantics: ordered dicts, int and float kept apart, `str()`, `repr()` and
+/// `json.dumps`/`json.loads` text identical to CPython's. Project files of the adapters are trees of these.
+namespace kit
+
+@derive(std.Eq)
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    /// An integer outside i64, kept as its digits.
+    Big { digits: str },
+    Str { value: str },
+    List { items: Vec<Value> },
+    Dict { dict: Dict },
+}
+
+/// Insertion-ordered string-keyed map, like a Python dict. Small by nature: lookups are linear.
+@derive(std.Eq)
+pub struct Dict { keys: Vec<str>, values: Vec<Value> }
+
+pub fn Dict.new() -> Dict { Dict { keys: [], values: [] } }
+pub fn Dict.len(d: Dict) -> u64 { d.keys.len() }
+pub fn Dict.is_empty(d: Dict) -> bool { d.keys.is_empty() }
+pub fn Dict.index(d: Dict, key: str) -> Option<u64> {
+    for i in 0..d.keys.len() { if d.keys[i] == key { return .Some(i) } }
+    .None
+}
+pub fn Dict.has(d: Dict, key: str) -> bool { d.index(key).is_some() }
+/// Replaces in place, or appends.
+pub fn Dict.set(mut d: Dict, key: str, move value: Value) {
+    if d.index(key) is .Some(i) { d.values[i] = move value } else {
+        d.keys.push(key.clone())
+        d.values.push(move value)
+    }
+}
+pub fn Dict.remove(mut d: Dict, key: str) -> Option<Value> {
+    let .Some(i) = d.index(key) else { return .None }
+    let _ = d.keys.remove(i) ?? ""
+    .Some(d.values.remove(i) ?? .Null)
+}
+
+pub fn text(s: str) -> Value { Value.Str { value: s.clone() } }
+pub fn int(n: i64) -> Value { Value.Int { value: n } }
+pub fn uint(n: u64) -> Value { Value.Int { value: n.to_i64() } }
+pub fn float(x: f64) -> Value { Value.Float { value: x } }
+pub fn boolean(b: bool) -> Value { Value.Bool { value: b } }
+pub fn list(move items: Vec<Value>) -> Value { Value.List { items } }
+pub fn floats(xs: Vec<f64>) -> Value { list(xs.map({ x => float(x) })) }
+pub fn texts(xs: Vec<str>) -> Value { list(xs.map({ x => text(x) })) }
+pub fn opt_text(s: Option<str>) -> Value { match s { .Some(v) => text(v), .None => .Null } }
+/// `dict([("a", int(1)), ("b", .Null)])`
+pub fn dict(move pairs: Vec<(str, Value)>) -> Value {
+    let d = Dict.new()
+    for p in move pairs {
+        let (k, v) = move p
+        d.set(k, move v)
+    }
+    Value.Dict { dict: d }
+}
+
+/// A copy of the member `key` of a dict; Null when absent or not a dict (Python's `.get`).
+pub fn Value.at(v: Value, key: str) -> Value {
+    if v is .Dict(d) { if d.index(key) is .Some(i) { return d.values[i].clone() } }
+    .Null
+}
+/// A copy of the item `i` of a list; Null when out of range.
+pub fn Value.item(v: Value, i: u64) -> Value {
+    if v is .List(items) { if i < items.len() { return items[i].clone() } }
+    .Null
+}
+/// A copy of the items of a list; empty when it isn't one.
+pub fn Value.items(v: Value) -> Vec<Value> { if v is .List(items) { items.clone() } else { [] } }
+pub fn Value.has(v: Value, key: str) -> bool { if v is .Dict(d) { d.has(key) } else { false } }
+pub fn Value.len(v: Value) -> u64 {
+    match v { .List(items) => items.len(), .Dict(d) => d.len(), .Str(s) => s.char_count(), _ => 0 }
+}
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+/// `v[key] = value`; `v` becomes a dict if it is Null.
+pub fn Value.set(mut v: Value, key: str, move value: Value) {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .Dict(d) => { d.set(key, move value); v = Value.Dict { dict: move d } },
+        .Null => { let d = Dict.new(); d.set(key, move value); v = Value.Dict { dict: move d } },
+        other => { v = move other },
+    }
+}
+pub fn Value.remove(mut v: Value, key: str) -> Option<Value> {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .Dict(d) => { let gone = d.remove(key); v = Value.Dict { dict: move d }; gone },
+        other => { v = move other; .None },
+    }
+}
+pub fn Value.push(mut v: Value, move item: Value) {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .List(items) => { items.push(move item); v = Value.List { items: move items } },
+        other => { v = move other },
+    }
+}
+/// Changes the member `key` in place: `project.edit("render") { mut r => r.set("fps", int(30)) }`. No-op when absent.
+/// When the change can fail, copy the member with `at`, change the copy and `set` it back: its position is kept.
+pub fn Value.edit(mut v: Value, key: str, f: (mut Value) -> () from { f }) {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .Dict(d) => {
+            if d.index(key) is .Some(i) {
+                let inner = std.mem.replace<Value>(mut d.values[i], .Null)
+                f(mut inner)
+                d.values[i] = move inner
+            }
+            v = Value.Dict { dict: move d }
+        },
+        other => { v = move other },
+    }
+}
+/// Changes the list item `i` in place. No-op when out of range.
+pub fn Value.edit_item(mut v: Value, i: u64, f: (mut Value) -> () from { f }) {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .List(items) => {
+            if i < items.len() {
+                let inner = std.mem.replace<Value>(mut items[i], .Null)
+                f(mut inner)
+                items[i] = move inner
+            }
+            v = Value.List { items: move items }
+        },
+        other => { v = move other },
+    }
+}
+/// Removes and returns the list item `i`.
+pub fn Value.remove_item(mut v: Value, i: u64) -> Option<Value> {
+    match move std.mem.replace<Value>(mut v, .Null) {
+        .List(items) => {
+            let gone: Option<Value> = if i < items.len() { .Some(items.remove(i) ?? .Null) } else { .None }
+            v = Value.List { items: move items }
+            gone
+        },
+        other => { v = move other; .None },
+    }
+}
+/// Python's truthiness.
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Null => false, .Bool(b) => b, .Int(n) => n != 0, .Float(x) => x != 0.0, .Big(_) => true,
+        .Str(s) => !s.is_empty(), .List(items) => !items.is_empty(), .Dict(d) => !d.is_empty(),
+    }
+}
+/// The string itself, or "" when it isn't one.
+pub fn Value.as_text(v: Value) -> str { if v is .Str(s) { s.clone() } else { "" } }
+pub fn Value.as_i64(v: Value) -> i64 { match v { .Int(n) => n, .Float(x) => x.to_i64(), .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
+pub fn Value.as_f64(v: Value) -> f64 { match v { .Float(x) => x, .Int(n) => n.to_f64(), .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 } }
+
+// ── Text ─────────────────────────────────────────────────────────────────────
+
+/// `repr(float)`: shortest digits, exponent below 1e-4 and from 1e16.
+pub fn float_repr(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "inf" } else { "-inf" } }
+    if x == 0.0 { return if x.to_bits() == 0 { "0.0" } else { "-0.0" } }
+    // std prints the shortest digits, only its layout differs: take digits and exponent, lay out as Python.
+    let raw = std.json.encode(std.f64.abs(x))
+    let mantissa = raw.clone()
+    let exp: i64 = 0
+    if (try raw.split_once("e")) is .Ok(p) {
+        mantissa = p.before.clone()
+        exp = std.num.parse_i64(std.text.trim_matches(p.after, "+")) ?? 0
+    }
+    let whole = mantissa.clone()
+    let frac = ""
+    if (try mantissa.split_once(".")) is .Ok(p) {
+        whole = p.before.clone()
+        frac = p.after.clone()
+    }
+    let point: i64 = whole.len().to_i64() + exp
+    let digits = "$whole$frac"
+    while digits.starts_with("0") { digits = digits[1..digits.len()].clone(); point -= 1 }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let n: i64 = digits.len().to_i64()
+    let out = if x < 0.0 { "-" } else { "" }
+    if point > 16 || point < -3 {
+        out.push(digits[0..1])
+        if n > 1 { out.push("."); out.push(digits[1..digits.len()]) }
+        let e = point - 1
+        out.push(if e < 0 { "e-" } else { "e+" })
+        let mag = std.num.max(e, -e)
+        if mag < 10 { out.push("0") }
+        std.text.push_i64(mut out, mag)
+    } else if point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-point).to_u64()))
+        out.push(digits)
+    } else if point >= n {
+        out.push(digits)
+        out.push(std.text.repeat("0", (point - n).to_u64()))
+        out.push(".0")
+    } else {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..digits.len()])
+    }
+    out
+}
+
+/// `f"{x:.{digits}f}"`
+pub fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, digits) }
+/// `round(x, digits)`
+pub fn round(x: f64, digits: u64) -> f64 { std.num.parse_f64(fixed(x, digits)) ?? x }
+
+/// `repr(str)` for the characters that appear in practice.
+pub fn str_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 39 && quote == "'" { out.push("\\'") }
+        else if c < 32 || (c >= 127 && c <= 160) || c == 173 { out.push("\\x"); out.push(hex(c, 2)) }
+        else if unprintable(c) { out.push("\\u"); out.push(hex(c, 4)) }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push(quote)
+    out
+}
+
+/// `str.strip()`: Unicode white space too.
+pub fn strip(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let width = std.text.from_scalar(c).len()
+        let space = c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+        if !space { if from == s.len() { from = at }; to = at + width }
+        at += width
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+/// The separators, formats and private characters `str.isprintable` rejects in the basic plane.
+priv fn unprintable(c: u32) -> bool {
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f)
+        || c == 0x3000 || c == 0xfeff || (c >= 0xe000 && c <= 0xf8ff) || c >= 0xfff0 && c <= 0xfffb
+}
+priv fn hex(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..width {
+        let d = ((n >> ((width - 1 - i) * 4).to_u32()) & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+pub fn repr(v: Value) -> str {
+    match v {
+        .Str(s) => str_repr(s),
+        .List(items) => {
+            let out = "["
+            for i in 0..items.len() { if i > 0 { out.push(", ") }; out.push(repr(items[i])) }
+            out.push("]")
+            out
+        },
+        .Dict(d) => {
+            let out = "{"
+            for i in 0..d.len() {
+                if i > 0 { out.push(", ") }
+                out.push(str_repr(d.keys[i]))
+                out.push(": ")
+                out.push(repr(d.values[i]))
+            }
+            out.push("}")
+            out
+        },
+        _ => show(v),
+    }
+}
+
+/// `str(v)`
+pub fn show(v: Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Int(n) => "$n",
+        .Float(x) => float_repr(x),
+        .Big(d) => d.clone(),
+        .Str(s) => s.clone(),
+        _ => repr(v),
+    }
+}
+
+// ── JSON ─────────────────────────────────────────────────────────────────────
+
+/// The keyword arguments of `json.dumps`. `indent: 0` means none; `tight` is `separators=(",", ":")`.
+@derive(Copy)
+pub struct Dump { indent: u64 = 0, sort_keys: bool = false, ascii: bool = true, tight: bool = false }
+
+pub fn dumps(v: Value, move opts: Dump = Dump {}) -> str {
+    let out = ""
+    write_json(v, opts, 0, mut out)
+    out
+}
+
+priv fn newline(opts: Dump, depth: u64, mut out: str) {
+    if opts.indent == 0 { return }
+    out.push("\n")
+    out.push(std.text.repeat(" ", opts.indent * depth))
+}
+
+priv fn write_json(v: Value, opts: Dump, depth: u64, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => std.text.push_i64(mut out, n),
+        .Float(x) => out.push(if std.f64.is_nan(x) { "NaN" } else if std.f64.is_infinite(x) { if x > 0.0 { "Infinity" } else { "-Infinity" } } else { float_repr(x) }),
+        .Big(d) => out.push(d),
+        .Str(s) => write_string(s, opts.ascii, mut out),
+        .List(items) => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(if opts.indent == 0 && !opts.tight { ", " } else { "," }) }
+                newline(opts, depth + 1, mut out)
+                write_json(items[i], opts, depth + 1, mut out)
+            }
+            newline(opts, depth, mut out)
+            out.push("]")
+        },
+        .Dict(d) => {
+            if d.is_empty() { out.push("{}"); return }
+            out.push("{")
+            let order: Vec<u64> = []
+            for i in 0..d.len() { order.push(i) }
+            if opts.sort_keys { order.sort_by({ (a: u64, b: u64) -> Ordering => std.text.cmp(d.keys[a], d.keys[b]) }) }
+            for i in 0..order.len() {
+                if i > 0 { out.push(if opts.indent == 0 && !opts.tight { ", " } else { "," }) }
+                newline(opts, depth + 1, mut out)
+                write_string(d.keys[order[i]], opts.ascii, mut out)
+                out.push(if opts.tight { ":" } else { ": " })
+                write_json(d.values[order[i]], opts, depth + 1, mut out)
+            }
+            newline(opts, depth, mut out)
+            out.push("}")
+        },
+    }
+}
+
+priv fn write_string(s: str, ascii: bool, mut out: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c < 32 || (ascii && c > 126 && c < 0x10000) { out.push("\\u"); out.push(hex(c, 4)) }
+        else if ascii && c >= 0x10000 {
+            let v = c - 0x10000
+            out.push("\\u")
+            out.push(hex(0xd800 + (v >> 10), 4))
+            out.push("\\u")
+            out.push(hex(0xdc00 + (v & 0x3ff), 4))
+        } else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+
+/// `json.JSONDecodeError`, with Python's message.
+pub struct BadJson { message: str }
+
+/// `json.loads`
+pub fn loads(s: str) -> Value fails { BadJson } {
+    let at: u64 = 0
+    skip_space(s, mut at)
+    let v = read_value(s, mut at)?
+    skip_space(s, mut at)
+    if at < s.len() { fail bad(s, "Extra data", at) }
+    v
+}
+
+priv fn bad(s: str, what: str, at: u64) -> BadJson {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..std.num.min(at, s.len()) { if s.byte(i) == '\n' { line += 1; start = i + 1 } }
+    let col = std.text.char_count(s[start..at]) + 1
+    BadJson { message: "$what: line $line column $col (char ${std.text.char_count(s[0..at])})" }
+}
+priv fn skip_space(s: str, mut at: u64) {
+    while at < s.len() {
+        let b = s.byte(at)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return }
+        at += 1
+    }
+}
+priv fn take(s: str, mut at: u64, word: str) -> bool {
+    if std.text.matches_at(s, at, word) { at += word.len(); true } else { false }
+}
+
+priv fn read_value(s: str, mut at: u64) -> Value fails { BadJson } {
+    if at >= s.len() { fail bad(s, "Expecting value", at) }
+    let b = s.byte(at)
+    if b == '"' { at += 1; return Value.Str { value: read_string(s, mut at)? } }
+    if b == '{' {
+        at += 1
+        let d = Dict.new()
+        skip_space(s, mut at)
+        if take(s, mut at, "}") { return Value.Dict { dict: d } }
+        while true {
+            skip_space(s, mut at)
+            if !take(s, mut at, "\"") { fail bad(s, "Expecting property name enclosed in double quotes", at) }
+            let key = read_string(s, mut at)?
+            skip_space(s, mut at)
+            if !take(s, mut at, ":") { fail bad(s, "Expecting ':' delimiter", at) }
+            skip_space(s, mut at)
+            d.set(key, read_value(s, mut at)?)
+            skip_space(s, mut at)
+            if take(s, mut at, "}") { return Value.Dict { dict: d } }
+            if !take(s, mut at, ",") { fail bad(s, "Expecting ',' delimiter", at) }
+        }
+    }
+    if b == '[' {
+        at += 1
+        let items: Vec<Value> = []
+        skip_space(s, mut at)
+        if take(s, mut at, "]") { return list(move items) }
+        while true {
+            skip_space(s, mut at)
+            items.push(read_value(s, mut at)?)
+            skip_space(s, mut at)
+            if take(s, mut at, "]") { return list(move items) }
+            if !take(s, mut at, ",") { fail bad(s, "Expecting ',' delimiter", at) }
+        }
+    }
+    if take(s, mut at, "true") { return boolean(true) }
+    if take(s, mut at, "false") { return boolean(false) }
+    if take(s, mut at, "null") { return .Null }
+    if take(s, mut at, "NaN") { return float(0.0 / 0.0) }
+    if take(s, mut at, "Infinity") { return float(1.0 / 0.0) }
+    if take(s, mut at, "-Infinity") { return float(-1.0 / 0.0) }
+    read_number(s, mut at)?
+}
+
+priv fn digits(s: str, mut at: u64) -> bool {
+    let from = at
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) { at += 1 }
+    at > from
+}
+
+priv fn read_number(s: str, mut at: u64) -> Value fails { BadJson } {
+    let from = at
+    let _ = take(s, mut at, "-")
+    if !take(s, mut at, "0") && !digits(s, mut at) { at = from; fail bad(s, "Expecting value", from) }
+    let whole = at
+    let real = false
+    if at < s.len() && s.byte(at) == '.' {
+        at += 1
+        if digits(s, mut at) { real = true } else { at = whole }
+    }
+    let mark = at
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if !take(s, mut at, "+") { let _ = take(s, mut at, "-") }
+        if digits(s, mut at) { real = true } else { at = mark }
+    }
+    let t = s[from..at].clone()
+    if real { return float(std.num.parse_f64(t) ?? 0.0) }
+    let n: Option<i64> = try std.num.parse_i64(t)
+    match n { .Some(v) => int(v), .None => Value.Big { digits: t } }
+}
+
+priv fn read_hex(s: str, at: u64) -> Option<u32> {
+    if at + 4 >= s.len() || !s.is_char_boundary(at + 4) { return .None }
+    let n = std.num.parse_u64_radix(s[at..at + 4], 16) ?? return .None
+    .Some(n.to_u32())
+}
+
+priv fn read_string(s: str, mut at: u64) -> str fails { BadJson } {
+    let open = at - 1
+    let out = ""
+    let from = at
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '"' { out.push(s[from..at]); at += 1; return out }
+        if b < 32 { fail bad(s, "Invalid control character at", at) }
+        if b != '\\' { at += 1; continue }
+        out.push(s[from..at])
+        let esc = at
+        if at + 1 >= s.len() { break }
+        let c = s.byte(at + 1)
+        at += 2
+        if c == 'n' { out.push("\n") } else if c == 't' { out.push("\t") } else if c == 'r' { out.push("\r") }
+        else if c == 'b' { std.text.push_scalar(mut out, 8) } else if c == 'f' { std.text.push_scalar(mut out, 12) }
+        else if c == '"' || c == '\\' || c == '/' { out.push(s[at - 1..at]) }
+        else if c == 'u' {
+            let .Some(n) = read_hex(s, at) else { fail bad(s, "Invalid \\uXXXX escape", esc + 1) }
+            at += 4
+            let scalar = n
+            if n >= 0xd800 && n < 0xdc00 && std.text.matches_at(s, at, "\\u") {
+                if read_hex(s, at + 2) is .Some(low) {
+                    if low >= 0xdc00 && low < 0xe000 { scalar = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00); at += 6 }
+                }
+            }
+            // Python keeps a lone surrogate; UTF-8 can't, so it becomes the replacement character.
+            std.text.push_scalar(mut out, if scalar >= 0xd800 && scalar < 0xe000 { 0xfffd } else { scalar })
+        } else { fail bad(s, "Invalid \\escape", esc) }
+        from = at
+    }
+    fail bad(s, "Unterminated string starting at", open)
+}

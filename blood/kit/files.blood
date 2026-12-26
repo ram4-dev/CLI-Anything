@@ -1,0 +1,83 @@
+/// Paths, files and programs, with the behavior of os.path, pathlib and subprocess.run the harnesses rely on.
+namespace kit
+
+pub fn parent(path: str) -> str {
+    let p = path.rsplit_once("/") catch { std.NotFound { .. } => return "" }
+    if p.before.is_empty() { "/" } else { p.before.clone() }
+}
+pub fn basename(path: str) -> str { let p = path.rsplit_once("/") catch { std.NotFound { .. } => return path.clone() }; p.after.clone() }
+/// `os.path.splitext(path)[1]`: ".png", or "" when there is none.
+pub fn extension(path: str) -> str {
+    let name = basename(path)
+    let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
+    if std.text.trim_matches(name[0..at], ".").is_empty() { "" } else { name[at..name.len()].clone() }
+}
+
+/// `os.path.abspath`
+pub fn abspath(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let whole = if path.starts_with("/") { path.clone() } else { "${std.sys.Fs.resolve(".") ?? ""}/$path" }
+    let parts: Vec<str> = []
+    for p in whole.split("/") {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." { let _ = try parts.pop() } else { parts.push(p.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+/// `Path(path).expanduser().resolve()`: links followed as far as the path exists.
+pub fn resolve(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = abspath(if path == "~" || path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? "~"}${path[1..path.len()]}" } else { path })
+    let head = full.clone()
+    let tail = ""
+    while true {
+        let found: Option<str> = try std.sys.Fs.resolve(head)
+        if found is .Some(real) { return if tail.is_empty() { real.clone() } else if real == "/" { tail } else { "$real$tail" } }
+        if head == "/" { return full }
+        tail = "/${basename(head)}$tail"
+        head = parent(head)
+    }
+    full
+}
+
+/// Writes `text`, making the folders it needs.
+pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = parent(abspath(path))
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, body)?
+}
+/// Saves a project file. The Python harnesses truncate it in place under a lock, so a reader can see half a file;
+/// this replaces it whole.
+pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full = resolve(path)
+    std.sys.Fs.make_dir_all(parent(full))?
+    std.sys.Fs.write_atomic(full, body)?
+}
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { !(s.kind is .Dir) } else { false } }
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { s.kind is .Dir } else { false } }
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); st.is_some() }
+/// `str(OSError)` for the usual cases: "[Errno 2] No such file or directory: 'x'".
+pub fn os_error(e: std.sys.IoError) -> str {
+    let what = match e.kind { .NotFound => "[Errno 2] No such file or directory", .Denied => "[Errno 13] Permission denied", .Exists => "[Errno 17] File exists", .NotDir => "[Errno 20] Not a directory", .IsDir => "[Errno 21] Is a directory", k => std.sys.IoKind.message(k) }
+    "$what: ${str_repr(e.path)}"
+}
+
+/// `shutil.which`
+pub fn which(program: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if program.contains("/") { return if is_file(program) { .Some(program.clone()) } else { .None } }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && is_file("$dir/$program") { return .Some("$dir/$program") } }
+    .None
+}
+
+pub struct Ran { code: i64, stdout: str, stderr: str, timed_out: bool }
+/// `subprocess.run(argv, capture_output=True, text=True, timeout=seconds)`; 0 seconds means no limit. A program killed
+/// by a signal has a negative code.
+pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if seconds > 0 { std.sys.timeout(mut cmd, seconds * 1_000_000_000) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return Ran { code: -9, stdout: "", stderr: "", timed_out: true },
+        _ => ?,
+    }
+    let code: i64 = match out.status { .Code(c) => c.to_i64(), .Signal(n) => -(n.to_i64()), .Unknown => -1 }
+    Ran { code, stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out }
+}

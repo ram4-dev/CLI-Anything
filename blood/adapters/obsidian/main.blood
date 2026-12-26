@@ -1,0 +1,181 @@
+/// cli-anything-obsidian: notes, search and commands over Obsidian's Local REST API plugin.
+///
+/// Differs on purpose from the Python harness, whose behavior lost data (see ../../DIFFERENCES.md): `note open` opens
+/// the note instead of overwriting the active one, paths are encoded, and `..` cannot leave the vault's routes.
+/// With OBSIDIAN_CA_FILE the server's certificate is validated against that file.
+namespace obsidian
+
+const DEFAULT_HOST: str = "https://localhost:27124"
+
+/// Trusts exactly the authorities in `pem`, not the machine's store.
+layer PinnedRoot(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(pem)
+        std.sys.RootSource.Pem { bytes }
+    }
+}
+
+struct Server { host: str, key: str }
+
+/// `path` as URL segments.
+fn encode_path(path: str) -> str fails { kit.Fail } {
+    let out = ""
+    for part in path.split("/") {
+        if part == "." || part == ".." { fail kit.value_error("Invalid path: $path") }
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push("/") }
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.key}"), ("Accept", "application/json")]
+    if !content_type.is_empty() { headers.push(("Content-Type", content_type.clone())) }
+    let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone() }) catch {
+        net.Error.Connect { detail } => fail kit.runtime_error(if detail.contains("nknownIssuer") {
+            "The certificate of ${s.host} is not trusted. Set OBSIDIAN_CA_FILE to the plugin's certificate (${s.host}/obsidian-local-rest-api.crt)."
+        } else { "Cannot connect to Obsidian REST API at ${s.host}. Is Obsidian running with the Local REST API plugin enabled?" }),
+        net.Error.Timeout => fail kit.runtime_error("Request to Obsidian timed out: $method $endpoint"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+    let shown = (endpoint.split_once("?") catch { std.NotFound { .. } => std.text.Pair { before: endpoint.clone(), after: "" } }).before.clone()
+    if !reply.ok() { fail kit.runtime_error("Obsidian API error ${reply.status} on $method $shown: ${reply.text}") }
+    if reply.text.is_empty() { return kit.dict([("status", kit.text("ok"))]) }
+    if reply.content_type.contains("application/json") {
+        return kit.loads(reply.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    }
+    if method == "GET" || method == "POST" { kit.dict([("content", kit.text(reply.text))]) } else { kit.dict([("status", kit.text("ok"))]) }
+}
+
+fn note(s: Server, method: str, path: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+    api(s, method, "/vault/${encode_path(path)?}", if body.is_some() { "text/markdown" } else { "" }, body)?
+}
+
+/// `--file` wins over `--content`.
+fn content(inv: kit.Invocation) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let .Some(file) = inv.opt_text("input_file") else { return inv.text("content") }
+    std.sys.Fs.read_text(file) catch { _ => fail kit.not_found("No such file or directory: '$file'") }
+}
+
+fn hits(r: kit.Value, simple: bool) -> str {
+    if !(r is .List(_)) { return kit.human(r) }
+    let items = r.items()
+    if items.is_empty() { return "No results found.\n" }
+    let out = ""
+    for item in items {
+        let name = if item.has("filename") { item.at("filename").as_text() } else { "unknown" }
+        if !simple {
+            out.push("  $name${if item.at("score").truthy() { "  (score: ${kit.show(item.at("score"))})" } else { "" }}\n")
+            continue
+        }
+        let matches = item.at("matches").items()
+        out.push("  $name (${matches.len()} matches)\n")
+        for i in 0..std.num.min(matches.len(), 3) {
+            let context = (if matches[i].has("context") { matches[i].at("context") } else { matches[i].at("match") }).as_text()
+            if context.char_count() > 120 {
+                let cut = ""
+                let n: u64 = 0
+                for c in context.chars() { if n < 120 { std.text.push_scalar(mut cut, c) }; n += 1 }
+                context = "$cut..."
+            }
+            out.push("    ...$context...\n")
+        }
+    }
+    out
+}
+
+fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std.sys.Fs } fails { kit.Fail, kit.Exit } {
+    if inv.path != "session status" && s.key.is_empty() { fail kit.runtime_error("API key required. Use --api-key or set OBSIDIAN_API_KEY env var.") }
+    let path = inv.text("path")
+    match inv.path {
+        "vault list" => {
+            let folder = encode_path(path)?
+            let r = api(s, "GET", if folder.is_empty() { "/vault/" } else { "/vault/$folder/" }, "", .None)?
+            if js { return kit.render(r, "", true) }
+            let files = r.at("files").items()
+            if files.is_empty() { return "No files found.\n" }
+            "FILE${std.text.repeat(" ", 56)}\n${std.text.repeat("─", 60)}\n${std.text.join(files.map({ f => f.as_text() }), "\n")}\n"
+        },
+        "vault read" => { let r = note(s, "GET", path, .None)?; if js { kit.render(r, "", true) } else { "${r.at("content").as_text()}\n" } },
+        "vault create" => kit.render(note(s, "PUT", path, .Some(content(inv)?))?, "Created: $path", js),
+        "vault update" => kit.render(note(s, "PUT", path, .Some(content(inv)?))?, "Updated: $path", js),
+        "vault delete" => kit.render(note(s, "DELETE", path, .None)?, "Deleted: $path", js),
+        "vault append" => {
+            let current = note(s, "GET", path, .None)?.at("content").as_text()
+            let end = inv.text("position") == "end"
+            let joined = if end { "$current${inv.text("content")}" } else { "${inv.text("content")}$current" }
+            kit.render(note(s, "PUT", path, .Some(joined))?, "${if end { "Appended to" } else { "Prepended to" }}: $path", js)
+        },
+        "search query" => {
+            let kind = if inv.text("query_type") == "dql" { "application/vnd.olrapi.dataview.dql+txt" } else { "application/vnd.olrapi.jsonlogic+json" }
+            let r = api(s, "POST", "/search/", kind, .Some(inv.text("query")))?
+            if js { kit.render(r, "", true) } else { hits(r, false) }
+        },
+        "search simple" => {
+            let q = ""
+            std.url.encode_component(mut q, inv.text("query"))
+            let r = api(s, "POST", "/search/simple/?query=$q&contextLength=${inv.int("context_length")}", "", .None)?
+            if js { kit.render(r, "", true) } else { hits(r, true) }
+        },
+        "note active" => { let r = api(s, "GET", "/active/", "", .None)?; if js { kit.render(r, "", true) } else { "${if r.has("content") { r.at("content").as_text() } else { "(no active note)" }}\n" } },
+        "note open" => kit.render(api(s, "POST", "/open/${encode_path(path)?}", "", .None)?, "Opened: $path", js),
+        "command list" => {
+            let r = api(s, "GET", "/commands/", "", .None)?
+            if js { return kit.render(r, "", true) }
+            let all = r.at("commands").items()
+            if all.is_empty() { return "No commands available.\n" }
+            let out = "ID${std.text.repeat(" ", 38)} NAME\n${std.text.repeat("─", 70)}\n"
+            for c in all {
+                let id = c.at("id").as_text()
+                let n = id.char_count()
+                out.push("$id${std.text.repeat(" ", if n < 40 { 40 - n } else { 0 })} ${c.at("name").as_text()}\n")
+            }
+            out
+        },
+        "command execute" => {
+            let id = ""
+            std.url.encode_component(mut id, inv.text("command_id"))
+            kit.render(api(s, "POST", "/commands/$id/", "", .None)?, "Executed: ${inv.text("command_id")}", js)
+        },
+        "server status" => kit.render(api(s, "GET", "/", "", .None)?, "Obsidian REST API at ${s.host}: running", js),
+        "session status" => kit.render(kit.dict([("host", kit.text(s.host)), ("api_key_set", kit.boolean(!s.key.is_empty())), ("last_path", kit.text("(none)")), ("json_output", kit.boolean(js))]), "Session Status", js),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let inv = kit.parse(SPEC, std.os.args())?
+            let js = inv.root.at("use_json").truthy()
+            let host = inv.root.at("host").as_text()
+            let key = inv.root.at("api_key").as_text()
+            inv.ready()?
+            let s = Server { host: if host.is_empty() { DEFAULT_HOST } else { host }, key: if key.is_empty() { std.sys.Env.var("OBSIDIAN_API_KEY") ?? "" } else { key } }
+            try {
+                let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                let answer = if std.sys.Env.var_non_empty("OBSIDIAN_CA_FILE") is .Some(ca) {
+                    let pem = std.sys.Fs.read_text(ca) catch { _ => fail kit.runtime_error("Cannot read OBSIDIAN_CA_FILE: $ca") }
+                    provide { PinnedRoot(pem), http.DnsLookup, http.ClientFetch(config) } { run(inv, js, s)? }
+                } else {
+                    provide { http.DnsLookup, http.ClientFetch(config) } { run(inv, js, s)? }
+                }
+                std.sys.Stdio.write_out(answer)?
+                0
+            } catch {
+                kit.Fail { kind, message } => {
+                    let label = if kind == "RuntimeError" { "runtime_error" } else { kind.clone() }
+                    if js { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n")? }
+                    else { std.sys.Stdio.eprintln("Error: $message") }
+                    1
+                },
+                _ => ?,
+            }
+        } catch {
+            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

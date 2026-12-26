@@ -1,0 +1,222 @@
+/// Preview bundles: a folder with a manifest, a summary and artifacts, found again by the fingerprint of its source.
+/// A port of cli-anything-plugin/preview_bundle.py; hashes and files are identical.
+namespace kit
+
+const BUNDLE_PROTOCOL: str = "preview-bundle/v1"
+const TRAJECTORY_PROTOCOL: str = "preview-trajectory/v1"
+
+fn slug(s: str) -> str {
+    let out = ""
+    let gap = false
+    let low = std.text.lower(if s.is_empty() { "preview" } else { s.trim() })
+    for c in low.chars() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        } else { gap = true }
+    }
+    if out.is_empty() { "preview" } else { out }
+}
+
+/// `"sha256:" + sha256(json.dumps(data, sort_keys=True, separators=(",", ":")))`
+pub fn fingerprint(v: Value) -> str {
+    let digest = std.crypto.sha256(dumps(v, .{ sort_keys: true, ascii: false, tight: true }))
+    let hash = ""
+    for b in digest { hash.push(hex(b.to_u32(), 2)) }
+    "sha256:$hash"
+}
+pub fn fingerprint_file(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full = abspath(path)
+    let st = std.sys.Fs.stat(full)?
+    fingerprint(dict([("path", text(full)), ("size", uint(st.len)), ("mtime_ns", int(st.modified.ns))]))
+}
+
+/// What names a bundle. `project` and `root` choose the folder: `root`, else next to the project, else the home.
+pub struct BundleKey {
+    software: str, recipe: str, kind: str, source: str, options: Value, version: str,
+    project: Option<str> = .None, root: Option<str> = .None,
+}
+
+fn previews_dir(project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if root is .Some(r) { return resolve(r) }
+    if project is .Some(p) { return "${parent(resolve(p))}/.cli-anything/previews" }
+    "${std.sys.Env.var("HOME") ?? ""}/.cli-anything/previews"
+}
+/// The folder that holds every bundle of `software` for `recipe`.
+pub fn bundle_root(software: str, recipe: str, project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    "${previews_dir(project, root)}/${slug(software)}/${slug(recipe)}"
+}
+
+/// Every manifest.json under `dir`, last path first.
+fn manifests(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(dir, mut out)
+    out.sort()
+    let n = out.len()
+    let back: Vec<str> = []
+    for i in 0..n { back.push(out[n - 1 - i].clone()) }
+    back
+}
+fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let p = "$dir/${e.name}"
+        if e.kind is .Dir { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
+    }
+}
+fn located(move m: Value, path: str) -> Value {
+    let dir = parent(path)
+    let summary = if m.has("summary_path") { m.at("summary_path").as_text() } else { "summary.json" }
+    m.set("_manifest_path", text(path))
+    m.set("_bundle_dir", text(dir))
+    m.set("_summary_path", text("$dir/$summary"))
+    m
+}
+fn usable(m: Value) -> bool { let s = m.at("status").as_text(); s == "ok" || s == "partial" }
+
+/// The newest usable manifest, with its `_manifest_path`, `_bundle_dir` and `_summary_path`; Null when there is none.
+pub fn latest_bundle(software: str, recipe: Option<str>, kind: Option<str>, project: Option<str>, root: Option<str>) -> Value needs { std.sys.Fs, std.sys.Env } {
+    let base = "${previews_dir(project, root)}/${slug(software)}"
+    if recipe is .Some(r) { base = "$base/${slug(r)}" }
+    for path in manifests(base) {
+        let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+        if !usable(m) || m.at("software").as_text() != software { continue }
+        if recipe is .Some(r) { if m.at("recipe").as_text() != r { continue } }
+        if kind is .Some(k) { if m.at("bundle_kind").as_text() != k { continue } }
+        return located(move m, path)
+    }
+    .Null
+}
+
+/// `prepare_bundle`: `{"cached": true, "manifest", ...}`, or a new empty folder to fill.
+pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let options = if k.options.is_null() { dict([]) } else { k.options.clone() }
+    let cache_key = fingerprint(dict([
+        ("protocol_version", text(BUNDLE_PROTOCOL)), ("software", text(k.software)), ("recipe", text(k.recipe)), ("bundle_kind", text(k.kind)),
+        ("source_fingerprint", text(k.source)), ("options", move options), ("harness_version", text(k.version)),
+    ]))
+    let base = bundle_root(k.software, k.recipe, k.project, k.root)
+    if !force {
+        for path in manifests(base) {
+            let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+            if !usable(m) || m.at("cache_key").as_text() != cache_key || m.at("software").as_text() != k.software || m.at("recipe").as_text() != k.recipe || m.at("bundle_kind").as_text() != k.kind || m.at("protocol_version").as_text() != BUNDLE_PROTOCOL { continue }
+            let found = located(move m, path)
+            return dict([("cached", boolean(true)), ("cache_key", text(cache_key)), ("bundle_id", found.at("bundle_id")), ("bundle_dir", found.at("_bundle_dir")),
+                ("manifest_path", found.at("_manifest_path")), ("summary_path", found.at("_summary_path")), ("manifest", found.clone())])
+        }
+    }
+    let stamp = iso(std.sys.Clock.wall().ns)[0..19].replace("-", "").replace(":", "")
+    let id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
+    let dir = "$base/$id"
+    if std.sys.Fs.exists("$dir/artifacts")? { fail std.sys.IoError { kind: .Exists, path: "$dir/artifacts" } }
+    std.sys.Fs.make_dir_all("$dir/artifacts")?
+    let full = resolve(dir)
+    dict([("cached", boolean(false)), ("cache_key", text(cache_key)), ("bundle_id", text(id)), ("bundle_dir", text(full)), ("artifacts_dir", text("$full/artifacts")),
+        ("manifest_path", text("$full/manifest.json")), ("summary_path", text("$full/summary.json"))])
+}
+
+/// `artifact_record`; `extra` members that are Null are left out.
+pub fn artifact(bundle_dir: str, path: str, id: str, role: str, kind: str, label: str, media_type: str, extra: Value) -> Value needs { std.sys.Fs, std.sys.Env } {
+    let dir = resolve(bundle_dir)
+    let full = resolve(path)
+    let rel = if full.starts_with("$dir/") { full[dir.len() + 1..full.len()].clone() } else { full.clone() }
+    let r = dict([("artifact_id", text(id)), ("role", text(role)), ("kind", text(kind)), ("label", text(label)), ("media_type", text(media_type)), ("path", text(rel))])
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(full)
+    if st is .Some(s) { r.set("bytes", uint(s.len)) }
+    if extra is .Dict(d) { for i in 0..d.len() { if !d.values[i].is_null() { r.set(d.keys[i], d.values[i].clone()) } } }
+    r
+}
+
+/// `write_json`: indented, UTF-8, ending in a newline.
+pub fn write_json_file(path: str, v: Value) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { write_text(path, "${dumps(v, .{ indent: 2, ascii: false })}\n")? }
+
+/// The parts of a manifest. Null or empty `warnings`, `context`, `metrics`, `labels` are left out.
+pub struct Finish {
+    prepared: Value, kind: str, software: str, recipe: str, source: Value, artifacts: Value, summary: Value, generator: Value,
+    status: str = "ok", warnings: Value = Value.Null, context: Value = Value.Null, metrics: Value = Value.Null, labels: Value = Value.Null, source_bundles: Value = Value.Null,
+}
+/// `finalize_bundle`: writes summary.json and manifest.json, and returns the manifest with its paths.
+pub fn finish_bundle(f: Finish) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = f.prepared.at("bundle_dir").as_text()
+    write_json_file("$dir/summary.json", f.summary)?
+    let m = dict([("protocol_version", text(BUNDLE_PROTOCOL)), ("bundle_id", f.prepared.at("bundle_id")), ("bundle_kind", text(f.kind)), ("software", text(f.software)), ("recipe", text(f.recipe)),
+        ("status", text(f.status)), ("created_at", text(now_utc())), ("cache_key", f.prepared.at("cache_key")), ("generator", f.generator.clone()), ("source", f.source.clone()),
+        ("summary_path", text("summary.json")), ("artifacts", f.artifacts.clone())])
+    if f.warnings.truthy() { m.set("warnings", f.warnings.clone()) }
+    if f.context.truthy() { m.set("context", f.context.clone()) }
+    if f.metrics.truthy() { m.set("metrics", f.metrics.clone()) }
+    if f.labels.truthy() { m.set("labels", f.labels.clone()) }
+    if f.source_bundles.truthy() { m.set("source_bundles", f.source_bundles.clone()) }
+    write_json_file("$dir/manifest.json", m)?
+    m.set("_manifest_path", text("$dir/manifest.json"))
+    m.set("_bundle_dir", text(dir))
+    m.set("_summary_path", text("$dir/summary.json"))
+    m
+}
+
+// ── Trajectories of live sessions ────────────────────────────────────────────
+
+/// Keeps the members that are not Null.
+pub fn without_nulls(v: Value) -> Value {
+    let out = Dict.new()
+    if v is .Dict(d) { for i in 0..d.len() { if !d.values[i].is_null() { out.set(d.keys[i], d.values[i].clone()) } } }
+    Value.Dict { dict: out }
+}
+pub fn trajectory_path(session_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { "${resolve(session_dir)}/trajectory.json" }
+/// The trajectory, or an empty dict.
+pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } {
+    loads(std.sys.Fs.read_text(trajectory_path(session_dir)) ?? "{}") ?? dict([])
+}
+pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value {
+    let steps = t.at("steps").items()
+    let n = steps.len()
+    let last = if n > 0 { steps[n - 1].clone() } else { dict([]) }
+    let tail: Vec<Value> = []
+    let want = std.num.max(recent, 1)
+    for i in (if n > want { n - want } else { 0 })..n {
+        let item = Value.Null
+        for key in ["step_id", "step_index", "bundle_id", "publish_reason", "command", "command_finished_at", "status", "cached"] { item.set(key, steps[i].at(key)) }
+        tail.push(without_nulls(item))
+    }
+    without_nulls(dict([("protocol_version", t.at("protocol_version")), ("software", t.at("software")), ("recipe", t.at("recipe")), ("step_count", if t.has("step_count") { t.at("step_count") } else { uint(n) }),
+        ("current_step_id", t.at("current_step_id")), ("latest_command", last.at("command")), ("latest_publish_reason", last.at("publish_reason")), ("latest_bundle_id", last.at("bundle_id")), ("recent_steps", list(move tail))]))
+}
+
+/// The keyword arguments of `build_live_history_item`: Null means not given.
+pub struct Step { id: Value = Value.Null, index: Value = Value.Null, reason: Value = Value.Null, command: Value = Value.Null, started_at: Value = Value.Null, finished_at: Value = Value.Null, fingerprint: Value = Value.Null, stage: Value = Value.Null, note: Value = Value.Null }
+fn either(a: Value, b: Value) -> Value { if a.truthy() { a.clone() } else { b.clone() } }
+pub fn history_item(m: Value, s: Step) -> Value {
+    let created = m.at("created_at")
+    without_nulls(dict([("step_id", s.id.clone()), ("step_index", s.index.clone()), ("bundle_id", m.at("bundle_id")), ("bundle_dir", m.at("_bundle_dir")), ("manifest_path", m.at("_manifest_path")), ("summary_path", m.at("_summary_path")),
+        ("created_at", created.clone()), ("status", m.at("status")), ("cached", boolean(m.at("cached").truthy())), ("publish_reason", s.reason.clone()), ("command", either(s.command, m.at("generator").at("command"))),
+        ("command_started_at", either(s.started_at, created)), ("command_finished_at", either(s.finished_at, created)),
+        ("source_fingerprint", either(s.fingerprint, either(m.at("source").at("project_fingerprint"), m.at("source").at("capture_fingerprint")))), ("stage_label", s.stage.clone()), ("note", s.note.clone())]))
+}
+
+/// The session a step belongs to; Null members are left out.
+pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value.Null, project_name: Value = Value.Null, session_name: Value = Value.Null }
+/// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
+pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let t = load_trajectory(session_dir)
+    let steps = t.at("steps").items()
+    let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
+    let n = steps.len() + 1
+    let id = "step-${std.text.repeat("0", 4 - std.num.min("$n".len(), 4))}$n"
+    s.started_at = either(s.started_at, finished)
+    s.finished_at = finished.clone()
+    s.id = text(id)
+    s.index = uint(n)
+    let step = history_item(m, s)
+    steps.push(step.clone())
+    let created = if t.has("created_at") { t.at("created_at") } else { finished.clone() }
+    let fields = without_nulls(dict([("protocol_version", text(TRAJECTORY_PROTOCOL)), ("software", text(info.software)), ("recipe", text(info.recipe)), ("session_name", either(info.session_name, text(basename(resolve(session_dir))))),
+        ("project_path", info.project_path.clone()), ("project_name", info.project_name.clone()), ("created_at", move created), ("updated_at", finished.clone()), ("step_count", uint(n)), ("current_step_id", text(id))]))
+    if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
+    t.set("steps", list(move steps))
+    let path = trajectory_path(session_dir)
+    write_json_file(path, t)?
+    t.set("_trajectory_path", text(path))
+    t.set("latest_step", step)
+    t
+}

@@ -1,0 +1,185 @@
+/// cli-anything-ollama: models, generation and embeddings over Ollama's REST API.
+namespace ollama
+
+const DEFAULT_HOST: str = "http://localhost:11434"
+
+/// One API call. `seconds` is requests' timeout.
+fn api(host: str, method: str, endpoint: str, body: kit.Value, seconds: u64) -> kit.Value needs { http.Client } fails { kit.Fail } {
+    let base = std.text.trim_matches(host, "/")
+    let sent: Option<str> = if body.is_null() { .None } else { .Some(kit.dumps(body)) }
+    let reply = net.send(net.Request {
+        method: method.clone(), url: "$base$endpoint", headers: [("Content-Type", "application/json")], body: sent, timeout_ms: seconds * 1000,
+    }) catch {
+        net.Error.Connect { .. } => fail kit.runtime_error("Cannot connect to Ollama at $host. Is Ollama running? Start it with: ollama serve"),
+        net.Error.Timeout => fail kit.runtime_error("Request to Ollama timed out: $method $endpoint"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+    if !reply.ok() { fail kit.runtime_error("Ollama API error ${reply.status} on $method $endpoint: ${reply.text}") }
+    if reply.text.is_empty() { return kit.dict([("status", kit.text("ok"))]) }
+    if method == "GET" && !reply.content_type.contains("application/json") {
+        return kit.dict([("status", kit.text("ok")), ("message", kit.text(reply.text.trim()))])
+    }
+    // A streamed answer is one JSON object per line: join them as a list.
+    if reply.content_type.contains("ndjson") {
+        let chunks: Vec<kit.Value> = []
+        for line in reply.text.lines() { if !line.trim().is_empty() { chunks.push(json(line)?) } }
+        return kit.list(move chunks)
+    }
+    json(reply.text)?
+}
+fn json(s: str) -> kit.Value fails { kit.Fail } {
+    kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+fn format_size(bytes: i64) -> str {
+    if bytes == 0 { return "0 B" }
+    let size = bytes.to_f64()
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB"]
+    for u in units {
+        if std.f64.abs(size) < 1024.0 { return "${kit.fixed(size, 1)} $u" }
+        size = size / 1024.0
+    }
+    "${kit.fixed(size, 1)} PB"
+}
+fn pad(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" }
+}
+fn first(s: str, n: u64) -> str { let out = ""; let i: u64 = 0; for c in s.chars() { if i < n { std.text.push_scalar(mut out, c) }; i += 1 }; out }
+
+/// `--temperature` and the like, as the API's `options`; Null when none was given.
+fn sampling(inv: kit.Invocation) -> kit.Value {
+    let o = kit.Value.Null
+    for name in ["temperature", "top_p", "num_predict"] { if !inv.args.at(name).is_null() { o.set(name, inv.args.at(name)) } }
+    o
+}
+
+fn messages(inv: kit.Invocation) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    if inv.opt_text("messages_file") is .Some(path) {
+        return json(std.sys.Fs.read_text(path) catch { _ => fail kit.not_found("No such file or directory: '$path'") })?
+    }
+    let given = inv.texts("messages_input")
+    if given.is_empty() { fail kit.value_error("Provide messages via --message or --file") }
+    let out: Vec<kit.Value> = []
+    for m in given {
+        let p = m.split_once(":") catch { std.NotFound { .. } => fail kit.value_error("Invalid message format: '$m'. Use role:content") }
+        out.push(kit.dict([("role", kit.text(p.before.trim())), ("content", kit.text(p.after.trim()))]))
+    }
+    kit.list(move out)
+}
+
+/// The text of a streamed answer, ending in a newline.
+fn streamed(chunks: kit.Value) -> str fails { kit.Fail } {
+    let out = ""
+    let all: Vec<kit.Value> = if chunks is .List(_) { chunks.items() } else { [chunks.clone()] }
+    for c in all {
+        if c.has("error") && c.at("message").is_null() { fail kit.runtime_error(c.at("error").as_text()) }
+        if c.has("response") { out.push(c.at("response").as_text()) } else { out.push(c.at("message").at("content").as_text()) }
+    }
+    out.push("\n")
+    out
+}
+
+fn table(head: str, rule: u64, move rows: Vec<str>) -> str { "$head\n${std.text.repeat("─", rule)}\n${std.text.join(rows, "\n")}\n" }
+
+fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { kit.Fail, kit.Exit, std.sys.IoError } {
+    let name = inv.text("name")
+    match inv.path {
+        "model list" => {
+            let r = api(host, "GET", "/api/tags", .Null, 30)?
+            if as_json { return kit.render(r, "", true) }
+            let models = r.at("models").items()
+            if models.is_empty() { return "No models installed. Pull one with: model pull <name>\n" }
+            table("${pad("NAME", 40)} ${pad("SIZE", 12)} MODIFIED", 70, models.map({ m => "${pad(m.at("name").as_text(), 40)} ${pad(format_size(m.at("size").as_i64()), 12)} ${first(m.at("modified_at").as_text(), 19)}" }))
+        },
+        "model show" => kit.render(api(host, "POST", "/api/show", kit.dict([("name", kit.text(name))]), 30)?, "Model: $name", as_json),
+        "model pull" => {
+            let whole = as_json || inv.flag("no_stream")
+            if !whole { std.sys.Stdio.write_out("Pulling $name...\n")? }
+            let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(!whole))]), if whole { 600 } else { 300 })?
+            if whole { return kit.render(r, "Pulled: $name", as_json) }
+            let out = ""
+            let last = ""
+            for c in r.items() {
+                if c.has("error") { fail kit.runtime_error(c.at("error").as_text()) }
+                let status = c.at("status").as_text()
+                if status != last { out.push("  $status\n"); last = status.clone() }
+            }
+            out.push("\nDone: $name\n")
+            out
+        },
+        "model rm" => kit.render(api(host, "DELETE", "/api/delete", kit.dict([("name", kit.text(name))]), 30)?, "Deleted: $name", as_json),
+        "model copy" => {
+            let from = inv.text("source")
+            let to = inv.text("destination")
+            kit.render(api(host, "POST", "/api/copy", kit.dict([("source", kit.text(from)), ("destination", kit.text(to))]), 30)?, "Copied $from → $to", as_json)
+        },
+        "model ps" => {
+            let r = api(host, "GET", "/api/ps", .Null, 30)?
+            if as_json { return kit.render(r, "", true) }
+            let models = r.at("models").items()
+            if models.is_empty() { return "No models currently loaded.\n" }
+            table("${pad("NAME", 40)} ${pad("SIZE", 12)} ${pad("PROCESSOR", 15)} UNTIL", 80, models.map({ m => "${pad(m.at("name").as_text(), 40)} ${pad(format_size(m.at("size").as_i64()), 12)} ${pad(format_size(m.at("size_vram").as_i64()), 15)} ${first(m.at("expires_at").as_text(), 19)}" }))
+        },
+        "generate text" | "generate chat" => {
+            let whole = as_json || inv.flag("no_stream")
+            let body = kit.dict([("model", inv.args.at("model_name"))])
+            let endpoint = "/api/chat"
+            if inv.path == "generate text" {
+                endpoint = "/api/generate"
+                body.set("prompt", inv.args.at("prompt"))
+                body.set("stream", kit.boolean(!whole))
+                if !inv.args.at("system").is_null() { body.set("system", inv.args.at("system")) }
+            } else {
+                body.set("messages", messages(inv)?)
+                body.set("stream", kit.boolean(!whole))
+            }
+            let options = sampling(inv)
+            if !options.is_null() { body.set("options", move options) }
+            let r = api(host, "POST", endpoint, body, 300)?
+            if whole { kit.render(r, "", as_json) } else { streamed(r)? }
+        },
+        "embed text" => {
+            let input = inv.texts("input_texts")
+            let model = inv.text("model_name")
+            let r = api(host, "POST", "/api/embed", kit.dict([("model", kit.text(model)), ("input", if input.len() == 1 { kit.text(input[0]) } else { kit.texts(input) })]), 60)?
+            let vectors = r.at("embeddings").items()
+            if as_json || vectors.is_empty() { return kit.render(r, "", as_json) }
+            let head: Vec<str> = []
+            for x in vectors[0].items() { if head.len() < 5 { head.push(kit.fixed(x.as_f64(), 6)) } }
+            "Model: $model\nDimensions: ${vectors[0].len()}\nVectors: ${vectors.len()}\nPreview: [${std.text.join(head, ", ")}, ...]\n"
+        },
+        "server status" => kit.render(api(host, "GET", "/", .Null, 30)?, "Ollama server at $host: running", as_json),
+        "server version" => kit.render(api(host, "GET", "/api/version", .Null, 30)?, "", as_json),
+        // Without the interactive mode a session never has history.
+        "session status" => kit.render(kit.dict([("host", kit.text(host)), ("last_model", kit.text("(none)")), ("chat_history_length", kit.int(0)), ("json_output", kit.boolean(as_json))]), "Session Status", as_json),
+        "session history" => kit.render(kit.dict([("messages", kit.list([]))]), "No chat history.", as_json),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            let inv = kit.parse(SPEC, std.os.args())?
+            let as_json = inv.root.at("use_json").truthy()
+            let given = inv.root.at("host").as_text()
+            inv.ready()?
+            try {
+                std.sys.Stdio.write_out(run(inv, as_json, if given.is_empty() { DEFAULT_HOST } else { given })?)?
+                0
+            } catch {
+                kit.Fail { kind, message } => {
+                    let label = if kind == "RuntimeError" { "runtime_error" } else { kind.clone() }
+                    if as_json { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n")? }
+                    else { std.sys.Stdio.eprintln("Error: $message") }
+                    1
+                },
+                _ => ?,
+            }
+        } catch {
+            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

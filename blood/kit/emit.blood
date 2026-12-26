@@ -1,0 +1,92 @@
+/// What the adapters share when printing: the harness-wide `output()` and error envelopes.
+namespace kit
+
+/// A Python exception on its way to the user: `kind` is the class name ("RuntimeError", "ValueError"...).
+pub struct Fail { kind: str, message: str }
+pub fn runtime_error(message: str) -> Fail { Fail { kind: "RuntimeError", message: message.clone() } }
+pub fn value_error(message: str) -> Fail { Fail { kind: "ValueError", message: message.clone() } }
+pub fn index_error(message: str) -> Fail { Fail { kind: "IndexError", message: message.clone() } }
+pub fn not_found(message: str) -> Fail { Fail { kind: "FileNotFoundError", message: message.clone() } }
+
+/// The indented `key: value` listing the harnesses print without `--json`.
+pub fn human(v: Value) -> str {
+    let out = ""
+    match v { .Dict(_) => human_dict(v, 0, mut out), .List(_) => human_list(v, 0, mut out), _ => { out.push(show(v)); out.push("\n") } }
+    out
+}
+priv fn human_dict(v: Value, depth: u64, mut out: str) {
+    if v is .Dict(d) {
+        for i in 0..d.len() {
+            out.push(std.text.repeat("  ", depth))
+            out.push(show(text(d.keys[i])))
+            match d.values[i] {
+                .Dict(_) => { out.push(":\n"); human_dict(d.values[i], depth + 1, mut out) },
+                .List(_) => { out.push(":\n"); human_list(d.values[i], depth + 1, mut out) },
+                _ => { out.push(": "); out.push(show(d.values[i])); out.push("\n") },
+            }
+        }
+    }
+}
+priv fn human_list(v: Value, depth: u64, mut out: str) {
+    if v is .List(items) {
+        for i in 0..items.len() {
+            out.push(std.text.repeat("  ", depth))
+            if items[i] is .Dict(_) { out.push("[$i]\n"); human_dict(items[i], depth + 1, mut out) }
+            else { out.push("- "); out.push(show(items[i])); out.push("\n") }
+        }
+    }
+}
+
+/// `output(data, message)`: indented JSON, or the message followed by the listing.
+pub fn render(v: Value, message: str, json: bool) -> str {
+    if json { return "${dumps(v, .{ indent: 2 })}\n" }
+    if message.is_empty() { human(v) } else { "$message\n${human(v)}" }
+}
+
+/// Prints and leaves: what `main` does with an `Exit`.
+pub fn leave(e: Exit) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(e.out)?; std.sys.Stdio.write_err_bytes(e.err)? } catch { std.sys.IoError { .. } => () }
+    e.code
+}
+
+/// The refusal for what used to open the interactive mode.
+pub fn no_repl(prog: str) -> Exit {
+    Exit { code: 2, err: "Error: interactive mode is not available in this build. Run '$prog --help' for the commands.\n" }
+}
+
+/// `datetime.now().isoformat()`: local time with microseconds, which Python omits when they are zero.
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let local = t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * zone_unit()
+    iso(local)
+}
+/// `datetime.now(timezone.utc).isoformat()` ending in Z.
+pub fn now_utc() -> str needs { std.sys.Clock } { "${iso(std.sys.Clock.wall().ns)}Z" }
+priv fn zone_unit() -> i64 { 1_000_000_000 }
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// Nanoseconds since 1970 as `YYYY-MM-DDTHH:MM:SS.ffffff`.
+pub fn iso(ns: i64) -> str {
+    let secs = std.i64.div_floor(ns, 1_000_000_000)
+    let micros = std.i64.rem_floor(ns, 1_000_000_000) / 1000
+    let days = std.i64.div_floor(secs, 86_400)
+    let left = std.i64.rem_floor(secs, 86_400)
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let frac = if micros == 0 { "" } else { ".${std.text.repeat("0", 6 - "$micros".len())}$micros" }
+    "$year-${two(month)}-${two(day)}T${two(left / 3600)}:${two(left % 3600 / 60)}:${two(left % 60)}$frac"
+}
+/// `uuid4().hex`
+pub fn uuid_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(16)?
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    std.text.to_hex(b)
+}
