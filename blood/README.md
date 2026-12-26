@@ -1,0 +1,33 @@
+# CLI-Anything in Blood (pilot)
+
+Ports of the harnesses to [Blood](https://blood-lang.org), command by command compatible with the Python ones, which stay where they are. Blood is pre-alpha and its TLS is unaudited: don't use this with real credentials.
+
+| Folder | What |
+|---|---|
+| `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `net/` | One buffered HTTP request, over `pkg/http` |
+| `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
+| `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files |
+| `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data |
+
+```bash
+export BLOOD=/path/to/blood            # 0.0.24, pinned in workspace.blood
+./build.sh                             # dist/cli-anything-NAME
+parity/run.sh NAME [-k TEXT] [-v]      # needs uv
+```
+The package cache (`BLOOD_PKG_CACHE`) must be outside this checkout.
+
+Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md).
+
+## Porting a harness
+1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
+2. Write `main.blood`: `kit.parse(SPEC, argv)`, the root callback's work, `inv.ready()?`, then `match inv.path`. Order matters: Click runs the root callback before it reads the subcommand.
+3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs.
+4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `DIFFERENCES.md`.
+
+### Blood notes learned here
+- `match` and `is` can't mutate what they look at. Edit nested values with `v.edit("key") { mut x => ... }`, `v.edit_item(i) { mut x => ... }`, or copy with `at`, change and `set` back (position is kept).
+- `Value.at` and `items` return copies; a missing member is `Null`.
+- `(try f()) is .Ok(x)` tests one failure; `let x: Option<T> = try f()` drops several. In a `catch`, `_ => ?` passes the rest on.
+- A slice of a temporary escapes: name it first, and `.clone()` slices you keep.
+- `blood guide TOPIC` explains the language; compiler messages say how to fix things.

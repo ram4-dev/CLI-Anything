@@ -151,7 +151,7 @@ priv fn level(spec: Spec, node: Node, argv: Vec<str>, mut given: Vec<str>) -> (V
         let p = node.params[i]
         let present = taken[i].is_some() || lv.hits.any({ h => h.param == i })
         if present { given.push(p.name.clone()) }
-        let v = resolve(spec, node, p, i, lv.hits, taken[i])?
+        let v = value_of(spec, node, p, i, lv.hits, taken[i])?
         values.set(p.name, move v)
     }
     if !node.group && !left.is_empty() && !node.extra {
@@ -267,7 +267,7 @@ priv fn matching(a: str, b: str) -> u64 {
     best + matching(a[0..best_i], b[0..best_j]) + matching(a[best_i + best..a.len()], b[best_j + best..b.len()])
 }
 
-priv fn resolve(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, taken: Option<Vec<str>>) -> Value needs { std.sys.Fs, std.sys.Env } fails { Exit } {
+priv fn value_of(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, taken: Option<Vec<str>>) -> Value needs { std.sys.Fs, std.sys.Env } fails { Exit } {
     let raw: Vec<Vec<str>> = []
     let flags: u64 = 0
     let on = true

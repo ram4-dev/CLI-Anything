@@ -106,7 +106,8 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
                 ("manifest_path", found.at("_manifest_path")), ("summary_path", found.at("_summary_path")), ("manifest", found.clone())])
         }
     }
-    let stamp = iso(std.sys.Clock.wall().ns)[0..19].replace("-", "").replace(":", "")
+    let now = iso(std.sys.Clock.wall().ns)
+    let stamp = now[0..19].clone().replace("-", "").replace(":", "")
     let id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
     let dir = "$base/$id"
     if std.sys.Fs.exists("$dir/artifacts")? { fail std.sys.IoError { kind: .Exists, path: "$dir/artifacts" } }

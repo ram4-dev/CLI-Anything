@@ -10,7 +10,7 @@ pub fn basename(path: str) -> str { let p = path.rsplit_once("/") catch { std.No
 pub fn extension(path: str) -> str {
     let name = basename(path)
     let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
-    if std.text.trim_matches(name[0..at], ".").is_empty() { "" } else { name[at..name.len()].clone() }
+    if std.text.trim_matches(name[0..at].clone(), ".").is_empty() { "" } else { name[at..name.len()].clone() }
 }
 
 /// `os.path.abspath`

@@ -1,8 +1,9 @@
 """Random values, numbers, XML and dates through CPython and the Blood kit: every answer must be the same text."""
-import datetime, json, random, struct, subprocess, sys
+import datetime, hashlib, json, random, struct, subprocess, sys
 from xml.etree import ElementTree as ET
 ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1); N = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
 CH = "ab ñ🗺\n\t\r\"'\\/<>&;é\x01\x7f\u2028=-0"
+def fp(v): return "sha256:" + hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 def txt(n=8, bad=""): return "".join(R.choice([c for c in CH if c not in bad]) for _ in range(R.randrange(n)))
 def num():
     k = R.randrange(6)
@@ -31,9 +32,9 @@ def xml_answer(s):
     a = ET.tostring(e, encoding="unicode"); ET.indent(e, "  "); return [a, "<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(e, encoding="unicode")]
 Q = []
 for _ in range(N):
-    v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
+    v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
     i = R.randrange(len(s) + 1); b = s[:i] + R.choice([",", "}", "\"", "x", "", "\\"]) + s[i + R.randrange(2):]
-    try: w = json.loads(b); want = [json.dumps(w), json.dumps(w, indent=2, sort_keys=True, ensure_ascii=False), str(w)]
+    try: w = json.loads(b); want = [fp(w), json.dumps(w), json.dumps(w, indent=2, sort_keys=True, ensure_ascii=False), str(w)]
     except json.JSONDecodeError as e: want = str(e)
     except (ValueError, RecursionError): continue
     if "\\ud" not in b: Q.append(({"op": "json", "s": b}, want))
