@@ -21,15 +21,14 @@ ALL = [("page", "open", "https://example.com/ñ?a=1&b=2#x"), ("page", "reload"),
        ("session", "status"), ("session", "daemon-stop")]
 WIRED = [a for a in ALL if a[0] != "session" and a[1] not in ("info", "pwd")]
 
-URLS = """https://example.com|HTTP://EXAMPLE.com|http://example.com:80/a b| https://example.com |\thttps://example.com|ht\ntps://exa\tmple.com\r/x|\x01\x02 https://a.es
-example.com|localhost:3000|//example.com|/etc/passwd|not a url|http:example.com|http:/example.com|http:///example.com|http://|http://:80|http://@|http://user:pw@example.com|http://?q|http://#f
-file:///etc/passwd|FILE:///etc/passwd| file:///etc/passwd|\x00file:///x|fi\nle:///etc/passwd|javascript:alert(1)|JaVaScRiPt:alert(1)|java\tscript:alert(1)|data:text/html,<script>|vbscript:x|about:blank|chrome://settings
-chrome-extension://abc/p.html|moz-extension://a|edge://a|safari:a|opera:a|brave://a|ftp://example.com|view-source:http://a.es|blob:http://a.es|1http://a.es|ht_tp://a.es|:http://a.es|ñttp://a.es|x+y-z.1://a|about|javascript
-http://[::1]|http://[::1]:80/|http://[::1|http://::1]|http://x[::1]|http://[::1]x|http://[::1]:x|http://[1.2.3.4]|http://[::ffff:1.2.3.4]|http://[::1.2.3.400]|http://[1:2:3:4:5:6:7:8]|http://[1:2:3:4:5:6:7]|http://[1:2:3:4:5:6:7::]
-http://[1::2::3]|http://[:1::2]|http://[1:2:3:4:5:6:7:8:9]|http://[12345::]|http://[g::]|http://[]|http://[v1.a]|http://[v1.]|http://[vz.a]|http://[V1.a]|http://[fe80::1%25Eth0]|http://[fe80::1%]|http://[fe80::1%a%b]|http://[x]@a.es|http://a@[::1]|http://[::1]@a.es
-http://a℀b.com|http://a／b.com|http://a＠b.com|http://a.com／x@b|http://ｅxample.com|http://münchen.de|http://a;b.com|http://١٢٧.0.0.1|http://a.es/℀""".replace("\n|", "|").replace("\\", "\\")
-URLS = [u.replace("\n", "\n") for line in URLS.split("|") for u in ([line] if line.startswith("ht\n") or "\r" in line or "fi\n" in line else line.split("\n"))]
-URLS = [u for u in URLS if "\x00" not in u] + ["", " ", "\u00a0\u3000"]
+URLS = """https://example.com HTTP://EXAMPLE.com example.com localhost:3000 //example.com /etc/passwd http:example.com http:/example.com http:///example.com http:// http://:80 http://@ http://user:pw@example.com
+http://?q http://#f file:///etc/passwd FILE:///etc/passwd javascript:alert(1) JaVaScRiPt:alert(1) data:text/html,<script> vbscript:x about:blank chrome://settings chrome-extension://abc/p.html
+moz-extension://a edge://a safari:a opera:a brave://a ftp://example.com view-source:http://a.es blob:http://a.es 1http://a.es ht_tp://a.es :http://a.es ñttp://a.es x+y-z.1://a about javascript
+http://[::1] http://[::1]:80/ http://[::1 http://::1] http://x[::1] http://[::1]x http://[::1]:x http://[1.2.3.4] http://[::ffff:1.2.3.4] http://[::1.2.3.400] http://[1:2:3:4:5:6:7:8]
+http://[1:2:3:4:5:6:7] http://[1:2:3:4:5:6:7::] http://[1::2::3] http://[:1::2] http://[1:2:3:4:5:6:7:8:9] http://[12345::] http://[g::] http://[] http://[v1.a] http://[v1.] http://[vz.a] http://[V1.a]
+http://[fe80::1%25Eth0] http://[fe80::1%] http://[fe80::1%a%b] http://[x]@a.es http://a@[::1] http://[::1]@a.es http://a℀b.com http://a／b.com http://a＠b.com http://a.com／x@b http://ｅxample.com
+http://münchen.de http://a;b.com http://١٢٧.0.0.1 http://a.es/℀""".split() + [
+    'not a url', 'http://example.com:80/a b', ' https://example.com ', '\thttps://example.com', 'ht\ntps://exa\tmple.com\r/x', '\x01\x02 https://a.es', ' file:///etc/passwd', '\x01file:///x', 'fi\nle:///etc/passwd', 'java\tscript:alert(1)', 'http://loca\nlhost', 'https://a.es/\nls', '', ' ', '\xa0\u3000']
 PRIVATE = """http://localhost http://localhost:3000 http://LOCALHOST/ http://localhost.evil.com http://localhost. http://notlocalhost http://a@localhost http://localhost@evil.com http://localhost:x@evil.com http://127.0.0.1 http://127.0.0.1:80 http://127.0.0.1.evil.com
 http://127.1 http://127.0.0 http://127.0.0.x http://127.٠.0.१ http://１２７.0.0.1 http://2130706433 http://0x7f.0.0.1 http://0.0.0.0 http://0.0.0.0:80 http://0.0.0.0.a http://0 http://128.0.0.1 http://10.0.0.1 http://10.0.0 http://10.9999.1.1 http://100.0.0.1 http://10.0.0.1@evil.com
 http://172.15.0.1 http://172.16.0.1 http://172.19.0.1 http://172.20.0.1 http://172.2٣.0.1 http://172.29.9.9 http://172.2.0.1 http://172.30.0.1 http://172.31.0.1 http://172.32.0.1 http://172.160.0.1 http://172.1 http://172.2 http://172.3 http://192.168.0.1 http://192.168.1 http://192.169.0.1

@@ -2,14 +2,15 @@
 """Runs the same commands through the Python harness and the Blood port and compares stdout, stderr, exit code and
 every file they leave. Each case is a list of steps run in one fresh folder per implementation.
 
-  parity.py NAME [-k TEXT] [-v]     cases come from cases/NAME.py: a list CASES of (title, [steps])
+  parity.py NAME [-k TEXT] [-v] [-j N]   cases come from cases/NAME.py: a list CASES of (title, [steps])
 A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, or ("call", function).
 Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides.
 A known difference goes in ACCEPTED {title: reason}, or better {title: (reason, [(regex, replacement)])}: applied to
 what Python printed and left, the replacements must give exactly what Blood does, or the case fails.
 Generated ids that other places refer to are matched by its IDS [regex] instead: the first one seen in a case becomes
-"<id 1>" wherever it appears, and a later step can use it as "{id 1}"."""
-import argparse, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+"<id 1>" wherever it appears, and a later step can use it as "{id 1}".
+-j runs that many cases at once: only for modules without a shared server that remembers things, and its times are inflated."""
+import argparse, concurrent.futures, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -22,7 +23,7 @@ def load(name):
     spec = importlib.util.spec_from_file_location(name, HERE / "cases" / f"{name}.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
 
 def main():
-    a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("--time", action="store_true"); a = a.parse_args()
+    a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("-j", type=int, default=1); a.add_argument("--time", action="store_true"); a = a.parse_args()
     m = load(a.name); mod = a.name.replace("-", "_")
     impls = {
         "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; import cli_anything.{mod}.{mod}_cli as m; getattr(m, 'main', None) and m.main() or m.cli()"],
@@ -30,9 +31,9 @@ def main():
     }
     harness = REPO / a.name / "agent-harness"
     failed = steps = 0; spent = {"python": 0.0, "blood": 0.0}; covered = set()
-    for title, script in m.CASES:
-        if a.k and a.k not in title: continue
-        seen = {}
+    def one(case):
+        nonlocal failed, steps
+        title, script = case; seen = {}; said = []
         for impl, cmd in impls.items():
             box = pathlib.Path(tempfile.mkdtemp(prefix="parity-", dir="/tmp")).resolve(); work = box / "work"; home = box / "home"; work.mkdir(); home.mkdir()
             env = {"PATH": getattr(m, "PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"), "HOME": str(home), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80",
@@ -83,13 +84,15 @@ def main():
         for f in sorted(set(pf) | set(bf)):
             if pf.get(f) != bf.get(f): problems.append((["file", f], "content", pf.get(f, "<missing>"), bf.get(f, "<missing>")))
         if problems and (reason is None or isinstance(m.ACCEPTED[title], tuple)):
-            failed += 1; print(f"✖ {title}")
+            failed += 1; said.append(f"✖ {title}")
             for args, label, x, y in problems[: None if a.v else 4]:
-                print("   ", " ".join(map(str, args))[:200], "·", label)
+                said.append("   ", " ".join(map(str, args))[:200], "·", label)
                 d = list(difflib.unified_diff(str(x).splitlines(), str(y).splitlines(), "python", "blood", lineterm="", n=1))[2:]
-                print("\n".join("      " + l[:220] for l in d[: 60 if a.v else 14]))
-        elif reason and differs: print(f"≈ {title}: {reason}")
-        else: print(f"✔ {title}")
+                said.append("\n".join("      " + l[:220] for l in d[: 60 if a.v else 14]))
+        elif reason and differs: said.append(f"≈ {title}: {reason}")
+        else: said.append(f"✔ {title}")
+        print("\n".join(said), flush=True)
+    with concurrent.futures.ThreadPoolExecutor(a.j) as pool: list(pool.map(one, [c for c in m.CASES if a.k in c[0]]))
     total = len([1 for t, _ in m.CASES if a.k in t])
     print(f"{total - failed}/{total} cases, {steps} commands compared" + (f"; python {spent['python']/max(steps,1)*1000:.0f} ms, blood {spent['blood']/max(steps,1)*1000:.0f} ms per command" if steps else ""))
     sys.exit(bool(failed))
