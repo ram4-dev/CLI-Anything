@@ -6,7 +6,9 @@ every file they leave. Each case is a list of steps run in one fresh folder per 
 A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, or ("call", function).
 Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides.
 A known difference goes in ACCEPTED {title: reason}, or better {title: (reason, [(regex, replacement)])}: applied to
-what Python printed and left, the replacements must give exactly what Blood does, or the case fails."""
+what Python printed and left, the replacements must give exactly what Blood does, or the case fails.
+Generated ids that other places refer to are matched by its IDS [regex] instead: the first one seen in a case becomes
+"<id 1>" wherever it appears, and a later step can use it as "{id 1}"."""
 import argparse, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -23,7 +25,7 @@ def main():
     a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("--time", action="store_true"); a = a.parse_args()
     m = load(a.name); mod = a.name.replace("-", "_")
     impls = {
-        "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; from cli_anything.{mod}.{mod}_cli import main; main()"],
+        "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; import cli_anything.{mod}.{mod}_cli as m; getattr(m, 'main', None) and m.main() or m.cli()"],
         "blood": [str(HERE.parent / "dist" / f"cli-anything-{a.name}")],
     }
     harness = REPO / a.name / "agent-harness"
@@ -35,17 +37,20 @@ def main():
             box = pathlib.Path(tempfile.mkdtemp(prefix="parity-", dir="/tmp")).resolve(); work = box / "work"; home = box / "home"; work.mkdir(); home.mkdir()
             env = {"PATH": getattr(m, "PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"), "HOME": str(home), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80",
                    "PYTHONPATH": str(harness) if impl == "python" else "", "PYTHONDONTWRITEBYTECODE": "1", **getattr(m, "ENV", {})}
+            ids = {}
             def mask(s):
+                for pat in getattr(m, "IDS", []): s = re.sub(pat, lambda x: ids.setdefault(x[0], f"<id {len(ids) + 1}>"), s)
                 s = s.replace(str(work), "<WORK>").replace(str(box), "<BOX>").replace(str(harness), "<HARNESS>")
                 for pat, to in COMMON + getattr(m, "MASKS", []): s = re.sub(pat, to, s)
                 return drop_repl(s)
             log = []
             for step in script:
-                kind = step[0] if step else ""
-                if kind == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_text(step[2]); continue
+                kind = step[0] if step else None
+                if kind == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_bytes(step[2] if isinstance(step[2], bytes) else step[2].encode()); continue
                 if kind == "call": step[1](); continue
                 if kind == "env": env.update(step[1]); continue
                 args = [str(x).replace("{WORK}", str(work)) for x in step]
+                for real, name in ids.items(): args = [x.replace("{" + name[1:-1] + "}", real) for x in args]
                 t = time.perf_counter()
                 p = subprocess.run(cmd + args, cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=getattr(m, "TIMEOUT", 300))
                 spent[impl] += time.perf_counter() - t
@@ -53,7 +58,7 @@ def main():
                 # A Python traceback is a crash, not a contract: only its last line counts.
                 # Replacements for a known difference see all of it, so they can take out just the traceback.
                 if "Traceback (most recent call last)" in err and not isinstance(getattr(m, "ACCEPTED", {}).get(title), tuple): err = "CRASH " + err.strip().split("\n")[-1] + "\n"
-                log.append((args, p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
+                log.append((list(map(mask, args)), p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
                 covered.add(" ".join(x for x in step if re.fullmatch(r"[a-z][a-z0-9-]*", str(x)))[:40])
             files = {}
             for f in sorted(box.rglob("*")):

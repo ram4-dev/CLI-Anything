@@ -145,8 +145,63 @@ pub fn Value.truthy(v: Value) -> bool {
 }
 /// The string itself, or "" when it isn't one.
 pub fn Value.as_text(v: Value) -> str { if v is .Str(s) { s.clone() } else { "" } }
-pub fn Value.as_i64(v: Value) -> i64 { match v { .Int(n) => n, .Float(x) => x.to_i64(), .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
+/// An integer outside i64 gives the nearest end of its range.
+pub fn Value.as_i64(v: Value) -> i64 { match v { .Big(d) => if d.starts_with("-") { std.i64.MIN } else { std.i64.MAX }, .Int(n) => n, .Float(x) => x.to_i64(), .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
 pub fn Value.as_f64(v: Value) -> f64 { match v { .Float(x) => x, .Int(n) => n.to_f64(), .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 } }
+
+// ── Numbers from text ────────────────────────────────────────────────────────
+
+/// Steps over digits, which underscores may separate, adding them to `out`.
+priv fn take_digits(s: str, mut at: u64, mut out: str) -> bool {
+    let from = at
+    while at < s.len() {
+        if std.text.is_ascii_digit(s.byte(at)) { out.push(s[at..at + 1]); at += 1; continue }
+        if s.byte(at) != '_' || at == from || at + 1 >= s.len() || !std.text.is_ascii_digit(s.byte(at + 1)) { break }
+        at += 1
+    }
+    at > from
+}
+/// `int(s)`: spaces around, a sign and "1_000" are fine. None is Python's ValueError.
+pub fn parse_int(s: str) -> Option<Value> {
+    let t = strip(s)
+    let at: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let digits = ""
+    if !take_digits(t, mut at, mut digits) || at < t.len() { return .None }
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    let plain = "${if t.starts_with("-") && digits[from..digits.len()] != "0" { "-" } else { "" }}${digits[from..digits.len()]}"
+    let n: Option<i64> = try std.num.parse_i64(plain)
+    .Some(match n { .Some(v) => int(v), .None => Value.Big { digits: plain } })
+}
+/// `float(s)`. None is Python's ValueError.
+pub fn parse_float(s: str) -> Option<f64> {
+    let t = std.text.lower(strip(s))
+    let negative = t.starts_with("-")
+    let at: u64 = if negative || t.starts_with("+") { 1 } else { 0 }
+    let word = t[at..t.len()].clone()
+    if word == "nan" { return .Some(0.0 / 0.0) }
+    let infinite = if negative { -1.0 / 0.0 } else { 1.0 / 0.0 }
+    if word == "inf" || word == "infinity" { return .Some(infinite) }
+    let plain = "0"
+    let some = take_digits(t, mut at, mut plain)
+    if at < t.len() && t.byte(at) == '.' {
+        at += 1
+        plain.push(".")
+        if take_digits(t, mut at, mut plain) { some = true } else { plain.push("0") }
+    }
+    if !some { return .None }
+    let small = false
+    if at < t.len() && t.byte(at) == 'e' {
+        at += 1
+        plain.push("e")
+        if at < t.len() && (t.byte(at) == '-' || t.byte(at) == '+') { small = t.byte(at) == '-'; if small { plain.push("-") }; at += 1 }
+        if !take_digits(t, mut at, mut plain) { return .None }
+    }
+    if at < t.len() { return .None }
+    // What is left out of range is too big or too small, which Python doesn't mind.
+    let x = std.num.parse_f64(plain) ?? if small { 0.0 } else { 1.0 / 0.0 }
+    .Some(if negative { -x } else { x })
+}
 
 // ── Text ─────────────────────────────────────────────────────────────────────
 
@@ -232,13 +287,13 @@ pub fn lower(s: str) -> str {
     let out = ""
     let i: u64 = 0
     for c in plain.chars() {
-        std.text.push_scalar(mut out, if from[i] == 0x3a3 && ends_word(from, i) { 0x3c2 } else { c })
+        std.text.push_scalar(mut out, if from[i] == 0x3a3 && final_sigma(from, i) { 0x3c2 } else { c })
         i += 1
     }
     out
 }
 /// Whether the letter at `at` has a letter before and none after, leaving out the marks that don't break a word.
-priv fn ends_word(text: Vec<u32>, at: u64) -> bool {
+priv fn final_sigma(text: Vec<u32>, at: u64) -> bool {
     let before = at
     while before > 0 && joins_word(text[before - 1]) { before -= 1 }
     if before == 0 || !has_case(text[before - 1]) { return false }

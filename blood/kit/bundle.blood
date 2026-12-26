@@ -28,7 +28,7 @@ pub fn fingerprint(v: Value) -> str {
 }
 pub fn fingerprint_file(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let full = abspath(path)
-    let st = std.sys.Fs.stat(full)?
+    let .Some(st) = stat(full) else { fail std.sys.io(.NotFound, full) }
     fingerprint(dict([("path", text(full)), ("size", uint(st.len)), ("mtime_ns", int(st.modified.ns))]))
 }
 

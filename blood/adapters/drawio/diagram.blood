@@ -1,0 +1,164 @@
+/// The diagram tree: <mxfile> / <diagram> pages / <mxGraphModel> / <root> / <mxCell> shapes and connectors, which
+/// draw.io may also wrap in <object>.
+namespace drawio
+
+/// `f"{prefix}_{int(time.time() * 1000000)}"`
+fn new_id(prefix: str) -> str needs { std.sys.Clock } { "${prefix}_${std.sys.Clock.wall().ns / 1000}" }
+
+/// A page with the two cells every diagram has. `width` and `height` are integers as text.
+fn blank_page(move id: str, move name: str, move width: str, move height: str) -> kit.Element {
+    let cells = kit.Element.new("root")
+    let _ = cells.append(kit.Element.with("mxCell", [("id", "0")]))
+    let _ = cells.append(kit.Element.with("mxCell", [("id", "1"), ("parent", "0")]))
+    let model = kit.Element.with("mxGraphModel", [
+        ("dx", "1200"), ("dy", "800"), ("grid", "1"), ("gridSize", "10"), ("guides", "1"), ("tooltips", "1"), ("connect", "1"), ("arrows", "1"),
+        ("fold", "1"), ("page", "1"), ("pageScale", "1"), ("pageWidth", width), ("pageHeight", height), ("math", "0"), ("shadow", "0"),
+    ])
+    let _ = model.append(move cells)
+    let page = kit.Element.with("diagram", [("id", id), ("name", name)])
+    let _ = page.append(move model)
+    page
+}
+fn blank_file(move width: str, move height: str) -> kit.Element needs { std.sys.Clock } {
+    let file = kit.Element.with("mxfile", [("host", "cli-anything"), ("agent", "cli-anything-drawio/1.0.0"), ("version", "24.0.0")])
+    let _ = file.append(blank_page(new_id("diagram"), "Page-1", move width, move height))
+    file
+}
+
+// ── Finding ──────────────────────────────────────────────────────────────────
+
+/// `len(xs)[index]` as Python resolves it, negative indices included. None is out of range.
+fn python_index(index: kit.Value, len: u64) -> Option<u64> {
+    let i = index.as_i64()
+    let n = len.to_i64()
+    if i >= n || i < -n { .None } else { .Some((if i < 0 { i + n } else { i }).to_u64()) }
+}
+/// Child index of the page `index` of `file`.
+fn page_at(file: kit.Element, index: kit.Value) -> u64 fails { kit.Fail } {
+    let pages = file.all("diagram")
+    if pages.is_empty() { fail kit.runtime_error("No diagram found in file") }
+    if python_index(index, pages.len()) is .Some(i) { return pages[i] }
+    fail kit.index_error(if index.as_i64() >= 0 { "Diagram index ${kit.show(index)} out of range (have ${pages.len()})" } else { below_range(index) })
+}
+fn below_range(index: kit.Value) -> str { if index is .Big(_) { "cannot fit 'int' into an index-sized integer" } else { "list index out of range" } }
+fn model_in(page: kit.Element) -> u64 fails { kit.Fail } {
+    let .Some(m) = page.index("mxGraphModel") else { fail kit.runtime_error("No mxGraphModel found in diagram") }
+    m
+}
+/// Path of child indices from the file to the <root> of a page.
+fn root_path(file: kit.Element, index: kit.Value) -> Vec<u64> fails { kit.Fail } {
+    let d = page_at(file, index)?
+    let m = model_in(file.children[d])?
+    let .Some(r) = file.children[d].children[m].index("root") else { fail kit.runtime_error("No root element found in mxGraphModel") }
+    [d, m, r]
+}
+fn cells_of(file: kit.Element, index: kit.Value) -> kit.Element fails { kit.Fail } {
+    let p = root_path(file, index)?
+    file.children[p[0]].children[p[1]].children[p[2]].clone()
+}
+
+/// Path from `e` to its first <mxCell> with `id`, at any depth.
+fn search(e: kit.Element, id: str, mut path: Vec<u64>) -> bool {
+    for i in 0..e.children.len() {
+        path.push(i)
+        if e.children[i].tag == "mxCell" && e.children[i].get("id") is .Some(found) { if found == id { return true } }
+        if search(e.children[i], id, mut path) { return true }
+        path.truncate(path.len() - 1)
+    }
+    false
+}
+/// Path from the file to the cell, or None.
+fn cell_path(file: kit.Element, id: str, index: kit.Value) -> Option<Vec<u64>> fails { kit.Fail } {
+    let path = root_path(file, index)?
+    let inside: Vec<u64> = []
+    if !search(file.children[path[0]].children[path[1]].children[path[2]], id, mut inside) { return .None }
+    for i in inside { path.push(i) }
+    .Some(path)
+}
+fn element_at(e: kit.Element, path: Vec<u64>, from: u64 = 0) -> kit.Element { if from == path.len() { e.clone() } else { element_at(e.children[path[from]], path, from + 1) } }
+fn replace_at(mut e: kit.Element, path: Vec<u64>, from: u64, move new: kit.Element) {
+    if from == path.len() { e = move new } else { replace_at(mut e.children[path[from]], path, from + 1, move new) }
+}
+
+// ── Describing ───────────────────────────────────────────────────────────────
+
+fn describe_cell(cell: kit.Element) -> kit.Value fails { kit.Fail } {
+    let d = kit.dict([("id", kit.text(cell.get_or("id", ""))), ("value", kit.text(cell.get_or("value", ""))), ("style", kit.text(cell.get_or("style", "")))])
+    if cell.get_or("vertex", "") == "1" {
+        d.set("type", kit.text("vertex"))
+        if cell.index("mxGeometry") is .Some(g) {
+            for name in ["x", "y", "width", "height"] {
+                let s = cell.children[g].get_or(name, "0")
+                let .Some(x) = kit.parse_float(s) else { fail kit.value_error("could not convert string to float: ${kit.str_repr(s)}") }
+                d.set(name, kit.float(x))
+            }
+        }
+    } else if cell.get_or("edge", "") == "1" {
+        d.set("type", kit.text("edge"))
+        d.set("source", kit.text(cell.get_or("source", "")))
+        d.set("target", kit.text(cell.get_or("target", "")))
+    }
+    d
+}
+/// The cells people make: all but the two of every page.
+fn user_cells(file: kit.Element, index: kit.Value) -> Vec<kit.Element> fails { kit.Fail } {
+    let root = cells_of(file, index)?
+    let out: Vec<kit.Element> = []
+    for c in root.children { if c.tag == "mxCell" && c.get_or("id", "") != "0" && c.get_or("id", "") != "1" { out.push(c.clone()) } }
+    out
+}
+/// The user's cells whose attribute `kind`, "vertex" or "edge", is 1.
+fn cells_with(file: kit.Element, index: kit.Value, kind: str) -> Vec<kit.Element> fails { kit.Fail } {
+    let cells = user_cells(file, index)?
+    cells.retain({ c => c.get_or(kind, "") == "1" })
+    cells
+}
+fn describe_cells(file: kit.Element, index: kit.Value, kind: str) -> kit.Value fails { kit.Fail } {
+    let out: Vec<kit.Value> = []
+    for c in cells_with(file, index, kind)? { out.push(describe_cell(c)?) }
+    kit.list(move out)
+}
+fn describe_pages(file: kit.Element) -> kit.Value fails { kit.Fail } {
+    let out: Vec<kit.Value> = []
+    for d in file.all("diagram") {
+        let i = out.len()
+        let count = user_cells(file, kit.uint(i))?.len()
+        let page = file.children[d]
+        out.push(kit.dict([("index", kit.uint(i)), ("id", kit.text(page.get_or("id", ""))), ("name", kit.text(page.get_or("name", "Page-${i + 1}"))), ("cell_count", kit.uint(count))]))
+    }
+    kit.list(move out)
+}
+
+// ── Changing ─────────────────────────────────────────────────────────────────
+
+/// Appends a cell to the page's <root>.
+fn add_cell(mut file: kit.Element, index: kit.Value, move cell: kit.Element, geometry: Vec<(str, str)>) fails { kit.Fail } {
+    let path = root_path(file, index)?
+    let _ = cell.append(kit.Element.with("mxGeometry", geometry))
+    let root = element_at(file, path)
+    let _ = root.append(move cell)
+    replace_at(mut file, path, 0, move root)
+}
+/// Removes the cell and the connectors that touch it, even when the cell itself isn't there: false then.
+fn remove_cell(mut file: kit.Element, index: kit.Value, id: str) -> bool fails { kit.Fail } {
+    let path = root_path(file, index)?
+    let root = element_at(file, path)
+    let found = root.children.any({ c => c.tag == "mxCell" && c.get_or("id", "") == id })
+    root.children.retain({ c => c.tag != "mxCell" || !(c.get_or("id", "") == id || touches(c, id)) })
+    replace_at(mut file, path, 0, move root)
+    found
+}
+fn touches(cell: kit.Element, id: str) -> bool {
+    if cell.get("source") is .Some(s) { if s == id { return true } }
+    if cell.get("target") is .Some(t) { if t == id { return true } }
+    false
+}
+/// Sets attributes on the geometry of a cell. False when either is missing.
+fn set_geometry(mut file: kit.Element, index: kit.Value, id: str, values: [(str, f64)]) -> bool fails { kit.Fail } {
+    let .Some(path) = cell_path(file, id, index)? else { return false }
+    let cell = element_at(file, path)
+    let .Some(g) = cell.index("mxGeometry") else { return false }
+    for v in values { cell.children[g].set(v.0, kit.float_repr(v.1)) }
+    replace_at(mut file, path, 0, move cell)
+    true
+}

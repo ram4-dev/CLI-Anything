@@ -14,6 +14,8 @@ fn answer(line: str) -> str {
             e.indent("  ")
             kit.dumps(kit.texts([plain, e.to_document([("svg", "urn:svg")])]))
         } catch { kit.BadXml { .. } => "\"bad\"" },
+        "number" => kit.dumps(kit.texts([kit.show(kit.parse_int(s) ?? .Null), kit.show(if kit.parse_float(s) is .Some(x) { kit.float(x) } else { .Null })])),
+        "fault" => kit.dumps(kit.opt_text(kit.xml_fault(s))),
         _ => kit.dumps(kit.text(kit.iso(q.at("x").as_i64()))),
     }
 }

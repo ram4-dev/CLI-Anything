@@ -1,0 +1,20 @@
+namespace kit
+
+test "xml errors carry expat's text and place" {
+    let cases: Vec<(str, str)> = [
+        ("", "no element found: line 1, column 0"), ("<a>\n<b></a>", "mismatched tag: line 2, column 5"), ("<a>&nbsp;</a>", "undefined entity: line 1, column 3"),
+        ("{}", "not well-formed (invalid token): line 1, column 0"), ("<a é='1' é='2'/>", "duplicate attribute: line 1, column 9"), ("<a/>\r\n<b/>", "junk after document element: line 2, column 0"),
+        ("<a b='", "unclosed token: line 1, column 0"), ("<!DOCTYPE a [<!ENTITY b SYSTEM 'c'>]><a/>", "EntitiesForbidden(name='b', system_id='c', public_id=None)"),
+    ]
+    for c in cases { assert (xml_fault(c.0) ?? "") == c.1 }
+    assert xml_fault("<?xml version='1.0'?><a x='&lt;'>é<!-- - --></a>").is_none()
+}
+
+test "xml bytes in other encodings" {
+    let why = try { let _ = read_xml([60, 97, 62, 241, 60, 47, 97, 62])?; "" } catch { BadXml { message } => message.clone() }
+    assert why == "not well-formed (invalid token): line 1, column 3"
+    let latin = std.bytes.of_str("<?xml version='1.0' encoding='iso-8859-1'?><a>")
+    latin.push(241)
+    for b in std.bytes.of_str("</a>") { latin.push(b) }
+    assert read_xml(latin)?.text == "ñ"
+}

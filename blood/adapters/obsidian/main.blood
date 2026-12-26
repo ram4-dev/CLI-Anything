@@ -120,7 +120,12 @@ fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std
             if js { kit.render(r, "", true) } else { hits(r, true) }
         },
         "note active" => { let r = api(s, "GET", "/active/", "", .None)?; if js { kit.render(r, "", true) } else { "${if r.has("content") { r.at("content").as_text() } else { "(no active note)" }}\n" } },
-        "note open" => kit.render(api(s, "POST", "/open/${encode_path(path)?}", "", .None)?, "Opened: $path", js),
+        "note open" => {
+            // Obsidian opens a link, not a path: '#' starts a heading, and a note that isn't there gets created.
+            if path.contains("#") { fail kit.value_error("Obsidian can't open a note with '#' in its name: $path") }
+            let _ = note(s, "GET", path, .None)?
+            kit.render(api(s, "POST", "/open/${encode_path(path)?}", "", .None)?, "Opened: $path", js)
+        },
         "command list" => {
             let r = api(s, "GET", "/commands/", "", .None)?
             if js { return kit.render(r, "", true) }

@@ -327,14 +327,12 @@ priv fn value_of(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, t
 priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.sys.Fs } fails { Exit } {
     let wrong = ""
     if p.ty == "Int" || p.ty == "IntRange" {
-        let n: Option<i64> = try std.num.parse_i64(std.text.trim_matches(s.trim(), "+").replace("_", ""))
-        let .Some(v) = n else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid integer.") }
-        if p.range is .Some(r) { if outside(v.to_f64(), r) { fail usage(node, spec, "Invalid value for ${p.hint}: $v is not in the range ${r.text}.") } }
-        return int(v)
+        let .Some(v) = parse_int(s) else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid integer.") }
+        if p.range is .Some(r) { if outside(if v is .Big(d) { parse_float(d) ?? 0.0 } else { v.as_f64() }, r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${show(v)} is not in the range ${r.text}.") } }
+        return move v
     }
     if p.ty == "Float" || p.ty == "FloatRange" {
-        let n: Option<f64> = try std.num.parse_f64(s.trim())
-        let .Some(v) = n else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid float.") }
+        let .Some(v) = parse_float(s) else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid float.") }
         if p.range is .Some(r) { if outside(v, r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${float_repr(v)} is not in the range ${r.text}.") } }
         return float(v)
     }
@@ -350,8 +348,7 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
     }
     if p.path is .Some(rule) {
-        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(s)
-        if st is .Some(found) {
+        if stat(s) is .Some(found) {
             if !rule.file && !(found.kind is .Dir) { wrong = "is a file" }
             if !rule.dir && found.kind is .Dir { wrong = "is a directory" }
         } else if rule.exists { wrong = "does not exist" }
