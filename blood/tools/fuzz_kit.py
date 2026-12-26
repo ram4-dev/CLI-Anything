@@ -30,6 +30,12 @@ def xml_answer(s):
     try: e = ET.fromstring(s)
     except ET.ParseError: return "bad"
     a = ET.tostring(e, encoding="unicode"); ET.indent(e, "  "); return [a, "<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(e, encoding="unicode")]
+def tried(f, s):
+    try: return f(s)
+    except ValueError: return None
+def decoded(b):
+    try: return b.decode().replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as e: return str(e)
 Q = []
 for _ in range(N):
     v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
@@ -42,6 +48,11 @@ for _ in range(N):
     if abs(x) < 1e15: Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
     s = ET.tostring(el(), encoding="unicode"); Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     i = R.randrange(len(s)); s = s[:i] + s[i + 1:]; Q.append(({"op": "xml", "s": s}, xml_answer(s)))
+    s = "".join(R.choice(["0", "1", "9", "00", "12345678901", "_", ".", "e", "E", "+", "-", " ", "\u3000", "inf", "nan", "Infinity", "x", ""]) for _ in range(R.randrange(1, 6)))
+    f = tried(float, s); Q.append(({"op": "num", "s": s}, [tried(int, s), None if f is None else repr(f)]))
+    b = bytearray(txt().encode() + R.choice([b"", b"\r\n", "\u20ac\U0001f5fa\ud7ff".encode()]))
+    if b and R.random() < .8: i = R.randrange(len(b)); b[i:i + R.randrange(3)] = R.randbytes(R.randrange(2))
+    Q.append(({"op": "decode", "b": list(b)}, decoded(bytes(b))))
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
 p = subprocess.run([sys.argv[1]], input="".join(json.dumps(q) + "\n" for q, _ in Q).encode(), capture_output=True)
 out = p.stdout.decode().split("\n")[:-1]; bad = {}
