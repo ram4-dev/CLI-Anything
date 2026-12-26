@@ -1,0 +1,127 @@
+/// cli-anything-openscreen: edits Openscreen projects (.openscreen JSON) and renders them with ffmpeg.
+///
+/// Differs on purpose from the Python harness where that one loses work or leaves things behind: see
+/// ../../DIFFERENCES.md.
+namespace openscreen
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+
+/// `output(data, message)`: this harness counts the items of nested lists instead of printing them.
+fn show(v: kit.Value, message: str, json: bool) needs { std.sys.Stdio } {
+    if json { say("${kit.dumps(v, .{ indent: 2 })}\n"); return }
+    let out = if message.is_empty() { "" } else { "$message\n" }
+    match v {
+        .Dict(_) => show_dict(v, 2, mut out),
+        .List(items) => {
+            if items.is_empty() { out.push("  (empty)\n") }
+            for i in 0..items.len() {
+                if items[i] is .Dict(_) { out.push("  [$i]\n"); show_dict(items[i], 4, mut out) } else { out.push("  [$i] ${kit.show(items[i])}\n") }
+            }
+        },
+        _ => { out.push("${kit.show(v)}\n") },
+    }
+    say(out)
+}
+fn show_dict(v: kit.Value, indent: u64, mut out: str) {
+    let .Dict(d) = v else { return }
+    for i in 0..d.len() {
+        out.push("${std.text.repeat(" ", indent)}${d.keys[i]}:")
+        match d.values[i] {
+            .Dict(_) => { out.push("\n"); show_dict(d.values[i], indent + 2, mut out) },
+            .List(items) => out.push(" [${items.len()} items]\n"),
+            x => out.push(" ${kit.show(x)}\n"),
+        }
+    }
+}
+
+/// How handle_error names each class of exception.
+fn error_type(kind: str) -> str {
+    match kind {
+        "FileNotFoundError" => "file_not_found",
+        "ValueError" | "IndexError" | "JSONDecodeError" | "UnicodeDecodeError" => "validation",
+        "RuntimeError" => "runtime",
+        _ => "unexpected",
+    }
+}
+/// `--recipe ""` and `--root-dir ""` are the same as not giving them.
+fn given(inv: kit.Invocation, name: str) -> Option<str> { let s = inv.text(name); if s.is_empty() { .None } else { .Some(s) } }
+
+fn run(mut s: Session, inv: kit.Invocation, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+    let path = inv.text("path")
+    let id = inv.text("region_id")
+    let changed = false
+    match inv.path {
+        "project new" => {
+            let video = inv.text("video")
+            let to = inv.text("output")
+            s.start(video)
+            let r = kit.dict([("status", kit.text("created")), ("video", if video.is_empty() { .Null } else { kit.text(kit.abspath(video)) })])
+            if !to.is_empty() { let _ = s.save(to)?; r.set("saved_to", kit.text(to)) }
+            show(r, "Project created", json)
+        },
+        "project open" => { s.open(path)?; show(info(s)?, "Opened: $path", json) },
+        "project save" => { let to = s.save(inv.text("output_path"))?; show(kit.dict([("status", kit.text("saved")), ("path", kit.text(to))]), "", json) },
+        "project info" => show(info(s)?, "", json),
+        "project set-video" => { show(set_video(mut s, path)?, "Video set: $path", json); changed = true },
+        "project set" => { show(set_setting(mut s, inv.text("key"), setting_value(inv.text("value")))?, "", json); changed = true },
+        "zoom list" => show(list_regions(s, "zoomRegions")?, "", json),
+        "zoom add" => { show(add_zoom(mut s, inv)?, "Zoom region added", json); changed = true },
+        "zoom remove" => { show(remove_region(mut s, "zoomRegions", "Zoom region", id)?, "", json); changed = true },
+        "speed list" => show(list_regions(s, "speedRegions")?, "", json),
+        "speed add" => { show(add_speed(mut s, inv)?, "Speed region added", json); changed = true },
+        "speed remove" => { show(remove_region(mut s, "speedRegions", "Speed region", id)?, "", json); changed = true },
+        "trim list" => show(list_regions(s, "trimRegions")?, "", json),
+        "trim add" => { show(add_trim(mut s, inv)?, "Trim region added", json); changed = true },
+        "trim remove" => { show(remove_region(mut s, "trimRegions", "Trim region", id)?, "", json); changed = true },
+        "crop get" => show(get(s.editor()?, "cropRegion", whole_frame())?, "", json),
+        "crop set" => { show(set_crop(mut s, inv)?, "Crop updated", json); changed = true },
+        "annotation list" => show(list_regions(s, "annotationRegions")?, "", json),
+        "annotation add-text" => { show(add_text(mut s, inv)?, "Annotation added", json); changed = true },
+        "annotation remove" => { show(remove_region(mut s, "annotationRegions", "Annotation", id)?, "", json); changed = true },
+        "media probe" => show(probe(path)?, "", json),
+        "media check" => show(check_video(path), "", json),
+        "media thumbnail" => show(thumbnail(inv.text("input_path"), inv.text("output_path"), inv.float("time_s"))?, "", json),
+        "export presets" => show(presets(), "", json),
+        "export render" => { let to = inv.text("output_path"); show(render(s, to, !json)?, "Exported to: $to", json) },
+        "preview recipes" => show(recipes(), "Preview recipes", json),
+        "preview capture" => {
+            let recipe = inv.text("recipe")
+            let command = kit.strip("${inv.prog} --project ${s.path ?? ""} preview capture --recipe $recipe")
+            let m = capture(s, recipe, inv.flag("force"), given(inv, "root_dir"), command)?
+            show(m, "${if m.at("cached").truthy() { "Reused" } else { "Created" }} preview bundle: ${m.at("_bundle_dir").as_text()}", json)
+        },
+        "preview latest" => { let m = latest(s, given(inv, "recipe"), given(inv, "root_dir"))?; show(m, "Latest preview bundle: ${m.at("_bundle_dir").as_text()}", json) },
+        "session status" => show(s.status()?, "", json),
+        "session undo" | "session redo" => show(kit.dict([("status", kit.text(if inv.path == "session undo" { "nothing_to_undo" } else { "nothing_to_redo" }))]), "", json),
+        "session save" => show(kit.dict([("status", kit.text("saved")), ("path", kit.text(s.record()?))]), "", json),
+        "session list" => show(list_sessions()?, "", json),
+        _ => fail kit.no_repl(inv.prog),
+    }
+    if changed && inv.root.at("auto_save").truthy() && !inv.root.at("dry_run").truthy() && s.path.is_some() { let _ = s.save("")? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let inv = kit.parse(SPEC, std.os.args())?
+            if inv.root.at("version").truthy() { say("Openscreen CLI, version 1.0.0\n"); return 0 }
+            let json = inv.root.at("json_mode").truthy()
+            let s = new_session(inv.root.at("session_id").as_text())
+            let project = inv.root.at("project_path").as_text()
+            try {
+                if !project.is_empty() { s.open(project)? }
+                inv.ready()?
+                run(mut s, inv, json)?
+                0
+            } catch {
+                kit.Fail { kind, message } => {
+                    let label = error_type(kind)
+                    if json { say("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n") }
+                    else { std.sys.Stdio.eprintln("${if label == "unexpected" { "Unexpected error" } else { "Error" }}: $message") }
+                    1
+                },
+                _ => ?,
+            }
+        } catch { kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }) }
+    }
+}

@@ -1,0 +1,105 @@
+/// The open project and the session records under ~/.openscreen-cli. One command is one session: there is never
+/// anything to undo, nor changes left unsaved by an earlier command.
+namespace openscreen
+
+struct Session { id: str, path: Option<str>, data: kit.Value }
+
+fn new_session(id: str) -> Session needs { std.sys.Clock } {
+    Session { id: if id.is_empty() { "session_${std.sys.Clock.wall().ns / 1_000_000_000}" } else { id.clone() }, path: .None, data: .Null }
+}
+fn Session.need_project(s: Session) fails { kit.Fail } { if s.data.is_null() { fail kit.runtime_error("No project is open") } }
+/// A copy of the editor's state, whatever it is.
+fn Session.editor(s: Session) -> kit.Value fails { kit.Fail } { s.need_project()?; s.data.at("editor") }
+fn Session.path_value(s: Session) -> kit.Value { kit.opt_text(s.path) }
+
+fn Session.start(mut s: Session, video: str) needs { std.sys.Fs, std.sys.Env } {
+    let zero = kit.int(0)
+    s.path = .None
+    s.data = kit.dict([("version", kit.int(2)), ("editor", kit.dict([
+        ("wallpaper", kit.text("gradient_dark")), ("shadowIntensity", zero.clone()), ("showBlur", kit.boolean(false)), ("motionBlurAmount", zero.clone()),
+        ("borderRadius", kit.int(12)), ("padding", kit.int(50)), ("cropRegion", whole_frame()),
+        ("zoomRegions", kit.list([])), ("trimRegions", kit.list([])), ("speedRegions", kit.list([])), ("annotationRegions", kit.list([])),
+        ("aspectRatio", kit.text("16:9")), ("webcamLayoutPreset", kit.text("picture-in-picture")), ("webcamMaskShape", kit.text("rectangle")), ("webcamPosition", .Null),
+        ("exportQuality", kit.text("good")), ("exportFormat", kit.text("mp4")), ("gifFrameRate", kit.int(15)), ("gifLoop", kit.boolean(true)), ("gifSizePreset", kit.text("medium")),
+    ]))])
+    if !video.is_empty() { s.data.set("media", kit.dict([("screenVideoPath", kit.text(kit.abspath(video)))])) }
+}
+fn whole_frame() -> kit.Value { kit.dict([("x", kit.int(0)), ("y", kit.int(0)), ("width", kit.int(1)), ("height", kit.int(1))]) }
+
+fn Session.open(mut s: Session, path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let full = kit.abspath(path)
+    if !kit.is_file(full) { fail kit.not_found("Project file not found: $full") }
+    let data = parse_json(kit.read_text(full)?)?
+    if !data.has("editor") { fail kit.value_error("Invalid Openscreen project file: $full") }
+    s.data = move data
+    s.path = .Some(full)
+}
+fn parse_json(s: str) -> kit.Value fails { kit.Fail } {
+    kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+/// Saves to `to`, or where the project came from when it is empty.
+fn Session.save(mut s: Session, to: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    s.need_project()?
+    let target = if to.is_empty() { s.path.clone() ?? "" } else { to.clone() }
+    if target.is_empty() { fail kit.runtime_error("No save path specified and project has no path") }
+    let full = kit.abspath(target)
+    write(full, kit.dumps(s.data, .{ indent: 2 }))?
+    s.path = .Some(full.clone())
+    full
+}
+fn write(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    kit.save_project(path, body) catch { std.sys.IoError { kind, path: at } => fail kit.os_fail(std.sys.IoError { kind, path: at.clone() }) }
+}
+
+fn Session.status(s: Session) -> kit.Value fails { kit.Fail } {
+    let r = kit.dict([("session_id", kit.text(s.id)), ("project_open", kit.boolean(!s.data.is_null())), ("project_path", s.path_value()), ("modified", kit.boolean(false)), ("undo_available", kit.int(0)), ("redo_available", kit.int(0))])
+    if s.data.is_null() { return r }
+    let ed = s.editor()?
+    r.set("zoom_region_count", count(ed, "zoomRegions")?)
+    r.set("speed_region_count", count(ed, "speedRegions")?)
+    r.set("trim_region_count", count(ed, "trimRegions")?)
+    r.set("annotation_count", count(ed, "annotationRegions")?)
+    r.set("aspect_ratio", get(ed, "aspectRatio", kit.text("16:9"))?)
+    r.set("background", get(ed, "wallpaper", kit.text("gradient_dark"))?)
+    r.set("padding", get(ed, "padding", kit.int(50))?)
+    r
+}
+fn count(ed: kit.Value, key: str) -> kit.Value fails { kit.Fail } { size(get(ed, key, kit.list([]))?)? }
+
+fn sessions_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let dir = "${std.sys.Env.var("HOME") ?? ""}/.openscreen-cli/sessions"
+    kit.make_dirs(dir) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.IoError { kind, path: path.clone() }) }
+    dir
+}
+
+fn Session.record(s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    // An id is any text: "a/b" is a folder, and an absolute one goes where it says, as pathlib joins it.
+    let dir = sessions_dir()?
+    let whole = if s.id.starts_with("/") { "${s.id}.json" } else { "$dir/${s.id}.json" }
+    let parts = whole.split("/").filter({ p => !p.is_empty() && p != "." })
+    let path = "/${std.text.join(parts, "/")}"
+    let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+    let state = kit.dict([("session_id", kit.text(s.id)), ("project_path", s.path_value()), ("modified", kit.boolean(false)), ("undo_depth", kit.int(0)), ("redo_depth", kit.int(0)), ("metadata", kit.dict([])), ("timestamp", kit.float(now))])
+    write(path, kit.dumps(state, .{ indent: 2, sort_keys: true }))?
+    path
+}
+/// The saved sessions, newest first. What can't be read or isn't JSON is skipped.
+fn list_sessions() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let dir = sessions_dir()?
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let found: Vec<kit.Value> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let body = kit.read_text("$dir/${e.name}") catch { kit.Fail { kind, message } => { if kind == "UnicodeDecodeError" { fail kit.Fail { kind: kind.clone(), message: message.clone() } }; continue } }
+        let state: Option<kit.Value> = try kit.loads(body)
+        if state is .Some(v) { found.push(v.clone()) }
+    }
+    // Sorted backwards and turned round, as sort(reverse=True) does, so equal times keep their order.
+    found.reverse()
+    let keys: Vec<kit.Value> = []
+    for v in found { keys.push(get(v, "timestamp", kit.int(0))?) }
+    let out = sorted_by(found, keys)?
+    out.reverse()
+    kit.list(move out)
+}

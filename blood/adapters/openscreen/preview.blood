@@ -1,0 +1,96 @@
+/// Preview bundles: a rendered clip and sampled frames, found again while the project and its video don't change.
+namespace openscreen
+
+const RECIPE_ABOUT: str = "Render a review clip and extract sampled frames"
+const FRAME_AT: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 0.95]
+
+fn recipes() -> kit.Value {
+    kit.list([kit.dict([("name", kit.text("quick")), ("description", kit.text(RECIPE_ABOUT)), ("bundle_kind", kit.text("capture")), ("artifacts", kit.texts(["preview-clip", "hero", "gallery"]))])])
+}
+fn io<T>(move r: Result<T, std.sys.IoError>) -> T fails { kit.Fail } { match move r { .Ok(v) => v, .Err(e) => fail kit.os_fail(e) } }
+
+fn project_fingerprint(s: Session) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let source = source_video(s)?
+    let v = kit.dict([("project_path", s.path_value()), ("session_id", kit.text(s.id)), ("project_data", s.data.clone())])
+    if source.truthy() && is_video(source)? {
+        let path = source.as_text()
+        v.set("source_video", kit.dict([("path", kit.text(kit.abspath(path))), ("fingerprint", kit.text(io(try kit.fingerprint_file(path))?))]))
+    }
+    kit.fingerprint(v)
+}
+/// Adds where the trajectory is, when the bundle names one that exists.
+fn with_trajectory(move m: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } {
+    let ref = m.at("context").at("trajectory_path").as_text()
+    let dir = m.at("_bundle_dir").as_text()
+    if !ref.is_empty() && !dir.is_empty() {
+        let path = kit.resolve("$dir/$ref")
+        if kit.is_file(path) { m.set("_trajectory_path", kit.text(path)) }
+    }
+    m
+}
+
+fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail } {
+    let ed = s.editor()?
+    if recipe != "quick" { fail kit.value_error("Unknown preview recipe: ${kit.str_repr(recipe)}. Available: quick") }
+    let source = project_fingerprint(s)?
+    let options = kit.dict([("description", kit.text(RECIPE_ABOUT)), ("thumbnail_times", kit.floats(FRAME_AT.to_vec()))])
+    let prepared = io(try kit.prepare_bundle(kit.BundleKey { software: "openscreen", recipe: recipe.clone(), kind: "capture", source: source.clone(), options, version: "1.0.0", project: s.path.clone(), root: root.clone() }, force))?
+    if prepared.at("cached").truthy() {
+        let m = prepared.at("manifest")
+        m.set("cached", kit.boolean(true))
+        return with_trajectory(move m)
+    }
+    let dir = prepared.at("bundle_dir").as_text()
+    let folder = prepared.at("artifacts_dir").as_text()
+    let clip = "$folder/preview.mp4"
+    let rendered = render(s, clip, false)?
+    let meta = probe(clip)?
+    let duration = meta.at("duration").as_f64()
+    let seconds = kit.float(kit.round(duration, 3))
+    let size = "${kit.show(meta.at("width"))}x${kit.show(meta.at("height"))}"
+
+    let warnings: Vec<kit.Value> = []
+    let artifacts: Vec<kit.Value> = [kit.artifact(dir, clip, "clip", "preview-clip", "clip", "Rendered preview clip", "video/mp4",
+        kit.dict([("width", meta.at("width")), ("height", meta.at("height")), ("duration_s", seconds.clone()), ("segments_rendered", rendered.at("segments_rendered"))]))]
+    for i in 0..FRAME_AT.len() {
+        let time = if duration > 0.0 { duration * FRAME_AT[i] } else { 0.0 }
+        let id = "frame_0${i + 1}"
+        let image = "$folder/$id.jpg"
+        let problem: Option<str> = try { let _ = thumbnail(clip, image, time)?; Option<str>.None } catch { kit.Fail { message, .. } => .Some(message.clone()) }
+        if problem is .Some(why) { warnings.push(kit.text("frame sample ${i + 1} failed: $why")); continue }
+        let hero = FRAME_AT[i] == 0.5
+        artifacts.push(kit.artifact(dir, image, id, if hero { "hero" } else { "gallery" }, "image", if hero { "Midpoint frame" } else { "Sample frame ${i + 1}" }, "image/jpeg", kit.dict([("time_s", kit.float(kit.round(time, 3)))])))
+    }
+
+    let metrics = kit.dict([("zoom_region_count", count(ed, "zoomRegions")?), ("speed_region_count", count(ed, "speedRegions")?), ("trim_region_count", count(ed, "trimRegions")?), ("annotation_count", count(ed, "annotationRegions")?),
+        ("aspect_ratio", get(ed, "aspectRatio", kit.text("16:9"))?), ("padding", get(ed, "padding", kit.int(50))?), ("background", get(ed, "wallpaper", kit.text("gradient_dark"))?)])
+    let facts = kit.dict([("recipe", kit.text(recipe)), ("duration_s", seconds), ("resolution", kit.text(size))])
+    if metrics is .Dict(d) { for i in 0..d.len() { facts.set(d.keys[i], d.values[i].clone()) } }
+    let status = if warnings.is_empty() { "ok" } else { "partial" }
+    let noted = kit.list(move warnings)
+    let summary = kit.dict([("headline", kit.text("Openscreen $recipe preview rendered at $size")), ("facts", facts), ("warnings", noted.clone()),
+        ("next_actions", kit.texts(["Inspect the review clip for zoom timing, speed ramps, and padding.", "Open the bundle in cli-hub previews html for a gallery layout."]))])
+    let path = s.path ?? ""
+    let name = if path.is_empty() { kit.Value.Null } else { kit.text(kit.basename(path)) }
+    let m = io(try kit.finish_bundle(kit.Finish {
+        prepared: prepared.clone(), kind: "capture", software: "openscreen", recipe: recipe.clone(),
+        source: kit.dict([("project_path", s.path_value()), ("project_name", name.clone()), ("project_fingerprint", kit.text(source)), ("source_video", source_video(s)?), ("session_id", kit.text(s.id))]),
+        artifacts: kit.list(move artifacts), summary, generator: kit.dict([("entry_point", kit.text("cli-anything-openscreen")), ("harness_version", kit.text("1.0.0")), ("command", kit.text(command))]),
+        status, warnings: noted, context: kit.dict([("editor", kit.dict([("aspectRatio", metrics.at("aspect_ratio")), ("background", metrics.at("background"))])), ("trajectory_path", kit.text("../trajectory.json"))]),
+        metrics, labels: kit.texts(["video", "screen-recording", "preview"]),
+    }))?
+    let file = if path.is_empty() { "untitled" } else { kit.basename(path) }
+    let stem = file[0..file.len() - kit.extension(file).len()].clone()
+    let t = io(try kit.append_trajectory(kit.bundle_root("openscreen", recipe, s.path, root),
+        kit.SessionInfo { software: "openscreen", recipe: recipe.clone(), project_path: s.path_value(), project_name: name, session_name: kit.text("$stem-$recipe") },
+        m, kit.Step { reason: kit.text("capture"), command: kit.text(command), stage: kit.text("preview-capture") }))?
+    m.set("_trajectory_path", t.at("_trajectory_path"))
+    m.set("cached", kit.boolean(false))
+    m
+}
+
+fn latest(s: Session, recipe: Option<str>, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let m = kit.latest_bundle("openscreen", recipe, .Some("capture"), s.path, root)
+    if m.is_null() { fail kit.not_found("No Openscreen preview bundle found") }
+    with_trajectory(move m)
+}

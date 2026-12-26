@@ -1,0 +1,107 @@
+/// ffprobe and ffmpeg, called with the arguments of the Python harness so the videos come out the same.
+namespace openscreen
+
+fn find_tool(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if kit.which(name) is .Some(path) { return path.clone() }
+    fail kit.runtime_error(if name == "ffmpeg" {
+        "ffmpeg is not installed.\n  macOS:  brew install ffmpeg\n  Linux:  apt install ffmpeg\n  Windows: winget install ffmpeg"
+    } else { "ffprobe is not installed (usually bundled with ffmpeg).\n  macOS:  brew install ffmpeg\n  Linux:  apt install ffmpeg" })
+}
+fn call(argv: Vec<str>, seconds: u64) -> kit.Ran needs { std.sys.Process } fails { kit.Fail } {
+    let ran = kit.run(argv, seconds) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.IoError { kind, path: path.clone() }) }
+    if ran.timed_out { fail kit.Fail { kind: "TimeoutExpired", message: "Command '${kit.repr(kit.texts(argv))}' timed out after $seconds seconds" } }
+    ran
+}
+/// `os.path.getsize`
+fn file_size(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    let st = kit.stat(path) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.IoError { kind, path: path.clone() }) }
+    kit.uint(st.len)
+}
+
+fn probe(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let exe = find_tool("ffprobe")?
+    if !kit.is_file(path) { fail kit.not_found("File not found: $path") }
+    let ran = call([exe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path.clone()], 30)?
+    if ran.code != 0 { fail kit.runtime_error("ffprobe failed: ${first_chars(ran.stderr, 500)}") }
+    let data = parse_json(ran.stdout)?
+    let video = kit.Value.Null
+    let audio = false
+    for s in data.at("streams").items() {
+        let kind = s.at("codec_type").as_text()
+        if kind == "video" && video.is_null() { video = s.clone() }
+        if kind == "audio" { audio = true }
+    }
+    if video.is_null() { fail kit.value_error("No video stream in $path") }
+    let width = to_int(member(video, "width")?)?
+    let height = to_int(member(video, "height")?)?
+    let duration = to_float(get(member(data, "format")?, "duration", kit.int(0))?)?
+    if duration == 0.0 && video.has("duration") { duration = to_float(video.at("duration"))? }
+    let rate = get(video, "r_frame_rate", kit.text("30/1"))?.as_text().split("/")
+    let num = to_float(kit.text(rate[0]))?
+    let den = to_float(kit.text(if rate.len() > 1 { rate[1].clone() } else { "1" }))?
+    kit.dict([("width", width), ("height", height), ("duration", kit.float(kit.round(duration, 3))), ("fps", kit.float(kit.round(if den != 0.0 { num / den } else { 30.0 }, 2))),
+        ("codec", get(video, "codec_name", kit.text("unknown"))?), ("has_audio", kit.boolean(audio)), ("file_size", file_size(path)?), ("path", kit.text(kit.abspath(path)))])
+}
+/// `media check`: a problem is an answer, not a failure.
+fn check_video(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !kit.is_file(path) { return kit.dict([("valid", kit.boolean(false)), ("error", kit.text("File not found: $path"))]) }
+    try {
+        let meta = probe(path)?
+        let _ = meta.remove("path")
+        let r = kit.dict([("valid", kit.boolean(true))])
+        for key in ["width", "height", "duration", "fps", "codec", "has_audio", "file_size"] { r.set(key, meta.at(key)) }
+        r
+    } catch { kit.Fail { message, .. } => kit.dict([("valid", kit.boolean(false)), ("error", kit.text(message))]) }
+}
+fn thumbnail(input: str, output: str, time: f64) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let ran = call([find_tool("ffmpeg")?, "-y", "-ss", kit.float_repr(time), "-i", input.clone(), "-frames:v", "1", "-q:v", "2", output.clone()], 30)?
+    if ran.code != 0 { fail kit.runtime_error("Thumbnail extraction failed: ${first_chars(ran.stderr, 500)}") }
+    kit.dict([("output", kit.text(kit.abspath(output))), ("file_size", file_size(output)?), ("time_s", kit.float(time))])
+}
+
+/// A stretch of the source at one speed and one framing. `crop` is ffmpeg's filter, or empty.
+struct Clip { start: str, end: str, speed: kit.Value, crop: str, width: i64, height: i64, fps: i64 }
+
+fn render_clip(input: str, output: str, c: Clip) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = [find_tool("ffmpeg")?, "-y", "-ss", c.start.clone(), "-to", c.end.clone(), "-i", input.clone(), "-vf"]
+    let filters = if c.crop.is_empty() { "" } else { "${c.crop}," }
+    filters.push("scale=${c.width}:${c.height}:flags=lanczos")
+    if equal(c.speed, kit.float(1.0)) { argv.push(filters) } else {
+        if !is_number(c.speed) { fail type_error("unsupported operand type(s) for /: 'float' and '${type_name(c.speed)}'") }
+        let s = c.speed.as_f64()
+        if s == 0.0 { fail zero_division(true) }
+        // The Python loops below never end for these, and take all the memory.
+        if s < 0.0 || std.f64.is_infinite(s) { fail kit.value_error("Invalid speed ${kit.show(c.speed)}: it must be a positive number") }
+        filters.push(",setpts=${kit.float_repr(1.0 / s)}*PTS")
+        argv.push(filters)
+        // atempo only takes 0.5 to 2.0: chain it.
+        let tempo = ""
+        while s > 2.0 { tempo.push("atempo=2.0,"); s = s / 2.0 }
+        while s < 0.5 { tempo.push("atempo=0.5,"); s = s * 2.0 }
+        argv.push("-af")
+        argv.push("${tempo}atempo=${kit.fixed(s, 4)}")
+    }
+    for a in ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", "-r", "${c.fps}", "-pix_fmt", "yuv420p"] { argv.push(a.clone()) }
+    argv.push(output.clone())
+    let ran = call(argv, 300)?
+    if ran.code != 0 { fail kit.runtime_error("ffmpeg render failed (exit ${ran.code}):\n  stderr: ${last_chars(ran.stderr, 500)}") }
+    if !kit.exists(output) { fail kit.runtime_error("ffmpeg produced no output: $output") }
+}
+/// Joins the clips without encoding them again. The list goes next to them.
+fn concat(clips: Vec<str>, dir: str, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let listing = "$dir/clips.txt"
+    write(listing, "${std.text.join(clips.map({ c => "file '$c'" }), "\n")}\n")?
+    let ran = call([find_tool("ffmpeg")?, "-y", "-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", output.clone()], 300)?
+    if ran.code != 0 { fail kit.runtime_error("ffmpeg concat failed: ${last_chars(ran.stderr, 500)}") }
+}
+
+struct Canvas { width: i64, height: i64, video_width: i64, video_height: i64, color: str, fps: i64 }
+/// Centers the video on a plain background.
+fn composite(input: str, output: str, c: Canvas) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let x = std.i64.div_floor(c.width - c.video_width, 2)
+    let y = std.i64.div_floor(c.height - c.video_height, 2)
+    let ran = call([find_tool("ffmpeg")?, "-y", "-f", "lavfi", "-i", "color=c='${c.color}':s=${c.width}x${c.height}:r=${c.fps}", "-i", input.clone(),
+        "-filter_complex", "[1:v]scale=${c.video_width}:${c.video_height}[fg];[0:v][fg]overlay=$x:$y:shortest=1",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-map", "1:a?", "-pix_fmt", "yuv420p", output.clone()], 300)?
+    if ran.code != 0 { fail kit.runtime_error("ffmpeg composite failed: ${last_chars(ran.stderr, 500)}") }
+}

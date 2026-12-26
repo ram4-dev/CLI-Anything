@@ -1,0 +1,8 @@
+Package {
+    name: "openscreen"
+    version: "1.0.0"
+    entry: "openscreen.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
