@@ -1,0 +1,120 @@
+/// cli-anything-browser: Chrome's accessibility tree as folders, through DOMShell's MCP server.
+namespace browser
+
+fn pad(s: str, width: u64) -> str { let n = s.char_count(); if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" } }
+
+/// What a command printed: DOMShell's own errors go to stderr when the answer would have been a table.
+struct Printed { out: str = "", err: str = "" }
+fn said(move out: str) -> Printed { Printed { out } }
+
+/// The answer under `message`, or under its error.
+fn result(r: kit.Value, message: str, js: bool) -> Printed { said(kit.render(r, if r.has("error") { r.at("error").as_text() } else { message }, js)) }
+
+fn run(inv: kit.Invocation, js: bool, mut sh: Shell) -> Printed needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    let path = inv.text("path")
+    // Nothing outlives a command, so the page and folder it starts from are always these.
+    let folder = if path.is_empty() { "/" } else { path.clone() }
+    match inv.path {
+        "page open" => {
+            let url = inv.text("url")
+            if url_problem(url) is .Some(why) { fail kit.value_error(why) }
+            said(kit.render(Shell.simple(mut sh, "open ${quoted(url)?}", "open")?, "Opened: $url", js))
+        },
+        "page reload" => said(kit.render(Shell.simple(mut sh, "refresh", "refresh")?, "Page reloaded", js)),
+        "page back" => result(Shell.simple(mut sh, "back", "back")?, "Navigated back", js),
+        "page forward" => result(Shell.simple(mut sh, "forward", "forward")?, "Navigated forward", js),
+        "page info" => said(kit.render(kit.dict([("url", kit.text("(no page loaded)")), ("working_dir", kit.text("/"))]), "", js)),
+        "fs ls" => {
+            let r = Shell.ls(mut sh, folder)?
+            if js { return said(kit.render(r, "", true)) }
+            if r.has("error") { return Printed { err: "${r.at("error").as_text()}\n" } }
+            let entries = r.at("entries").items()
+            if entries.is_empty() { return said("No elements at $folder\n") }
+            let out = "${pad("NAME", 40)} ${pad("ROLE", 20)} PATH\n${std.text.repeat("─", 80)}\n"
+            for e in entries { out.push("${pad(e.at("name").as_text(), 40)} ${pad(e.at("role").as_text(), 20)} ${e.at("path").as_text()}\n") }
+            said(move out)
+        },
+        "fs cd" => {
+            if path == ".." { return result(kit.dict([("error", kit.text("Already at root"))]), "", js) }
+            let to = if path == "." { "/" } else if path.starts_with("/") { path.clone() } else { "/$path" }
+            result(Shell.simple(mut sh, cd_here(target(to)?.path)?, "cd")?, "Changed to: $to", js)
+        },
+        "fs cat" => said(kit.render(Shell.cat(mut sh, folder)?, "", js)),
+        "fs grep" => {
+            let pattern = inv.text("pattern")
+            let r = Shell.grep(mut sh, pattern, folder)?
+            if js { return said(kit.render(r, "", true)) }
+            if r.has("error") { return Printed { err: "${r.at("error").as_text()}\n" } }
+            let matches = r.at("matches").items()
+            if matches.is_empty() { return said("No matches for '$pattern'\n") }
+            let out = "Matches for '$pattern':\n"
+            for m in matches { out.push("  ${m.as_text()}\n") }
+            said(move out)
+        },
+        "fs pwd" => said("/\n"),
+        "act click" => said(kit.render(Shell.click(mut sh, path)?, "Clicked: $path", js)),
+        "act type" => said(kit.render(Shell.type_text(mut sh, path, inv.text("text"))?, "Typed into: $path", js)),
+        "session status" => said(kit.render(kit.dict([
+            ("current_url", kit.text("(no page loaded)")), ("working_dir", kit.text("/")), ("history_length", kit.int(0)),
+            ("forward_stack_length", kit.int(0)), ("daemon_mode", kit.boolean(sh.daemon.is_some())), ("domshell_lane_id", .Null),
+        ]), "", js)),
+        "session daemon-start" => {
+            Shell.start_daemon(mut sh) catch { kit.Fail { message, .. } => return result(kit.dict([("error", kit.text(message))]), "", js) }
+            said(kit.render(kit.dict([("daemon", kit.text("started"))]), "Daemon mode started", js))
+        },
+        "session daemon-stop" => said(kit.render(kit.dict([("daemon", kit.text("stopped"))]), "Daemon mode stopped", js)),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// One JSON line on stdout, or the bare message on stderr.
+fn report(message: str, kind: str, before: str, js: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if js { kit.echo("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(kind))]))}\n")? }
+    else { kit.echo_err("$before$message\n")? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let argv = std.os.args()
+            let inv = kit.parse(SPEC, argv)?
+            let js = inv.root.at("use_json").truthy()
+            // Click only knows a command's --help after this, so Python skips the check when it's anywhere.
+            if !argv.contains("--help") && !argv.contains("--version") {
+                let missing = unavailable()
+                if !missing.is_empty() {
+                    report(missing, "dependency_error", "Error: ", js)?
+                    if !js { std.sys.Stdio.write_out("\nInstall DOMShell Chrome extension:\n  https://chromewebstore.google.com/detail/domshell\n")? }
+                    return 1
+                }
+            }
+            let sh = Shell.new()
+            defer Shell.close(move sh)
+            if inv.root.at("use_daemon").truthy() {
+                try {
+                    Shell.start_daemon(mut sh)?
+                    if !js { std.sys.Stdio.write_out("Daemon mode: persistent MCP connection active\n")? }
+                } catch {
+                    kit.Fail { message, .. } => {
+                        report(message, "daemon_error", "Daemon start failed: ", js)?
+                        if !js { std.sys.Stdio.eprintln("Falling back to per-command mode") }
+                    },
+                    _ => ?,
+                }
+            }
+            inv.ready()?
+            try {
+                let printed = run(inv, js, mut sh)?
+                kit.echo(printed.out)?
+                kit.echo_err(printed.err)?
+                0
+            } catch {
+                kit.Fail { kind, message } => { report(message, if kind == "RuntimeError" { "runtime_error" } else { kind }, "Error: ", js)?; 1 },
+                _ => ?,
+            }
+        } catch {
+            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

@@ -1,0 +1,204 @@
+/// Which URLs `page open` accepts: the harness's validate_url, over Python's urlsplit. What it lets through matters as
+/// much as what it blocks, so this follows urllib even where a browser reads the URL differently.
+namespace browser
+
+const BLOCKED_SCHEMES: [str; 12] = ["file", "javascript", "data", "vbscript", "about", "chrome", "chrome-extension", "moz-extension", "edge", "safari", "opera", "brave"]
+
+/// Why `url` can't be opened, or None when it can.
+fn url_problem(url: str) -> Option<str> needs { std.sys.Env } {
+    if url.is_empty() { return .Some("URL must be a non-empty string") }
+    let trimmed = kit.strip(url)
+    if trimmed.is_empty() { return .Some("URL cannot be empty or whitespace") }
+    let u = split_url(trimmed) catch { BadUrl { why } => return .Some("Invalid URL: $why") }
+    for s in BLOCKED_SCHEMES { if u.scheme == s { return .Some("Blocked URL scheme: ${u.scheme}") } }
+
+    let allowed: Vec<str> = []
+    for part in (std.sys.Env.var("CLI_ANYTHING_BROWSER_ALLOWED_SCHEMES") ?? "http,https").split(",") {
+        let s = kit.lower(kit.strip(part))
+        if !s.is_empty() && !allowed.contains(s) { allowed.push(move s) }
+    }
+    allowed.sort()
+    let names = std.text.join(allowed, ", ")
+    if u.scheme.is_empty() { return .Some("URL must include an explicit scheme. Allowed: $names") }
+    if !allowed.contains(u.scheme) { return .Some("Unsupported URL scheme: ${u.scheme}. Allowed: $names") }
+
+    let host = hostname(u.netloc)
+    if host.is_empty() { return .Some("URL must include a hostname") }
+    let block = kit.lower(std.sys.Env.var("CLI_ANYTHING_BROWSER_BLOCK_PRIVATE") ?? "")
+    if block == "true" || block == "1" {
+        if is_private(kit.lower(host)) { return .Some("Private network access blocked: $host") }
+        let netloc = kit.lower(u.netloc)
+        if is_private(netloc) { return .Some("Private network access blocked: $netloc") }
+    }
+    .None
+}
+
+/// The harness's patterns: loopback, RFC 1918, link-local and IPv6 local ranges, all anchored at the start only.
+fn is_private(h: str) -> bool {
+    if h == "localhost" || h == "0.0.0.0" { return true }
+    for start in ["localhost:", "::", "[::1]", "[::]", "fc00:", "fe80:", "[fe80:"] { if h.starts_with(start) { return true } }
+    for start in ["fd", "[fd"] {
+        let n = start.len()
+        if h.starts_with(start) && h.len() > n + 2 && is_hex(h.byte(n)) && is_hex(h.byte(n + 1)) && h.byte(n + 2) == ':' { return true }
+    }
+    if h.starts_with("127.") { return numbers(h, 4, 3) }
+    if h.starts_with("10.") { return numbers(h, 3, 3) }
+    if h.starts_with("192.168.") || h.starts_with("169.254.") { return numbers(h, 8, 2) }
+    if h.starts_with("172.1") { return h.len() > 6 && h.byte(5) >= '6' && h.byte(5) <= '9' && h.byte(6) == '.' && numbers(h, 7, 2) }
+    if h.starts_with("172.30.") || h.starts_with("172.31.") { return numbers(h, 7, 2) }
+    if h.starts_with("172.2") {
+        let after = skip_digit(h, 5)
+        return after > 5 && after < h.len() && h.byte(after) == '.' && numbers(h, after + 1, 2)
+    }
+    false
+}
+fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+fn is_any_hex(b: u8) -> bool { is_hex(b) || (b >= 'A' && b <= 'F') }
+/// Whether `count` groups of digits separated by dots start at `at`.
+fn numbers(h: str, at: u64, count: u64) -> bool {
+    let i = at
+    for group in 0..count {
+        if group > 0 {
+            if i >= h.len() || h.byte(i) != '.' { return false }
+            i += 1
+        }
+        let from = i
+        while skip_digit(h, i) > i { i = skip_digit(h, i) }
+        if i == from { return false }
+    }
+    true
+}
+
+/// The first of each run of ten characters `\d` matches in Python: the decimal digits of every script (Unicode 15).
+const DIGITS: [u32; 68] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+    0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0,
+    0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+    0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+]
+/// Where the digit at `at` ends, or `at` when there is none.
+fn skip_digit(h: str, at: u64) -> u64 {
+    if at >= h.len() { return at }
+    let end = at + std.text.scalar_len(h.byte(at))
+    for c in h[at..end].chars() { for d in DIGITS { if c >= d && c < d + 10 { return end } } }
+    at
+}
+
+// ── urllib.parse.urlsplit ────────────────────────────────────────────────────
+
+struct Url { scheme: str, netloc: str }
+struct BadUrl { why: str }
+
+fn split_url(url: str) -> Url fails { BadUrl } {
+    // Leading control characters and spaces, and every tab and newline, vanish.
+    let clean = ""
+    for c in url.chars() {
+        if c == 9 || c == 10 || c == 13 || (clean.is_empty() && c <= 32) { continue }
+        std.text.push_scalar(mut clean, c)
+    }
+    let scheme = ""
+    let rest = clean.clone()
+    if (try clean.split_once(":")) is .Ok(p) {
+        if is_scheme(p.before) { scheme = kit.lower(p.before); rest = p.after.clone() }
+    }
+    if !rest.starts_with("//") { return Url { scheme, netloc: "" } }
+    let end: u64 = 2
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let netloc = rest[2..end].clone()
+    if netloc.contains("[") != netloc.contains("]") { fail BadUrl { why: "Invalid IPv6 URL" } }
+    if netloc.contains("[") { check_brackets(netloc)? }
+    for c in netloc.chars() {
+        if folds_to_delimiter(c) { fail BadUrl { why: "netloc '$netloc' contains invalid characters under NFKC normalization" } }
+    }
+    Url { scheme, netloc }
+}
+fn is_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !letter && (i == 0 || !((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.')) { return false }
+    }
+    !s.is_empty()
+}
+const FOLDING: [u32; 19] = [0x2047, 0x2048, 0x2049, 0x2100, 0x2101, 0x2105, 0x2106, 0x2a74, 0xfe13, 0xfe16, 0xfe55, 0xfe56, 0xfe5f, 0xfe6b, 0xff03, 0xff0f, 0xff1a, 0xff1f, 0xff20]
+/// The characters whose NFKC form holds one of `/?#@:`, which would move the end of the host.
+fn folds_to_delimiter(c: u32) -> bool {
+    for f in FOLDING { if c == f { return true } }
+    false
+}
+
+/// What comes before and after the first `mark`; all of it and "" without one.
+fn cut(s: str, mark: str) -> (str, str) {
+    let p = s.split_once(mark) catch { std.NotFound { .. } => return (s.clone(), "") }
+    (p.before.clone(), p.after.clone())
+}
+fn after_user(netloc: str) -> str { let p = netloc.rsplit_once("@") catch { std.NotFound { .. } => return netloc.clone() }; p.after.clone() }
+
+fn hostname(netloc: str) -> str {
+    let place = after_user(netloc)
+    let name = if place.contains("[") { let inside = cut(place, "[").1; cut(inside, "]").0 } else { cut(place, ":").0 }
+    // An IPv6 zone keeps its case.
+    let at = name.find("%") catch { std.NotFound { .. } => return kit.lower(name) }
+    "${kit.lower(name[0..at].clone())}${name[at..name.len()]}"
+}
+
+fn check_brackets(netloc: str) fails { BadUrl } {
+    let place = after_user(netloc)
+    let host = ""
+    if place.contains("[") {
+        let (before, bracketed) = cut(place, "[")
+        let (inside, port) = cut(bracketed, "]")
+        if !before.is_empty() || (!port.is_empty() && !port.starts_with(":")) { fail BadUrl { why: "Invalid IPv6 URL" } }
+        host = move inside
+    } else { host = cut(place, ":").0 }
+    if host.starts_with("v") {
+        let (version, address) = cut(host[1..host.len()].clone(), ".")
+        let ok = !version.is_empty() && !address.is_empty()
+        for i in 0..version.len() { if !is_any_hex(version.byte(i)) { ok = false } }
+        if !ok { fail BadUrl { why: "IPvFuture address is invalid" } }
+        return
+    }
+    if is_ipv4(host) { fail BadUrl { why: "An IPv4 address cannot be in brackets" } }
+    if !is_ipv6(host) { fail BadUrl { why: "${kit.str_repr(host)} does not appear to be an IPv4 or IPv6 address" } }
+}
+fn is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.starts_with("0")) { return false }
+        for i in 0..p.len() { if !std.text.is_ascii_digit(p.byte(i)) { return false } }
+        if (std.num.parse_i64(p) ?? 999) > 255 { return false }
+    }
+    true
+}
+fn is_ipv6(s: str) -> bool {
+    let (address, zone) = cut(s, "%")
+    if s.contains("%") && (zone.is_empty() || zone.contains("%")) { return false }
+    let parts = address.split(":")
+    if parts.len() < 3 { return false }
+    let last = parts[parts.len() - 1].clone()
+    let count = parts.len()
+    if last.contains(".") {
+        if !is_ipv4(last) { return false }
+        // It stands for two groups.
+        parts[count - 1] = "0"
+        parts.push("0")
+        count += 1
+    }
+    if count > 9 { return false }
+    let gap: Option<u64> = .None
+    for i in 1..count - 1 { if parts[i].is_empty() { if gap.is_some() { return false }; gap = .Some(i) } }
+    let groups: u64 = 0
+    for i in 0..count {
+        let p = parts[i]
+        if p.is_empty() {
+            let doubled = match gap { .Some(g) => i == g || (i == 0 && g == 1) || (i == count - 1 && g == count - 2), .None => false }
+            if !doubled { return false }
+            continue
+        }
+        if p.len() > 4 { return false }
+        for j in 0..p.len() { if !is_any_hex(p.byte(j)) { return false } }
+        groups += 1
+    }
+    if gap.is_some() { groups < 8 } else { groups == 8 }
+}

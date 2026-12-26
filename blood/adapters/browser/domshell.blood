@@ -1,0 +1,275 @@
+/// DOMShell's shell, reached through its one MCP tool: what to send for each command and how to read the answers.
+namespace browser
+
+const PACKAGE: str = "@apireno/domshell"
+/// The tab's own root. The commands name it because DOMShell's `/` is the whole browser.
+const HERE: str = "cd %here%"
+/// Python's harness waits forever; a page that takes longer than this isn't coming.
+const LIMIT_MS: u64 = 300_000
+
+/// Whether `npx` can run DOMShell: "" when it can, else why not.
+fn unavailable() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if kit.which("npx") is .None { return "npx not found. Install Node.js from https://nodejs.org/ Then run: npm install -g npx" }
+    let ran: Option<kit.Ran> = try kit.run(["npx", PACKAGE, "--version"], 10)
+    // Python runs it a second time for a version it never shows.
+    if ran is .Some(r) { if r.code == 0 && !r.timed_out { return "" } }
+    "DOMShell not found. Run `npx $PACKAGE --version` once\nNote: The first run may download the package (10-50 MB)."
+}
+
+/// One command's way to DOMShell. Without a daemon each line starts its own server; with one they share it.
+linear struct Shell {
+    daemon: Option<mcp.Client>,
+    /// The tab group DOMShell gave this command, so that its lines act on the same tab.
+    lane: str,
+    /// Whether the server now running has listed its tools.
+    tool_checked: bool,
+}
+struct Reply { text: str, is_error: bool }
+
+fn server() -> mcp.Server needs { std.sys.Env } fails { kit.Fail } {
+    let token = std.sys.Env.var("DOMSHELL_TOKEN") ?? ""
+    if token.is_empty() {
+        fail kit.runtime_error("DOMSHELL_TOKEN environment variable is required.\nSet it to the auth token of your running DOMShell server.\nExample: export DOMSHELL_TOKEN=<token from DOMShell startup>")
+    }
+    // The server sees only what the MCP SDK deems safe to pass on.
+    let env: Vec<str> = []
+    for name in ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"] {
+        if std.sys.Env.var(name) is .Some(v) { if !v.starts_with("()") { env.push("$name=$v") } }
+    }
+    mcp.Server {
+        command: "npx",
+        args: ["-p", PACKAGE, "domshell-proxy", "--port", std.sys.Env.var("DOMSHELL_PORT") ?? "3001", "--token", token],
+        env: .Some(env), show_stderr: true, limit_ms: LIMIT_MS,
+    }
+}
+fn Shell.new() -> Shell { Shell { daemon: .None, lane: "new", tool_checked: false } }
+fn Shell.close(move sh: Shell) needs { std.sys.Process } {
+    let Shell { daemon, lane: _, tool_checked: _ } = move sh
+    if move daemon is .Some(c) { mcp.Client.close(move c) }
+}
+fn Shell.keep(mut sh: Shell, move c: mcp.Client) needs { std.sys.Process } {
+    if std.mem.replace(mut sh.daemon, .Some(move c)) is .Some(old) { mcp.Client.close(move old) }
+}
+fn Shell.start_daemon(mut sh: Shell) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    if sh.daemon.is_some() { return }
+    let s = server()?
+    let c = mcp.connect(s) catch { e => fail kit.runtime_error("Failed to start DOMShell daemon: ${mcp.Error.message(e)}") }
+    tell_strange(mut c)
+    Shell.keep(mut sh, move c)
+}
+
+/// Runs one line of DOMShell's language.
+fn Shell.run(mut sh: Shell, line: str) -> Reply needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    try {
+        if std.mem.take(mut sh.daemon) is .Some(c) {
+            let answer: Result<Reply, mcp.Error> = try Shell.ask(mut sh, mut c, line)
+            // Only a line that never left may be sent again: repeating a click could buy twice.
+            if answer is .Err(mcp.Error.Unsent) {
+                mcp.Client.close(move c)
+                std.sys.Stdio.eprintln("DOMShell daemon call failed, respawning per-command: Connection closed")
+            } else {
+                Shell.keep(mut sh, move c)
+                return answer?
+            }
+        }
+        sh.tool_checked = false
+        let c = mcp.connect(server()?)?
+        defer mcp.Client.close(move c)
+        Shell.ask(mut sh, mut c, line)?
+    } catch {
+        kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() },
+        e => fail kit.runtime_error("DOMShell MCP call failed: ${mcp.Error.message(e)}\nEnsure Chrome is running with DOMShell extension installed.\nChrome Web Store: https://chromewebstore.google.com/detail/domshell"),
+    }
+}
+
+fn Shell.ask(mut sh: Shell, mut c: mcp.Client, line: str) -> Reply needs { std.sys.Clock, std.sys.Stdio } fails { mcp.Error } {
+    let answer: Result<kit.Value, mcp.Error> = try mcp.Client.call_tool(mut c, "domshell_execute", kit.dict([("command", kit.text(line)), ("group_id", kit.text(sh.lane))]))
+    tell_strange(mut c)
+    let r = answer?
+    let failed = r.at("isError").truthy()
+    if !failed && !sh.tool_checked {
+        check_schema(mcp.Client.list_tools(mut c)?, r)?
+        sh.tool_checked = true
+    }
+    let text = mcp.text_of(r)
+    if lane_mark(kit.strip(text)) is .Some(mark) { if mark.lane != "shared" { sh.lane = mark.lane.clone() } }
+    Reply { text, is_error: failed || is_red(text) }
+}
+/// Lines the server put on its stdout that weren't messages: usually a log, which explains a server that misbehaves.
+fn tell_strange(mut c: mcp.Client) needs { std.sys.Stdio } {
+    for _ in 0..c.strange { std.sys.Stdio.eprintln("Failed to parse JSONRPC message from server") }
+    c.strange = 0
+}
+/// The MCP SDK's check after a call: a tool that declares an output schema must return structured content.
+fn check_schema(tools: Vec<kit.Value>, result: kit.Value) needs { std.sys.Stdio } fails { mcp.Error } {
+    for t in tools {
+        if t.at("name").as_text() != "domshell_execute" { continue }
+        if !t.at("outputSchema").is_null() && result.at("structuredContent").is_null() {
+            fail mcp.Error.Malformed { detail: "Tool domshell_execute has an output schema but did not return structured content" }
+        }
+        return
+    }
+    std.sys.Stdio.eprintln("Tool domshell_execute not listed by server, cannot validate any structured content")
+}
+
+/// DOMShell's errors are red text, whatever they say.
+fn is_red(text: str) -> bool {
+    if text.contains("\x1b[31m") { return true }
+    std.text.lower(kit.strip(kit.strip_ansi(text, "0123456789;"))).starts_with("error:")
+}
+
+struct Mark { at: u64, lane: str }
+/// The `[lane: ID]` DOMShell ends each answer with.
+fn lane_mark(text: str) -> Option<Mark> {
+    let from: u64 = 0
+    while (try std.text.find_from(text, "[lane:", from)) is .Ok(at) {
+        from = at + 6
+        let rest = kit.strip(text[from..text.len()].clone())
+        if !rest.ends_with("]") { return .None }
+        let lane = kit.strip(rest[0..rest.len() - 1].clone())
+        if !lane.is_empty() && !lane.contains("]") && !has_space(lane) { return .Some(Mark { at, lane }) }
+    }
+    .None
+}
+fn has_space(s: str) -> bool { for c in s.chars() { if kit.strip(std.text.from_scalar(c)).is_empty() { return true } }; false }
+
+/// The answer as the harness reports it: `error`, or what the kind of command gives.
+fn Reply.parse(r: Reply, command: str) -> kit.Value {
+    let text = kit.strip(if lane_mark(r.text) is .Some(m) { r.text[0..m.at].clone() } else { r.text.clone() })
+    if r.is_error { return kit.dict([("error", kit.text(text)), ("output", kit.text(text))]) }
+    match command {
+        "ls" => {
+            let entries = full_lines(text).map({ l => let name = kit.strip(l); kit.dict([("name", kit.text(name)), ("role", kit.text("")), ("path", kit.text(name))]) })
+            kit.dict([("entries", kit.list(move entries)), ("raw", kit.text(text))])
+        },
+        "grep" => kit.dict([("matches", kit.texts(full_lines(text))), ("raw", kit.text(text))]),
+        "open" | "back" | "forward" => {
+            let page = kit.dict([("output", kit.text(text))])
+            if labelled(text, "URL:") is .Some(rest) {
+                let url = ""
+                for c in rest.chars() { if has_space(std.text.from_scalar(c)) { break }; std.text.push_scalar(mut url, c) }
+                page.set("url", kit.text(url))
+            }
+            if labelled(text, "Title:") is .Some(rest) { page.set("title", kit.text(kit.strip(cut(rest, "\n").0))) }
+            page
+        },
+        _ => kit.dict([("output", kit.text(text))]),
+    }
+}
+/// What follows the first `label` that has white space and then something after it.
+fn labelled(text: str, label: str) -> Option<str> {
+    let from: u64 = 0
+    while (try std.text.find_from(text, label, from)) is .Ok(at) {
+        from = at + label.len()
+        let rest = text[from..text.len()].clone()
+        let value = kit.strip(rest)
+        if !value.is_empty() && !rest.starts_with(value) { return .Some(value) }
+    }
+    .None
+}
+/// `str.splitlines()` without the blank ones.
+fn full_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for c in text.chars() {
+        if (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            if !kit.strip(line).is_empty() { out.push(line.clone()) }
+            line = ""
+        } else { std.text.push_scalar(mut line, c) }
+    }
+    if !kit.strip(line).is_empty() { out.push(move line) }
+    out
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+/// `shlex.quote`, refusing newlines: DOMShell splits commands at them even inside quotes, so one would smuggle in
+/// a command of its own.
+fn quoted(arg: str) -> str fails { kit.Fail } {
+    one_line(arg, "Newline characters are not allowed in command arguments — DOMShell's domshell_execute treats them as command separators, so a newline inside any wrapper input would inject additional commands.")?
+    let safe = !arg.is_empty()
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_' || b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-') { safe = false }
+    }
+    if safe { arg.clone() } else { "'${arg.replace("'", "'\"'\"'")}'" }
+}
+fn one_line(value: str, why: str) fails { kit.Fail } {
+    if !value.contains("\n") && !value.contains("\r") { return }
+    let n = value.char_count()
+    let shown = ""
+    let i: u64 = 0
+    for c in value.chars() { if i < 80 { std.text.push_scalar(mut shown, c) }; i += 1 }
+    if n > 80 { shown.push("…") }
+    fail kit.value_error("$why Got ($n chars): ${kit.str_repr(shown)}")
+}
+fn one_line_field(field: str, value: str) fails { kit.Fail } {
+    if value.contains("\n") || value.contains("\r") {
+        fail kit.value_error("$field: newline characters are not allowed (would be interpreted as DOMShell command separators). Got: ${kit.str_repr(value)}")
+    }
+}
+
+struct Target { path: str, from_root: bool }
+/// Splits a path of the harness, whose `/` is the page, into DOMShell's relative form.
+fn target(path: str) -> Target fails { kit.Fail } {
+    one_line(path, "Newline characters are not allowed in path arguments — DOMShell's domshell_execute treats them as command separators, so a newline in a path would inject additional commands.")?
+    let rest = path.clone()
+    while rest.starts_with("/") { rest = rest[1..rest.len()].clone() }
+    Target { path: rest, from_root: path.starts_with("/") }
+}
+fn cd_here(deeper: str) -> str fails { kit.Fail } { if deeper.is_empty() { HERE } else { "cd ${quoted("%here%/$deeper")?}" } }
+
+/// Goes to `at`, runs `line` there and goes back to the page's root. Stops if it can't get there: the line would act on
+/// whatever the tab group was looking at.
+fn Shell.run_at(mut sh: Shell, at: str, line: str, command: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    let arrived = Shell.run(mut sh, at)?
+    if arrived.is_error { return arrived.parse(command) }
+    let r = Shell.run(mut sh, line)?
+    let _ = Shell.run(mut sh, HERE)?
+    r.parse(command)
+}
+fn Shell.simple(mut sh: Shell, line: str, command: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    Shell.run(mut sh, line)?.parse(command)
+}
+
+fn Shell.ls(mut sh: Shell, path: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    let t = target(path)?
+    if t.from_root { Shell.run_at(mut sh, cd_here(t.path)?, "ls", "ls")? } else { Shell.simple(mut sh, "ls ${quoted(t.path)?}", "ls")? }
+}
+fn Shell.cat(mut sh: Shell, path: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    let t = target(path)?
+    // DOMShell's `cat` needs a name; `read` is for where it stands.
+    let line = if t.path.is_empty() { "read" } else { "cat ${quoted(t.path)?}" }
+    if t.from_root { Shell.run_at(mut sh, HERE, line, "cat")? } else { Shell.simple(mut sh, line, "cat")? }
+}
+fn Shell.grep(mut sh: Shell, pattern: str, path: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    one_line_field("pattern", pattern)?
+    if pattern.starts_with("-") {
+        fail kit.value_error("grep: patterns starting with '-' are not supported by the current DOMShell parser — it would parse ${kit.str_repr(pattern)} as a flag rather than as the search pattern. Known limitation tracked upstream; will be resolved when DOMShell's parseArgs adds `--` end-of-options support. Workaround: drop the leading '-' from the pattern if possible, or wait for the upstream fix.")
+    }
+    let t = target(path)?
+    let line = "grep -r ${quoted(pattern)?}"
+    if t.path.is_empty() { return Shell.simple(mut sh, line, "grep")? }
+    Shell.run_at(mut sh, if t.from_root { cd_here(t.path)? } else { "cd ${quoted(t.path)?}" }, line, "grep")?
+}
+fn Shell.click(mut sh: Shell, path: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    let t = target(path)?
+    if t.path.is_empty() { fail kit.value_error("click: an element name is required — cannot click the tab root.") }
+    let line = "click ${quoted(t.path)?}"
+    if t.from_root { Shell.run_at(mut sh, HERE, line, "click")? } else { Shell.simple(mut sh, line, "click")? }
+}
+fn Shell.type_text(mut sh: Shell, path: str, words: str) -> kit.Value needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    one_line_field("path", path)?
+    one_line_field("text", words)?
+    let t = target(path)?
+    if t.path.is_empty() { fail kit.value_error("type_text: an input path is required — cannot focus the tab root.") }
+    if t.from_root {
+        let arrived = Shell.run(mut sh, HERE)?
+        if arrived.is_error { return arrived.parse("focus") }
+    }
+    // Typing after a failed focus would send the text to whatever had it, maybe a password field.
+    let last = Shell.run(mut sh, "focus ${quoted(t.path)?}")?
+    if !last.is_error { last = Shell.run(mut sh, "type ${quoted(words)?}")? }
+    if t.from_root { let _ = Shell.run(mut sh, HERE)? }
+    last.parse("type")
+}
