@@ -25,3 +25,17 @@ test "edit in place" {
     v.edit("r") { mut r => r.edit("xs") { mut xs => xs.edit_item(1) { mut x => x.set("k", int(3)) } } }
     assert dumps(v) == r#"{"r": {"xs": [1, {"k": 3}]}}"#
 }
+
+test "numbers are read as int() and float() do" {
+    let ints: Vec<(str, str)> = [(" +5 ", "5"), ("1_000", "1000"), ("-007", "-7"), ("99999999999999999999", "99999999999999999999"), ("5+", ""), ("_1", ""), ("1__0", ""), ("1.0", ""), ("", "")]
+    for c in ints { assert (if parse_int(c.0) is .Some(v) { show(v) } else { "" }) == c.1 }
+    let floats: Vec<(str, str)> = [("1_0.5", "10.5"), (".5", "0.5"), ("5.", "5.0"), ("-Infinity", "-inf"), ("NaN", "nan"), ("1e999", "inf"), ("1e", ""), (".", ""), ("0x1", "")]
+    for c in floats { assert (if parse_float(c.0) is .Some(v) { float_repr(v) } else { "" }) == c.1 }
+    assert fixed(0.0 / 0.0, 2) == "nan"
+}
+
+test "text files are decoded as Python does" {
+    assert decode_text([97, 13, 10, 98, 13, 99])? == "a\nb\nc"
+    let msg = try { let _ = decode_text([97, 0xe2, 0x82])?; "" } catch { Fail { message, .. } => message.clone() }
+    assert msg == "'utf-8' codec can't decode bytes in position 1-2: unexpected end of data"
+}

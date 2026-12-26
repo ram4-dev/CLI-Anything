@@ -84,10 +84,15 @@ pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fail
         },
     }
 }
+/// `os.stat`: std.sys.Fs.stat looks at a link itself, Python at what it points to.
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() } }
+    std.sys.Fs.stat(real)?
+}
 /// `os.path.isfile`
-pub fn is_file(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { s.kind is .File } else { false } }
-pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { s.kind is .Dir } else { false } }
-pub fn exists(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); st.is_some() }
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try stat(path); if st is .Some(s) { s.kind is .File } else { false } }
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try stat(path); if st is .Some(s) { s.kind is .Dir } else { false } }
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try stat(path); st.is_some() }
 /// `str(OSError)`: "[Errno 2] No such file or directory: 'x'".
 pub fn os_error(e: std.sys.IoError) -> str {
     let what = match e.kind { .NotFound => "[Errno 2] No such file or directory", .NotPermitted => "[Errno 1] Operation not permitted", .Denied => "[Errno 13] Permission denied", .Exists => "[Errno 17] File exists", .NotDir => "[Errno 20] Not a directory", .IsDir => "[Errno 21] Is a directory", .Other(code) => "[Errno $code] ${std.sys.IoKind.message(e.kind)}", k => std.sys.IoKind.message(k) }

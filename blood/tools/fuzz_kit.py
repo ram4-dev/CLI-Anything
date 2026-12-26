@@ -44,8 +44,8 @@ for _ in range(N):
     except json.JSONDecodeError as e: want = str(e)
     except (ValueError, RecursionError): continue
     if "\\ud" not in b: Q.append(({"op": "json", "s": b}, want))
-    x, n = float(num()), R.randrange(7)
-    if abs(x) < 1e15: Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
+    x, n = R.choice([float(num())] * 30 + [float('nan'), float('inf'), -float('inf')]), R.randrange(7)
+    if not 1e15 <= abs(x) < float('inf'): Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
     s = ET.tostring(el(), encoding="unicode"); Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     i = R.randrange(len(s)); s = s[:i] + s[i + 1:]; Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     s = "".join(R.choice(["0", "1", "9", "00", "12345678901", "_", ".", "e", "E", "+", "-", " ", "\u3000", "inf", "nan", "Infinity", "x", ""]) for _ in range(R.randrange(1, 6)))
@@ -58,7 +58,7 @@ p = subprocess.run([sys.argv[1]], input="".join(json.dumps(q) + "\n" for q, _ in
 out = p.stdout.decode().split("\n")[:-1]; bad = {}
 if len(out) != len(Q): sys.exit(f"answers {len(out)} of {len(Q)}; {p.stderr.decode()[-400:]}")
 for (q, want), got in zip(Q, out):
-    if json.loads(got) != want or repr(json.loads(got)) != repr(want): bad.setdefault(q["op"], []).append((q, want, json.loads(got)))
+    if repr(json.loads(got)) != repr(want): bad.setdefault(q["op"], []).append((q, want, json.loads(got)))
 for op, l in bad.items():
     print(op, len(l), "differences")
     for q, w, g in l[:3]: print("  in  ", repr(q)[:700], "\n  py  ", repr(w)[:700], "\n  blood", repr(g)[:700])
