@@ -1,0 +1,106 @@
+/// What one run of the CLI works on: the open file and whether it needs saving, plus the session records in
+/// ~/.drawio-cli/sessions. The undo history of the Python harness lives only in memory, so it only ever served the
+/// interactive mode: here there is never anything to undo.
+namespace drawio
+
+struct Session { id: str, path: Option<str>, file: Option<kit.Element>, modified: bool }
+
+/// A Python OSError as the harness reports it.
+fn os_failure(e: std.sys.IoError) -> kit.Fail {
+    let kind = match e.kind { .NotFound => "FileNotFoundError", .Exists => "FileExistsError", _ => "OSError" }
+    kit.Fail { kind: kind.clone(), message: kit.os_error(e) }
+}
+
+fn Session.open(mut s: Session, given: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = kit.abspath(given)
+    if !kit.is_file(path) { fail kit.not_found("Project file not found: $path") }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, path)) }
+    let file = kit.read_xml(bytes) catch {
+        kit.BadXml { message } => fail kit.Fail { kind: if message.starts_with("EntitiesForbidden(") { "EntitiesForbidden" } else { "ParseError" }, message: message.clone() },
+    }
+    s.file = .Some(move file)
+    s.path = .Some(path)
+    s.modified = false
+}
+/// A copy of the open file.
+fn Session.opened(s: Session) -> kit.Element fails { kit.Fail } {
+    let .Some(file) = s.file else { fail no_project() }
+    file.clone()
+}
+fn no_project() -> kit.Fail { kit.runtime_error("No project is open") }
+
+fn write_file(file: kit.Element, path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let tree = file.clone()
+    tree.indent("  ")
+    kit.save_project(path, tree.to_document()) catch { std.sys.IoError { kind, path: blamed } => fail os_failure(std.sys.io(kind, blamed)) }
+}
+fn Session.save(mut s: Session, given: str = "") -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let file = s.opened()?
+    let target = if given.is_empty() { s.path.clone() ?? "" } else { given.clone() }
+    if target.is_empty() { fail kit.runtime_error("No save path specified and project has no path") }
+    let path = kit.abspath(target)
+    write_file(file, path)?
+    s.path = .Some(path.clone())
+    s.modified = false
+    path
+}
+
+fn Session.status(s: Session) -> kit.Value {
+    let d = kit.dict([
+        ("session_id", kit.text(s.id)), ("project_open", kit.boolean(s.file.is_some())), ("project_path", kit.opt_text(s.path)),
+        ("modified", kit.boolean(s.modified)), ("undo_available", kit.int(0)), ("redo_available", kit.int(0)),
+    ])
+    if s.file is .Some(file) {
+        let first = kit.int(0)
+        // All zero when the first page can't be read, such as a compressed one.
+        let counts: Vec<u64> = try { [file.count("diagram"), cells_with(file, first, "vertex")?.len(), cells_with(file, first, "edge")?.len()] } catch { kit.Fail { .. } => [0, 0, 0] }
+        d.set("page_count", kit.uint(counts[0]))
+        d.set("shape_count", kit.uint(counts[1]))
+        d.set("edge_count", kit.uint(counts[2]))
+    }
+    d
+}
+
+// ── Session records ──────────────────────────────────────────────────────────
+
+fn sessions_folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/.drawio-cli/sessions" }
+fn make_sessions_folder() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let dir = sessions_folder()
+    kit.make_dirs(dir) catch { std.sys.IoError { kind, path } => fail os_failure(std.sys.io(kind, path)) }
+    dir
+}
+/// `str(Path(folder) / name)`: an absolute name wins; doubled slashes and "." go.
+fn path_join(folder: str, name: str) -> str {
+    let whole = if name.starts_with("/") { name.clone() } else { "$folder/$name" }
+    let parts: Vec<str> = []
+    for p in whole.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    "/${std.text.join(parts, "/")}"
+}
+fn Session.save_state(s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let path = path_join(make_sessions_folder()?, "${s.id}.json")
+    let state = kit.dict([
+        ("session_id", kit.text(s.id)), ("project_path", kit.opt_text(s.path)), ("modified", kit.boolean(s.modified)), ("undo_depth", kit.int(0)),
+        ("redo_depth", kit.int(0)), ("metadata", kit.dict([])), ("timestamp", kit.float(std.sys.Clock.wall().ns.to_f64() / 1e9)),
+    ])
+    // The harness makes the folders "a/b/.." comes down to, then writes to the path as it was.
+    kit.make_dirs(kit.parent(kit.abspath(path))) catch { std.sys.IoError { kind, path: blamed } => fail os_failure(std.sys.io(kind, blamed)) }
+    if !kit.is_dir(kit.parent(path)) { fail os_failure(std.sys.io(.NotFound, path)) }
+    kit.save_project(path, kit.dumps(state, .{ indent: 2, sort_keys: true })) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, path)) }
+    path
+}
+/// The saved records, newest first. What isn't one is skipped.
+fn list_sessions() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let dir = make_sessions_folder()?
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, dir)) }
+    let found: Vec<kit.Value> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let body: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}")
+        let .Some(json) = body else { continue }
+        let record: Option<kit.Value> = try kit.loads(json)
+        if record is .Some(r) { if r is .Dict(_) { found.push(r.clone()) } }
+    }
+    found.sort_by({ (a: kit.Value, b: kit.Value) -> Ordering => newest(a.at("timestamp").as_f64(), b.at("timestamp").as_f64()) })
+    kit.list(move found)
+}
+fn newest(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }

@@ -10,3 +10,9 @@
 | obsidian | paths with `#`, `?`, `%` | truncated: different notes can become one file | encoded |
 | obsidian | paths with `..` | reach other API routes, such as deleting the active note | refused |
 | obsidian | certificate | never checked | checked against `OBSIDIAN_CA_FILE` when set, else the system's store |
+| drawio | `--project` with a missing or broken file | traceback, nothing on stdout with `--json` | the harness's own error, also as JSON |
+| drawio | `session list` | one damaged record makes it fail | skips that record |
+| drawio | `export render` without the app | replaces any `.drawio` with the output's name, even another diagram | refuses without `--overwrite` |
+| drawio | `export render`, app file without `#!` that isn't a binary | `Exec format error` | the system hands it to `sh`: it may run, or fail with other words |
+| drawio | files in encodings other than UTF-8, UTF-16, ASCII, Latin-1 | opens other single-byte ones | refuses them as unknown |
+| drawio | order of words inside `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>` | checked | not checked |

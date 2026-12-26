@@ -1,0 +1,612 @@
+/// What CPython says of a malformed XML document: expat's message with its line and column. `parse_xml` only tells
+/// that a document is wrong; harnesses print the reason, and it is what lets someone repair a project file.
+/// Follows expat's tokenizer (xmltok_impl.c), because the reported place depends on how far each token got.
+namespace kit
+
+priv struct Fault { what: str, at: u64 }
+@derive(Copy)
+priv struct Attr { from: u64, to: u64, value: u64, end: u64 }
+priv struct Tag { from: u64, to: u64, attrs: Vec<Attr>, empty: bool, end: u64 }
+
+/// The error `defusedxml.ElementTree.fromstring` raises for `s`, or None when it is well formed.
+pub fn xml_fault(s: str) -> Option<str> {
+    try { check_document(s)?; .None } catch { Fault { what, at } => .Some(if at > s.len() { what.clone() } else { "$what: ${line_column(s, at)}" }) }
+}
+priv fn line_column(s: str, at: u64) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at {
+        let b = s.byte(i)
+        if b == '\r' || (b == '\n' && (i == 0 || s.byte(i - 1) != '\r')) { line += 1; start = i + 1 }
+        else if b == '\n' { start = i + 1 }
+    }
+    // The reported place can be the line feed of a CRLF pair.
+    "line $line, column ${if start > at { 0 } else { std.text.char_count(s[start..at]) }}"
+}
+priv fn invalid(at: u64) -> Fault { Fault { what: "not well-formed (invalid token)", at } }
+priv fn unclosed(token: u64) -> Fault { Fault { what: "unclosed token", at: token } }
+/// For what is reported without a place.
+priv fn placeless(what: str) -> Fault { Fault { what: what.clone(), at: std.sys.MAX_FILE_LEN } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+priv fn char_at(s: str, at: u64) -> (u32, u64) {
+    let width = std.text.scalar_len(s.byte(at))
+    (std.text.scalar_at(s, at), width)
+}
+/// Width of the name character at `at`, or 0. Expat's tables for other alphabets are XML 1.0's; these are their ranges.
+priv fn name_char(s: str, at: u64, first: bool) -> u64 {
+    let b = s.byte(at)
+    if b < 128 {
+        let start = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        return if start || (!first && (std.text.is_ascii_digit(b) || b == '.' || b == '-')) { 1 } else { 0 }
+    }
+    let (c, width) = char_at(s, at)
+    let start = (c >= 0xc0 && c <= 0x24f && c != 0xd7 && c != 0xf7) || (c >= 0x386 && c <= 0x3ce) || (c >= 0x401 && c <= 0x481) || (c >= 0x5d0 && c <= 0x5ea) || (c >= 0x621 && c <= 0x63a) || (c >= 0x3041 && c <= 0x3094) || (c >= 0x30a1 && c <= 0x30fa) || (c >= 0x4e00 && c <= 0x9fa5) || (c >= 0xac00 && c <= 0xd7a3)
+    if start || (!first && c == 0xb7) { width } else { 0 }
+}
+/// Width of the character at `at`; fails on those XML doesn't allow.
+priv fn any_char(s: str, at: u64) -> u64 fails { Fault } {
+    let b = s.byte(at)
+    if b < 32 && !is_space(b) { fail invalid(at) }
+    if b < 0xe0 { return if b < 128 { 1 } else { 2 } }
+    let (c, width) = char_at(s, at)
+    if c == 0xfffe || c == 0xffff { fail invalid(at) }
+    width
+}
+/// Steps over a name with at most one colon.
+priv fn scan_name(s: str, mut at: u64, token: u64) fails { Fault } {
+    let colon = false
+    let first = true
+    while true {
+        if at >= s.len() { fail unclosed(token) }
+        let w = name_char(s, at, first)
+        if w > 0 { at += w; first = false; continue }
+        if first { fail invalid(at) }
+        if s.byte(at) != ':' { return }
+        if colon { fail invalid(at) }
+        colon = true
+        first = true
+        at += 1
+    }
+}
+priv fn skip_spaces(s: str, mut at: u64, token: u64) fails { Fault } {
+    while true {
+        if at >= s.len() { fail unclosed(token) }
+        if !is_space(s.byte(at)) { return }
+        at += 1
+    }
+}
+/// `at` is after the "&"; ends after the ";".
+priv fn scan_reference(s: str, mut at: u64, token: u64) fails { Fault } {
+    if at >= s.len() { fail unclosed(token) }
+    if s.byte(at) != '#' {
+        let first = true
+        while true {
+            if at >= s.len() { fail unclosed(token) }
+            let w = name_char(s, at, first)
+            if w == 0 { if !first && s.byte(at) == ';' { at += 1; return }; fail invalid(at) }
+            first = false
+            at += w
+        }
+    }
+    at += 1
+    let hex = at < s.len() && s.byte(at) == 'x'
+    if hex { at += 1 }
+    let from = at
+    while true {
+        if at >= s.len() { fail unclosed(token) }
+        let b = s.byte(at)
+        if at > from && b == ';' { at += 1; return }
+        if !(std.text.is_ascii_digit(b) || (hex && ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')))) { fail invalid(at) }
+        at += 1
+    }
+}
+/// The whole tag, whose "<" is at `token`.
+priv fn scan_tag(s: str, token: u64) -> Tag fails { Fault } {
+    let at = token + 1
+    scan_name(s, mut at, token)?
+    let tag = Tag { from: token + 1, to: at, attrs: [], empty: false, end: at }
+    while true {
+        let spaced = is_space(s.byte(at))
+        skip_spaces(s, mut at, token)?
+        let b = s.byte(at)
+        if b == '>' { tag.end = at + 1; return tag }
+        if b == '/' {
+            at += 1
+            if at >= s.len() { fail unclosed(token) }
+            if s.byte(at) != '>' { fail invalid(at) }
+            tag.empty = true
+            tag.end = at + 1
+            return tag
+        }
+        if !spaced { fail invalid(at) }
+        let from = at
+        scan_name(s, mut at, token)?
+        let to = at
+        skip_spaces(s, mut at, token)?
+        if s.byte(at) != '=' { fail invalid(at) }
+        at += 1
+        skip_spaces(s, mut at, token)?
+        let quote = s.byte(at)
+        if quote != '"' && quote != '\'' { fail invalid(at) }
+        at += 1
+        let value = at
+        while true {
+            if at >= s.len() { fail unclosed(token) }
+            let c = s.byte(at)
+            if c == quote { break }
+            if c == '<' { fail invalid(at) }
+            if c == '&' { at += 1; scan_reference(s, mut at, token)? } else { at += any_char(s, at)? }
+        }
+        tag.attrs.push(Attr { from, to, value, end: at })
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+    }
+    tag
+}
+/// `at` is after "<!-".
+priv fn scan_comment(s: str, mut at: u64, token: u64) fails { Fault } {
+    if at >= s.len() { fail unclosed(token) }
+    if s.byte(at) != '-' { fail invalid(at) }
+    at += 1
+    while at < s.len() {
+        if s.byte(at) != '-' { at += any_char(s, at)?; continue }
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if s.byte(at) != '-' { continue }
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if s.byte(at) != '>' { fail invalid(at) }
+        at += 1
+        return
+    }
+    fail unclosed(token)
+}
+/// `at` is after "<?". Tells whether it is an XML declaration.
+priv fn scan_instruction(s: str, mut at: u64, token: u64) -> bool fails { Fault } {
+    let from = at
+    let first = true
+    while true {
+        if at >= s.len() { fail unclosed(token) }
+        let w = name_char(s, at, first)
+        if w == 0 { break }
+        first = false
+        at += w
+    }
+    if first { fail invalid(at) }
+    let target = s[from..at].clone()
+    let declaration = target == "xml"
+    if !declaration && std.text.lower(target) == "xml" { fail invalid(at) }
+    let b = s.byte(at)
+    if !is_space(b) && b != '?' { fail invalid(at) }
+    if b == '?' {
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if s.byte(at) != '>' { fail invalid(at) }
+        at += 1
+        return declaration
+    }
+    while at < s.len() {
+        if s.byte(at) != '?' { at += any_char(s, at)?; continue }
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if s.byte(at) == '>' { at += 1; return declaration }
+    }
+    fail unclosed(token)
+}
+
+// ── The document ─────────────────────────────────────────────────────────────
+
+priv fn check_document(s: str) fails { Fault } {
+    let at: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    let start = at
+    let external = false
+    // 0 before the document type, 1 after it, 2 after the root element.
+    let stage: u64 = 0
+    while true {
+        while at < s.len() && is_space(s.byte(at)) { at += 1 }
+        if at >= s.len() { if stage < 2 { fail Fault { what: "no element found", at } }; return }
+        let token = at
+        let syntax = Fault { what: if stage == 2 { "junk after document element" } else { "syntax error" }, at: token }
+        if s.byte(at) != '<' { scan_stray(s, mut at, token)?; fail syntax }
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        let b = s.byte(at)
+        if b == '?' {
+            at += 1
+            if scan_instruction(s, mut at, token)? {
+                if token != start { fail if stage == 2 { syntax } else { Fault { what: "XML or text declaration not at start of entity", at: token } } }
+                check_declaration(s, token, at)?
+            }
+        } else if b == '!' {
+            at += 1
+            if at >= s.len() { fail unclosed(token) }
+            if s.byte(at) == '-' { at += 1; scan_comment(s, mut at, token)?; continue }
+            if s.byte(at) == '[' { fail syntax }
+            let word = scan_declaration(s, mut at, token)?
+            if stage != 0 || word != "DOCTYPE" { fail syntax }
+            external = check_doctype(s, mut at)?
+            stage = 1
+        } else if name_char(s, at, true) == 0 { fail invalid(at) } else if stage == 2 { fail syntax } else {
+            at = token
+            check_content(s, mut at, external)?
+            stage = 2
+        }
+    }
+}
+/// The word of a "<!WORD", after which `at` is left; `at` comes after the "<!".
+priv fn scan_declaration(s: str, mut at: u64, token: u64) -> str fails { Fault } {
+    let from = at
+    while true {
+        if at >= s.len() { fail unclosed(token) }
+        let b = s.byte(at)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { at += 1; continue }
+        if at == from { fail invalid(at) }
+        if b == '%' {
+            if at + 1 >= s.len() { fail unclosed(token) }
+            if is_space(s.byte(at + 1)) || s.byte(at + 1) == '%' { fail invalid(at) }
+        } else if !is_space(b) { fail invalid(at) }
+        break
+    }
+    s[from..at].clone()
+}
+/// Text where only markup can be: expat reads it as a token of a document type, so it can fail further on.
+priv fn scan_stray(s: str, mut at: u64, token: u64) fails { Fault } {
+    let b = s.byte(at)
+    if b == '"' || b == '\'' {
+        at += 1
+        while at < s.len() && s.byte(at) != b { at += any_char(s, at)? }
+        if at >= s.len() { fail unclosed(token) }
+        at += 1
+        if at < s.len() && !is_space(s.byte(at)) && s.byte(at) != '>' && s.byte(at) != '%' && s.byte(at) != '[' { fail invalid(at) }
+        return
+    }
+    if b == '#' || b == '%' {
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if b == '%' && (is_space(s.byte(at)) || s.byte(at) == '%') { return }
+        if name_char(s, at, true) == 0 { fail invalid(at) }
+        while at < s.len() && name_char(s, at, false) > 0 { at += name_char(s, at, false) }
+        if at >= s.len() { if b == '%' { fail unclosed(token) }; return }
+        if b == '%' { if s.byte(at) == ';' { fail Fault { what: "illegal parameter entity reference", at: token } }; fail invalid(at) }
+        if !ends_word(s.byte(at)) { fail invalid(at) }
+        return
+    }
+    if b == ',' || b == '[' || b == '(' || b == '|' || b == '>' { return }
+    if b == ')' {
+        at += 1
+        if at < s.len() && !ends_word(s.byte(at)) && s.byte(at) != '*' && s.byte(at) != '+' && s.byte(at) != '?' { fail invalid(at) }
+        return
+    }
+    if b == ']' { at += 1; if s[at..s.len()] == "]" { fail unclosed(token) }; return }
+    if b == '<' {
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        if s.byte(at) == '?' { at += 1; let _ = scan_instruction(s, mut at, token)?; return }
+        if s.byte(at) != '!' && name_char(s, at, true) == 0 { fail invalid(at) }
+        return
+    }
+    if b != ':' && name_char(s, at, false) == 0 { let _ = any_char(s, at)?; fail invalid(at) }
+    while at < s.len() && (s.byte(at) == ':' || name_char(s, at, false) > 0) { at += std.num.max(name_char(s, at, false), 1) }
+    let colons: u64 = 0
+    for i in token..at { if s.byte(i) == ':' { colons += 1 } }
+    if at >= s.len() && name_char(s, token, true) > 0 && colons == 1 && s.byte(at - 1) == ':' { fail unclosed(token) }
+    if at >= s.len() || ends_word(s.byte(at)) { return }
+    let named = name_char(s, token, true) > 0
+    let c = s.byte(at)
+    if named && (c == '*' || c == '+' || c == '?') { at += 1; return }
+    fail invalid(at)
+}
+priv fn ends_word(b: u8) -> bool { is_space(b) || b == '>' || b == ')' || b == ',' || b == '|' || b == '[' || b == '%' }
+
+/// `<?xml version="1.0" encoding=".." standalone=".."?>`, from `token` to `end`.
+priv fn check_declaration(s: str, token: u64, end: u64) fails { Fault } {
+    let at = token + 5
+    let last = end - 2
+    let step: u64 = 0
+    while true {
+        let spaced = at < last && is_space(s.byte(at))
+        while at < last && is_space(s.byte(at)) { at += 1 }
+        if at >= last { if step == 0 { fail bad_declaration(token + 5) }; return }
+        if !spaced { fail bad_declaration(at) }
+        let from = at
+        while at < last && s.byte(at) != '=' && !is_space(s.byte(at)) { if s.byte(at) >= 128 { fail bad_declaration(at) }; at += 1 }
+        if at == from { fail bad_declaration(at) }
+        let name = s[from..at].clone()
+        while at < last && is_space(s.byte(at)) { at += 1 }
+        if at >= last || s.byte(at) != '=' { fail bad_declaration(at) }
+        at += 1
+        while at < last && is_space(s.byte(at)) { at += 1 }
+        if at >= last || (s.byte(at) != '"' && s.byte(at) != '\'') { fail bad_declaration(at) }
+        let quote = s.byte(at)
+        at += 1
+        let value_at = at
+        while at < last && s.byte(at) != quote {
+            let b = s.byte(at)
+            if b >= 128 || name_char(s, at, false) == 0 { fail bad_declaration(at) }
+            at += 1
+        }
+        if at >= last { fail bad_declaration(at) }
+        let value = s[value_at..at].clone()
+        at += 1
+        if step == 0 {
+            if name != "version" { fail bad_declaration(from) }
+            step = 1
+        } else if step == 1 && name == "encoding" {
+            if name_char(s, value_at, true) == 0 { fail bad_declaration(value_at) }
+            let low = std.text.lower(value)
+            if low.starts_with("utf-16") && !s.starts_with("\u{feff}") { fail Fault { what: "encoding specified in XML declaration is incorrect", at: value_at } }
+            step = 2
+        } else {
+            if step == 3 || name != "standalone" { fail bad_declaration(from) }
+            if value != "yes" && value != "no" { fail bad_declaration(value_at) }
+            step = 3
+        }
+    }
+}
+priv fn bad_declaration(at: u64) -> Fault { Fault { what: "XML declaration not well-formed", at } }
+
+/// `at` is after "<!DOCTYPE". Tells whether it points to an external subset, which makes unknown entities legal.
+priv fn check_doctype(s: str, mut at: u64) -> bool fails { Fault } {
+    let external = false
+    let step: u64 = 0
+    while true {
+        while at < s.len() && is_space(s.byte(at)) { at += 1 }
+        if at >= s.len() { fail Fault { what: "no element found", at } }
+        let token = at
+        let b = s.byte(at)
+        let syntax = Fault { what: "syntax error", at: token }
+        if b == '>' && step > 0 { at += 1; return external }
+        if b == '[' && step == 1 { at += 1; check_subset(s, mut at)?; step = 2; continue }
+        if step == 0 { if name_char(s, at, true) == 0 { scan_stray(s, mut at, token)?; fail syntax }; let name = scan_word(s, mut at)?; if name.ends_with(":") || name.ends_with("?") || name.ends_with("*") || name.ends_with("+") { fail syntax }; step = 1; continue }
+        if step != 1 || external { scan_stray(s, mut at, token)?; fail syntax }
+        let word = scan_word(s, mut at)?
+        if word != "SYSTEM" && word != "PUBLIC" { fail syntax }
+        if word == "PUBLIC" {
+            let id = scan_literal(s, mut at)?
+            for i in 0..id.len() {
+                let b = id.byte(i)
+                if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || " \r\n-'()+,./:=?;!*#@$$_%".contains(std.text.from_scalar(b.to_u32()))) || b >= 128 { fail Fault { what: "illegal character(s) in public id", at: at - 1 - id.len() + i } }
+            }
+        }
+        let _ = scan_literal(s, mut at)?
+        external = true
+    }
+    external
+}
+priv fn scan_word(s: str, mut at: u64) -> str fails { Fault } {
+    let from = at
+    scan_stray(s, mut at, from)?
+    s[from..at].clone()
+}
+priv fn scan_literal(s: str, mut at: u64) -> str fails { Fault } {
+    while at < s.len() && is_space(s.byte(at)) { at += 1 }
+    if at >= s.len() { fail Fault { what: "no element found", at } }
+    let token = at
+    scan_stray(s, mut at, token)?
+    if s.byte(token) != '"' && s.byte(token) != '\'' { fail Fault { what: "syntax error", at: token } }
+    s[token + 1..at - 1].clone()
+}
+/// The declarations between "[" and "]". Any entity is refused, as defusedxml does.
+priv fn check_subset(s: str, mut at: u64) fails { Fault } {
+    while true {
+        while at < s.len() && is_space(s.byte(at)) { at += 1 }
+        if at >= s.len() { fail Fault { what: "no element found", at } }
+        let token = at
+        if s.byte(at) == ']' { at += 1; return }
+        if std.text.matches_at(s, at, "<!-") { at += 3; scan_comment(s, mut at, token)?; continue }
+        if std.text.matches_at(s, at, "<?") { at += 2; let _ = scan_instruction(s, mut at, token)?; continue }
+        if !std.text.matches_at(s, at, "<!") { scan_stray(s, mut at, token)?; fail Fault { what: "syntax error", at: token } }
+        at += 2
+        let kind = scan_declaration(s, mut at, token)?
+        if kind == "ENTITY" {
+            let words: Vec<str> = []
+            while true {
+                while at < s.len() && is_space(s.byte(at)) { at += 1 }
+                if at >= s.len() { fail Fault { what: "no element found", at } }
+                if s.byte(at) == '>' { break }
+                if s.byte(at) == '%' { at += 1; continue }
+                if s.byte(at) == '"' || s.byte(at) == '\'' { words.push(scan_literal(s, mut at)?) } else { words.push(scan_word(s, mut at)?) }
+            }
+            if words.len() < 2 { fail Fault { what: "syntax error", at } }
+            let system = "None"
+            let public = "None"
+            if words.len() > 2 && words[1] == "SYSTEM" { system = str_repr(words[2]) }
+            if words.len() > 3 && words[1] == "PUBLIC" { public = str_repr(words[2]); system = str_repr(words[3]) }
+            fail placeless("EntitiesForbidden(name='${words[0]}', system_id=$system, public_id=$public)")
+        }
+        if kind != "ELEMENT" && kind != "ATTLIST" && kind != "NOTATION" { fail Fault { what: "syntax error", at: token } }
+        // The order of their words is not checked.
+        while true {
+            while at < s.len() && is_space(s.byte(at)) { at += 1 }
+            if at >= s.len() || s.byte(at) == '>' { break }
+            let word = at
+            scan_stray(s, mut at, word)?
+            if s.byte(word) == '<' { fail Fault { what: "syntax error", at: word } }
+            if at == word { at += 1 }
+        }
+        if at >= s.len() { fail Fault { what: "no element found", at } }
+        at += 1
+    }
+}
+
+/// The root element, from its "<" to after its end.
+priv fn check_content(s: str, mut at: u64, external: bool) fails { Fault } {
+    let open: Vec<(u64, u64)> = []
+    let scopes: Vec<(u64, str, str)> = [(0, "xml", "http://www.w3.org/XML/1998/namespace")]
+    while true {
+        // A carriage return at the very end is still waiting for its line feed.
+        if at >= s.len() { fail Fault { what: "no element found", at: if s.ends_with("\r") { at - 1 } else { at } } }
+        let token = at
+        let b = s.byte(at)
+        if b == ']' && std.text.matches_at(s, at, "]]>") { fail invalid(at + 2) }
+        if b == '&' {
+            at += 1
+            scan_reference(s, mut at, token)?
+            check_reference(s, token, token, at, external, false)?
+            continue
+        }
+        if b != '<' { at += any_char(s, at)?; continue }
+        at += 1
+        if at >= s.len() { fail unclosed(token) }
+        let next = s.byte(at)
+        if next == '!' {
+            at += 1
+            if at >= s.len() { fail unclosed(token) }
+            if s.byte(at) == '-' { at += 1; scan_comment(s, mut at, token)?; continue }
+            if s.byte(at) != '[' { fail invalid(at) }
+            scan_cdata(s, mut at, token)?
+        } else if next == '?' {
+            at += 1
+            if scan_instruction(s, mut at, token)? { fail Fault { what: "XML or text declaration not at start of entity", at: token } }
+        } else if next == '/' {
+            at += 1
+            let from = at
+            let first = true
+            while true {
+                if at >= s.len() { fail unclosed(token) }
+                let w = name_char(s, at, first)
+                if w == 0 { if !first && s.byte(at) == ':' { at += 1; continue }; break }
+                first = false
+                at += w
+            }
+            if first { fail invalid(at) }
+            let to = at
+            if s.byte(at) != '>' && !is_space(s.byte(at)) { fail invalid(at) }
+            skip_spaces(s, mut at, token)?
+            if s.byte(at) != '>' { fail invalid(at) }
+            at += 1
+            let top = open[open.len() - 1]
+            if s[from..to] != s[top.0..top.1] { fail Fault { what: "mismatched tag", at: from } }
+            let depth = open.len()
+            scopes.retain({ x => x.0 < depth })
+            open.truncate(depth - 1)
+            if open.is_empty() { return }
+        } else {
+            let tag = scan_tag(s, token)?
+            at = tag.end
+            check_tag(s, token, tag, open.len() + 1, external, mut scopes)?
+            if tag.empty { let depth = open.len() + 1; scopes.retain({ x => x.0 < depth }); if open.is_empty() { return } } else { open.push((tag.from, tag.to)) }
+        }
+    }
+}
+/// `at` is at the "[" of "<![CDATA[".
+priv fn scan_cdata(s: str, mut at: u64, token: u64) fails { Fault } {
+    at += 1
+    let word = "CDATA["
+    if s.len() - at < word.len() { fail unclosed(token) }
+    for i in 0..word.len() { if s.byte(at) != word.byte(i) { fail invalid(at) }; at += 1 }
+    while at < s.len() {
+        if std.text.matches_at(s, at, "]]>") { at += 3; return }
+        if s.byte(at) == ']' && s[at..s.len()] == "]]" { break }
+        if s.byte(at) == ']' && at + 1 == s.len() { break }
+        at += any_char(s, at)?
+    }
+    fail Fault { what: "unclosed CDATA section", at }
+}
+/// The "&..;" from `from` to `to`. In an attribute, unknown entities are blamed on the whole tag at `token`.
+priv fn check_reference(s: str, token: u64, from: u64, to: u64, external: bool, attribute: bool) fails { Fault } {
+    let name = s[from + 1..to - 1].clone()
+    if name.starts_with("#") {
+        let n: Option<u64> = if name.starts_with("#x") { try std.num.parse_u64_radix(name[2..name.len()], 16) } else { try std.num.parse_u64(name[1..name.len()]) }
+        let c = n ?? 0x110000
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xfffe || c == 0xffff || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { fail Fault { what: "reference to invalid character number", at: from } }
+        return
+    }
+    if name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "apos" { return }
+    if !external { fail Fault { what: "undefined entity", at: token } }
+    if !attribute { fail Fault { what: "undefined entity &$name;", at: from } }
+}
+priv fn check_tag(s: str, token: u64, tag: Tag, depth: u64, external: bool, mut scopes: Vec<(u64, str, str)>) fails { Fault } {
+    let seen: Vec<str> = []
+    for a in tag.attrs {
+        let name = s[a.from..a.to].clone()
+        if seen.contains(name) { fail Fault { what: "duplicate attribute", at: a.from } }
+        seen.push(name.clone())
+        let i = a.value
+        while i < a.end {
+            if s.byte(i) != '&' { i += 1; continue }
+            let from = i
+            while s.byte(i) != ';' { i += 1 }
+            i += 1
+            check_reference(s, token, from, i, external, true)?
+        }
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            let prefix = if name == "xmlns" { "" } else { name[6..name.len()].clone() }
+            let uri = s[a.value..a.end].clone()
+            let home = "http://www.w3.org/XML/1998/namespace"
+            if !prefix.is_empty() && uri.is_empty() { fail Fault { what: "must not undeclare prefix", at: token } }
+            if prefix == "xmlns" || uri == "http://www.w3.org/2000/xmlns/" { fail Fault { what: if prefix == "xmlns" { "reserved prefix (xmlns) must not be declared or undeclared" } else { "prefix must not be bound to one of the reserved namespace names" }, at: token } }
+            if prefix == "xml" && uri != home { fail Fault { what: "reserved prefix (xml) must not be undeclared or bound to another namespace name", at: token } }
+            if prefix != "xml" && uri == home { fail Fault { what: "prefix must not be bound to one of the reserved namespace names", at: token } }
+            scopes.push((depth, prefix, uri))
+        }
+    }
+    let whole: Vec<str> = []
+    for name in seen {
+        if name == "xmlns" || name.starts_with("xmlns:") { continue }
+        let p = name.split_once(":") catch { std.NotFound { .. } => continue }
+        let .Some(uri) = scope_of(scopes, p.before) else { fail Fault { what: "unbound prefix", at: token } }
+        let full = "$uri}${p.after}"
+        if whole.contains(full) { fail Fault { what: "duplicate attribute", at: token } }
+        whole.push(full)
+    }
+    if (try s[tag.from..tag.to].split_once(":")) is .Ok(p) { if scope_of(scopes, p.before).is_none() { fail Fault { what: "unbound prefix", at: token } } }
+}
+priv fn scope_of(scopes: Vec<(u64, str, str)>, prefix: str) -> Option<str> {
+    let i = scopes.len()
+    while i > 0 { i -= 1; if scopes[i].1 == prefix { return .Some(scopes[i].2.clone()) } }
+    .None
+}
+
+// ── From a file ──────────────────────────────────────────────────────────────
+
+/// `defusedxml.ElementTree.parse` of a file's bytes, failing with CPython's message. Knows UTF-8, UTF-16, ASCII and
+/// Latin-1; Python knows more single-byte encodings.
+pub fn read_xml(bytes: Vec<u8>) -> Element fails { BadXml } {
+    let s = decode_xml(bytes)?
+    if xml_fault(s) is .Some(message) { fail BadXml { message } }
+    parse_xml(s)?
+}
+/// A byte that can't be decoded becomes U+FFFF, which XML forbids: it is reported in its place.
+priv fn decode_xml(bytes: Vec<u8>) -> str fails { BadXml } {
+    let n = bytes.len()
+    let out = ""
+    if n >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        let low: u64 = if bytes[0] == 0xff { 0 } else { 1 }
+        let at: u64 = 2
+        while at + 1 < n {
+            let unit = bytes[at + low].to_u32() | (bytes[at + 1 - low].to_u32() << 8)
+            at += 2
+            if unit >= 0xd800 && unit < 0xdc00 && at + 1 < n {
+                let second = bytes[at + low].to_u32() | (bytes[at + 1 - low].to_u32() << 8)
+                if second >= 0xdc00 && second < 0xe000 { std.text.push_scalar(mut out, 0x10000 + ((unit - 0xd800) << 10) + (second - 0xdc00)); at += 2; continue }
+            }
+            std.text.push_scalar(mut out, if unit >= 0xd800 && unit < 0xe000 { 0xffff } else { unit })
+        }
+        // The mark says the declaration may name UTF-16.
+        return "\u{feff}$out"
+    }
+    let encoding = std.text.lower(declared_encoding(bytes))
+    let latin = encoding == "iso-8859-1" || encoding == "latin-1" || encoding == "latin1"
+    if !latin && encoding != "utf-8" && encoding != "us-ascii" && !encoding.starts_with("utf-16") { fail BadXml { message: "unknown encoding: ${declared_encoding(bytes)}" } }
+    if latin || encoding == "us-ascii" {
+        for b in bytes { std.text.push_scalar(mut out, if b < 128 || latin { b.to_u32() } else { 0xffff }) }
+        return out
+    }
+    let at: u64 = 0
+    while at < n { at += std.bytes.utf8_step(bytes, at) catch { std.Malformed { .. } => break } }
+    if at >= n { return std.text.from_utf8_lossy(bytes) }
+    "${std.text.from_utf8_lossy(bytes.slice(0, at))}\u{ffff}${std.text.from_utf8_lossy(bytes.slice(at, n))}"
+}
+priv fn declared_encoding(bytes: Vec<u8>) -> str {
+    let head = std.text.from_utf8_lossy(bytes.slice(0, std.num.min(bytes.len(), 200)))
+    let from: u64 = if head.starts_with("\u{feff}") { 3 } else { 0 }
+    if !std.text.matches_at(head, from, "<?xml") { return "utf-8" }
+    let end = head.find("?>") catch { std.NotFound { .. } => return "utf-8" }
+    let p = head[0..end].split_once("encoding") catch { std.NotFound { .. } => return "utf-8" }
+    let value = std.text.trim_matches(p.after.trim(), "=").trim().clone()
+    if value.len() < 2 { return "utf-8" }
+    let close = value.find_from(value[0..1], 1) catch { std.NotFound { .. } => return "utf-8" }
+    value[1..close].clone()
+}
