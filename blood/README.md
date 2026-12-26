@@ -14,7 +14,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 ```bash
 export BLOOD=/path/to/blood            # 0.0.24, pinned in workspace.blood
 ./build.sh                             # dist/cli-anything-NAME
-parity/run.sh NAME [-k TEXT] [-v] [-j N]   # needs uv; browser takes 14 minutes, 6 with -j 6
+parity/run.sh NAME [-k TEXT] [-v] [-j N]   # needs uv; browser takes 10 to 20 minutes
 ```
 The package cache (`BLOOD_PKG_CACHE`) must be outside this checkout.
 
