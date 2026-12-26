@@ -4,7 +4,9 @@ every file they leave. Each case is a list of steps run in one fresh folder per 
 
   parity.py NAME [-k TEXT] [-v]     cases come from cases/NAME.py: a list CASES of (title, [steps])
 A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, or ("call", function).
-Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides."""
+Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides.
+A known difference goes in ACCEPTED {title: reason}, or better {title: (reason, [(regex, replacement)])}: applied to
+what Python printed and left, the replacements must give exactly what Blood does, or the case fails."""
 import argparse, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -39,16 +41,18 @@ def main():
                 return drop_repl(s)
             log = []
             for step in script:
-                if step[0] == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_text(step[2]); continue
-                if step[0] == "call": step[1](); continue
-                if step[0] == "env": env.update(step[1]); continue
+                kind = step[0] if step else ""
+                if kind == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_text(step[2]); continue
+                if kind == "call": step[1](); continue
+                if kind == "env": env.update(step[1]); continue
                 args = [str(x).replace("{WORK}", str(work)) for x in step]
                 t = time.perf_counter()
                 p = subprocess.run(cmd + args, cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=getattr(m, "TIMEOUT", 300))
                 spent[impl] += time.perf_counter() - t
                 err = p.stderr.decode("utf8", "replace")
                 # A Python traceback is a crash, not a contract: only its last line counts.
-                if "Traceback (most recent call last)" in err: err = "CRASH " + err.strip().split("\n")[-1] + "\n"
+                # Replacements for a known difference see all of it, so they can take out just the traceback.
+                if "Traceback (most recent call last)" in err and not isinstance(getattr(m, "ACCEPTED", {}).get(title), tuple): err = "CRASH " + err.strip().split("\n")[-1] + "\n"
                 log.append((args, p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
                 covered.add(" ".join(x for x in step if re.fullmatch(r"[a-z][a-z0-9-]*", str(x)))[:40])
             files = {}
@@ -59,20 +63,27 @@ def main():
                     except UnicodeDecodeError: files[mask(str(f))] = f"<binary {b[:4]!r}>" if getattr(m, "BINARY", "head") == "head" else b
             seen[impl] = (log, files); shutil.rmtree(box)
         (pl, pf), (bl, bf) = seen["python"], seen["blood"]; problems = []
+        reason = getattr(m, "ACCEPTED", {}).get(title); differs = (pl, pf) != (bl, bf)
+        if isinstance(reason, tuple):
+            reason, fixes = reason
+            def fix(s):
+                for pat, to in fixes: s = re.sub(pat, to, s) if isinstance(s, str) else s
+                return s
+            pl = [tuple(map(fix, step)) for step in pl]; pf = {k: fix(v) for k, v in pf.items()}
+            if not differs: problems.append((["ACCEPTED"], "stale", "a difference", "none: remove it"))
         for (args, *p), (_, *b) in zip(pl, bl):
             steps += 1
             for label, x, y in zip(("exit", "stdout", "stderr"), p, b):
                 if x != y: problems.append((args, label, x, y))
         for f in sorted(set(pf) | set(bf)):
             if pf.get(f) != bf.get(f): problems.append((["file", f], "content", pf.get(f, "<missing>"), bf.get(f, "<missing>")))
-        accepted = [k for k in getattr(m, "ACCEPTED", {}) if k == title]
-        if problems and not accepted:
+        if problems and (reason is None or isinstance(m.ACCEPTED[title], tuple)):
             failed += 1; print(f"✖ {title}")
             for args, label, x, y in problems[: None if a.v else 4]:
                 print("   ", " ".join(map(str, args))[:200], "·", label)
                 d = list(difflib.unified_diff(str(x).splitlines(), str(y).splitlines(), "python", "blood", lineterm="", n=1))[2:]
                 print("\n".join("      " + l[:220] for l in d[: 60 if a.v else 14]))
-        elif problems: print(f"≈ {title}: {m.ACCEPTED[title]}")
+        elif reason and differs: print(f"≈ {title}: {reason}")
         else: print(f"✔ {title}")
     total = len([1 for t, _ in m.CASES if a.k in t])
     print(f"{total - failed}/{total} cases, {steps} commands compared" + (f"; python {spent['python']/max(steps,1)*1000:.0f} ms, blood {spent['blood']/max(steps,1)*1000:.0f} ms per command" if steps else ""))
