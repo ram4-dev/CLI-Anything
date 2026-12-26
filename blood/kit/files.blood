@@ -60,10 +60,11 @@ pub fn os_error(e: std.sys.IoError) -> str {
     "$what: ${str_repr(e.path)}"
 }
 
-/// `shutil.which`
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { !(s.kind is .Dir) && s.mode & 0o111 != 0 } else { false } }
+/// `shutil.which`: only programs that can be run.
 pub fn which(program: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if program.contains("/") { return if is_file(program) { .Some(program.clone()) } else { .None } }
-    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && is_file("$dir/$program") { return .Some("$dir/$program") } }
+    if program.contains("/") { return if is_program(program) { .Some(program.clone()) } else { .None } }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && is_program("$dir/$program") { return .Some("$dir/$program") } }
     .None
 }
 

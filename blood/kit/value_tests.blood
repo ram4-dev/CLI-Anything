@@ -25,3 +25,11 @@ test "edit in place" {
     v.edit("r") { mut r => r.edit("xs") { mut xs => xs.edit_item(1) { mut x => x.set("k", int(3)) } } }
     assert dumps(v) == r#"{"r": {"xs": [1, {"k": 3}]}}"#
 }
+
+test "numbers from text as int() and float() read them" {
+    let whole: Vec<(str, str)> = [(" 5\n", "5"), ("+5", "5"), ("1_000", "1000"), ("007", "7"), ("-0", "0"), ("99999999999999999999", "99999999999999999999"), ("5+", "-"), ("1__0", "-"), ("_1", "-"), ("", "-"), ("1.0", "-")]
+    for c in whole { assert (if parse_int(c.0) is .Some(v) { show(v) } else { "-" }) == c.1 }
+    let real: Vec<(str, str)> = [(" 1.5 ", "1.5"), ("1_0.5", "10.5"), ("-inf", "-inf"), ("1_.5", "-"), ("0x10", "-"), ("", "-")]
+    for c in real { assert (if parse_float(c.0) is .Some(v) { float_repr(v) } else { "-" }) == c.1 }
+    assert Value.Big { digits: "-99999999999999999999" }.as_i64() < 0
+}
