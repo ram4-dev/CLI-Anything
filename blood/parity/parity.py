@@ -51,12 +51,16 @@ def main():
                 if "Traceback (most recent call last)" in err: err = "CRASH " + err.strip().split("\n")[-1] + "\n"
                 log.append((args, p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
                 covered.add(" ".join(x for x in step if re.fullmatch(r"[a-z][a-z0-9-]*", str(x)))[:40])
-            files = {}
+            files = {}; seen_names = {}
             for f in sorted(box.rglob("*")):
-                if f.is_file() and "/Library/Caches" not in str(f):
+                name = mask(str(f))
+                # Masking can make two names equal: number them, or only the last would be compared.
+                if f.is_file() or f.is_symlink(): seen_names[name] = n = seen_names.get(name, 0) + 1; name += f" ({n})" * (n > 1)
+                if f.is_symlink(): files[name] = "-> " + mask(os.readlink(f))
+                elif f.is_file() and "/Library/Caches" not in str(f):
                     b = f.read_bytes()
-                    try: files[mask(str(f))] = mask(b.decode())
-                    except UnicodeDecodeError: files[mask(str(f))] = f"<binary {b[:4]!r}>" if getattr(m, "BINARY", "head") == "head" else b
+                    try: files[name] = mask(b.decode())
+                    except UnicodeDecodeError: files[name] = f"<binary {b[:4]!r}>" if getattr(m, "BINARY", "head") == "head" else b
             seen[impl] = (log, files); shutil.rmtree(box)
         (pl, pf), (bl, bf) = seen["python"], seen["blood"]; problems = []
         for (args, *p), (_, *b) in zip(pl, bl):

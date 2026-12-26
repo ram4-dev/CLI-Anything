@@ -78,7 +78,8 @@ pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.
     let (root, rest) = level(spec, top, argv, mut given)?
     inv.root = move root
     if rest.is_empty() { return inv }
-    // From here on errors wait for `ready`.
+    // Click looks the first command up before it runs the root callback; from there on errors wait for `ready`.
+    if !spec.nodes.any({ n => n.path == rest[0] }) { fail usage(top, spec, "No such command ${str_repr(rest[0])}.") }
     match (try descend(spec, move rest)) {
         .Ok(found) => {
             inv.path = found.path.clone()

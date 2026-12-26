@@ -38,17 +38,25 @@ pub fn resolve(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     full
 }
 
+/// `os.makedirs(dir, exist_ok=True)`, failing on the same path when a file is in the way.
+pub fn make_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = dir.clone()
+    let child = ""
+    while !at.is_empty() && at != "/" && !exists(at) { child = move at; at = parent(child) }
+    if !at.is_empty() && is_file(at) { fail if child.is_empty() { std.sys.IoError { kind: .Exists, path: at } } else { std.sys.IoError { kind: .NotDir, path: child } } }
+    std.sys.Fs.make_dir_all(dir)?
+}
 /// Writes `text`, making the folders it needs.
 pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let dir = parent(abspath(path))
-    std.sys.Fs.make_dir_all(dir)?
+    make_dirs(dir)?
     std.sys.write_text(path, body)?
 }
 /// Saves a project file. The Python harnesses truncate it in place under a lock, so a reader can see half a file;
 /// this replaces it whole.
 pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let full = resolve(path)
-    std.sys.Fs.make_dir_all(parent(full))?
+    make_dirs(parent(full))?
     std.sys.Fs.write_atomic(full, body)?
 }
 pub fn is_file(path: str) -> bool needs { std.sys.Fs } { let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if st is .Some(s) { !(s.kind is .Dir) } else { false } }
