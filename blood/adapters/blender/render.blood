@@ -97,10 +97,10 @@ fn render_scene(p: kit.Value, output: str, frame: kit.Value, animation: bool, ov
     let scene = get(p, "scene", kit.dict([]))?
     let full = kit.abspath(output)
     let dir = kit.parent(full)
-    kit.make_dirs(dir) catch { e => fail io_fail(e) }
+    kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
     let path = if dir == "/" { "/_render_script.py" } else { "$dir/_render_script.py" }
     let body = script(p, full, frame, animation)?
-    std.sys.write_text(path, body) catch { e => fail io_fail(e) }
+    std.sys.write_text(path, body) catch { e => fail kit.os_fail(e) }
     let out = kit.dict([
         ("script_path", kit.text(path)), ("output_path", kit.text(full)), ("engine", get(render, "engine", kit.text("CYCLES"))?), ("resolution", kit.text(size_text(render)?)),
         ("samples", get(render, "samples", kit.int(128))?), ("format", get(render, "output_format", kit.text("PNG"))?), ("animation", kit.boolean(animation)), ("command", kit.text("blender --background --python $path")),

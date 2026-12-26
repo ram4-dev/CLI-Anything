@@ -16,6 +16,10 @@
 | blender | several unknown modifier parameters | listed in an order that changes on every run | listed as given |
 | blender | live session files | written in place, without a lock: a poller's heartbeat can undo a command | replaced whole, under a lock |
 | blender | background poller | started as `python -m ...` when the program isn't on PATH | starts itself |
+| openscreen | `--project` that can't be opened | crashes with a traceback | reports the error like any other command, also as JSON |
+| openscreen | `trim remove`, `annotation remove`, `project set-video` with `-s` | say it's done and don't save | save |
+| openscreen | `export render`, `preview capture` that fail | leave their temporary clips behind | remove them |
+| openscreen | rendering a region with negative or infinite speed | never ends and takes all the memory | refuses the speed |
 | drawio | `--project` with a missing or broken file | traceback, nothing on stdout with `--json` | the harness's own error, also as JSON |
 | drawio | `session list` | one damaged record makes it fail | skips that record |
 | drawio | `export render` without the app | replaces any `.drawio` with the output's name, even another diagram | refuses without `--overwrite` |

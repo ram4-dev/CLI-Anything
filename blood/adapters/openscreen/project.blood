@@ -1,0 +1,67 @@
+/// Project commands: what the file says, its video and its settings.
+namespace openscreen
+
+fn info(s: Session) -> kit.Value fails { kit.Fail } {
+    let ed = s.editor()?
+    let media = get(s.data, "media", kit.dict([]))?
+    let zero = kit.int(0)
+    kit.dict([
+        ("version", get(s.data, "version", kit.int(1))?), ("project_path", s.path_value()), ("modified", kit.boolean(false)),
+        ("video", get(media, "screenVideoPath", .Null)?), ("webcam_video", get(media, "webcamVideoPath", .Null)?),
+        ("aspect_ratio", get(ed, "aspectRatio", kit.text("16:9"))?), ("background", get(ed, "wallpaper", kit.text("gradient_dark"))?),
+        ("padding", get(ed, "padding", kit.int(50))?), ("border_radius", get(ed, "borderRadius", kit.int(12))?),
+        ("shadow_intensity", get(ed, "shadowIntensity", zero)?), ("motion_blur", get(ed, "motionBlurAmount", zero)?),
+        ("export_quality", get(ed, "exportQuality", kit.text("good"))?), ("export_format", get(ed, "exportFormat", kit.text("mp4"))?),
+        ("zoom_regions", count(ed, "zoomRegions")?), ("speed_regions", count(ed, "speedRegions")?),
+        ("trim_regions", count(ed, "trimRegions")?), ("annotations", count(ed, "annotationRegions")?),
+    ])
+}
+
+fn set_video(mut s: Session, video: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    s.need_project()?
+    let full = kit.abspath(video)
+    if !kit.is_file(full) { fail kit.not_found("Video file not found: $full") }
+    let media = if s.data.has("media") { s.data.at("media") } else { kit.dict([]) }
+    assign(mut media, "screenVideoPath", kit.text(full))?
+    s.data.set("media", move media)
+    kit.dict([("status", kit.text("ok")), ("video", kit.text(full))])
+}
+/// `v[key] = value`
+fn assign(mut v: kit.Value, key: str, move value: kit.Value) fails { kit.Fail } {
+    if v is .List(_) { fail type_error("list indices must be integers or slices, not str") }
+    if !(v is .Dict(_)) { fail type_error("'${type_name(v)}' object does not support item assignment") }
+    v.set(key, move value)
+}
+
+/// The value of `project set` as typed on the command line.
+fn setting_value(s: str) -> kit.Value {
+    let low = std.text.lower(s)
+    if low == "true" || low == "false" { return kit.boolean(low == "true") }
+    if kit.parse_int(s) is .Some(n) { return n.clone() }
+    if kit.parse_float(s) is .Some(x) { return kit.float(x) }
+    kit.text(s)
+}
+fn one_of(key: str, value: kit.Value, valid: Vec<str>) fails { kit.Fail } {
+    if !(value is .Str(s) && valid.contains(s)) { fail kit.value_error("Invalid $key '${kit.show(value)}'. Valid: ${std.text.join(valid, ", ")}") }
+}
+fn set_setting(mut s: Session, key: str, value: kit.Value) -> kit.Value fails { kit.Fail } {
+    let ed = s.editor()?
+    let keys: Vec<str> = ["aspectRatio", "borderRadius", "cropRegion", "exportFormat", "exportQuality", "gifFrameRate", "gifLoop", "gifSizePreset", "motionBlurAmount", "padding", "shadowIntensity", "showBlur", "wallpaper", "webcamLayoutPreset", "webcamMaskShape"]
+    if !keys.contains(key) { fail kit.value_error("Unknown setting: $key. Valid: ${kit.repr(kit.texts(keys))}") }
+    match key {
+        "aspectRatio" => one_of(key, value, ["16:9", "9:16", "1:1", "4:3", "4:5", "16:10", "10:16"])?,
+        "exportQuality" => one_of(key, value, ["medium", "good", "source"])?,
+        "exportFormat" => one_of(key, value, ["mp4", "gif"])?,
+        "padding" => { let v = to_int(value)?; if less(v, kit.int(0))? || less(kit.int(100), v)? { fail kit.value_error("padding must be 0-100, got ${kit.show(v)}") } },
+        "borderRadius" => { let v = to_int(value)?; if less(v, kit.int(0))? { fail kit.value_error("borderRadius must be >= 0, got ${kit.show(v)}") } },
+        "shadowIntensity" | "motionBlurAmount" => { let v = to_float(value)?; if !unit(v) { fail kit.value_error("$key must be 0.0-1.0, got ${kit.float_repr(v)}") } },
+        // A command line can't spell a dict: `crop set` is the way.
+        "cropRegion" => fail kit.value_error("cropRegion must be a dict with x, y, width, height."),
+        _ => (),
+    }
+    assign(mut ed, key, value.clone())?
+    s.data.set("editor", move ed)
+    kit.dict([("status", kit.text("ok")), ("key", kit.text(key)), ("value", value.clone())])
+}
+/// Between 0 and 1; NaN is not.
+fn unit(x: f64) -> bool { x >= 0.0 && x <= 1.0 }

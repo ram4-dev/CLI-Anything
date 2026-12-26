@@ -18,35 +18,8 @@ fn Session.change(mut s: Session) fails { kit.Fail } { s.loaded()?; s.modified =
 /// The path, unless there is none or it is empty.
 fn Session.file(s: Session) -> Option<str> { if s.path is .Some(p) { if !p.is_empty() { return .Some(p.clone()) } }; .None }
 
-/// What Python says of bytes that aren't UTF-8.
-fn utf8_fault(b: Vec<u8>) -> str {
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        // How many bytes follow, and the limits of the first of them.
-        let (more, low, high): (u64, u8, u8) = if c < 0x80 { (0, 0, 0) } else if c >= 0xc2 && c < 0xe0 { (1, 0x80, 0xbf) }
-            else if c >= 0xe0 && c < 0xf0 { (2, if c == 0xe0 { 0xa0 } else { 0x80 }, if c == 0xed { 0x9f } else { 0xbf }) }
-            else if c >= 0xf0 && c < 0xf5 { (3, if c == 0xf0 { 0x90 } else { 0x80 }, if c == 0xf4 { 0x8f } else { 0xbf }) }
-            else { return undecodable(b, i, i + 1, "invalid start byte") }
-        for k in 1..more + 1 {
-            if i + k >= b.len() { return undecodable(b, i, b.len(), "unexpected end of data") }
-            let n = b[i + k]
-            if n < (if k == 1 { low } else { 0x80 }) || n > (if k == 1 { high } else { 0xbf }) { return undecodable(b, i, i + k, "invalid continuation byte") }
-        }
-        i += more + 1
-    }
-    "'utf-8' codec can't decode"
-}
-fn undecodable(b: Vec<u8>, from: u64, to: u64, why: str) -> str {
-    if to == from + 1 { return "'utf-8' codec can't decode byte 0x${std.text.to_hex([b[from]])} in position $from: $why" }
-    "'utf-8' codec can't decode bytes in position $from-${to - 1}: $why"
-}
-
 fn read_json(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => fail io_fail(std.sys.IoError { kind, path: path.clone() }),
-        std.Malformed { .. } => fail kit.Fail { kind: "UnicodeDecodeError", message: utf8_fault(std.sys.Fs.read(path) ?? []) },
-    }
+    let raw = kit.read_text(path)?
     kit.loads(raw) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
 }
 fn open_scene(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
@@ -59,8 +32,8 @@ fn save_project(mut p: kit.Value, path: str, sorted: bool) needs { std.sys.Fs, s
     let meta = need(p, "metadata")?
     put(mut meta, "modified", kit.text(kit.now_iso()))?
     p.set("metadata", move meta)
-    if kit.is_dir(path) { fail io_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
-    kit.save_project(kit.abspath(path), kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail io_fail(e) }
+    if kit.is_dir(path) { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
+    kit.save_project(kit.abspath(path), kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail kit.os_fail(e) }
 }
 /// `save_session`: to `path`, or where the project came from.
 fn Session.save(mut s: Session, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {

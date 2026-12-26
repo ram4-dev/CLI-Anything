@@ -29,12 +29,12 @@ fn load_session(dir: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
 }
 fn write_session(dir: str, v: kit.Value) needs { std.sys.Fs } fails { kit.Fail } {
     // Whole or not at all: the poller, the viewer and the commands read it at any time.
-    std.sys.Fs.write_atomic("$dir/session.json", "${kit.dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail io_fail(e) }
+    std.sys.Fs.write_atomic("$dir/session.json", "${kit.dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail kit.os_fail(e) }
 }
 /// Keeps other processes from changing the session between reading and writing it, until the result is closed. The
 /// Python harness doesn't, and a poller's heartbeat can undo what a command has just written.
 fn hold(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { kit.Fail } {
-    let fd = std.sys.Fs.open(dir, .Read) catch { e => fail io_fail(e) }
+    let fd = std.sys.Fs.open(dir, .Read) catch { e => fail kit.os_fail(e) }
     // Where folders can't be locked it works as in Python.
     let _ = try std.sys.Fs.lock(fd, .Exclusive)
     fd
@@ -90,9 +90,9 @@ fn link_current(dir: str, bundle: str) needs { std.sys.Fs, std.sys.Env } fails {
     let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(link)
     if found is .Some(st) {
         if st.kind is .Dir { fail kit.runtime_error("Live preview current path is unexpectedly a directory: $link") }
-        std.sys.Fs.remove(link) catch { e => fail io_fail(e) }
+        std.sys.Fs.remove(link) catch { e => fail kit.os_fail(e) }
     }
-    std.sys.Fs.symlink(relative(kit.resolve(bundle), dir), link) catch { e => fail io_fail(e) }
+    std.sys.Fs.symlink(relative(kit.resolve(bundle), dir), link) catch { e => fail kit.os_fail(e) }
 }
 /// `os.path.relpath` of two absolute paths.
 fn relative(path: str, from: str) -> str {
@@ -111,7 +111,7 @@ struct Live { recipe: str, root: Option<str>, force: bool, refresh: kit.Value, m
 
 fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { kit.Fail } {
     let dir = live_dir(s, live.recipe, live.root)?
-    kit.make_dirs(dir) catch { e => fail io_fail(e) }
+    kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
     let held = hold(dir)?
     defer std.sys.Fs.close_quiet(move held)
     link_current(dir, m.at("_bundle_dir").as_text())?
@@ -121,7 +121,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     let _ = trajectory(dir)?
     let info = kit.SessionInfo { software: "blender", recipe: live.recipe.clone(), project_path: kit.opt_text(s.path), project_name: name.clone(), session_name: kit.text(kit.basename(dir)) }
     let step = kit.Step { reason: kit.text(live.reason), command: kit.text(live.command), started_at: now.clone(), finished_at: now.clone() }
-    let path = kit.append_trajectory(dir, info, m, move step) catch { e => fail io_fail(e) }
+    let path = kit.append_trajectory(dir, info, m, move step) catch { e => fail kit.os_fail(e) }
     let latest = path.at("latest_step")
     let history: Vec<kit.Value> = [latest.clone()]
     for item in each(get(old, "history", kit.list([]))?)? {
@@ -164,7 +164,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
 fn file_fingerprint(path: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let f = path.as_text()
     if f.is_empty() || !kit.is_file(f) { return .Null }
-    kit.text(kit.fingerprint_file(f) catch { e => fail io_fail(e) })
+    kit.text(kit.fingerprint_file(f) catch { e => fail kit.os_fail(e) })
 }
 
 fn live_start(s: Session, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
@@ -231,15 +231,15 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
 fn launch(argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> u32 needs { std.sys.Process } fails { kit.Fail } {
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail io_fail(e) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail kit.os_fail(e) }
     match move child.detach() {
         .Ok(pid) => pid,
-        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail io_fail(error) },
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail kit.os_fail(error) },
     }
 }
 
 fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
-    let me = kit.which("cli-anything-blender") ?? (std.sys.Process.self_path() catch { e => fail io_fail(e) })
+    let me = kit.which("cli-anything-blender") ?? (std.sys.Process.self_path() catch { e => fail kit.os_fail(e) })
     let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", dir.clone()]
     let log = "$dir/poller.log"
     let pid = kit.int(launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?.to_i64())

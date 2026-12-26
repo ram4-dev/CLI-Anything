@@ -104,7 +104,43 @@ pub fn os_error(e: std.sys.IoError) -> str {
     "$what: ${str_repr(e.path)}"
 }
 
-/// `shutil.which`: only programs that can be run.
+/// The OSError Python raises, with its class.
+pub fn os_fail(e: std.sys.IoError) -> Fail {
+    let kind = match e.kind { .NotFound => "FileNotFoundError", .Denied | .NotPermitted => "PermissionError", .Exists => "FileExistsError", .NotDir => "NotADirectoryError", .IsDir => "IsADirectoryError", _ => "OSError" }
+    Fail { kind, message: os_error(e) }
+}
+
+/// `open(path).read()`: UTF-8, with every line ending as a newline.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail os_fail(std.sys.IoError { kind, path: path.clone() }) }
+    decode_text(bytes)?
+}
+/// `bytes.decode("utf-8")` as text files do it, with Python's message when it isn't UTF-8.
+pub fn decode_text(bytes: Vec<u8>) -> str fails { Fail } {
+    let s: Option<str> = try std.text.from_utf8_slice(bytes)
+    if s is .Some(whole) { return line_ends(whole) }
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        let need: u64 = if b < 0x80 { 0 } else if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { fail undecodable(bytes, at, 1, "invalid start byte") }
+        let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        for k in 1..need + 1 {
+            if at + k >= n { fail undecodable(bytes, at, k, "unexpected end of data") }
+            let c = bytes[at + k]
+            if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { fail undecodable(bytes, at, k, "invalid continuation byte") }
+        }
+        at += need + 1
+    }
+    ""
+}
+priv fn undecodable(bytes: Vec<u8>, at: u64, n: u64, why: str) -> Fail {
+    let where = if n == 1 { "byte 0x${std.text.to_hex([bytes[at]])} in position $at" } else { "bytes in position $at-${at + n - 1}" }
+    Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $where: $why" }
+}
+
+/// `shutil.which`
 pub fn which(program: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if program.contains("/") { return if runnable(program) { .Some(program.clone()) } else { .None } }
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if !dir.is_empty() && runnable("$dir/$program") { return .Some("$dir/$program") } }

@@ -159,8 +159,3 @@ fn unit_range(v: kit.Value) fails { kit.Fail } {
         i += 1
     }
 }
-
-/// The exception for a failed file operation.
-fn io_fail(e: std.sys.IoError) -> kit.Fail {
-    kit.Fail { kind: match e.kind { .NotFound => "FileNotFoundError", .Denied | .NotPermitted => "PermissionError", .Exists => "FileExistsError", .NotDir => "NotADirectoryError", .IsDir => "IsADirectoryError", _ => "OSError" }, message: kit.os_error(e) }
-}

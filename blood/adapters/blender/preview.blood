@@ -57,13 +57,13 @@ fn last_chars(s: str, n: u64) -> str {
 fn run_blender(body: str, output: str, seconds: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { kit.Fail } {
     let id = kit.uuid_hex() catch { _ => fail kit.runtime_error("No random numbers available") }
     let path = "${std.sys.temp_dir()}/blender_render_${id[0..8]}.py"
-    std.sys.write_text(path, body) catch { e => fail io_fail(e) }
+    std.sys.write_text(path, body) catch { e => fail kit.os_fail(e) }
     defer discard(path)
     let .Some(blender) = kit.which("blender") else {
         fail kit.runtime_error("Blender is not installed. Install it with:\n  apt install blender   # Debian/Ubuntu\n  brew install --cask blender  # macOS")
     }
     let argv: Vec<str> = [blender.clone(), "--background", "--python", path.clone()]
-    let ran = kit.run(argv, seconds) catch { e => fail io_fail(e) }
+    let ran = kit.run(argv, seconds) catch { e => fail kit.os_fail(e) }
     if ran.timed_out { fail kit.Fail { kind: "TimeoutExpired", message: "Command '${kit.repr(kit.texts(argv))}' timed out after $seconds seconds" } }
     if ran.code != 0 { fail kit.runtime_error("Blender render failed (exit ${ran.code}):\n  stderr: ${last_chars(ran.stderr, 500)}") }
     if kit.exists(output) { return output.clone() }
@@ -102,7 +102,7 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     if recipe != "quick" { fail kit.value_error("Unknown preview recipe: ${kit.str_repr(recipe)}. Available: quick") }
     let config = lit(QUICK)
     let source = project_fingerprint(s)?
-    let prepared = kit.prepare_bundle(kit.BundleKey { software: "blender", recipe: recipe.clone(), kind: "capture", source: source.clone(), options: config.clone(), version: VERSION, project: s.file(), root: root.clone() }, force) catch { e => fail io_fail(e) }
+    let prepared = kit.prepare_bundle(kit.BundleKey { software: "blender", recipe: recipe.clone(), kind: "capture", source: source.clone(), options: config.clone(), version: VERSION, project: s.file(), root: root.clone() }, force) catch { e => fail kit.os_fail(e) }
     if prepared.at("cached").truthy() {
         let m = prepared.at("manifest")
         m.set("cached", kit.boolean(true))
@@ -138,7 +138,7 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
         status: if notes.is_empty() { "ok" } else { "partial" }, warnings: kit.texts(notes),
         context,
         labels: kit.texts(["3d", "scene", "preview"]),
-    }) catch { e => fail io_fail(e) }
+    }) catch { e => fail kit.os_fail(e) }
     m.set("cached", kit.boolean(false))
     m
 }

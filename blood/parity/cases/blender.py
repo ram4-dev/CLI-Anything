@@ -8,6 +8,8 @@ both = lambda *a: [P + list(a), J + P + list(a)]
 bare = lambda *a: [list(a), J + list(a)]
 NEW = ["scene", "new", "-n", "Escena ñ 🗺", "-o", "s.json"]
 wait = lambda s: ("call", lambda: time.sleep(s))
+# Whole at once, as an editor saves: the poller may be reading.
+replace = lambda text: ("sh", f"printf %s '{text}' > new && mv new s.json")
 SHOW = [J + P + ["scene", "json"], run("render", "script", "o.png")]
 
 # Bundle ids, fingerprints and live session names depend on the time and the folder: numbered, so that they must still agree with each other.
@@ -123,7 +125,7 @@ CASES = [
     ("live session by hand", LIVE + both("preview", "live", "status") + both("preview", "live", "stop") + both("preview", "live", "start", "--mode", "manual") + both("preview", "live", "status") + [run("object", "add", "cone")] + both("preview", "live", "push") + both("preview", "live", "push", "--poll-ms", "0") + [run("preview", "live", "push", "--recipe", "otra")] + both("preview", "live", "status") + both("preview", "live", "stop") + both("preview", "live", "stop") + both("preview", "live", "status")
         + [J + P + ["preview", "live", "start", "--mode", "manual", "--poll-ms", "900", "--source-poll-ms", "1", "--open"], J + P + ["preview", "live", "start", "--mode", "manual", "--root-dir", "fuera ñ"], run("preview", "live", "status", "--root-dir", "fuera ñ")]),
     ("live session with programs installed", [("env", {"PATH": ALL})] + FULL + [J + P + ["preview", "live", "start", "--open"], wait(.4), run("preview", "live", "status"), J + P + ["preview", "live", "push"], wait(.4), run("preview", "live", "start"), wait(.4)] + both("preview", "live", "stop") + [["preview", "live", "start"]]),
-    ("live poller", LIVE + [J + P + ["preview", "live", "start", "--source-poll-ms", "250"], wait(1.2), run("object", "add", "torus"), wait(1.8), J + P + ["preview", "live", "status"], ("write", "s.json", "{"), wait(1.2), ("write", "s.json", '{"version": 1, "scene": {}, "metadata": {}}'), wait(1.6), J + P + ["preview", "live", "stop"], wait(.6), J + P + ["preview", "live", "status"]]),
+    ("live poller", LIVE + [J + P + ["preview", "live", "start", "--source-poll-ms", "250"], wait(1.2), run("object", "add", "torus"), wait(1.8), J + P + ["preview", "live", "status"], replace("{"), wait(1.2), replace('{"version": 1, "scene": {}, "metadata": {}}'), wait(1.6), J + P + ["preview", "live", "stop"], wait(.6), J + P + ["preview", "live", "status"]]),
     ("monitor", [("env", {"PATH": FAKE})] + bare("preview", "live", "monitor", "--session-dir", "no") + [("write", "v/session.json", '{"status": "stopped", "poller": {"pid": 5}}')] + bare("preview", "live", "monitor", "--session-dir", "v") + [("write", "v/session.json", '{"status": "active", "live_mode": "manual", "n": {"a": 1}}')] + bare("preview", "live", "monitor", "--session-dir", "v") + [("write", "v/session.json", '{"status": 5}'), ["preview", "live", "monitor", "--session-dir", "v"], ("write", "v/session.json", '{'), ["preview", "live", "monitor", "--session-dir", "v"], ("write", "v/session.json", '[1]'), ["preview", "live", "monitor", "--session-dir", "v"]]),
     ("text that isn't UTF-8", [x for b in (b"\xff{}", b'{"\xc3(": 1}', b'{"a": "\xe2\x82', b"\xed\xa0\x80", b"\xf0\x9f", b"\xc0\x80", b"\xf4\x90\x80\x80", b"ab\xe2(\xa1") for x in [("write", "s.json", b)] + bare("scene", "open", "s.json") + [run("scene", "info")]]),
     *broken(),
@@ -136,7 +138,24 @@ def apart(steps):
     """A bundle's id has the second it was made in: the same scene twice in one second is refused, or shares its id under
     another root. Both versions do it, but the faster one more often, so what makes bundles waits for the next second."""
     for s in steps:
-        if s[0] not in ("write", "env", "call") and "preview" in s and {"capture", "start", "push"} & set(s) and "--help" not in s: yield wait(1.02)
+        if s[0] not in ("write", "env", "call", "sh") and "preview" in s and {"capture", "start", "push"} & set(s) and "--help" not in s: yield wait(1.02)
         yield s
 CASES = [(t, list(apart(steps)) if t in ("fake Blender", "preview without camera or light", "Blender missing or failing", "live session by hand", "broken project: bare", "broken project: no metadata", "broken project: null lists", "broken project: odd modifiers", "broken project: nameless", "broken project: text numbers") else steps) for t, steps in CASES]
-ACCEPTED = {"speed is saved": "Python answers that the speed changed but never saves it", "quotes in names": "Python pastes names raw: a quote breaks the script or runs code", "only material keyframes": "Python writes an empty `if` block, a syntax error"}
+
+def as_python(change):
+    """The difference is the one meant when undoing it, in every output of Blood, gives Python's."""
+    def check(python, blood):
+        undo = lambda log: [(a, code, change(out), err) for a, code, out, err in log]
+        return undo(blood[0]) == python[0] and blood[1] == python[1]
+    return check
+def raw_names(s):
+    for ours, theirs in {"'a\\\\b'": "'a\\b'", '"O\'Brien"': "'O'Brien'", "size='grande'": "size=grande", "size='a=b'": "size=a=b", """"'); print('hola\"""": "''); print('hola'", """"['n']\"""": "'['n']'"}.items(): s = s.replace(ours, theirs)
+    return s
+def speed_saved(python, blood):
+    (pl, pf), (bl, bf) = python, blood; p, b = json.loads(pf["<WORK>/s.json"]), json.loads(bf["<WORK>/s.json"]); was = p["scene"].pop("fps"), b["scene"].pop("fps")
+    return was == (24, 30) and p == b and pl[:2] == bl[:2] and bl[2][2] == pl[2][2].replace('"old_fps": 24', '"old_fps": 30') and bl[3][2] == pl[3][2].replace("fps: 24", "fps: 30")
+ACCEPTED = {
+    "speed is saved": ("Python answers that the speed changed but never saves it", speed_saved),
+    "quotes in names": ("Python pastes names raw: a quote breaks the script or runs code", as_python(raw_names)),
+    "only material keyframes": ("Python writes an empty `if` block, a syntax error", as_python(lambda s: s.replace("if obj:\n    pass\n", "if obj:\n"))),
+}
