@@ -33,3 +33,21 @@ test "numbers from text as int() and float() read them" {
     for c in real { assert (if parse_float(c.0) is .Some(v) { float_repr(v) } else { "-" }) == c.1 }
     assert Value.Big { digits: "-99999999999999999999" }.as_i64() < 0
 }
+
+test "makedirs fails where Python does" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/f", "x")?
+        let fails: Vec<(str, str)> = [("/f", "[Errno 17] File exists: '/f'"), ("/f/a/b", "[Errno 20] Not a directory: '/f/a'"), ("/d/e", "")]
+        for c in fails { assert (try { make_dirs(c.0)?; "" } catch { e => os_error(e) }) == c.1 }
+        assert is_dir("/d/e")
+    }
+}
+
+test "an unknown command fails at once, a bad option waits for the root" {
+    let spec = r#"{"prog": "p", "nodes": [{"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}, {"path": "a", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        assert (try { let _ = parse(spec, ["b"])?; "" } catch { Exit { err, .. } => err.clone() }).contains("No such command 'b'.")
+        let inv = parse(spec, ["a", "--no"])?
+        assert (try { inv.ready()?; "" } catch { Exit { err, .. } => err.clone() }).contains("No such option: --no")
+    }
+}
