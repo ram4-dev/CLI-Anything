@@ -1,0 +1,267 @@
+/// cli-anything-drawio: draw.io diagrams edited as XML, without the app except to render.
+///
+/// Every run opens `--project`, does one command and saves the file if it changed, also when the command then failed.
+namespace drawio
+
+const PRESETS: [(str, i64, i64); 7] = [("16:9", 1280, 720), ("4:3", 1024, 768), ("a3", 1169, 1654), ("a4", 827, 1169), ("custom", 850, 1100), ("letter", 850, 1100), ("square", 800, 800)]
+
+/// What a command says: the data, and the line before it without --json.
+struct Answer { data: kit.Value, message: str = "" }
+fn answer(move data: kit.Value, message: str) -> Answer { Answer { data, message: message.clone() } }
+
+fn project(inv: kit.Invocation, mut s: Session) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    match inv.path {
+        "project new" => {
+            let preset = inv.text("preset")
+            let width = inv.args.at("width")
+            let height = inv.args.at("height")
+            for p in PRESETS { if p.0 == preset { if !width.truthy() { width = kit.int(p.1) }; if !height.truthy() { height = kit.int(p.2) } } }
+            s.file = .Some(blank_file(kit.show(width), kit.show(height)))
+            s.path = .None
+            s.modified = false
+            let size = "${kit.show(width)}x${kit.show(height)}"
+            let d = kit.dict([("action", kit.text("new_project")), ("preset", kit.text(preset)), ("page_size", kit.text(size))])
+            if !inv.text("output_path").is_empty() { d.set("saved_to", kit.text(s.save(inv.text("output_path"))?)) }
+            answer(d, "Created new diagram ($size)")
+        },
+        "project open" => {
+            s.open(inv.text("path"))?
+            let file = s.opened()?
+            let first = kit.int(0)
+            let shapes = cells_with(file, first, "vertex")?.len()
+            let edges = cells_with(file, first, "edge")?.len()
+            answer(kit.dict([("action", kit.text("open_project")), ("path", kit.opt_text(s.path)), ("page_count", kit.uint(file.count("diagram"))), ("shape_count", kit.uint(shapes)), ("edge_count", kit.uint(edges))]), "Opened: ${inv.text("path")}")
+        },
+        "project save" => { let path = s.save(inv.text("path"))?; answer(kit.dict([("action", kit.text("save_project")), ("path", kit.text(path))]), "Saved to: $path") },
+        "project info" => {
+            let file = s.opened()?
+            let first = kit.int(0)
+            let pages = describe_pages(file)?
+            let shapes = describe_cells(file, first, "vertex")?
+            let edges = describe_cells(file, first, "edge")?
+            let page = file.children[page_at(file, first)?]
+            let model = page.children[model_in(page)?]
+            let canvas = kit.dict([
+                ("pageWidth", kit.text(model.get_or("pageWidth", "850"))), ("pageHeight", kit.text(model.get_or("pageHeight", "1100"))),
+                ("gridSize", kit.text(model.get_or("gridSize", "10"))), ("grid", kit.boolean(model.get_or("grid", "1") == "1")),
+            ])
+            answer(kit.dict([("project_path", kit.opt_text(s.path)), ("modified", kit.boolean(s.modified)), ("pages", pages), ("canvas", canvas), ("shapes", shapes), ("edges", edges)]), "Project info:")
+        },
+        _ => {
+            let d = kit.dict([])
+            for p in PRESETS { d.set(p.0, kit.text("${p.1}x${p.2}")) }
+            answer(d, "Page presets:")
+        },
+    }
+}
+
+/// `label`, `style` and `remove` are the same for shapes and connectors but for their words.
+fn edit_cell(inv: kit.Invocation, mut s: Session) -> Answer fails { kit.Fail } {
+    let shape = inv.path.starts_with("shape ")
+    let id = inv.text(if shape { "cell_id" } else { "edge_id" })
+    let page = inv.args.at("page")
+    let file = s.opened()?
+    let missing = kit.value_error("${if shape { "Cell" } else { "Connector" }} not found: $id")
+    let d = kit.dict([("action", .Null), ("id", kit.text(id))])
+    if inv.path == "shape remove" || inv.path == "connect remove" {
+        // The change counts from here on: a missing cell or page still rewrites the file.
+        s.modified = true
+        let found = remove_cell(mut file, page, id)?
+        s.file = .Some(move file)
+        if !found { fail if shape { kit.value_error("Shape not found: $id") } else { missing } }
+        d.set("action", kit.text(if shape { "remove_shape" } else { "remove_connector" }))
+        return answer(d, if shape { "Removed: $id" } else { "Removed connector: $id" })
+    }
+    if inv.path == "shape label" || inv.path == "connect label" {
+        s.modified = true
+        let .Some(path) = cell_path(file, id, page)? else { fail missing }
+        let cell = element_at(file, path)
+        cell.set("value", inv.text("label"))
+        replace_at(mut file, path, 0, move cell)
+        s.file = .Some(move file)
+        d.set("action", kit.text(if shape { "update_label" } else { "update_connector_label" }))
+        d.set("label", inv.args.at("label"))
+        return answer(d, "Updated label: $id")
+    }
+    let .Some(path) = cell_path(file, id, page)? else { fail missing }
+    s.modified = true
+    let key = inv.text("key")
+    let value = inv.text("value")
+    let cell = element_at(file, path)
+    cell.set("style", with_property(cell.get_or("style", ""), key, value))
+    replace_at(mut file, path, 0, move cell)
+    s.file = .Some(move file)
+    d.set("action", kit.text(if shape { "set_style" } else { "set_connector_style" }))
+    d.set("key", kit.text(key))
+    d.set("value", kit.text(value))
+    answer(d, "Style set: $key=$value")
+}
+
+fn shape(inv: kit.Invocation, mut s: Session) -> Answer needs { std.sys.Clock } fails { kit.Fail } {
+    if inv.path == "shape types" { return answer(listing(SHAPES), "Shape types:") }
+    let page = inv.args.at("page")
+    let id = inv.text("cell_id")
+    match inv.path {
+        "shape add" => {
+            let file = s.opened()?
+            let kind = inv.text("shape_type")
+            let label = inv.text("label")
+            if inv.opt_text("cell_id") is .Some(asked) { if cell_path(file, asked, page)?.is_some() { fail kit.value_error("Cell ID already exists: $asked") } } else { id = new_id("v") }
+            s.modified = true
+            let done = answer(kit.dict([
+                ("action", kit.text("add_shape")), ("id", kit.text(id)), ("shape_type", kit.text(kind)), ("label", kit.text(label)),
+                ("x", inv.args.at("x")), ("y", inv.args.at("y")), ("width", inv.args.at("width")), ("height", inv.args.at("height")),
+            ]), "Added $kind: $id")
+            let geometry: Vec<(str, str)> = []
+            for name in ["x", "y", "width", "height"] { geometry.push((name.clone(), kit.float_repr(inv.float(name)))) }
+            geometry.push(("as", "geometry"))
+            add_cell(mut file, page, kit.Element.with("mxCell", [("id", id), ("value", label), ("style", style_of(SHAPES, kind)), ("vertex", "1"), ("parent", "1")]), geometry)?
+            s.file = .Some(move file)
+            done
+        },
+        "shape list" => { let d = describe_cells(s.opened()?, page, "vertex")?; let n = d.len(); answer(d, "Shapes ($n):") },
+        "shape info" => {
+            let file = s.opened()?
+            let .Some(path) = cell_path(file, id, page)? else { fail kit.value_error("Cell not found: $id") }
+            let cell = element_at(file, path)
+            let d = describe_cell(cell)?
+            d.set("style_parsed", kit.Value.Dict { dict: parse_style(cell.get_or("style", "")) })
+            answer(d, "")
+        },
+        "shape move" | "shape resize" => {
+            let moving = inv.path == "shape move"
+            let (a, b) = if moving { ("x", "y") } else { ("width", "height") }
+            let file = s.opened()?
+            s.modified = true
+            if !set_geometry(mut file, page, id, [(a.clone(), inv.float(a)), (b.clone(), inv.float(b))])? { fail kit.value_error("Cell not found: $id") }
+            s.file = .Some(move file)
+            answer(kit.dict([("action", kit.text(if moving { "move_shape" } else { "resize_shape" })), ("id", kit.text(id)), (a, inv.args.at(a)), (b, inv.args.at(b))]), "${if moving { "Moved" } else { "Resized" }}: $id")
+        },
+        _ => edit_cell(inv, mut s)?,
+    }
+}
+
+fn connector(inv: kit.Invocation, mut s: Session) -> Answer needs { std.sys.Clock } fails { kit.Fail } {
+    let page = inv.args.at("page")
+    match inv.path {
+        "connect styles" => answer(listing(EDGES), "Edge styles:"),
+        "connect list" => { let d = describe_cells(s.opened()?, page, "edge")?; let n = d.len(); answer(d, "Connectors ($n):") },
+        "connect add" => {
+            let file = s.opened()?
+            let source = inv.text("source_id")
+            let target = inv.text("target_id")
+            let style = inv.text("edge_style")
+            let label = inv.text("label")
+            if cell_path(file, source, page)?.is_none() { fail kit.value_error("Source cell not found: $source") }
+            if cell_path(file, target, page)?.is_none() { fail kit.value_error("Target cell not found: $target") }
+            let id = if inv.opt_text("edge_id") is .Some(asked) { if cell_path(file, asked, page)?.is_some() { fail kit.value_error("Cell ID already exists: $asked") }; asked.clone() } else { new_id("e") }
+            s.modified = true
+            let done = answer(kit.dict([
+                ("action", kit.text("add_connector")), ("id", kit.text(id)), ("source", kit.text(source)), ("target", kit.text(target)), ("style", kit.text(style)), ("label", kit.text(label)),
+            ]), "Connected: $source → $target")
+            add_cell(mut file, page, kit.Element.with("mxCell", [("id", id), ("value", label), ("style", style_of(EDGES, style)), ("edge", "1"), ("parent", "1"), ("source", source), ("target", target)]), [("relative", "1"), ("as", "geometry")])?
+            s.file = .Some(move file)
+            done
+        },
+        _ => edit_cell(inv, mut s)?,
+    }
+}
+
+fn page(inv: kit.Invocation, mut s: Session) -> Answer needs { std.sys.Clock } fails { kit.Fail } {
+    let file = s.opened()?
+    let index = inv.args.at("page_index")
+    let shown = kit.show(index)
+    match inv.path {
+        "page add" => {
+            s.modified = true
+            let name = if inv.text("name").is_empty() { "Page-${file.count("diagram") + 1}" } else { inv.text("name") }
+            let id = new_id("diagram")
+            let _ = file.append(blank_page(id.clone(), name.clone(), kit.show(inv.args.at("width")), kit.show(inv.args.at("height"))))
+            // Saved even if another page then turns out to be unreadable.
+            s.file = .Some(file.clone())
+            let pages = describe_pages(file)?
+            answer(kit.dict([("action", kit.text("add_page")), ("diagram_id", kit.text(id)), ("page_count", kit.uint(pages.len())), ("name", kit.text(name))]), "Added page: $name")
+        },
+        "page remove" => {
+            s.modified = true
+            let pages = file.all("diagram")
+            if pages.len() <= 1 { fail kit.runtime_error("Cannot remove the last page") }
+            let .Some(i) = python_index(index, pages.len()) else { fail kit.index_error(if index.as_i64() >= 0 { "Page index $shown out of range" } else { below_range(index) }) }
+            file.remove_at(pages[i])
+            s.file = .Some(move file)
+            answer(kit.dict([("action", kit.text("remove_page")), ("removed_index", index), ("page_count", kit.uint(pages.len() - 1))]), "Removed page $shown")
+        },
+        "page rename" => {
+            s.modified = true
+            let name = inv.text("name")
+            let i = page_at(file, index)?
+            file.children[i].set("name", name)
+            s.file = .Some(move file)
+            answer(kit.dict([("action", kit.text("rename_page")), ("page_index", index), ("name", kit.text(name))]), "Renamed page $shown to: $name")
+        },
+        _ => { let d = describe_pages(file)?; let n = d.len(); answer(d, "Pages ($n):") },
+    }
+}
+
+/// Runs the command and returns what it prints.
+fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { kit.Fail, kit.Exit, std.os.Errno } {
+    let words = inv.path.split_once(" ") catch { std.NotFound { .. } => fail kit.no_repl(inv.prog) }
+    let a = match inv.path {
+        "project xml" => {
+            let file = s.opened()?
+            file.indent("  ")
+            return "${file.to_xml()}\n"
+        },
+        "export render" => { let d = export_render(inv, s)?; let made = if d.has("output") { d.at("output").as_text() } else { d.at("drawio_file").as_text() }; answer(d, "Exported to: $made") },
+        "export formats" => answer(export_formats(), "Export formats:"),
+        "session status" => answer(s.status(), "Session status:"),
+        "session undo" | "session redo" => answer(kit.dict([("action", kit.text(words.after)), ("success", kit.boolean(false))]), "Nothing to ${words.after}"),
+        "session save-state" => { let path = s.save_state()?; answer(kit.dict([("action", kit.text("save_session")), ("path", kit.text(path))]), "Session saved: $path") },
+        "session list" => { let d = list_sessions()?; let n = d.len(); answer(d, "Sessions ($n):") },
+        _ => match words.before { "project" => project(inv, mut s)?, "shape" => shape(inv, mut s)?, "connect" => connector(inv, mut s)?, _ => page(inv, mut s)? },
+    }
+    kit.render(a.data, a.message, js)
+}
+
+/// Prints an error the way the harness does.
+fn report(e: kit.Fail, js: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (label, prefix) = match e.kind {
+        "FileNotFoundError" => ("file_not_found", "Error"),
+        "FileExistsError" => ("file_exists", "Error"),
+        "ValueError" | "IndexError" | "RuntimeError" | "EntitiesForbidden" => (e.kind.clone(), "Error"),
+        _ => ("unexpected", "Unexpected error"),
+    }
+    if js { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(e.message)), ("type", kit.text(label))]))}\n")? }
+    else { std.sys.Stdio.write_err_bytes("$prefix: ${e.message}\n")? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let inv = kit.parse(SPEC, std.os.args())?
+            let js = inv.root.at("json_mode").truthy()
+            let id = inv.root.at("session_id").as_text()
+            let s = Session { id: if id.is_empty() { "session_${std.sys.Clock.wall().ns / 1_000_000_000}" } else { id }, path: .None, file: .None, modified: false }
+            let given = inv.root.at("project_path").as_text()
+            let said = ""
+            let wrong: Option<kit.Fail> = .None
+            try {
+                if !given.is_empty() { s.open(given)? }
+                inv.ready()?
+                said = run(inv, js, mut s)?
+            } catch { kit.Fail { kind, message } => { wrong = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) }, _ => ? }
+            // Save before printing: a reader that left must not cost the change.
+            let unsaved: Option<kit.Fail> = .None
+            if !given.is_empty() && s.modified && !inv.root.at("dry_run").truthy() {
+                try { let _ = s.save()? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
+            }
+            std.sys.Stdio.write_out(said)?
+            if wrong is .Some(e) { report(e, js)? }
+            if unsaved is .Some(e) { report(e, false)? }
+            if wrong.is_some() || unsaved.is_some() { 1 } else { 0 }
+        } catch {
+            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
+            std.sys.IoError { .. } | std.os.Errno { .. } => 1,
+        }
+    }
+}

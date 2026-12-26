@@ -145,55 +145,67 @@ pub fn Value.truthy(v: Value) -> bool {
 }
 /// The string itself, or "" when it isn't one.
 pub fn Value.as_text(v: Value) -> str { if v is .Str(s) { s.clone() } else { "" } }
-pub fn Value.as_i64(v: Value) -> i64 { match v { .Int(n) => n, .Float(x) => x.to_i64(), .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
-pub fn Value.as_f64(v: Value) -> f64 { match v { .Float(x) => x, .Int(n) => n.to_f64(), .Big(d) => std.num.parse_f64(d) ?? 0.0, .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 } }
+/// An integer outside i64 gives the nearest end of its range.
+pub fn Value.as_i64(v: Value) -> i64 { match v { .Big(d) => if d.starts_with("-") { std.i64.MIN } else { std.i64.MAX }, .Int(n) => n, .Float(x) => x.to_i64(), .Bool(b) => if b { 1 } else { 0 }, _ => 0 } }
+pub fn Value.as_f64(v: Value) -> f64 { match v { .Float(x) => x, .Int(n) => n.to_f64(), .Big(d) => parse_float(d) ?? 0.0, .Bool(b) => if b { 1.0 } else { 0.0 }, _ => 0.0 } }
 
-/// `int(text)`: an Int, or a Big when it doesn't fit; None where Python raises ValueError. ASCII digits only.
+// ── Numbers from text ────────────────────────────────────────────────────────
+
+/// Steps over digits, which underscores may separate, adding them to `out`.
+priv fn take_digits(s: str, mut at: u64, mut out: str) -> bool {
+    let from = at
+    while at < s.len() {
+        if std.text.is_ascii_digit(s.byte(at)) { out.push(s[at..at + 1]); at += 1; continue }
+        if s.byte(at) != '_' || at == from || at + 1 >= s.len() || !std.text.is_ascii_digit(s.byte(at + 1)) { break }
+        at += 1
+    }
+    at > from
+}
+/// `int(s)`: spaces around, a sign and "1_000" are fine. None is Python's ValueError.
 pub fn parse_int(s: str) -> Option<Value> {
     let t = strip(s)
-    let minus = t.starts_with("-")
-    let from: u64 = if minus || t.starts_with("+") { 1 } else { 0 }
-    let at = from
-    if !grouped(t, mut at) || at < t.len() { return .None }
-    let ds = t[from..at].clone().replace("_", "")
-    let zeros: u64 = 0
-    while zeros + 1 < ds.len() && ds.byte(zeros) == '0' { zeros += 1 }
-    let clean = "${if minus { "-" } else { "" }}${ds[zeros..ds.len()]}"
-    let n: Option<i64> = try std.num.parse_i64(clean)
-    .Some(match n { .Some(v) => int(v), .None => Value.Big { digits: clean } })
+    let at: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let digits = ""
+    if !take_digits(t, mut at, mut digits) || at < t.len() { return .None }
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    let plain = "${if t.starts_with("-") && digits[from..digits.len()] != "0" { "-" } else { "" }}${digits[from..digits.len()]}"
+    let n: Option<i64> = try std.num.parse_i64(plain)
+    .Some(match n { .Some(v) => int(v), .None => Value.Big { digits: plain } })
 }
 /// `int(number)`, whole however large; NaN and infinities, which Python refuses, give 0.
 pub fn trunc(v: Value) -> Value {
     let .Float(x) = v else { return match v { .Big(_) => v.clone(), _ => int(v.as_i64()) } }
     if std.f64.abs(x) < 9e18 { int(x.to_i64()) } else { parse_int(fixed(x, 0)) ?? int(0) }
 }
-/// `float(text)`; None where Python raises ValueError.
+/// `float(s)`. None is Python's ValueError.
 pub fn parse_float(s: str) -> Option<f64> {
     let t = std.text.lower(strip(s))
-    let at: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let negative = t.starts_with("-")
+    let at: u64 = if negative || t.starts_with("+") { 1 } else { 0 }
     let word = t[at..t.len()].clone()
-    if word != "inf" && word != "infinity" && word != "nan" {
-        let some = grouped(t, mut at)
-        if at < t.len() && t.byte(at) == '.' { at += 1; if grouped(t, mut at) { some = true } }
-        if !some { return .None }
-        if at < t.len() && t.byte(at) == 'e' {
-            at += 1
-            if at < t.len() && (t.byte(at) == '-' || t.byte(at) == '+') { at += 1 }
-            if !grouped(t, mut at) { return .None }
-        }
-        if at < t.len() { return .None }
+    if word == "nan" { return .Some(0.0 / 0.0) }
+    let infinite = if negative { -1.0 / 0.0 } else { 1.0 / 0.0 }
+    if word == "inf" || word == "infinity" { return .Some(infinite) }
+    let plain = "0"
+    let some = take_digits(t, mut at, mut plain)
+    if at < t.len() && t.byte(at) == '.' {
+        at += 1
+        plain.push(".")
+        if take_digits(t, mut at, mut plain) { some = true } else { plain.push("0") }
     }
-    try std.num.parse_f64(t.replace("_", ""))
-}
-/// Digits with single underscores between them.
-priv fn grouped(s: str, mut at: u64) -> bool {
-    let some = false
-    while at < s.len() {
-        if std.text.is_ascii_digit(s.byte(at)) { some = true; at += 1 }
-        else if some && s.byte(at) == '_' && at + 1 < s.len() && std.text.is_ascii_digit(s.byte(at + 1)) { at += 1 }
-        else { break }
+    if !some { return .None }
+    let small = false
+    if at < t.len() && t.byte(at) == 'e' {
+        at += 1
+        plain.push("e")
+        if at < t.len() && (t.byte(at) == '-' || t.byte(at) == '+') { small = t.byte(at) == '-'; if small { plain.push("-") }; at += 1 }
+        if !take_digits(t, mut at, mut plain) { return .None }
     }
-    some
+    if at < t.len() { return .None }
+    // What is left out of range is too big or too small, which Python doesn't mind.
+    let x = std.num.parse_f64(plain) ?? if small { 0.0 } else { 1.0 / 0.0 }
+    .Some(if negative { -x } else { x })
 }
 
 // ── Text ─────────────────────────────────────────────────────────────────────

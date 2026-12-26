@@ -14,8 +14,8 @@ fn call(argv: Vec<str>, seconds: u64) -> kit.Ran needs { std.sys.Process } fails
 }
 /// `os.path.getsize`
 fn file_size(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
-    let st = kit.stat(path) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.IoError { kind, path: path.clone() }) }
-    kit.uint(st.len)
+    if !kit.exists(path) { fail kit.os_fail(std.sys.io(.NotFound, path)) }
+    kit.int(kit.file_size(path))
 }
 
 fn probe(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {

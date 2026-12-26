@@ -322,7 +322,7 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
     if p.ty == "Int" || p.ty == "IntRange" {
         let .Some(v) = parse_int(s) else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid integer.") }
         if p.range is .Some(r) { if outside(v.as_f64(), r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${show(v)} is not in the range ${r.text}.") } }
-        return v
+        return move v
     }
     if p.ty == "Float" || p.ty == "FloatRange" {
         let .Some(v) = parse_float(s) else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid float.") }
@@ -341,8 +341,7 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
     }
     if p.path is .Some(rule) {
-        let st: Option<std.sys.Stat> = try stat(s)
-        if st is .Some(found) {
+        if stat(s) is .Some(found) {
             if !rule.file && !(found.kind is .Dir) { wrong = "is a file" }
             if !rule.dir && found.kind is .Dir { wrong = "is a directory" }
         } else if rule.exists { wrong = "does not exist" }

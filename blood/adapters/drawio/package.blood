@@ -1,0 +1,8 @@
+Package {
+    name: "drawio"
+    version: "1.0.0"
+    entry: "drawio.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

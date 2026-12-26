@@ -7,21 +7,18 @@ fn answer(line: str) -> str {
     match q.at("op").as_text() {
         "json" => try { let v = kit.loads(s)?; kit.dumps(kit.texts([kit.fingerprint(v), kit.dumps(v), kit.dumps(v, .{ indent: 2, sort_keys: true, ascii: false }), kit.show(v)])) } catch { kit.BadJson { message } => kit.dumps(kit.text(message)) },
         "fixed" => { let x = q.at("x").as_f64(); kit.dumps(kit.list([kit.text(kit.fixed(x, q.at("n").as_i64().to_u64())), kit.float(kit.round(x, q.at("n").as_i64().to_u64()))])) },
-        "num" => {
-            let n = kit.parse_int(s)
-            let x = kit.parse_float(s)
-            kit.dumps(kit.list([if n is .Some(v) { v.clone() } else { .Null }, if x is .Some(v) { kit.text(kit.float_repr(v)) } else { .Null }]))
-        },
-        "decode" => {
-            let bytes: Vec<u8> = q.at("b").items().map({ b => b.as_i64().to_u8() })
-            kit.dumps(kit.text(try { kit.decode_text(bytes)? } catch { kit.Fail { message, .. } => message.clone() }))
-        },
         "xml" => try {
             let e = kit.parse_xml(s)?
             let plain = e.to_xml([("svg", "urn:svg")])
             e.indent("  ")
             kit.dumps(kit.texts([plain, e.to_document([("svg", "urn:svg")])]))
         } catch { kit.BadXml { .. } => "\"bad\"" },
+        "decode" => {
+            let bytes: Vec<u8> = q.at("b").items().map({ b => b.as_i64().to_u8() })
+            kit.dumps(kit.text(try { kit.decode_text(bytes)? } catch { kit.Fail { message, .. } => message.clone() }))
+        },
+        "number" => kit.dumps(kit.texts([kit.show(kit.parse_int(s) ?? .Null), kit.show(if kit.parse_float(s) is .Some(x) { kit.float(x) } else { .Null })])),
+        "fault" => kit.dumps(kit.opt_text(kit.xml_fault(s))),
         _ => kit.dumps(kit.text(kit.iso(q.at("x").as_i64()))),
     }
 }

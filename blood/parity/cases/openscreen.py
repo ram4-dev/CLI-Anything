@@ -12,9 +12,10 @@ MEDIA = ("sh", f"cp '{V}'/*.* .")
 NEXT_SECOND = ("sh", "sleep 1.1")
 
 BINARY = "bytes"
+IDS = [r"\b(?:zoom|speed|trim|ann)_[0-9a-f]{8}\b"]
 MASKS = [
     (r"session_\d{10}", "session_<TIME>"), (r'"timestamp": \d+\.\d+', '"timestamp": <TIME>'), (r"timestamp: \d+\.\d+", "timestamp: <TIME>"),
-    (r"\b(zoom|speed|trim|ann)_[0-9a-f]{8}\b", r"\1_<ID>"), (r"openscreen_export_\w{8}", "openscreen_export_<ID>"),
+    (r"openscreen_export_\w{8}", "openscreen_export_<ID>"),
     # Addresses vary in length, so the 500 characters kept of ffmpeg's messages start at a different one.
     (r" @ 0x[0-9a-f]+", " @ <PTR>"), (r"stderr: [^\]\n]{0,40}\]", "stderr: <CUT>]"), (r"Qavg: [\d.]+|Qavg: nan", "Qavg: <NOISE>"), (r"elapsed=[\d:.]+", "elapsed=<TIME>"), (r"speed= *[\d.e+]+x", "speed=<TIME>"),
     # The folder, the times and the session differ between runs, and these are hashes of them.
@@ -59,13 +60,13 @@ CASES = [
     ("dry run", [NEW] + [["--dry-run", *S, "project", "set", "padding", "9"], ["--dry-run", *S, "zoom", "add", *T], P + ["project", "set", "padding", "8"]] + on("project", "info")),
     ("zoom", [NEW] + saved("zoom", "add", *T) + saved("zoom", "add", "--start", "50", "--end", "60", "--depth", "6", "--focus-x", "0", "--focus-y", "1", "--focus-mode", "auto") + on("zoom", "list") + on("project", "info") + on("session", "status")
         + saved("zoom", "add", *T, "--depth", "7") + saved("zoom", "add", *T, "--depth", "0") + saved("zoom", "add", *T, "--focus-x", "1.01") + saved("zoom", "add", *T, "--focus-y", "nan") + saved("zoom", "add", "--start", "-1", "--end", "5") + saved("zoom", "add", "--start", "5", "--end", "5")
-        + saved("zoom", "add", "--start", "9", "--end", "99999999999999999999") + saved("zoom", "add", "--start", "99999999999999999999", "--end", "9") + saved("zoom", "remove", "nada") + [["--json", *P, "zoom", "list"], S + ["zoom", "remove", "{ID}"], ["--json", *P, "zoom", "list"]]),
+        + saved("zoom", "add", "--start", "9", "--end", "99999999999999999999") + saved("zoom", "add", "--start", "99999999999999999999", "--end", "9") + saved("zoom", "remove", "nada") + [["--json", *P, "zoom", "list"], S + ["zoom", "remove", "{id 1}"], ["--json", *P, "zoom", "list"]]),
     ("speed", [NEW] + saved("speed", "add", *T) + saved("speed", "add", "--start", "0", "--end", "10", "--speed", "2") + saved("speed", "add", *T, "--speed", "3") + saved("speed", "add", *T, "--speed", "-1") + saved("speed", "add", *T, "--speed", "1") + saved("speed", "add", "--start", "9", "--end", "1") + on("speed", "list") + saved("speed", "remove", "ñ")
-        + [["--json", *P, "speed", "list"], S + ["speed", "remove", "{ID}"], P + ["speed", "list"]]),
-    ("trim", [NEW] + saved("trim", "add", *T) + saved("trim", "add", "--start", "0", "--end", "1") + saved("trim", "add", "--start", "-5", "--end", "1") + on("trim", "list") + saved("trim", "remove", "") + [["--json", *P, "trim", "list"], P + ["trim", "remove", "{ID}"], ["--json", *P, "trim", "remove", "{ID}"], P + ["trim", "list"]]),
+        + [["--json", *P, "speed", "list"], S + ["speed", "remove", "{id 1}"], P + ["speed", "list"]]),
+    ("trim", [NEW] + saved("trim", "add", *T) + saved("trim", "add", "--start", "0", "--end", "1") + saved("trim", "add", "--start", "-5", "--end", "1") + on("trim", "list") + saved("trim", "remove", "") + [["--json", *P, "trim", "list"], P + ["trim", "remove", "{id 1}"], ["--json", *P, "trim", "remove", "{id 1}"], P + ["trim", "list"]]),
     ("crop", [NEW] + on("crop", "get") + saved("crop", "set", "--x", "0.1", "--y", "0.25", "--width", "0.5", "--height", "0.75") + on("crop", "get") + saved("crop", "set") + saved("crop", "set", "--x", "-0.1") + saved("crop", "set", "--height", "1.0001") + saved("crop", "set", "--x", "0.5", "--width", "0.6") + saved("crop", "set", "--x", "0.0005") + saved("crop", "set", "--width", "nan") + on("crop", "get")),
     ("annotations", [NEW] + saved("annotation", "add-text", *T, "--text", "Hola, ¿qué tal? 🗺\n\"dos\"") + saved("annotation", "add-text", "--start", "1", "--end", "2", "--text", "", "--x", "-3", "--y", "1e-7", "--font-size", "-1", "--color", "rojo", "--bg-color", "") + saved("annotation", "add-text", "--start", "2", "--end", "1", "--text", "x")
-        + on("annotation", "list") + saved("annotation", "remove", "x") + [["--json", *P, "annotation", "list"], P + ["annotation", "remove", "{ID}"], P + ["annotation", "list"]]),
+        + on("annotation", "list") + saved("annotation", "remove", "x") + [["--json", *P, "annotation", "list"], P + ["annotation", "remove", "{id 1}"], P + ["annotation", "list"]]),
     ("hand-made regions", [file(zoomRegions=[region("b", 5, 6, extra=None), region("a", 5.0, 7), region("a", 1, 2), region(3, True, 2)], speedRegions=[region("x", "b", 1), region("y", "a", 1)], trimRegions=[region("t", [2], 0), region("u", [1, 5], 0)], annotationRegions=[], wallpaper={"a": [1], "b": {"c": 1.0}}, padding=1e22, cropRegion=[1, "dos", {"x": []}])] + flat(on, READS)
         + saved("zoom", "remove", "a") + saved("zoom", "remove", "3") + saved("zoom", "add", *T) + on("zoom", "list")),
     ("members of the wrong type", [step for ed in ({k: v for k in ("zoomRegions", "speedRegions", "trimRegions", "annotationRegions")} for v in (None, 5, "ab", {}, {"a": 1}, [1], [None], ["a"], [[]], [{}], [{"id": "a"}], [region("a", 1, 2), region("b", "1", 2)], [region("a", None, 2), region("b", None, 2)]))

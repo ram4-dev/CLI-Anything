@@ -49,6 +49,9 @@ fn Session.save(mut s: Session, to: str) -> str needs { std.sys.Fs, std.sys.Env 
     full
 }
 fn write(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    // This harness opens the file before it makes folders, so a file in the place of a folder is blamed on the whole path.
+    let below_file = try { let _ = std.sys.Fs.stat(path)?; false } catch { std.sys.IoError { kind, .. } => kind is .NotDir }
+    if below_file { fail kit.os_fail(std.sys.io(.NotDir, path)) }
     kit.save_project(path, body) catch { std.sys.IoError { kind, path: at } => fail kit.os_fail(std.sys.IoError { kind, path: at.clone() }) }
 }
 

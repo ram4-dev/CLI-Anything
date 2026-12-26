@@ -1,6 +1,7 @@
 """Random values, numbers, XML and dates through CPython and the Blood kit: every answer must be the same text."""
 import datetime, hashlib, json, random, struct, subprocess, sys
 from xml.etree import ElementTree as ET
+from defusedxml.ElementTree import fromstring as defused
 ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1); N = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
 CH = "ab ñ🗺\n\t\r\"'\\/<>&;é\x01\x7f\u2028=-0"
 def fp(v): return "sha256:" + hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -30,12 +31,24 @@ def xml_answer(s):
     try: e = ET.fromstring(s)
     except ET.ParseError: return "bad"
     a = ET.tostring(e, encoding="unicode"); ET.indent(e, "  "); return [a, "<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(e, encoding="unicode")]
-def tried(f, s):
-    try: return f(s)
-    except ValueError: return None
 def decoded(b):
     try: return b.decode().replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as e: return str(e)
+def attempt(f, s):
+    try: return str(f(s))
+    except ValueError: return "None"
+# Documents broken in one to three places. Inside a DTD the kit checks less than expat, so that stays out.
+DOCS = ["<?xml version='1.0' encoding='utf-8'?>\r\n<!-- hi - ho --><a>text &lt; <![CDATA[x]]> ]] é🗺<?pi x?></a>\n<!-- end -->", "<m>\n  <d id=\"d\" n=\"Pág 1\"><r><c id='0'/><c id=\"1\" v='a&amp;b &#10;'/></r></d>\n</m>",
+    "<!DOCTYPE html><html><b>x</b></html>", "<x:a xmlns:x='u' xmlns='v' x:b='1' b='2'><c xmlns=''/></x:a>", "{\"a\": 1}", "hello world", "<a>&#x41;&#65;</a>"]
+BITS = ["<", ">", "&", ";", "/", "?", "!", "-", "]]>", "'", '"', "=", " ", "\n", "\r", "\x01", "é", "\ufffe", "x:", "<a>", "</a>", "<b/>", "a='1'", "&#0;", "&zz;", "<!--", "-->", "<![CDATA[", "<?", "?>", "0", ":", "#", "%", "(", "|", "*"]
+def broken():
+    s = R.choice(DOCS)
+    for _ in range(R.randrange(4)):
+        i = R.randrange(len(s) + 1); k = R.randrange(4); s = s[:i] if k == 0 else s[:i] + s[i + R.randrange(1, 6):] if k == 1 else s[:i] + R.choice(BITS) + s[i:]
+    return s
+def fault(s):
+    try: defused(s.encode()); return None
+    except (ET.ParseError, ValueError) as e: return str(e)
 Q = []
 for _ in range(N):
     v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
@@ -48,11 +61,12 @@ for _ in range(N):
     if not 1e15 <= abs(x) < float('inf'): Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
     s = ET.tostring(el(), encoding="unicode"); Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     i = R.randrange(len(s)); s = s[:i] + s[i + 1:]; Q.append(({"op": "xml", "s": s}, xml_answer(s)))
-    s = "".join(R.choice(["0", "1", "9", "00", "12345678901", "_", ".", "e", "E", "+", "-", " ", "\u3000", "inf", "nan", "Infinity", "x", ""]) for _ in range(R.randrange(1, 6)))
-    f = tried(float, s); Q.append(({"op": "num", "s": s}, [tried(int, s), None if f is None else repr(f)]))
     b = bytearray(txt().encode() + R.choice([b"", b"\r\n", "\u20ac\U0001f5fa\ud7ff".encode()]))
     if b and R.random() < .8: i = R.randrange(len(b)); b[i:i + R.randrange(3)] = R.randbytes(R.randrange(2))
     Q.append(({"op": "decode", "b": list(b)}, decoded(bytes(b))))
+    s = broken()
+    if ("encoding" not in s or "'utf-8'" in s) and s.count("<!DOCTYPE") == s.count("<!DOCTYPE html>"): Q.append(({"op": "fault", "s": s}, fault(s)))
+    s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8))) if R.random() < .7 else repr(num()); Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
 p = subprocess.run([sys.argv[1]], input="".join(json.dumps(q) + "\n" for q, _ in Q).encode(), capture_output=True)
 out = p.stdout.decode().split("\n")[:-1]; bad = {}
