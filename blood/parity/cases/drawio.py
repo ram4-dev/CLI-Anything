@@ -1,4 +1,4 @@
-import os, pathlib, stat, tempfile
+import atexit, pathlib, shutil, tempfile
 IDS = [r"\b(?:v|e|diagram)_\d{15,}"]
 MASKS = [(r"session_\d{10}\b", "session_<NOW>"), (r'(timestamp"?: )\d{10}\.\d+', r"\1<NOW>"), (r"tmp[a-z0-9_]{8}\.drawio", "tmp<RANDOM>.drawio"), (r"/tmp/drawio-fakes-\w+", "<FAKES>")]
 
@@ -25,7 +25,7 @@ BROKEN = {
 SHAPED = {"no pages": "<mxfile/>", "other root": "<svg><g/></svg>", "no model": "<mxfile><diagram>7V1bc6M4</diagram></mxfile>", "no root": "<mxfile><diagram><mxGraphModel/></diagram></mxfile>", "bad number": page("<mxCell id='a' vertex='1'><mxGeometry x='wide' y='1_0' width=' 5 ' height='-Infinity'/></mxCell>")}
 
 # Stand-ins for the app. They note how they were called in the working folder.
-FAKES = pathlib.Path(tempfile.mkdtemp(prefix="drawio-fakes-", dir="/tmp"))
+FAKES = pathlib.Path(tempfile.mkdtemp(prefix="drawio-fakes-", dir="/tmp")); atexit.register(shutil.rmtree, FAKES)
 def fake(name, body, program="draw.io", mode=0o755):
     f = FAKES / name / program; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(body); f.chmod(mode)
     return ("env", {"PATH": f"{FAKES / name}:/usr/bin:/bin"})
