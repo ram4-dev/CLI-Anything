@@ -6,6 +6,7 @@ fn answer(line: str) -> str {
     let s = q.at("s").as_text()
     match q.at("op").as_text() {
         "json" => try { let v = kit.loads(s)?; kit.dumps(kit.texts([kit.fingerprint(v), kit.dumps(v), kit.dumps(v, .{ indent: 2, sort_keys: true, ascii: false }), kit.show(v)])) } catch { kit.BadJson { message } => kit.dumps(kit.text(message)) },
+        "lower" => kit.dumps(kit.text(kit.lower(s))),
         "fixed" => { let x = q.at("x").as_f64(); kit.dumps(kit.list([kit.text(kit.fixed(x, q.at("n").as_i64().to_u64())), kit.float(kit.round(x, q.at("n").as_i64().to_u64()))])) },
         "xml" => try {
             let e = kit.parse_xml(s)?
