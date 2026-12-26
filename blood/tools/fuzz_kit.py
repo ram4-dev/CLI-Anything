@@ -31,6 +31,9 @@ def xml_answer(s):
     try: e = ET.fromstring(s)
     except ET.ParseError: return "bad"
     a = ET.tostring(e, encoding="unicode"); ET.indent(e, "  "); return [a, "<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(e, encoding="unicode")]
+def decoded(b):
+    try: return b.decode().replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as e: return str(e)
 def attempt(f, s):
     try: return str(f(s))
     except ValueError: return "None"
@@ -54,10 +57,13 @@ for _ in range(N):
     except json.JSONDecodeError as e: want = str(e)
     except (ValueError, RecursionError): continue
     if "\\ud" not in b: Q.append(({"op": "json", "s": b}, want))
-    x, n = float(num()), R.randrange(7)
-    if abs(x) < 1e15: Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
+    x, n = R.choice([float(num())] * 30 + [float('nan'), float('inf'), -float('inf')]), R.randrange(7)
+    if not 1e15 <= abs(x) < float('inf'): Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
     s = ET.tostring(el(), encoding="unicode"); Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     i = R.randrange(len(s)); s = s[:i] + s[i + 1:]; Q.append(({"op": "xml", "s": s}, xml_answer(s)))
+    b = bytearray(txt().encode() + R.choice([b"", b"\r\n", "\u20ac\U0001f5fa\ud7ff".encode()]))
+    if b and R.random() < .8: i = R.randrange(len(b)); b[i:i + R.randrange(3)] = R.randbytes(R.randrange(2))
+    Q.append(({"op": "decode", "b": list(b)}, decoded(bytes(b))))
     s = broken()
     if ("encoding" not in s or "'utf-8'" in s) and s.count("<!DOCTYPE") == s.count("<!DOCTYPE html>"): Q.append(({"op": "fault", "s": s}, fault(s)))
     s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8))) if R.random() < .7 else repr(num()); Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
@@ -66,7 +72,7 @@ p = subprocess.run([sys.argv[1]], input="".join(json.dumps(q) + "\n" for q, _ in
 out = p.stdout.decode().split("\n")[:-1]; bad = {}
 if len(out) != len(Q): sys.exit(f"answers {len(out)} of {len(Q)}; {p.stderr.decode()[-400:]}")
 for (q, want), got in zip(Q, out):
-    if json.loads(got) != want or repr(json.loads(got)) != repr(want): bad.setdefault(q["op"], []).append((q, want, json.loads(got)))
+    if repr(json.loads(got)) != repr(want): bad.setdefault(q["op"], []).append((q, want, json.loads(got)))
 for op, l in bad.items():
     print(op, len(l), "differences")
     for q, w, g in l[:3]: print("  in  ", repr(q)[:700], "\n  py  ", repr(w)[:700], "\n  blood", repr(g)[:700])

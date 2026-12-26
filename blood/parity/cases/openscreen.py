@@ -1,0 +1,137 @@
+"""Projects are JSON, so most cases leave one behind to compare. Video cases render real clips from synthetic ones."""
+import atexit, json, pathlib, shutil, subprocess, sys, tempfile
+
+V = pathlib.Path(tempfile.mkdtemp(prefix="openscreen-media-", dir="/tmp")).resolve(); atexit.register(shutil.rmtree, V, True)
+FF = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]; X = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+for args in (["testsrc=d=2:s=320x180:r=30", "-f", "lavfi", "-i", "sine=d=2", *X, "-c:a", "aac", "v.mp4"], ["testsrc2=d=1:s=180x240:r=12", *X, "mudo ñ.mp4"], ["sine=d=1", "tono.wav"], ["testsrc=d=1:s=64x64:r=1", "-frames:v", "1", "foto.png"]):
+    subprocess.run(FF + args, cwd=V, check=True)
+(V / "roto.mp4").write_bytes(b"no soy un video"); (V / "vacio.mp4").write_bytes(b"")
+MEDIA = ("sh", f"cp '{V}'/*.* .")
+
+# Bundles are named by the second: two captures in the same one collide, in both versions.
+NEXT_SECOND = ("sh", "sleep 1.1")
+
+BINARY = "bytes"
+IDS = [r"\b(?:zoom|speed|trim|ann)_[0-9a-f]{8}\b"]
+MASKS = [
+    (r"session_\d{10}", "session_<TIME>"), (r'"timestamp": \d+\.\d+', '"timestamp": <TIME>'), (r"timestamp: \d+\.\d+", "timestamp: <TIME>"),
+    (r"openscreen_export_\w{8}", "openscreen_export_<ID>"),
+    # Addresses vary in length, so the 500 characters kept of ffmpeg's messages start at a different one.
+    (r" @ 0x[0-9a-f]+", " @ <PTR>"), (r"stderr: [^\]\n]{0,40}\]", "stderr: <CUT>]"), (r"Qavg: [\d.]+|Qavg: nan", "Qavg: <NOISE>"), (r"elapsed=[\d:.]+", "elapsed=<TIME>"), (r"speed= *[\d.e+]+x", "speed=<TIME>"),
+    # The folder, the times and the session differ between runs, and these are hashes of them.
+    (r"sha256:[0-9a-f]{64}", "<SHA>"), (r"\d{8}T\d{6}Z_[0-9a-f]{8}_", "<TIME>_<SHA>_"),
+]
+
+both = lambda *a: [list(a), ["--json", *a]]
+P = ["--project", "p.openscreen"]; S = ["-s", *P]
+on = lambda *a: [P + list(a), ["--json"] + P + list(a)]
+saved = lambda *a: [S + list(a), ["--json"] + S + list(a)]
+NEW = ["project", "new", "-o", "p.openscreen"]
+region = lambda i, a, b, **k: {"id": i, "startMs": a, "endMs": b, **k}
+def file(path="p.openscreen", top=None, **editor): return ("write", path, json.dumps({"version": 2, "editor": editor, **(top or {})}))
+def movie(path="v.mp4", **editor): return file(top={"media": {"screenVideoPath": path}}, **editor)
+COMMANDS = {"project": "new open save info set-video set", "zoom": "list add remove", "speed": "list add remove", "trim": "list add remove", "crop": "get set", "annotation": "list add-text remove",
+            "media": "probe check thumbnail", "export": "presets render", "preview": "recipes capture latest", "session": "status undo redo save list"}
+T = ["--start", "100", "--end", "900"]
+NEEDS_PROJECT = [["project", "save"], ["project", "info"], ["project", "set-video", "x"], ["project", "set", "padding", "1"], ["crop", "get"], ["crop", "set"], ["export", "render", "o.mp4"], ["preview", "capture"], ["annotation", "add-text", *T, "--text", "x"],
+                 *[[k, "list"] for k in ("zoom", "speed", "trim", "annotation")], *[[k, "remove", "x"] for k in ("zoom", "speed", "trim", "annotation")], *[[k, "add", *T] for k in ("zoom", "speed", "trim")]]
+READS = [["project", "info"], ["zoom", "list"], ["speed", "list"], ["trim", "list"], ["annotation", "list"], ["crop", "get"], ["session", "status"]]
+WRITES = [["zoom", "add", *T], ["speed", "add", *T], ["trim", "add", *T], ["annotation", "add-text", *T, "--text", "x"], ["zoom", "remove", "a"], ["speed", "remove", "a"], ["trim", "remove", "a"], ["annotation", "remove", "a"], ["crop", "set"], ["project", "set", "padding", "3"]]
+flat = lambda f, cmds: [s for c in cmds for s in f(*c)]
+SETTINGS = [("aspectRatio", "9:16"), ("aspectRatio", "2:1"), ("aspectRatio", "1"), ("wallpaper", "solid_light"), ("wallpaper", "Ñandú 🗺"), ("wallpaper", ""), ("wallpaper", "TRUE"), ("padding", "0"), ("padding", "100"), ("padding", "101"), ("padding", "45.7"), ("padding", "abc"),
+            ("padding", "nan"), ("padding", "inf"), ("padding", "1e30"), ("padding", "true"), ("padding", ""), ("padding", "1_0"), ("padding", "1__0"), ("padding", " 7 "), ("borderRadius", "24"), ("borderRadius", "99999999999999999999999"), ("shadowIntensity", "0.35"), ("shadowIntensity", "1.5"),
+            ("shadowIntensity", "x y"), ("shadowIntensity", "nan"), ("motionBlurAmount", "1"), ("motionBlurAmount", "2"), ("motionBlurAmount", "false"), ("showBlur", "true"), ("showBlur", "False"), ("exportQuality", "source"), ("exportQuality", "best"), ("exportFormat", "gif"), ("exportFormat", "1.50"),
+            ("gifFrameRate", "20"), ("gifFrameRate", "1e2"), ("gifFrameRate", "007"), ("gifLoop", "no"), ("gifSizePreset", "Infinity"), ("webcamLayoutPreset", "it's"), ("webcamMaskShape", "\"c\""), ("cropRegion", "{}"), ("nada", "1"), ("", "")]
+
+CASES = [
+    ("help", [["--help"], ["--version"], ["--json", "--version"]] + [[g, "--help"] for g in COMMANDS] + [[g, c, "--help"] for g, l in COMMANDS.items() for c in l.split()]),
+    ("usage", [["nope"], ["zoom", "nope"], ["project"], ["project", "open"], ["project", "open", "a", "b"], ["project", "set", "padding"], ["project", "set", "padding", "-5"], ["project", "set", "--", "padding", "-5"], ["zoom", "add"], ["zoom", "add", "--start", "1"], ["zoom", "add", "--start", "uno", "--end", "2"],
+        ["zoom", "add", "--start", "1.5", "--end", "2"], ["zoom", "add", *T, "--focus-x", "medio"], ["zoom", "add", *T, "--foco", "1"], ["speed", "add", *T, "--speed", ""], ["annotation", "add-text", *T], ["annotation", "add-text", *T, "--text"], ["media", "thumbnail", "a"], ["media", "thumbnail", "a", "b", "-t", "x"],
+        ["--sesion", "x", "session", "status"], ["--project"], ["-x"], ["export", "render"], ["preview", "capture", "--force=1"], ["session", "status", "x"]]),
+    ("no project", flat(both, NEEDS_PROJECT) + both("session", "status") + both("preview", "latest")),
+    ("new", both("project", "new") + both("project", "new", "-v", "clip ñ.mp4") + both("project", "new", "-v", "", "-o", "") + both("project", "new", "-v", "../x/./y.mp4", "-o", "hondo/de/verdad/p.openscreen") + [["--json", "project", "open", "hondo/de/verdad/p.openscreen"], ["-s", "project", "new", "-o", "otro.openscreen"]]),
+    ("open and save", [NEW] + both("project", "open", "p.openscreen") + on("project", "info") + on("project", "save") + on("project", "save", "-o", "copia/á 🗺.openscreen") + on("project", "save", "-o", "") + both("project", "open", "copia/á 🗺.openscreen") + both("project", "open", "{WORK}/p.openscreen")
+        + both("project", "open", "nada.openscreen") + both("project", "open", "copia") + both("project", "open", "") + on("project", "save", "-o", "copia") + on("project", "save", "-o", "p.openscreen/x") + on("project", "save", "-o", "/nada/de/x.json")),
+    ("read-only file", [NEW, ("sh", "chmod 444 p.openscreen")] + on("project", "save") + saved("project", "set", "padding", "9") + on("project", "info")),
+    ("permissions kept", [NEW, ("sh", "chmod 600 p.openscreen; ln -s p.openscreen l")] + [["-s", "--project", "l", "project", "set", "padding", "9"], ("sh", "ls -l | awk '{print $1, $9, $10, $11}' > modes.txt")]),
+    ("broken files", [("write", "a", ""), ("write", "b", "{"), ("write", "c", "[]"), ("write", "d", "{\"editor\": {},}"), ("write", "e", '{"version": 1}'), ("write", "f", "{\r\n\"a\": 1\r\n\"b\"}"), ("write", "g", "\ufeff{}"), ("write", "h", '"editor"'), ("sh", r"printf '{\"editor\": \"\303(\"}' > i; printf '\377' > j; printf '{\"a\":\"\342\202' > k")] + flat(both, [["project", "open", f] for f in "abcdefghijk"])),
+    ("set video", [NEW, MEDIA] + on("project", "set-video", "v.mp4") + on("project", "set-video", "mudo ñ.mp4") + on("project", "set-video", "nada.mp4") + on("project", "set-video", ".") + on("project", "info")),
+    ("settings", [NEW] + [["-s", "--json", *P, "project", "set", "--", k, v] for k, v in SETTINGS] + [P + ["project", "set", "--", k, v] for k, v in SETTINGS] + on("project", "info")),
+    ("dry run", [NEW] + [["--dry-run", *S, "project", "set", "padding", "9"], ["--dry-run", *S, "zoom", "add", *T], P + ["project", "set", "padding", "8"]] + on("project", "info")),
+    ("zoom", [NEW] + saved("zoom", "add", *T) + saved("zoom", "add", "--start", "50", "--end", "60", "--depth", "6", "--focus-x", "0", "--focus-y", "1", "--focus-mode", "auto") + on("zoom", "list") + on("project", "info") + on("session", "status")
+        + saved("zoom", "add", *T, "--depth", "7") + saved("zoom", "add", *T, "--depth", "0") + saved("zoom", "add", *T, "--focus-x", "1.01") + saved("zoom", "add", *T, "--focus-y", "nan") + saved("zoom", "add", "--start", "-1", "--end", "5") + saved("zoom", "add", "--start", "5", "--end", "5")
+        + saved("zoom", "add", "--start", "9", "--end", "99999999999999999999") + saved("zoom", "add", "--start", "99999999999999999999", "--end", "9") + saved("zoom", "remove", "nada") + [["--json", *P, "zoom", "list"], S + ["zoom", "remove", "{id 1}"], ["--json", *P, "zoom", "list"]]),
+    ("speed", [NEW] + saved("speed", "add", *T) + saved("speed", "add", "--start", "0", "--end", "10", "--speed", "2") + saved("speed", "add", *T, "--speed", "3") + saved("speed", "add", *T, "--speed", "-1") + saved("speed", "add", *T, "--speed", "1") + saved("speed", "add", "--start", "9", "--end", "1") + on("speed", "list") + saved("speed", "remove", "ñ")
+        + [["--json", *P, "speed", "list"], S + ["speed", "remove", "{id 1}"], P + ["speed", "list"]]),
+    ("trim", [NEW] + saved("trim", "add", *T) + saved("trim", "add", "--start", "0", "--end", "1") + saved("trim", "add", "--start", "-5", "--end", "1") + on("trim", "list") + saved("trim", "remove", "") + [["--json", *P, "trim", "list"], P + ["trim", "remove", "{id 1}"], ["--json", *P, "trim", "remove", "{id 1}"], P + ["trim", "list"]]),
+    ("crop", [NEW] + on("crop", "get") + saved("crop", "set", "--x", "0.1", "--y", "0.25", "--width", "0.5", "--height", "0.75") + on("crop", "get") + saved("crop", "set") + saved("crop", "set", "--x", "-0.1") + saved("crop", "set", "--height", "1.0001") + saved("crop", "set", "--x", "0.5", "--width", "0.6") + saved("crop", "set", "--x", "0.0005") + saved("crop", "set", "--width", "nan") + on("crop", "get")),
+    ("annotations", [NEW] + saved("annotation", "add-text", *T, "--text", "Hola, ¿qué tal? 🗺\n\"dos\"") + saved("annotation", "add-text", "--start", "1", "--end", "2", "--text", "", "--x", "-3", "--y", "1e-7", "--font-size", "-1", "--color", "rojo", "--bg-color", "") + saved("annotation", "add-text", "--start", "2", "--end", "1", "--text", "x")
+        + on("annotation", "list") + saved("annotation", "remove", "x") + [["--json", *P, "annotation", "list"], P + ["annotation", "remove", "{id 1}"], P + ["annotation", "list"]]),
+    ("hand-made regions", [file(zoomRegions=[region("b", 5, 6, extra=None), region("a", 5.0, 7), region("a", 1, 2), region(3, True, 2)], speedRegions=[region("x", "b", 1), region("y", "a", 1)], trimRegions=[region("t", [2], 0), region("u", [1, 5], 0)], annotationRegions=[], wallpaper={"a": [1], "b": {"c": 1.0}}, padding=1e22, cropRegion=[1, "dos", {"x": []}])] + flat(on, READS)
+        + saved("zoom", "remove", "a") + saved("zoom", "remove", "3") + saved("zoom", "add", *T) + on("zoom", "list")),
+    ("members of the wrong type", [step for ed in ({k: v for k in ("zoomRegions", "speedRegions", "trimRegions", "annotationRegions")} for v in (None, 5, "ab", {}, {"a": 1}, [1], [None], ["a"], [[]], [{}], [{"id": "a"}], [region("a", 1, 2), region("b", "1", 2)], [region("a", None, 2), region("b", None, 2)]))
+        for step in [file(**ed)] + flat(on, READS) + flat(on, WRITES)]),
+    ("editor of the wrong type", [step for ed in (None, 7, "texto", [], [1]) for step in [("write", "p.openscreen", json.dumps({"editor": ed, "media": ed}))] + flat(on, READS) + flat(on, WRITES) + on("project", "set-video", "p.openscreen") + on("export", "render", "o.mp4") + on("preview", "capture")]),
+    ("sessions", both("session", "list") + [["--session", "uno", "session", "save"], ["--json", "--session", "dos ñ", "session", "save"], NEW, ["--session", "a/b", *P, "session", "save"], ["--session", "../fuera", "session", "save"], ["--session", "tres", *P, "session", "save"], ["session", "save"]] + both("session", "list")
+        + [("sh", "cd ../home/.openscreen-cli/sessions; echo '{' > malo.json; echo '{\"b\": 1}' > viejo.json; mkdir carpeta.json; echo 1 > otro.txt; echo '{}' > .oculto.json")] + both("session", "list") + both("--session", "x y", "session", "status") + both("--session", "", "session", "status") + on("session", "status") + on("session", "undo") + on("session", "redo")
+        + [("sh", "echo '[1]' > ../home/.openscreen-cli/sessions/lista.json")] + both("session", "list") + [("sh", "printf '\\377' > ../home/.openscreen-cli/sessions/lista.json")] + both("session", "list")),
+    ("session times of another type", [("sh", "mkdir -p ../home/.openscreen-cli/sessions; cd ../home/.openscreen-cli/sessions; echo '{\"timestamp\": \"x\"}' > a.json; echo '{\"timestamp\": \"y\"}' > b.json")] + both("session", "list")),
+    ("session folder unwritable", [("sh", "touch ../home/.openscreen-cli")] + both("session", "save")),
+    ("media", [MEDIA] + flat(both, [["media", c, f] for c in ("probe", "check") for f in ("v.mp4", "mudo ñ.mp4", "foto.png", "tono.wav", "roto.mp4", "vacio.mp4", "nada.mp4", ".", "", "{WORK}/v.mp4")])),
+    ("thumbnail", [MEDIA] + both("media", "thumbnail", "v.mp4", "a.jpg") + both("media", "thumbnail", "v.mp4", "b ñ.jpg", "-t", "1.25") + both("media", "thumbnail", "v.mp4", "c.png", "-t", "1") + both("media", "thumbnail", "v.mp4", "tarde.jpg", "-t", "99") + both("media", "thumbnail", "v.mp4", "antes.jpg", "-t", "-1")
+        + both("media", "thumbnail", "nada.mp4", "d.jpg") + both("media", "thumbnail", "v.mp4", "no/existe/d.jpg") + both("media", "thumbnail", "roto.mp4", "d.jpg") + both("media", "thumbnail", "v.mp4", "")),
+    ("without ffmpeg", [MEDIA, movie(), ("env", {"PATH": "/usr/bin:/bin"})] + both("media", "probe", "v.mp4") + both("media", "check", "v.mp4") + both("media", "check", "nada") + both("media", "thumbnail", "v.mp4", "a.jpg") + on("export", "render", "o.mp4") + both("export", "presets")),
+    ("lists of what there is", both("export", "presets") + both("preview", "recipes")),
+    ("render plain", [MEDIA, NEW, P + ["project", "set-video", "v.mp4"], ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"]] + [P + ["export", "render", "a.mp4"], ["--json", *P, "export", "render", "b.mp4"]]),
+    ("render everything", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"], S + ["zoom", "add", "--start", "200", "--end", "900", "--depth", "4", "--focus-x", "0.9", "--focus-y", "0.02"], S + ["speed", "add", "--start", "500", "--end", "1300", "--speed", "0.25"], S + ["trim", "add", "--start", "1300", "--end", "1500"],
+        S + ["speed", "add", "--start", "1600", "--end", "1900", "--speed", "2"], S + ["project", "set", "aspectRatio", "1:1"], S + ["project", "set", "padding", "20"], S + ["project", "set", "wallpaper", "gradient_sunset"], S + ["annotation", "add-text", *T, "--text", "Hola"], P + ["export", "render", "todo.mp4"],
+        S + ["crop", "set", "--x", "0.1", "--y", "0.2", "--width", "0.6", "--height", "0.7"], S + ["project", "set", "aspectRatio", "9:16"], ["--json", *P, "export", "render", "recorte.mkv"],
+        # Matroska files carry random ids: compare what they show.
+        ("sh", "ffprobe -v error -show_entries stream=codec_name,width,height,nb_read_frames,r_frame_rate:format=duration -count_frames -of json recorte.mkv > recorte.json; ffmpeg -v error -i recorte.mkv -f framemd5 recorte.md5; rm recorte.mkv")]),
+    ("render without sound", [MEDIA, movie("mudo ñ.mp4", speedRegions=[region("s", 0, 500, speed=1.75)], cropRegion={"x": 0, "y": 0.0, "width": 1.0, "height": 1}, aspectRatio="4:3", wallpaper="solid_light", padding=0), P + ["export", "render", "o ñ.mp4"]]),
+    ("render odd numbers", [MEDIA, movie(zoomRegions=[region("z", 0, 700, focus={"cx": 0.5, "cy": 7}, depth=9), region("y", 100, 300, focus={"cx": 0, "cy": 0})], speedRegions=[region("s", 1000, 1500, speed=5), region("r", 1500, 1700, speed=0.2), region("q", 1700.5, 9999, speed=True)], trimRegions=[region("t", 1980, 1981), region("u", -5, 20)], cropRegion={"x": "0", "y": False, "width": 0.501, "height": 1, "z": 1}, aspectRatio="7:3", wallpaper=None, padding=True), ["--json", *P, "export", "render", "o.mp4"]]),
+    ("render all trimmed", [MEDIA, movie(trimRegions=[region("t", 0, 5000)]), P + ["export", "render", "o.mp4"]]),
+    ("render from an older project", [MEDIA, file(top={"videoPath": "mudo ñ.mp4"}), ["--json", *P, "export", "render", "o.mp4"], P + ["preview", "capture", "--recipe", "nada"]]),
+    ("render refuses", [MEDIA] + [step for f in (file(), movie("nada.mp4"), movie(""), movie("."), movie(5), movie([1]), movie({"a": 1}), movie(2.5), file(top={"media": None}), file(top={"media": []}), movie("roto.mp4"), movie("tono.wav")) for step in [f] + on("export", "render", "o.mp4")]),
+    ("render of broken members", [MEDIA] + [step for ed in (dict(zoomRegions=5), dict(zoomRegions=[1]), dict(zoomRegions=[{}]), dict(speedRegions=[{"startMs": 1}]), dict(speedRegions=[region("a", "0", 1)]), dict(speedRegions=[region("a", 0, 900)]), dict(trimRegions=[region("a", 0, None)]), dict(trimRegions=None), dict(cropRegion=None), dict(cropRegion={}), dict(cropRegion=[]), dict(cropRegion="x"),
+        dict(cropRegion={"x": None, "y": 0, "width": 1, "height": 1}), dict(cropRegion={"x": "0.1", "y": 0, "width": 1, "height": 1}), dict(cropRegion={"x": 0, "y": 0, "width": [], "height": 1}), dict(cropRegion={"x": 0, "y": 0, "width": 1, "height": 0}), dict(padding=250), dict(padding="5"), dict(padding=None), dict(padding=float("nan")), dict(padding=float("inf")),
+        dict(aspectRatio=[]), dict(aspectRatio={})) for step in [movie(**ed)] + on("export", "render", "o.mp4")]),
+    ("render fails halfway", [MEDIA] + [step for ed in (dict(zoomRegions=[region("a", 0, 900)]), dict(zoomRegions=[region("a", 0, 900, focus={"cx": "0", "cy": 0})]), dict(zoomRegions=[region("a", 0, 900, focus=None)]), dict(zoomRegions=[region("a", 900, 1900, depth=[])]), dict(speedRegions=[region("a", 900, 1900, speed="2")]),
+        dict(speedRegions=[region("a", 0, 900, speed=0)]), dict(speedRegions=[region("a", 0, 900, speed=None)]), dict(speedRegions=[region("a", 0, 900, speed=float("nan"))]), dict(wallpaper=[]), dict(cropRegion={"x": 0.5, "y": 0, "width": 1, "height": 1}), dict(cropRegion={"x": 0, "y": 0, "width": 0, "height": 1}), dict(padding=249), dict(padding=400)) for step in [movie(**ed)] + on("export", "render", "o.mp4")] + [movie()] + on("export", "render", "no/existe/o.mp4") + on("export", "render", "o.zzz")),
+    ("links", [movie("l.mp4"), MEDIA, ("sh", "ln -s v.mp4 l.mp4; ln -s nada roto; mkdir d; ln -s d ld; ln -s p.openscreen lp"), ["-s", "--project", "lp", "zoom", "add", *T], ["project", "open", "ld"], ["project", "open", "roto"], ["media", "probe", "l.mp4"], ["media", "check", "roto"], ["media", "thumbnail", "l.mp4", "ld/a.jpg"],
+        ["--session", "x", "--project", "lp", "preview", "capture"], ["--session", "x", "--project", "lp", "preview", "capture"]]),
+    ("numbers as Python reads them", [step for n in ("1_000", " 5 ", "+5", "5+", "_1", "1__0", "00012", "-0", "0x5", "\u00a07", "1e3") for step in both("zoom", "add", "--start", n, "--end", "5") + both("media", "thumbnail", "nada", "x", "-t", n)]),
+    # The bundle was made by the Python version: finding it means every hash is the same.
+    ("preview of the other version", [("call", lambda: shared_bundle())] + both("--session", "comun", "--project", str(V / "comun/p.openscreen"), "preview", "capture") + both("--project", str(V / "comun/p.openscreen"), "preview", "latest")),
+    ("preview", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "demo.v1.openscreen"]] + [["--session", "fija", "--project", "demo.v1.openscreen", *a] for a in (["preview", "capture"], ["--json", "preview", "capture"], ["preview", "latest"], ["--json", "preview", "latest", "--recipe", "quick"], ["preview", "latest", "--recipe", "otra"], ["--json", "preview", "capture", "--root-dir", "aparte/é"], ["--json", "preview", "latest", "--root-dir", "aparte/é"])]
+        + [["-s", "--project", "demo.v1.openscreen", "project", "set", "padding", "10"], NEXT_SECOND, ["--json", "--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture"], NEXT_SECOND, ["--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture", "--force"], ["--json", "--project", "demo.v1.openscreen", "preview", "latest"]]),
+    ("preview refuses", [NEW, MEDIA, P + ["preview", "capture"], NEXT_SECOND, ["--json", *P, "preview", "capture"]] + on("preview", "capture", "--recipe", "it's") + on("preview", "capture", "--recipe", "") + on("preview", "latest") + both("preview", "latest") + both("preview", "latest", "--root-dir", "x") + [movie("roto.mp4"), P + ["preview", "capture", "--root-dir", "r"], NEXT_SECOND, ["--json", *P, "preview", "capture", "--root-dir", "r"]] + on("preview", "latest", "--root-dir", "r")),
+]
+
+def shared_bundle():
+    if (V / "comun").exists(): return
+    (V / "comun").mkdir(); (V / "comun/p.openscreen").write_text(json.dumps({"editor": {"padding": 5e-7, "ñ": ["🗺", 1.0, None, 10**20]}, "media": {"screenVideoPath": str(V / "v.mp4")}}, ensure_ascii=False))
+    harness = pathlib.Path(__file__).resolve().parents[3] / "openscreen/agent-harness"
+    subprocess.run([sys.executable, "-B", "-m", "cli_anything.openscreen", "--session", "comun", "--project", V / "comun/p.openscreen", "preview", "capture"], cwd=harness, check=True, capture_output=True)
+
+BAD = [["--project", f, "project", "info"] for f in ("nada", "vacio", "lista", ".")]
+CASES += [
+    ("the project of --project can't be opened", [("write", "vacio", ""), ("write", "lista", "[]")] + BAD + [["--json", *a] for a in BAD] + [["--project", "nada", "zoom", "nope"]]),
+    ("-s saves every change", [MEDIA, file(trimRegions=[region("t", 1, 2)], annotationRegions=[region("a", 1, 2)]), S + ["trim", "remove", "t"], S + ["annotation", "remove", "a"], S + ["project", "set-video", "v.mp4"], P + ["project", "info"]]),
+]
+
+def same_words(py, bl):
+    """Python's traceback ends in the message Blood prints as an error."""
+    text = lambda out, err: json.loads(out)["error"] if out else err.removeprefix("Error: ").rstrip("\n")
+    return all(p[1] == b[1] == 1 and p[3].startswith("CRASH ") and p[3].split(": ", 1)[1].rstrip("\n") == text(b[2], b[3]) for p, b in zip(py[0], bl[0]))
+def saved_all(py, bl):
+    now = json.loads(bl[1]["<WORK>/p.openscreen"]); old = json.loads(py[1]["<WORK>/p.openscreen"])
+    return py[0][:3] == bl[0][:3] and old["editor"]["trimRegions"] and old["editor"]["annotationRegions"] and now == {"version": 2, "editor": {"trimRegions": [], "annotationRegions": []}, "media": {"screenVideoPath": "<WORK>/v.mp4"}}
+def no_leftovers(py, bl):
+    kept = {f: v for f, v in py[1].items() if "openscreen_export_" not in f}
+    return py[0] == bl[0] and kept == bl[1] and kept != py[1]
+ACCEPTED = {
+    "the project of --project can't be opened": ("Python crashes with a traceback; Blood reports the error", same_words),
+    "-s saves every change": ("Python forgets to save trim remove, annotation remove and project set-video", saved_all),
+    "render fails halfway": ("Python leaves its temporary clips behind", no_leftovers),
+}

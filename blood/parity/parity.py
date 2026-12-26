@@ -3,12 +3,14 @@
 every file they leave. Each case is a list of steps run in one fresh folder per implementation.
 
   parity.py NAME [-k TEXT] [-v] [-j N]   cases come from cases/NAME.py: a list CASES of (title, [steps])
-A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, or ("call", function).
+A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, ("sh", command) in the case's folder, or
+("call", function).
 Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides.
-A known difference goes in ACCEPTED {title: reason}, or better {title: (reason, [(regex, replacement)])}: applied to
-what Python printed and left, the replacements must give exactly what Blood does, or the case fails.
 Generated ids that other places refer to are matched by its IDS [regex] instead: the first one seen in a case becomes
 "<id 1>" wherever it appears, and a later step can use it as "{id 1}".
+ACCEPTED {title: reason, or (reason, check)} names cases that differ on purpose; check(python, blood) gets the (log, files) of
+each side and must say whether the difference is exactly the one meant. BINARY = "bytes" compares binary files whole.
+TRACEBACKS = True keeps the tracebacks in stderr, for the checks to judge, instead of only their last line.
 -j runs that many cases at once: only for modules without a shared server that remembers things, and its times are inflated."""
 import argparse, concurrent.futures, difflib, importlib.util, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
@@ -49,6 +51,7 @@ def main():
                 kind = step[0] if step else None
                 if kind == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_bytes(step[2] if isinstance(step[2], bytes) else step[2].encode()); continue
                 if kind == "call": step[1](); continue
+                if kind == "sh": subprocess.run(step[1], shell=True, cwd=work, env=env, check=True, stdin=subprocess.DEVNULL); continue
                 if kind == "env": env.update(step[1]); continue
                 args = [str(x).replace("{WORK}", str(work)) for x in step]
                 for real, name in ids.items(): args = [x.replace("{" + name[1:-1] + "}", real) for x in args]
@@ -57,8 +60,7 @@ def main():
                 spent[impl] += time.perf_counter() - t
                 err = p.stderr.decode("utf8", "replace")
                 # A Python traceback is a crash, not a contract: only its last line counts.
-                # Replacements for a known difference see all of it, so they can take out just the traceback.
-                if "Traceback (most recent call last)" in err and not isinstance(getattr(m, "ACCEPTED", {}).get(title), tuple): err = "CRASH " + err.strip().split("\n")[-1] + "\n"
+                if "Traceback (most recent call last)" in err and not getattr(m, "TRACEBACKS", False): err = "CRASH " + err.strip().split("\n")[-1] + "\n"
                 log.append((list(map(mask, args)), p.returncode, mask(p.stdout.decode("utf8", "replace")), mask(err)))
                 covered.add(" ".join(x for x in step if re.fullmatch(r"[a-z][a-z0-9-]*", str(x)))[:40])
             files = {}
@@ -69,27 +71,22 @@ def main():
                     except UnicodeDecodeError: files[mask(str(f))] = f"<binary {b[:4]!r}>" if getattr(m, "BINARY", "head") == "head" else b
             seen[impl] = (log, files); shutil.rmtree(box)
         (pl, pf), (bl, bf) = seen["python"], seen["blood"]; problems = []
-        reason = getattr(m, "ACCEPTED", {}).get(title); differs = (pl, pf) != (bl, bf)
-        if isinstance(reason, tuple):
-            reason, fixes = reason
-            def fix(s):
-                for pat, to in fixes: s = re.sub(pat, to, s) if isinstance(s, str) else s
-                return s
-            pl = [tuple(map(fix, step)) for step in pl]; pf = {k: fix(v) for k, v in pf.items()}
-            if not differs: problems.append((["ACCEPTED"], "stale", "a difference", "none: remove it"))
         for (args, *p), (_, *b) in zip(pl, bl):
             steps += 1
             for label, x, y in zip(("exit", "stdout", "stderr"), p, b):
                 if x != y: problems.append((args, label, x, y))
         for f in sorted(set(pf) | set(bf)):
             if pf.get(f) != bf.get(f): problems.append((["file", f], "content", pf.get(f, "<missing>"), bf.get(f, "<missing>")))
-        if problems and (reason is None or isinstance(m.ACCEPTED[title], tuple)):
+        accepted = getattr(m, "ACCEPTED", {}).get(title); check = None
+        if isinstance(accepted, tuple): accepted, check = accepted
+        if check and not (problems and check(seen["python"], seen["blood"])): problems.append((["accepted"], "difference", accepted, "another one, or none")); accepted = None
+        if problems and not accepted:
             failed += 1; said.append(f"✖ {title}")
             for args, label, x, y in problems[: None if a.v else 4]:
-                said.append("   ", " ".join(map(str, args))[:200], "·", label)
+                said.append(f"    {' '.join(map(str, args))[:200]} · {label}")
                 d = list(difflib.unified_diff(str(x).splitlines(), str(y).splitlines(), "python", "blood", lineterm="", n=1))[2:]
                 said.append("\n".join("      " + l[:220] for l in d[: 60 if a.v else 14]))
-        elif reason and differs: said.append(f"≈ {title}: {reason}")
+        elif problems: said.append(f"≈ {title}: {accepted}")
         else: said.append(f"✔ {title}")
         print("\n".join(said), flush=True)
     with concurrent.futures.ThreadPoolExecutor(a.j) as pool: list(pool.map(one, [c for c in m.CASES if a.k in c[0]]))

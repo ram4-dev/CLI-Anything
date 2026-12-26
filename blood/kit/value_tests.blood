@@ -43,3 +43,15 @@ test "numbers read like Python" {
     let cases: Vec<(str, str)> = [(".5", "0.5"), ("5.", "5.0"), ("1_0.2_5", "10.25"), ("1e400", "inf"), ("-1e400", "-inf"), ("1e-400", "0.0"), (" -Infinity ", "-inf"), ("NaN", "nan"), ("-0", "-0.0")]
     for c in cases { assert float_repr(parse_float(c.0) ?? 7.0) == c.1 }
 }
+
+test "text files are decoded as Python does" {
+    assert decode_text([97, 13, 10, 98, 13, 99])? == "a\nb\nc"
+    let msg = try { let _ = decode_text([97, 0xe2, 0x82])?; "" } catch { Fail { message, .. } => message.clone() }
+    assert msg == "'utf-8' codec can't decode bytes in position 1-2: unexpected end of data"
+}
+
+test "what isn't finite, or too big, keeps its value" {
+    assert fixed(0.0 / 0.0, 2) == "nan"
+    assert show(trunc(float(1e20))) == "100000000000000000000"
+    assert Value.Big { digits: "100000000000000000000" }.as_f64() == 1e20
+}

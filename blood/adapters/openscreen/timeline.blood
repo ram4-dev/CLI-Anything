@@ -1,0 +1,87 @@
+/// The regions of the timeline (zoom, speed, trim, annotations) and the crop.
+namespace openscreen
+
+/// `sorted(editor.get(key, []), key=startMs)`
+fn list_regions(s: Session, key: str) -> kit.Value fails { kit.Fail } {
+    let regions = each(get(s.editor()?, key, kit.list([]))?)?
+    let starts: Vec<kit.Value> = []
+    for r in regions { starts.push(member(r, "startMs")?) }
+    kit.list(sorted_by(regions, starts)?)
+}
+
+fn check_times(start: kit.Value, end: kit.Value) fails { kit.Fail } {
+    if less(start, kit.int(0))? { fail kit.value_error("start_ms must be >= 0, got ${kit.show(start)}") }
+    if !less(start, end)? { fail kit.value_error("end_ms (${kit.show(end)}) must be > start_ms (${kit.show(start)})") }
+}
+
+/// Appends a region made of an id, its times and `fields`, and returns it.
+fn add_region(mut s: Session, key: str, prefix: str, inv: kit.Invocation, move fields: Vec<(str, kit.Value)>) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
+    let start = inv.args.at("start")
+    let end = inv.args.at("end")
+    check_times(start, end)?
+    let hex = kit.uuid_hex() catch { _ => fail kit.runtime_error("No random numbers available") }
+    let made = kit.dict([("id", kit.text("${prefix}_${hex[0..8]}")), ("startMs", start), ("endMs", end)])
+    for f in move fields { let (name, value) = move f; made.set(name, move value) }
+    let ed = s.editor()?
+    if !(ed is .Dict(_)) { fail no_attribute(ed, "setdefault") }
+    let all = if ed.has(key) { ed.at(key) } else { kit.list([]) }
+    if !(all is .List(_)) { fail no_attribute(all, "append") }
+    all.push(made.clone())
+    ed.set(key, move all)
+    s.data.set("editor", move ed)
+    made
+}
+
+fn add_zoom(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
+    s.need_project()?
+    let depth = inv.args.at("depth")
+    if less(depth, kit.int(1))? || less(kit.int(6), depth)? { fail kit.value_error("Invalid depth ${kit.show(depth)}. Valid: [1, 2, 3, 4, 5, 6]") }
+    if !unit(inv.float("focus_x")) || !unit(inv.float("focus_y")) { fail kit.value_error("Focus coordinates must be 0.0-1.0") }
+    add_region(mut s, "zoomRegions", "zoom", inv, [("depth", depth), ("focus", kit.dict([("cx", inv.args.at("focus_x")), ("cy", inv.args.at("focus_y"))])), ("focusMode", inv.args.at("focus_mode"))])?
+}
+fn add_speed(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
+    s.need_project()?
+    let valid: Vec<f64> = [0.25, 0.5, 0.75, 1.25, 1.5, 1.75, 2.0]
+    let speed = inv.float("spd")
+    if !valid.contains(speed) { fail kit.value_error("Invalid speed ${kit.float_repr(speed)}. Valid: ${kit.repr(kit.floats(valid))}") }
+    add_region(mut s, "speedRegions", "speed", inv, [("speed", kit.float(speed))])?
+}
+fn add_trim(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
+    s.need_project()?
+    add_region(mut s, "trimRegions", "trim", inv, [])?
+}
+fn add_text(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
+    s.need_project()?
+    let words = inv.args.at("text")
+    let style = kit.dict([("color", inv.args.at("color")), ("backgroundColor", inv.args.at("bg_color")), ("fontSize", inv.args.at("font_size")), ("fontFamily", kit.text("Inter")),
+        ("fontWeight", kit.text("normal")), ("fontStyle", kit.text("normal")), ("textDecoration", kit.text("none")), ("textAlign", kit.text("center"))])
+    add_region(mut s, "annotationRegions", "ann", inv, [("type", kit.text("text")), ("textContent", words.clone()), ("content", words),
+        ("position", kit.dict([("x", inv.args.at("x")), ("y", inv.args.at("y"))])), ("size", kit.dict([("width", kit.float(0.3)), ("height", kit.float(0.1))])), ("style", style), ("zIndex", kit.int(1))])?
+}
+
+/// Removes every region with that id. `what` names the kind in the error.
+fn remove_region(mut s: Session, key: str, what: str, id: str) -> kit.Value fails { kit.Fail } {
+    let ed = s.editor()?
+    let regions = get(ed, key, kit.list([]))?
+    let _ = size(regions)?
+    let all = each(regions)?
+    let kept: Vec<kit.Value> = []
+    for r in all { if member(r, "id")? != kit.text(id) { kept.push(r.clone()) } }
+    if kept.len() == all.len() { fail kit.value_error("$what not found: $id") }
+    ed.set(key, kit.list(move kept))
+    s.data.set("editor", move ed)
+    kit.dict([("status", kit.text("removed")), ("id", kit.text(id))])
+}
+
+fn set_crop(mut s: Session, inv: kit.Invocation) -> kit.Value fails { kit.Fail } {
+    let ed = s.editor()?
+    let crop = kit.dict([("x", inv.args.at("x")), ("y", inv.args.at("y")), ("width", inv.args.at("w")), ("height", inv.args.at("h"))])
+    for side in ["x", "y", "width", "height"] {
+        let v = crop.at(side).as_f64()
+        if !unit(v) { fail kit.value_error("$side must be 0.0-1.0, got ${kit.float_repr(v)}") }
+    }
+    if inv.float("x") + inv.float("w") > 1.001 || inv.float("y") + inv.float("h") > 1.001 { fail kit.value_error("Crop region extends beyond frame boundaries") }
+    assign(mut ed, "cropRegion", crop.clone())?
+    s.data.set("editor", move ed)
+    crop
+}

@@ -1,5 +1,5 @@
 """Every command against parity/fake_domshell.py, found as `npx`. $HOME/wire.log holds what each version sent to it."""
-import json, os, pathlib, sys, tempfile
+import json, os, pathlib, re, sys, tempfile
 
 BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-npx-", dir="/tmp"))
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_domshell.py"
@@ -93,17 +93,25 @@ CASES = [
     ("server asks for something unknown", [fake(before={"call1": [ask("x/y")]}), LS]),
 ]
 
+# Only on some runs: Python complains when macOS won't let it signal a group that has just ended.
+MASKS = [(r"Process group termination failed for PID \d+: \[Errno 1\] Operation not permitted, falling back to simple terminate\n", "")]
+TRACEBACKS = True
+def turns_into(*fixes):
+    """The difference is exactly this: with these replacements, what Python printed and left is what Blood did."""
+    def fix(x):
+        if isinstance(x, str):
+            for pat, to in fixes: x = re.sub(pat, to, x)
+        return x
+    return lambda python, blood: ([tuple(map(fix, step)) for step in python[0]], {f: fix(x) for f, x in python[1].items()}) == blood
 ACCEPTED = {
-    "a server that stays until told": ("Python complains when macOS won't signal a group that just ended", [(r"Process group termination failed for PID \d+: \[Errno 1\] Operation not permitted, falling back to simple terminate\n", "")]),
-    "an answer to nothing": ("Python warns about ids that aren't numbers", [(r"WARNING:root:Response ID 'x' cannot be normalized to match pending requests\n", "")]),
-    "logs on the server's stdout": ("Python adds a traceback for each line that isn't a message", [(r"(Failed to parse JSONRPC message from server\n)Traceback[\s\S]*?(?=Failed to parse|\Z)", r"\1")]),
-    "server asks for something unknown": ("Python answers -32602, not -32601, and prints its validation errors", [
-        (r'"code": -32602, "data": "", "message": "Invalid request parameters"', '"code": -32601, "message": "Method not found"'), (r"WARNING:root:Failed to validate request: [\s\S]*", "")]),
+    "an answer to nothing": ("Python warns about ids that aren't numbers", turns_into((r"WARNING:root:Response ID 'x' cannot be normalized to match pending requests\n", ""))),
+    "logs on the server's stdout": ("Python adds a traceback for each line that isn't a message", turns_into((r"(Failed to parse JSONRPC message from server\n)Traceback[\s\S]*?(?=Failed to parse|\Z)", r"\1"))),
+    "server asks for something unknown": ("Python answers -32602, not -32601, and prints its validation errors", turns_into((r'"code": -32602, "data": "", "message": "Invalid request parameters"', '"code": -32601, "message": "Method not found"'), (r"WARNING:root:Failed to validate request: [\s\S]*", ""))),
 }
 # Python hides why a call failed; Blood says it.
 def fails(title, why, *steps):
     CASES.append((title, list(steps)))
-    ACCEPTED[title] = ("Python says only 'unhandled errors in a TaskGroup'", [(r"unhandled errors in a TaskGroup \(1 sub-exception\)", why)])
+    ACCEPTED[title] = ("Python says only 'unhandled errors in a TaskGroup'", turns_into((r"unhandled errors in a TaskGroup \(1 sub-exception\)", why)))
 CLOSED = "Connection closed"
 fails("refused", "No está ñ 🗺️\nsegunda línea", fake(refuse="init"), LS[1:], fake(refuse="call1"), LS[1:], CLICK, fake(refuse="list"), LS[1:])
 fails("refused with --json", json.dumps("No está ñ 🗺️\nsegunda línea")[1:-1].replace("\\", "\\\\"), fake(refuse="init"), LS, fake(refuse="call1"), LS)
@@ -115,9 +123,8 @@ fails("output schema not met", "Tool domshell_execute has an output schema but d
 # asked of the page, in what order and in which lane must be the same.
 def daemon(title, *steps):
     CASES.append((title, [fake(log="commands"), *steps]))
-    ACCEPTED[title] = ("Python's daemon dies at once, with tracebacks", [
-        (r"(?:an error occurred during closing of asynchronous generator|unhandled exception during asyncio.run\(\) shutdown)[\s\S]*?\nRuntimeError: Attempted to exit cancel scope in a different task than it was entered in\n", ""),
-        (r"DOMShell daemon call failed, respawning per-command: \nTraceback[\s\S]*?\nanyio.ClosedResourceError\n", "")])
+    ACCEPTED[title] = ("Python's daemon dies at once, with tracebacks", turns_into((r"(?:an error occurred during closing of asynchronous generator|unhandled exception during asyncio.run\(\) shutdown)[\s\S]*?\nRuntimeError: Attempted to exit cancel scope in a different task than it was entered in\n", ""),
+        (r"DOMShell daemon call failed, respawning per-command: \nTraceback[\s\S]*?\nanyio.ClosedResourceError\n", "")))
 START = ("session", "daemon-start")
 daemon("daemon: every command", *both(*START), ["--daemon", "act", "type", "x", "--help"], *[["--daemon", *a] for a in ALL + [START]], *[["--json", "--daemon", *a] for a in ALL + [START]])
 daemon("daemon: failures", *[["--daemon", "act", "type", "/main/nope", "secreto"], ["--daemon", "fs", "cat", "/nope"], ["--json", "--daemon", "fs", "ls", "/nope"], ["--daemon", "fs", "nope"], ["--daemon", "nope"]])

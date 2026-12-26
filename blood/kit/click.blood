@@ -328,7 +328,7 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
     let wrong = ""
     if p.ty == "Int" || p.ty == "IntRange" {
         let .Some(v) = parse_int(s) else { fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid integer.") }
-        if p.range is .Some(r) { if outside(if v is .Big(d) { parse_float(d) ?? 0.0 } else { v.as_f64() }, r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${show(v)} is not in the range ${r.text}.") } }
+        if p.range is .Some(r) { if outside(v.as_f64(), r) { fail usage(node, spec, "Invalid value for ${p.hint}: ${show(v)} is not in the range ${r.text}.") } }
         return move v
     }
     if p.ty == "Float" || p.ty == "FloatRange" {
