@@ -145,7 +145,11 @@ def run_blood(spec, workdir):
 def norm_summary(s):
     s = json.loads(json.dumps(s))
     if "python_error" in s:
-        # requests raises; net reports the same text as an error detail.
+        # requests raises; net reports it as an error. A non-latin-1 basic-auth credential is a
+        # UnicodeEncodeError in requests (message names the character); net refuses it without
+        # echoing the character, so compare the reason, not the character.
+        if s.get("python_error") == "UnicodeEncodeError":
+            return {"error_kind": "other", "detail": "basic auth username or password is not latin-1"}
         return {"error_kind": "other", "detail": s.get("message", "")}
     if isinstance(s.get("url"), str):
         s["url"] = re.sub(r"^(https?://)[^/@]+@", r"\1", s["url"])
@@ -275,6 +279,7 @@ def main():
             {"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "tok-123"}},
             {"method": "GET", "url": "/echo", "auth": {"kind": "token", "token": "jms-42"}},
             {"method": "GET", "url": f"http://u:p%20w@127.0.0.1:{p_http}/echo"},
+            {"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "u", "password": "\u20ac"}},
             {"method": "GET", "url": f"http://u:p@ss@127.0.0.1:{p_http}/echo"},
             {"method": "GET", "url": f"http://bob@127.0.0.1:{p_http}/echo"},
             {"method": "GET", "url": f"http://bob:@127.0.0.1:{p_http}/echo"},

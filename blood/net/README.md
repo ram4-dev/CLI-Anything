@@ -53,6 +53,9 @@ From this wrapper:
 
 - Userinfo in a URL becomes Basic auth and is removed from `Reply.url`, so neither `.url` nor an
   error message carries the password. `requests` keeps it in `Response.url`.
+- Basic auth credentials are encoded as latin-1; anything wider fails the request with
+  `Error.Other` (`basic auth username or password is not latin-1`), where `requests` raises
+  `UnicodeEncodeError`. The error never repeats the credential.
 - Only the single-byte and UTF codecs listed above are supported. Multibyte Asian codecs
   (Shift-JIS, EUC-JP, GBK, Big5 and so on) and `zlib`/`rot13` decode as UTF-8 with U+FFFD; `requests`
   raises `LookupError` for them when they are named, and `requests` picks them automatically for

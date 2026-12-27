@@ -196,7 +196,7 @@ priv fn prepare(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth) -> P
     let full_url: str = requote_parts(with_query)
     let out_headers: Vec<(str, str)> = merged_headers(base_headers, headers)
     let effective: Auth = choose_auth(auth, base_auth, url_auth)
-    if auth_header(effective) is .Some(value) { set_header(mut out_headers, "Authorization", value) }
+    if auth_header(effective)? is .Some(value) { set_header(mut out_headers, "Authorization", value) }
     let (maybe_body, maybe_ct): (Option<Vec<u8>>, Option<str>) = body_of(body, data, json, files)?
     if maybe_ct is .Some(ct) && !has_header(out_headers, "Content-Type") { set_header(mut out_headers, "Content-Type", ct) }
     let ms: u64 = timeout_ms

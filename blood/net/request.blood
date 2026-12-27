@@ -102,31 +102,37 @@ pub fn combine_query(parts: Parts, enc: str) -> Parts {
     Parts { scheme: parts.scheme.clone(), host: parts.host.clone(), port: parts.port, path: parts.path.clone(), query: q, fragment: parts.fragment.clone() }
 }
 
-priv fn basic_auth_value(user: str, password: str) -> str {
-    let raw: Vec<u8> = Vec.with_capacity_u8(user.len + password.len + 1u64)
-    push_latin1(mut raw, user)
-    raw.push_byte(':')
-    push_latin1(mut raw, password)
-    "Basic ${std.enc.base64_str(raw.view_of(), .Standard)}"
-}
-
-/// requests encodes basic-auth names and passwords as latin-1; anything wider falls back to UTF-8.
-priv fn push_latin1(mut out: Vec<u8>, s: str) {
-    for c in s.chars() {
-        if c <= 255u32 {
-            out.push_byte(c.to_u8())
-        } else {
-            let bytes: str = ""
-            std.text.push_scalar(mut bytes, c)
-            out.push_str(bytes)
-        }
+priv fn basic_auth_value(user: str, password: str) -> Option<str> {
+    let u: Option<Vec<u8>> = latin1_bytes(user)
+    let pw: Option<Vec<u8>> = latin1_bytes(password)
+    match (u, pw) {
+        (.Some(raw), .Some(u_pass)) => {
+            raw.push_byte(':')
+            raw.push_bytes(u_pass.view_of())
+            Option.Some("Basic ${std.enc.base64_str(raw.view_of(), .Standard)}")
+        },
+        _ => Option.None,
     }
 }
 
-priv fn auth_header(auth: Auth) -> Option<str> {
+/// requests encodes basic-auth names and passwords as latin-1 and raises UnicodeEncodeError on
+/// anything wider; net refuses the same credentials with an Error.Other instead of sending UTF-8
+/// bytes (the detail omits the character so credentials never reach an error message).
+priv fn latin1_bytes(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len)
+    for c in s.chars() {
+        if c <= 255u32 { out.push_byte(c.to_u8()) } else { return Option.None }
+    }
+    Option.Some(out)
+}
+
+priv fn auth_header(auth: Auth) -> Option<str> fails { Error } {
     match auth {
         Auth.None => Option.None,
-        Auth.Basic { username, password } => Option.Some(basic_auth_value(username, password)),
+        Auth.Basic { username, password } => match basic_auth_value(username, password) {
+            .Some(v) => Option.Some(v),
+            .None => fail Error.Other { detail: "basic auth username or password is not latin-1" },
+        },
         Auth.Bearer { token } => Option.Some("Bearer $token"),
         Auth.Token { token } => Option.Some("Token $token"),
     }
