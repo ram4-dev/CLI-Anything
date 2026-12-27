@@ -43,6 +43,8 @@ pub struct Request {
     body: Option<str> = .None,
     timeout_ms: u64 = 30_000,
     /// Query parameters as requests' `params=`: a dict, a list of pairs, or a string.
+    /// A string is percent-encoded as text (latin-1 is not assumed); dicts and lists are encoded
+    /// the way requests urlencodes them with UTF-8.
     params: kit.Value = .Null,
     /// `json=` body, encoded with Python's json.dumps defaults.
     json: kit.Value = .Null,

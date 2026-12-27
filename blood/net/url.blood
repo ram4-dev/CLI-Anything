@@ -99,9 +99,10 @@ priv fn quote_bytes(s: str, keep_percent: bool) -> str {
 }
 
 /// requests' unquote_unreserved; None when there is an invalid percent escape.
+/// Non-ASCII bytes pass through as raw UTF-8 bytes (the result is read back as UTF-8).
 priv fn unquote_unreserved(s: str) -> Option<str> {
     let bs: [u8] = s
-    let out: str = std.text.with_capacity(bs.len)
+    let out: Vec<u8> = Vec.with_capacity_u8(bs.len)
     let i: u64 = 0
     while i < bs.len {
         let b: u8 = bs[i]
@@ -128,7 +129,7 @@ priv fn unquote_unreserved(s: str) -> Option<str> {
         out.push_byte(b)
         i += 1u64
     }
-    Option.Some(out)
+    Option.Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
 /// requests' requote_uri: decode unreserved escapes, then quote everything not allowed.

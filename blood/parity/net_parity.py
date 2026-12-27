@@ -221,6 +221,8 @@ def main():
             {"method": "GET", "url": "/echo", "params": [["a", "1"], ["a", "2"], ["b", None], ["c", ["1", "2"]]]},
             {"method": "GET", "url": "/echo", "params": {"a": {"k": 1, "j": 2}}},
             {"method": "GET", "url": "/echo", "params": "x=1&y=2 a"},
+            {"method": "GET", "url": "/echo", "params": "q=ñ x"},
+            {"method": "GET", "url": "/echo?a=1", "params": "q=%C3%B1"},
             {"method": "GET", "url": "/echo?x=1&", "params": {"a": "1"}},
             {"method": "GET", "url": "/echo", "params": {"a": True, "b": 1.0}},
         ])))
