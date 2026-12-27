@@ -48,6 +48,18 @@ test "inserts and deletes paths while keeping the rest of the document" {
     assert !removed.contains("b = 2")
 }
 
+test "changing a string keeps tomlkit's quote style and matches keys case-sensitively" {
+    let t = "Title = 'x'\ntitle = \"y\"\n"
+    assert set_string(t, "title", "z")? == "Title = 'x'\ntitle = \"z\"\n"
+    assert set_string(t, "Title", "z")? == "Title = 'z'\ntitle = \"y\"\n"
+    assert set_string("a = '''multi'''\n", "a", "simple")? == "a = \"simple\"\n"
+    let dq = "\""
+    assert set_string("a = ${dq}${dq}${dq}multi${dq}${dq}${dq}\n", "a", "simple")? == "a = \"simple\"\n"
+    assert set_string("a = 'old'\n", "a", "tab\there")? == "a = 'tab\there'\n"
+    assert set_string("a = 'old'\n", "a", "apos'x")? == "a = \"apos'x\"\n"
+    assert set_string("a = 'old'\n", "a", "ctl\u{1b}")? == "a = \"ctl\\u001b\"\n"
+}
+
 test "parses TOML into kit values and reports errors clearly" {
     let doc = parse("title = 'x'\ncount = 2\nratio = 1.5\non = true\nwhen = 2024-01-02\nlist = [1, 2]\n[t]\nk = 'v'\n")?
     match doc {

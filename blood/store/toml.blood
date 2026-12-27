@@ -39,7 +39,7 @@ priv fn to_value(v: toml.Value) -> kit.Value {
     }
 }
 
-priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+priv fn same_name(a: str, b: str) -> bool { a == b }
 
 priv fn hex_lower(n: u32, width: u64) -> str {
     let digits = "0123456789abcdef"
@@ -115,6 +115,14 @@ pub fn set_string(text: str, path: str, value: str) -> str fails { Error } {
 
 }
 
+/// A single-line literal: the span starts with one quote and is not a triple-quoted multiline literal.
+priv fn single_line_literal(bytes: [u8], span: toml.Span) -> bool {
+    if span.start >= bytes.len() || span.end <= span.start { return false }
+    if bytes[span.start] != 39 { return false }
+    if span.start + 2 < span.end && bytes[span.start + 1] == 39 && bytes[span.start + 2] == 39 { return false }
+    true
+}
+
 /// Whether the scalar at `segs` in `text` is a single-quoted literal string (checked on the CST, so an
 /// apostrophe inside a basic string does not count).
 priv fn literal_style_at(text: str, segs: Vec<toml.PathSeg>) -> bool {
@@ -159,7 +167,7 @@ priv fn literal_style_at(text: str, segs: Vec<toml.PathSeg>) -> bool {
                     if !same { continue }
                     if names.len() == remaining.len() {
                         match entry.value {
-                            .Scalar { span } => return span.start < bytes.len() && bytes[span.start] == 39,
+                            .Scalar { span } => return single_line_literal(bytes, span),
                             _ => return false,
                         }
                     }
@@ -177,7 +185,7 @@ priv fn literal_style_at(text: str, segs: Vec<toml.PathSeg>) -> bool {
 priv fn descend_value(value: toml.CstValue, rest: Vec<(str, Option<u64>)>, bytes: [u8]) -> Option<bool> {
     if rest.is_empty() {
         match value {
-            .Scalar { span } => if span.start < bytes.len() { return .Some(bytes[span.start] == 39) } else { return .None },
+            .Scalar { span } => return .Some(single_line_literal(bytes, span)),
             _ => return .None,
         }
     }
@@ -192,7 +200,7 @@ priv fn descend_value(value: toml.CstValue, rest: Vec<(str, Option<u64>)>, bytes
                 if !same_name(names[0], next.0) { continue }
                 if after.is_empty() {
                     match e.value {
-                        .Scalar { span } => if span.start < bytes.len() { return .Some(bytes[span.start] == 39) } else { return .None },
+                        .Scalar { span } => return .Some(single_line_literal(bytes, span)),
                         _ => return .None,
                     }
                 }
