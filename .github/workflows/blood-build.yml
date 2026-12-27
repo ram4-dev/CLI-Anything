@@ -1,0 +1,163 @@
+name: blood-build
+# On demand: compiles every adapter for macOS arm64, Linux x86-64 and Linux arm64, and uploads one archive per
+# platform as a workflow artifact. It does not publish releases or packages, and uses no secrets.
+on:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "blood-build-${{ github.ref }}", cancel-in-progress: true }
+env:
+  # Baseline CPUs: x86-64 (SSE2) and ARMv8-A. Blood's defaults need AVX2 on x86-64 and ARMv8.2-A on arm64.
+  BLOOD_CPU: generic
+  # Without this, Linux binaries ask for GLIBC_ABI_DT_RELR (glibc 2.36); with it they run on glibc 2.34+.
+  BLOOD_NO_RELR: "1"
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-15
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with: { enable-cache: false }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: cache
+        with:
+          path: |
+            ~/.cache/cli-anything-blood/toolchain
+            ~/.cache/cli-anything-blood/pkgs
+          key: blood-build-${{ matrix.platform }}-${{ hashFiles('blood/env.sh', 'blood/package.lock') }}
+      - name: Build all adapters
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          . ./env.sh
+          "$BLOOD" pkg fetch
+          ./build.sh
+      - name: Pack archive
+        working-directory: blood
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          . ./env.sh
+          name="cli-anything-blood-$PLATFORM"
+          out="dist/pack"
+          stage="$out/$name"
+          rm -rf "$stage" "$out/upload"
+          mkdir -p "$stage" "$out/upload"
+          cp dist/cli-anything-* "$stage/"
+          cp ../LICENSE "$stage/LICENSE"
+          cp "$(dirname "$BLOOD")/LICENSE" "$stage/LICENSE-BLOOD"
+          cp "$(dirname "$BLOOD")/THIRD-PARTY-NOTICES.md" "$stage/THIRD-PARTY-NOTICES.md"
+          cp "$(dirname "$BLOOD")/UNICODE-LICENSE.txt" "$stage/UNICODE-LICENSE.txt"
+          printf '%s\n' "$COMMIT" > "$stage/COMMIT"
+          sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          ( cd "$stage" && LC_ALL=C; for f in *; do if [ "$f" != SHA256SUMS ]; then sha256 "$f"; fi; done > .SHA256SUMS.tmp && mv .SHA256SUMS.tmp SHA256SUMS )
+          COPYFILE_DISABLE=1 tar -czf "$out/upload/$name.tar.gz" -C "$out" "$name"
+          ( cd "$out/upload" && sha256 "$name.tar.gz" > "$name.tar.gz.sha256" )
+      # Save before the smoke step removes the cache: actions/cache's post step would find nothing to save.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cache/cli-anything-blood/toolchain
+            ~/.cache/cli-anything-blood/pkgs
+          key: blood-build-${{ matrix.platform }}-${{ hashFiles('blood/env.sh', 'blood/package.lock') }}
+      - name: Smoke without Blood
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Remove the downloaded compiler and its cache, then run the archive with a clean environment.
+          rm -rf "$HOME/.cache/cli-anything-blood" "$HOME/.blood"
+          [ ! -e "$HOME/.cache/cli-anything-blood" ] && [ ! -e "$HOME/.blood" ]
+          if PATH=/usr/bin:/bin command -v blood >/dev/null 2>&1; then
+            echo "blood is installed outside the cache" >&2
+            exit 1
+          fi
+          name="cli-anything-blood-$PLATFORM"
+          work="$RUNNER_TEMP/$name"
+          rm -rf "$work"
+          mkdir -p "$work/dl" "$work/unpack" "$work/home"
+          cp "blood/dist/pack/upload/$name.tar.gz" "blood/dist/pack/upload/$name.tar.gz.sha256" "$work/dl/"
+          cd "$work"
+          sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          ( cd dl && sha256 -c "$name.tar.gz.sha256" )
+          tar -xzf "dl/$name.tar.gz" -C unpack
+          cd "unpack/$name"
+          [ "$(cat COMMIT)" = "$COMMIT" ]
+          for f in LICENSE LICENSE-BLOOD THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt SHA256SUMS; do
+            test -s "$f" || { echo "missing $f" >&2; exit 1; }
+          done
+          sha256 -c SHA256SUMS
+          for b in cli-anything-*; do
+            [ -x "$b" ] || { echo "$b is not executable" >&2; exit 1; }
+            help="$(env -i PATH=/usr/bin:/bin HOME="$work/home" "./$b" --help)"
+            grep -Fq "Usage: $b" <<<"$help"
+            desc="$(env -i PATH=/usr/bin:/bin HOME="$work/home" "./$b" --describe)"
+            grep -Fq '"mechanism": "--describe"' <<<"$desc"
+            grep -Fq "\"distribution\": \"$b\"" <<<"$desc"
+            echo "ok: $b --help --describe"
+          done
+      - name: Check Linux CPU baseline
+        if: startsWith(matrix.platform, 'linux-')
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cli-anything-blood-$PLATFORM/unpack/cli-anything-blood-$PLATFORM"
+          bad=0
+          for b in cli-anything-*; do
+            if [ "$PLATFORM" = linux-x86_64 ]; then
+              objdump -d --no-show-raw-insn "$b" | awk -F'\t' 'NF>1 && ($2 ~ /^v/ || $2 ~ /%ymm/) { print; bad=1 } END { exit bad }' || bad=1
+            else
+              objdump -d --no-show-raw-insn "$b" | awk -F'\t' 'NF>1 && $2 ~ /^(ldadd|ldclr|ldeor|ldset|swp|cas|sdot|udot)/ { print; bad=1 } END { exit bad }' || bad=1
+            fi
+          done
+          [ "$bad" = 0 ] || { echo "found instructions newer than the CPU baseline the README declares" >&2; exit 1; }
+      - name: Check Linux glibc requirement
+        if: startsWith(matrix.platform, 'linux-')
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          declared="$(sed -nE 's/.*need glibc ([0-9]+\.[0-9]+) or newer.*/\1/p' blood/README.md | head -1)"
+          [ -n "$declared" ] || { echo "blood/README.md does not declare a glibc version" >&2; exit 1; }
+          cd "$RUNNER_TEMP/cli-anything-blood-$PLATFORM/unpack/cli-anything-blood-$PLATFORM"
+          max_seen="0.0"
+          for b in cli-anything-*; do
+            versions="$(objdump -p "$b" | grep -oE 'GLIBC_[A-Za-z0-9_.]+' | sort -u)"
+            for v in $versions; do
+              case "$v" in
+                GLIBC_ABI_DT_RELR) ver="2.36" ;;
+                GLIBC_[0-9]*)
+                  ver="${v#GLIBC_}"
+                  [[ "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "$b has unparsed glibc version $v" >&2; exit 1; } ;;
+                *) echo "$b requires unknown glibc tag $v" >&2; exit 1 ;;
+              esac
+              max_seen="$(printf '%s\n%s\n' "$max_seen" "$ver" | sort -V | tail -1)"
+              if [ "$(printf '%s\n%s\n' "$declared" "$ver" | sort -V | tail -1)" != "$declared" ]; then
+                echo "$b needs glibc $ver, newer than README's $declared" >&2
+                exit 1
+              fi
+            done
+          done
+          [ "$max_seen" = "$declared" ] || { echo "binaries need glibc $max_seen but README says $declared" >&2; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cli-anything-blood-${{ matrix.platform }}
+          path: blood/dist/pack/upload/
+          if-no-files-found: error
