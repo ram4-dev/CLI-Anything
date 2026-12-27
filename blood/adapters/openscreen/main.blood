@@ -4,7 +4,7 @@
 /// ../../DIFFERENCES.md.
 namespace openscreen
 
-fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+fn say(s: str) needs { std.sys.Stdio } { kit.echo(s) catch { std.sys.IoError { .. } => () } }
 
 /// `output(data, message)`: this harness counts the items of nested lists instead of printing them.
 fn show(v: kit.Value, message: str, json: bool) needs { std.sys.Stdio } {
@@ -35,13 +35,11 @@ fn show_dict(v: kit.Value, indent: u64, mut out: str) {
 }
 
 /// How handle_error names each class of exception.
-fn error_type(kind: str) -> str {
-    match kind {
-        "FileNotFoundError" => "file_not_found",
-        "ValueError" | "IndexError" | "JSONDecodeError" | "UnicodeDecodeError" => "validation",
-        "RuntimeError" => "runtime",
-        _ => "unexpected",
-    }
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "json_mode", unknown: "unexpected", unknown_error: "Unexpected error", error: "Error", renames: [
+        ("FileNotFoundError", "file_not_found"), ("ValueError", "validation"), ("IndexError", "validation"), ("JSONDecodeError", "validation"),
+        ("UnicodeDecodeError", "validation"), ("RuntimeError", "runtime"),
+    ] }
 }
 /// `--recipe ""` and `--root-dir ""` are the same as not giving them.
 fn given(inv: kit.Invocation, name: str) -> Option<str> { let s = inv.text(name); if s.is_empty() { .None } else { .Some(s) } }
@@ -73,7 +71,7 @@ fn run(mut s: Session, inv: kit.Invocation, json: bool) needs { std.sys.Fs, std.
         "trim list" => show(list_regions(s, "trimRegions")?, "", json),
         "trim add" => { show(add_trim(mut s, inv)?, "Trim region added", json); changed = true },
         "trim remove" => { show(remove_region(mut s, "trimRegions", "Trim region", id)?, "", json); changed = true },
-        "crop get" => show(get(s.editor()?, "cropRegion", whole_frame())?, "", json),
+        "crop get" => show(kit.get(s.editor()?, "cropRegion", whole_frame())?, "", json),
         "crop set" => { show(set_crop(mut s, inv)?, "Crop updated", json); changed = true },
         "annotation list" => show(list_regions(s, "annotationRegions")?, "", json),
         "annotation add-text" => { show(add_text(mut s, inv)?, "Annotation added", json); changed = true },
@@ -100,28 +98,24 @@ fn run(mut s: Session, inv: kit.Invocation, json: bool) needs { std.sys.Fs, std.
     if changed && inv.root.at("auto_save").truthy() && !inv.root.at("dry_run").truthy() && s.path.is_some() { let _ = s.save("")? }
 }
 
+/// The run inside the common startup: the version, the session, the project, then the command.
+fn serve(inv: kit.Invocation, json: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "Openscreen CLI, version 1.0.0\n" }) }
+    let s = new_session(inv.root.at("session_id").as_text())
+    let project = inv.root.at("project_path").as_text()
+    try {
+        if !project.is_empty() { s.open(project)? }
+        inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+        run(mut s, inv, json)?
+        .Ok(kit.Outcome.Done {})
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            if inv.root.at("version").truthy() { say("Openscreen CLI, version 1.0.0\n"); return 0 }
-            let json = inv.root.at("json_mode").truthy()
-            let s = new_session(inv.root.at("session_id").as_text())
-            let project = inv.root.at("project_path").as_text()
-            try {
-                if !project.is_empty() { s.open(project)? }
-                inv.ready()?
-                run(mut s, inv, json)?
-                0
-            } catch {
-                kit.Fail { kind, message } => {
-                    let label = error_type(kind)
-                    if json { say("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n") }
-                    else { std.sys.Stdio.eprintln("${if label == "unexpected" { "Unexpected error" } else { "Error" }}: $message") }
-                    1
-                },
-                _ => ?,
-            }
-        } catch { kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }) }
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, json) })
     }
 }

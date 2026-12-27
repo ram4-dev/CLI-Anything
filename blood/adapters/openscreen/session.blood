@@ -63,12 +63,12 @@ fn Session.status(s: Session) -> kit.Value fails { kit.Fail } {
     r.set("speed_region_count", count(ed, "speedRegions")?)
     r.set("trim_region_count", count(ed, "trimRegions")?)
     r.set("annotation_count", count(ed, "annotationRegions")?)
-    r.set("aspect_ratio", get(ed, "aspectRatio", kit.text("16:9"))?)
-    r.set("background", get(ed, "wallpaper", kit.text("gradient_dark"))?)
-    r.set("padding", get(ed, "padding", kit.int(50))?)
+    r.set("aspect_ratio", kit.get(ed, "aspectRatio", kit.text("16:9"))?)
+    r.set("background", kit.get(ed, "wallpaper", kit.text("gradient_dark"))?)
+    r.set("padding", kit.get(ed, "padding", kit.int(50))?)
     r
 }
-fn count(ed: kit.Value, key: str) -> kit.Value fails { kit.Fail } { size(get(ed, key, kit.list([]))?)? }
+fn count(ed: kit.Value, key: str) -> kit.Value fails { kit.Fail } { kit.uint(kit.size(kit.get(ed, key, kit.list([]))?)?) }
 
 fn sessions_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let dir = "${std.sys.Env.var("HOME") ?? ""}/.openscreen-cli/sessions"
@@ -101,8 +101,8 @@ fn list_sessions() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fa
     // Sorted backwards and turned round, as sort(reverse=True) does, so equal times keep their order.
     found.reverse()
     let keys: Vec<kit.Value> = []
-    for v in found { keys.push(get(v, "timestamp", kit.int(0))?) }
-    let out = sorted_by(found, keys)?
+    for v in found { keys.push(kit.get(v, "timestamp", kit.int(0))?) }
+    let out = kit.sorted_by(found, keys)?
     out.reverse()
     kit.list(move out)
 }
