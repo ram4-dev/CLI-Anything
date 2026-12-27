@@ -11,7 +11,8 @@ b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
 echo "== lock";  "$BLOOD" pkg lock; git diff --exit-code --stat -- package.lock || { echo "package.lock is stale: commit it"; exit 1; }
 echo "== check"; b check --all-errors
 echo "== test";  b test
-echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
+echo "== python"; tools/py_test.sh
+echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log
 fail=0
 for n in "$@"; do
