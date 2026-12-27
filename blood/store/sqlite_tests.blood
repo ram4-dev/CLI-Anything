@@ -33,7 +33,7 @@ fn alive(pid: u64) -> bool needs { std.sys.Process } {
     r.is_some()
 }
 
-fn open_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs } {
+fn open_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let db = open(path) catch { e => return e.kind == kind && e.message == message }
     Db.close(move db)
     false
@@ -69,6 +69,51 @@ test "opens read-only and read-write, binds parameters, and returns rows as kit 
             }
             let refused: Result<Exec, Error> = try ro.execute("INSERT INTO t(name) VALUES(?)", [kit.text("no")])
             assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+fn wall_utc() -> str needs { std.sys.Process } {
+    let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
+    r.stdout.trim().clone()
+}
+
+fn wall_local() -> str needs { std.sys.Process } {
+    let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
+    r.stdout.trim().clone()
+}
+
+fn between(value: str, before: str, after: str) -> bool {
+    value.len() == 19 && value >= before && value <= after
+}
+
+test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real clock, like CPython" {
+    provide { std.sys.Host } {
+        let dir = folder("clock")?
+        let path = "$dir/app.db"
+        let before = wall_utc()
+        let local_before = wall_local()
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT DEFAULT CURRENT_TIMESTAMP, b TEXT DEFAULT (datetime('now')), c TEXT DEFAULT (date('now')), d TEXT DEFAULT (datetime('now', 'localtime')))", [])?
+            let _ = db.execute("INSERT INTO t(id) VALUES(1)", [])?
+            db.commit()?
+            let rows = db.query("SELECT a, b, c, d FROM t", [])?
+            let row = rows[0].clone()
+            let utc = kit.show(cell(row, "a"))
+            let utc_b = kit.show(cell(row, "b"))
+            let day = kit.show(cell(row, "c"))
+            let local = kit.show(cell(row, "d"))
+            let after = wall_utc()
+            let local_after = wall_local()
+            assert utc != "2026-12-15 16:00:00"
+            assert between(utc, before, after)
+            assert between(utc_b, before, after)
+            assert between(local, local_before, local_after)
+            assert day == before[0..10].clone() || day == after[0..10].clone()
+            assert utc.starts_with(day) && day.len() == 10
         }
         std.sys.Fs.remove_tree(dir)?
     }

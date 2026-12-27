@@ -33,12 +33,22 @@ priv fn open_error(e: bsqlite.Error) -> Error {
     }
 }
 
-pub fn open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+priv fn stamp_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    db.set_clock_wall_ns(now.ns)
+    let offset: Option<i64> = try std.sys.Clock.zone_offset(now)
+    match offset {
+        .Some(s) => db.set_zone_offset_s(s),
+        .None => db.set_zone_offset_s(0),
+    }
+}
+
+pub fn open(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let inner = bsqlite.Database.open(path) catch { e => fail open_error(e) }
     Db { inner, rw: false }
 }
 
-pub fn open_rw(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         return Db { inner, rw: true }
@@ -62,7 +72,7 @@ pub fn Db.in_transaction(db: Db) -> bool { db.inner.is_in_transaction() }
 pub fn Db.last_insert_rowid(db: Db) -> i64 { db.inner.last_insert_rowid() }
 pub fn Db.changes(db: Db) -> i64 { db.inner.changes() }
 
-pub fn Db.begin(mut db: Db) needs { std.sys.Fs } fails { Error } {
+pub fn Db.begin(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if db.in_transaction() { fail Error { kind: "OperationalError", message: "cannot start a transaction within a transaction" } }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
     match res {
@@ -71,7 +81,7 @@ pub fn Db.begin(mut db: Db) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-pub fn Db.commit(mut db: Db) needs { std.sys.Fs } fails { Error } {
+pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("COMMIT")
     match res {
@@ -80,7 +90,7 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-pub fn Db.rollback(mut db: Db) needs { std.sys.Fs } fails { Error } {
+pub fn Db.rollback(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("ROLLBACK")
     match res {
@@ -161,7 +171,8 @@ priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     false
 }
 
-pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs } fails { Error } {
+pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    stamp_clock(mut db.inner)
     let toks = lex(sql)
     let required = param_count(toks)
     if required != params.len() {
@@ -227,13 +238,13 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     }
 }
 
-pub fn Db.query(mut db: Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs } fails { Error } {
+pub fn Db.query(mut db: Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let out = db.execute(sql, params)?
     let Exec { rows, .. } = out
     rows
 }
 
-pub fn Db.query_one(mut db: Db, sql: str, params: Vec<kit.Value>) -> Option<kit.Dict> needs { std.sys.Fs } fails { Error } {
+pub fn Db.query_one(mut db: Db, sql: str, params: Vec<kit.Value>) -> Option<kit.Dict> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let rows = db.query(sql, params)?
     if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
 }
