@@ -11,7 +11,8 @@ b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
 echo "== lock";  "$BLOOD" pkg lock; git diff --exit-code --stat -- package.lock || { echo "package.lock is stale: commit it"; exit 1; }
 echo "== check"; b check --all-errors
 echo "== test";  b test
-echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 | tail -3
+echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
+tail -1 dist/fuzz.log
 fail=0
 for n in "$@"; do
   [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }
@@ -19,6 +20,7 @@ for n in "$@"; do
   cp "adapters/$n/spec.blood" "dist/$n.spec"; tools/spec.sh "$n"
   cmp -s "adapters/$n/spec.blood" "dist/$n.spec" || { echo "spec.blood was edited or is stale"; cp "dist/$n.spec" "adapters/$n/spec.blood"; fail=1; }
   [ -f "adapters/$n/NOTES.md" ] || { echo "missing adapters/$n/NOTES.md"; fail=1; }
-  parity/run.sh "$n" -j "${JOBS:-2}" | grep -vE '^✔' || true; [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+  parity/run.sh "$n" -j "${JOBS:-2}" > "dist/$n.log" 2>&1 || { fail=1; echo "parity FAILED: $n"; }
+  grep -vE '^✔' "dist/$n.log" || true
 done
 [ $fail = 0 ] && echo "ALL GREEN: ${*:-no adapters changed}" || { echo "FAILED"; exit 1; }
