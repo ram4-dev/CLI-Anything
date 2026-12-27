@@ -8,7 +8,7 @@ Lines are without blanks, comments, the interactive skin, tests and the generate
 | obsidian | 676 | 167 | 11 / 85 | 71 → 6 | yes, on a test vault, also behind an MCP runtime |
 | drawio | 1830 | 590 | 38 / 672 | 40 → 3 | files read and written by both; the app isn't installed, so no real export |
 | openscreen | 2175 | 788 | 42 / 1385 | 69 → 24 | yes: ffmpeg renders, byte-identical |
-| browser | 1627 | 522 | 53 / 1103 | 1053 → 194, four or more at once | **no**: only a stand-in for DOMShell |
+| browser | 1627 | 522 | 53 / 1103 | 677 → 116, four at a time | **no**: only a stand-in for DOMShell |
 | blender | 4066 | 1917 | 59 / 2195 | 38 → 3 | yes: Blender 5.3.1, same pixels |
 
 Shared code: 2,222 lines in `kit`, 316 in `net` and `mcp`.
