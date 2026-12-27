@@ -1,0 +1,72 @@
+/// The common startup of a harness: parses the command line (which answers `--help`, `--describe` and usage errors),
+/// reads the root option that asks for JSON, runs the adapter's function, prints what it answered and reports what
+/// failed in the envelope that harness uses.
+namespace kit
+
+/// What a run leaves: text for stdout and stderr, a code, or an `Exit` that prints as it is.
+pub enum Outcome {
+    Done { out: str = "", err: str = "", code: u8 = 0 },
+    Leave { exit: Exit },
+}
+
+/// How one harness names its errors, and which root option asks for JSON.
+pub struct Naming {
+    /// The root option that prints JSON, as the spec names it: "use_json", "json_mode"...
+    json_flag: str,
+    /// Classes reported with another name: ("RuntimeError", "runtime_error").
+    renames: Vec<(str, str)> = [],
+    /// Classes reported as they are, with their own name.
+    keep: Vec<str> = [],
+    /// Every class is reported with its own name, as a harness whose `except Exception` does that.
+    keep_all: bool = false,
+    /// JSON "type" for a class that is neither renamed nor kept.
+    unknown: str = "unexpected",
+    /// What a known class's line on stderr starts with.
+    error: str = "Error",
+    /// What an unknown class's line on stderr starts with: the harnesses say "Unexpected error".
+    unknown_error: str = "Unexpected error",
+    /// An unknown class prints as Python's uncaught exception: `Traceback (most recent call last):` and its name.
+    traceback: bool = false,
+}
+
+/// The name this harness gives a class, and whether it knows it.
+pub fn Naming.label(n: Naming, kind: str) -> (str, bool) {
+    for p in n.renames { if p.0 == kind { return (p.1.clone(), true) } }
+    for k in n.keep { if k == kind { return (kind.clone(), true) } }
+    if n.keep_all { return (kind.clone(), true) }
+    (n.unknown.clone(), false)
+}
+
+/// The class as Python prints it in a traceback.
+pub fn python_class(kind: str) -> str {
+    match kind { "JSONDecodeError" => "json.decoder.JSONDecodeError", "TimeoutExpired" => "subprocess.TimeoutExpired", k => k.clone() }
+}
+
+/// The two lines for a failure: `(stdout, stderr)`, one of them empty.
+pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
+    let (kind, known) = Naming.label(n, e.kind)
+    if !known && n.traceback {
+        return ("", "Traceback (most recent call last):\n${python_class(e.kind)}: ${e.message}\n")
+    }
+    if js { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
+    let prefix = if known { n.error.clone() } else { n.unknown_error.clone() }
+    ("", "$prefix: ${e.message}\n")
+}
+
+/// Prints a failure the way `naming` says.
+pub fn report(n: Naming, e: Fail, js: bool) needs { std.sys.Stdio } {
+    let (out, err) = error_lines(n, e, js)
+    try { echo(out)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
+/// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
+pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
+    let js = inv.root.at(naming.json_flag).truthy()
+    match body(inv, js) {
+        .Ok(Outcome.Leave { exit }) => leave(exit),
+        .Ok(Outcome.Done { out, err, code }) => { try { echo(out)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }; code },
+        .Err(e) => { report(naming, e, js); 1 },
+    }
+}

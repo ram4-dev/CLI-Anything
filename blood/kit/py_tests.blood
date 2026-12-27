@@ -5,6 +5,7 @@ fn v_said(r: Result<Value, Fail>) -> str { match r { .Ok(v) => "ok:${show(v)}", 
 fn x_said(r: Result<Vec<Value>, Fail>) -> str { match r { .Ok(v) => "ok:${v.len()}", .Err(e) => blame(e) } }
 fn n_said(r: Result<(), Fail>) -> str { match r { .Ok(_) => "ok", .Err(e) => blame(e) } }
 fn b_said(r: Result<bool, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
+fn f_said(r: Result<f64, Fail>) -> str { match r { .Ok(v) => "ok:${float_repr(v)}", .Err(e) => blame(e) } }
 fn s_said(r: Result<str, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
 fn u_said(r: Result<u64, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
 
@@ -52,4 +53,35 @@ test "equality and order compare ints exactly, and complain like Python" {
     assert b_said(try { less(int(1), text("a"))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
     assert b_said(try { more(text("a"), int(1))? }) == "TypeError: '>' not supported between instances of 'str' and 'int'"
     assert b_said(try { less(list([int(1)]), list([text("a")]))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
+}
+
+test "int and float of text refuse with Python's words" {
+    assert v_said(try { to_int(text("1e2"))? }) == "ValueError: invalid literal for int() with base 10: '1e2'"
+    assert v_said(try { to_int(text(" 12 "))? }) == "ok:12"
+    assert v_said(try { to_int(text("+1_000"))? }) == "ok:1000"
+    assert v_said(try { to_int(text("1__0"))? }) == "ValueError: invalid literal for int() with base 10: '1__0'"
+    assert v_said(try { to_int(text("-0"))? }) == "ok:0"
+    assert v_said(try { to_int(float(0.0 / 0.0))? }) == "ValueError: cannot convert float NaN to integer"
+    assert v_said(try { to_int(float(1.0 / 0.0))? }) == "OverflowError: cannot convert float infinity to integer"
+    assert v_said(try { to_int(.Null)? }) == "TypeError: int() argument must be a string, a bytes-like object or a real number, not 'NoneType'"
+    assert v_said(try { to_int(boolean(true))? }) == "ok:1"
+    assert f_said(try { to_float(text("1__0"))? }) == "ValueError: could not convert string to float: '1__0'"
+    assert f_said(try { to_float(text(" 1.5 "))? }) == "ok:1.5"
+}
+
+test "division names the sides, and overflow says which division it was" {
+    assert f_said(try { divide(int(1), 2.0, "int")? }) == "ok:0.5"
+    assert f_said(try { divide(int(1), 0.0, "int")? }) == "ZeroDivisionError: division by zero"
+    assert f_said(try { divide(int(1), 0.0, "float")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(float(1.0), 0.0, "int")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(text("a"), 1.0, "int")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'int'"
+    assert f_said(try { divide(text("a"), 1.0, "float")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'float'"
+    // The largest int a float holds is 2^1024 - 2^970; one past it overflows.
+    let too_big = "1${std.text.repeat("0", 309)}"
+    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, 1.0, "float")? }) == "OverflowError: int too large to convert to float"
+    // 2^53 + 1 over 2 is rounded once, like Python's: 4503599627370496.0.
+    assert f_said(try { divide(Value.Big { digits: "9007199254740993" }, 2.0, "int")? }) == "ok:4503599627370496.0"
+    assert f_said(try { divide(int(0), -5.0, "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(float(0.0), -5.0, "int")? }) == "ok:-0.0"
 }

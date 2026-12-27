@@ -1,0 +1,75 @@
+namespace kit
+
+/// A tiny spec with a `--json` flag and two commands.
+const SPEC_S: str = r#"{"prog": "p", "nodes": [
+  {"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"],
+   "params": [{"name": "use_json", "kind": "option", "opts": ["--json"], "off": [], "flag": "use_json", "ty": "Bool", "required": false, "default": null, "multiple": false, "nargs": 1, "is_flag": true, "count": false, "hint": "", "missing": "", "choices": [], "case_sensitive": true}]},
+  {"path": "boom", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p boom", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []},
+  {"path": "bye", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p bye", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+
+fn answer(inv: Invocation, js: bool) -> Result<Outcome, Fail> {
+    if inv.path == "boom" { return .Err(value_error("mal")) }
+    if inv.path == "bye" { return .Ok(Outcome.Leave { exit: Exit { code: 3, out: "chau\n" } }) }
+    if js { return .Ok(Outcome.Done { out: "{\"ok\": true}\n" }) }
+    .Ok(Outcome.Done { out: "hola\n" })
+}
+
+/// Runs the startup over a captured stdout and stderr: (exit code, stdout, stderr).
+fn boot_out(n: Naming) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => answer(inv, js) })
+    (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+}
+
+test "answers, json and leave through the common start" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json" }
+        let (code, out, err) = boot_out(n)
+        assert code == 0 && out == "hola\n" && err == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.push_arg("--json")
+        let (jcode, jout, _) = boot_out(n)
+        assert jcode == 0 && jout == "{\"ok\": true}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("bye")
+        let (bcode, bout, _) = boot_out(n)
+        assert bcode == 3 && bout == "chau\n"
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "a failure is reported in JSON or as an Error line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json", renames: [("ValueError", "validation")] }
+        std.sys.Env.Test.push_arg("boom")
+        let (code, _, err) = boot_out(n)
+        assert code == 1 && err == "Error: mal\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--json")
+        std.sys.Env.Test.push_arg("boom")
+        let (jcode, jout, _) = boot_out(n)
+        assert jcode == 1 && jout == "{\"error\": \"mal\", \"type\": \"validation\"}\n"
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "a bad command line leaves with the usage error before the body runs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("nope")
+        let (code, out, err) = boot_out(Naming { json_flag: "use_json" })
+        assert code == 2 && out == "" && err.contains("No such command 'nope'.")
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "the envelope says unexpected and a traceback when asked" {
+    let e = Fail { kind: "MemoryError", message: "sin luz" }
+    assert error_lines(Naming { json_flag: "j" }, e, false) == ("", "Unexpected error: sin luz\n")
+    assert error_lines(Naming { json_flag: "j" }, e, true) == ("{\"error\": \"sin luz\", \"type\": \"unexpected\"}\n", "")
+    assert error_lines(Naming { json_flag: "j", traceback: true }, Fail { kind: "KeyError", message: "'k'" }, false) == ("", "Traceback (most recent call last):\nKeyError: 'k'\n")
+    assert error_lines(Naming { json_flag: "j", traceback: true }, Fail { kind: "TimeoutExpired", message: "x" }, true) == ("", "Traceback (most recent call last):\nsubprocess.TimeoutExpired: x\n")
+    assert error_lines(Naming { json_flag: "j", traceback: true, keep: ["FileNotFoundError"] }, Fail { kind: "FileNotFoundError", message: "no" }, false) == ("", "Error: no\n")
+    assert error_lines(Naming { json_flag: "j", keep_all: true }, Fail { kind: "ValueError", message: "mal" }, true) == ("{\"error\": \"mal\", \"type\": \"ValueError\"}\n", "")
+    assert error_lines(Naming { json_flag: "j", renames: [("RuntimeError", "runtime_error")] }, runtime_error("x"), true) == ("{\"error\": \"x\", \"type\": \"runtime_error\"}\n", "")
+}
