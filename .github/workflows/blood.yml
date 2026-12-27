@@ -5,18 +5,21 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [blood]
+  schedule: [{ cron: "0 7 * * *" }]
   workflow_dispatch:
     inputs:
       names: { description: "Adapters to verify, or all", default: "all" }
 permissions: { contents: read }
-concurrency: { group: "blood-${{ github.ref }}", cancel-in-progress: true }
+concurrency: { group: "blood-${{ github.event_name }}-${{ github.ref }}", cancel-in-progress: true }
 jobs:
+  # `linux` runs on every change. GitHub is often short of macOS machines, so `macos` runs once a day and on request,
+  # over every adapter, and no pull request waits for it.
   verify:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        include: [{ name: linux, os: ubuntu-24.04 }, { name: macos, os: macos-15 }]
+        include: ${{ fromJSON(contains(fromJSON('["schedule","workflow_dispatch"]'), github.event_name) && '[{"name":"linux","os":"ubuntu-24.04"},{"name":"macos","os":"macos-15"}]' || '[{"name":"linux","os":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -34,7 +37,7 @@ jobs:
         run: if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -qy ffmpeg; else brew install -q ffmpeg; fi
       - name: verify
         env:
-          NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.names || '' }}
+          NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.names || github.event_name == 'schedule' && 'all' || '' }}
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
           JOBS: 4
         run: |

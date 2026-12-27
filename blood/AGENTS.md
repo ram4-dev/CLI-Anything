@@ -29,7 +29,7 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 ## Done means
 1. Every command and option works, with and without `--json`, except the interactive mode.
 2. `parity/cases/NAME.py` covers every command, its errors, multi-step work on one project, and odd input: accents, emoji, negative numbers, empty strings, missing files, broken project files, the app or server absent, slow or answering nonsense.
-3. `blood/verify.sh NAME` ends with `ALL GREEN`. CI runs it on Linux and macOS.
+3. `blood/verify.sh NAME` ends with `ALL GREEN`. CI runs it on Linux for each PR and on macOS once a day; on a Mac, run it yourself and say so.
 4. `NOTES.md` is honest. Real application here: try it, on test data of your own. Not here: say so.
 5. No process, server or temporary file of yours is left behind.
 
