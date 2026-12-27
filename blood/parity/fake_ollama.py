@@ -32,6 +32,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, self.ndjson([{"response": "Hoy", "done": False}, {"error": "text boom"}]), "application/x-ndjson")
             if name == "cherr":
                 return self.reply(200, self.ndjson([{"message": {"role": "assistant", "content": "Hoy"}, "done": False}, {"error": "chat boom"}]), "application/x-ndjson")
+            if name == "nel":
+                # Go's encoding/json writes U+0085 (and some writers U+2028) raw inside strings; a
+                # line split on Unicode breaks would cut the JSON object in half.
+                items = [{"response": "Hola" + chr(0x85) + "mundo", "done": False}, {"response": " fin" + chr(0x2028) + "!", "done": True}] if self.path == "/api/generate" else [{"message": {"role": "assistant", "content": "Hola" + chr(0x85) + "mundo"}, "done": False}, {"message": {"role": "assistant", "content": " fin" + chr(0x2028) + "!"}, "done": True}]
+                return self.reply(200, b"".join(json.dumps(c, ensure_ascii=False).encode() + b"\n" for c in items), "application/x-ndjson")
             if name == "bjson":
                 return self.reply(200, b"{\"response\": \"Ho\"}\n{oops\n", "application/x-ndjson")
             key = (lambda t: {"message": {"role": "assistant", "content": t}}) if self.path == "/api/chat" else (lambda t: {"response": t} if self.path == "/api/generate" else {"status": t})

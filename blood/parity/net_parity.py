@@ -106,7 +106,12 @@ def run_python(spec, workdir):
                     out.append(({"http_error": str(e)}, []))
                 continue
             if stream:
-                lines = [l if isinstance(l, str) else l.decode("utf-8", "replace") for l in resp.iter_lines(decode_unicode=True)]
+                # The harnesses call iter_lines() with no arguments: bytes, split on LF/CR/CRLF only.
+                enc = resp.encoding or "utf-8"
+                lines = []
+                for l in resp.iter_lines():
+                    try: lines.append(l.decode(enc, "replace"))
+                    except LookupError: lines.append(l.decode("utf-8", "replace"))
                 sm = spec_summary(resp.status_code, resp.headers, resp.url, "", b"", show, True)
                 out.append((sm, lines)); continue
             if download:
@@ -323,6 +328,7 @@ def main():
         cases.append(("stream lines", scenario(H, [
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
             {"method": "GET", "url": "/stream/breaks", "stream": True, "omit_body": True},
+            {"method": "GET", "url": "/stream/ndjson-breaks", "stream": True, "omit_body": True},
         ])))
         # 12. download to file, with no size limit like requests (a 270 MiB body)
         cases.append(("download", scenario(H, [

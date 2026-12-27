@@ -17,12 +17,11 @@ priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs {
 
 /// Splits a stream of bytes into lines as they arrive, without keeping the response in memory.
 /// Calls `on_line` with each line's text, without its ending; false ends the read. Line breaks
-/// are Python's str.splitlines() set (LF, CR, CRLF, VT, FF, FS, GS, RS, NEL and U+2028/2029) on
-/// the decoded text, as requests' iter_lines does.
+/// are LF, CR and CRLF only, as requests' iter_lines() splits bytes (the harnesses call it
+/// without decode_unicode); VT, FF, FS/GS/RS, NEL and U+2028/2029 stay inside the line.
 priv fn read_lines(mut handle: http.BodyHandle, content_type: str, max_bytes: u64, on_line: str -> bool from { on_line }) -> () needs { http.Client } fails { Error } {
     let encoding: str = header_encoding(content_type)
     let pending: Vec<u8> = []
-    let text_pending: str = ""
     let total: u64 = 0
     let stop: bool = false
     loop {
@@ -31,76 +30,48 @@ priv fn read_lines(mut handle: http.BodyHandle, content_type: str, max_bytes: u6
         total += n
         if max_bytes > 0u64 && total > max_bytes { fail Error.Other { detail: "response body too large" } }
         pending.push_bytes(chunk.data.view_of())
-        // Decode complete UTF-8 sequences; an incomplete tail stays in `pending`.
-        let usable: u64 = usable_utf8(pending.view_of(), chunk.done)
-        if usable > 0u64 {
-            let piece: str = decode_chunk(pending.view_range(0u64, usable), encoding)
-            let rest: Vec<u8> = Vec.with_capacity_u8(pending.len() - usable)
-            rest.push_bytes(pending.view_range(usable, pending.len()))
-            pending = move rest
-            text_pending.push(piece)
-            // Emit complete lines; hold a trailing CR in case the next chunk starts with LF.
-            let consumed: u64 = 0u64
-            let at: u64 = 0u64
-            let chars: Vec<u32> = []
-            for c in text_pending.chars() { let n: u32 = c; chars.push(n) }
-            let i: u64 = 0u64
-            while i < chars.len() {
-                let c: u32 = chars[i]
-                let is_break: bool = c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32 || c == 28u32 || c == 29u32 || c == 30u32 || c == 0x85u32 || c == 0x2028u32 || c == 0x2029u32
-                if !is_break { i += 1u64; continue }
-                if c == 13u32 && i + 1u64 == chars.len() && !chunk.done { break }
-                let line: str = scalar_slice(chars.view_of(), at, i)
-                if c == 13u32 && i + 1u64 < chars.len() && chars[i + 1u64] == 10u32 { i += 2u64 } else { i += 1u64 }
-                consumed = i
-                at = i
+        let start: u64 = 0
+        let scan: u64 = 0
+        while scan < pending.len() {
+            let b: u8 = pending[scan]
+            if b == 10u8 {
+                let line_bytes: [u8] = pending.view_range(start, scan)
+                let line: str = decode_line(line_bytes, encoding)
                 if !on_line(line) { stop = true; break }
+                scan += 1u64
+                start = scan
+                continue
             }
-            if stop { break }
-            text_pending = scalar_slice(chars.view_of(), consumed, chars.len())
+            if b == 13u8 {
+                if scan + 1u64 >= pending.len() && !chunk.done { break }
+                let line_bytes: [u8] = pending.view_range(start, scan)
+                let line: str = decode_line(line_bytes, encoding)
+                if !on_line(line) { stop = true; break }
+                scan += 1u64
+                if scan < pending.len() && pending[scan] == 10u8 { scan += 1u64 }
+                start = scan
+                continue
+            }
+            scan += 1u64
+        }
+        if stop { break }
+        if start > 0u64 {
+            let rest: Vec<u8> = Vec.with_capacity_u8(pending.len() - start)
+            rest.push_bytes(pending.view_range(start, pending.len()))
+            pending = move rest
         }
         if chunk.done {
-            if text_pending.len() > 0u64 {
-                let tail: str = text_pending.clone()
-                text_pending = ""
-                let _ = on_line(tail)
+            if pending.len() > 0u64 {
+                let line_bytes: [u8] = pending.view_range(0u64, pending.len())
+                let _ = on_line(decode_line(line_bytes, encoding))
             }
             break
         }
     }
 }
 
-priv fn is_utf8_cont(b: u8) -> bool { (b & 0xC0u8) == 0x80u8 }
-
-/// Bytes of `buf` that end on a complete UTF-8 character boundary (or all of them at the end).
-priv fn usable_utf8(buf: [u8], last: bool) -> u64 {
-    if last || buf.len == 0u64 { return buf.len }
-    let cut: u64 = buf.len
-    let lo: u64 = if buf.len > 4u64 { buf.len - 4u64 } else { 0u64 }
-    let i: u64 = lo
-    while i < buf.len {
-        let b: u8 = buf[i]
-        let need: u64 = if b < 0x80u8 { 1u64 } else if (b & 0xE0u8) == 0xC0u8 { 2u64 } else if (b & 0xF0u8) == 0xE0u8 { 3u64 } else if (b & 0xF8u8) == 0xF0u8 { 4u64 } else if is_utf8_cont(b) { i += 1u64; continue } else { 1u64 }
-        if i + need > buf.len { return i }
-        i += need
-    }
-    cut
-}
-
-priv fn decode_chunk(bytes: [u8], encoding: str) -> str {
-    if encoding.is_empty() { return decode_text(bytes, "") }
-    decode_with(bytes, encoding)
-}
-
-priv fn scalar_slice(chars: [u32], from: u64, to: u64) -> str {
-    let out: str = ""
-    let i: u64 = from
-    while i < to { std.text.push_scalar(mut out, chars[i]); i += 1u64 }
-    out
-}
-
 priv fn decode_line(bytes: [u8], encoding: str) -> str {
-    if encoding.is_empty() { return decode_text(bytes, "") }
+    if encoding.is_empty() { return std.text.from_utf8_lossy(bytes) }
     decode_with(bytes, encoding)
 }
 
