@@ -6,12 +6,12 @@ const VERSION: str = "1.0.0"
 const QUICK: str = r#"{"description": "Two still renders for fast scene review", "primary_preset": "eevee_preview", "secondary_preset": "workbench", "secondary_resolution_percentage": 50, "timeout": 300}"#
 
 fn recipes() -> kit.Value {
-    let q = lit(QUICK)
+    let q = kit.lit(QUICK)
     kit.list([kit.dict([("name", kit.text("quick")), ("description", q.at("description")), ("bundle_kind", kit.text("capture")), ("artifacts", kit.texts(["hero", "gallery"])), ("presets", kit.list([q.at("primary_preset"), q.at("secondary_preset")]))])])
 }
 
-fn path_name(s: Session) -> kit.Value fails { kit.Fail } { if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { get(s.project, "name")? } }
-fn created(s: Session) -> kit.Value fails { kit.Fail } { get(or(get(s.project, "metadata")?, kit.dict([])), "created")? }
+fn path_name(s: Session) -> kit.Value fails { kit.Fail } { if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { kit.get(s.project, "name")? } }
+fn created(s: Session) -> kit.Value fails { kit.Fail } { kit.get(kit.or_value(kit.get(s.project, "metadata")?, kit.dict([])), "created")? }
 
 fn project_fingerprint(s: Session) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let source = kit.dict([("project", s.project.clone()), ("project_path", kit.text(if s.file() is .Some(f) { kit.abspath(f) } else { "" }))])
@@ -22,24 +22,24 @@ fn project_fingerprint(s: Session) -> str needs { std.sys.Fs, std.sys.Env } fail
 /// Adds the camera and the light a scene lacks, to the copy being rendered. Returns what it did.
 fn ensure_rig(mut p: kit.Value) -> Vec<str> fails { kit.Fail } {
     let notes: Vec<str> = []
-    if !(p is .Dict(_)) { fail no_attribute(p, "setdefault") }
-    if !p.has("cameras") { put(mut p, "cameras", kit.list([]))? }
+    if !(p is .Dict(_)) { fail kit.no_attribute(p, "setdefault") }
+    if !p.has("cameras") { kit.put(mut p, "cameras", kit.list([]))? }
     let cams = p.at("cameras")
     if !cams.truthy() {
-        let _ = add_camera(mut p, "PreviewCamera", lit(r#"{"location": [6.5, -6.5, 4.75], "rotation": [63.0, 0.0, 46.0]}"#), "PERSP", 45.0, true)?
+        let _ = add_camera(mut p, "PreviewCamera", kit.lit(r#"{"location": [6.5, -6.5, 4.75], "rotation": [63.0, 0.0, 46.0]}"#), "PERSP", 45.0, true)?
         notes.push("No camera found; injected PreviewCamera for bundle capture.")
     } else {
-        let active = for c in each(cams)? { if get(c, "is_active")?.truthy() { break true } } else { false }
+        let active = for c in kit.each(cams)? { if kit.get(c, "is_active")?.truthy() { break true } } else { false }
         if !active {
-            let first = nth(cams, 0)?
-            put(mut first, "is_active", kit.boolean(true))?
-            put_item(mut p, "cameras", 0, first)
-            notes.push("No active camera set; using ${kit.show(need(first, "name")?)} as the preview camera.")
+            let first = kit.nth(cams, 0)?
+            kit.put(mut first, "is_active", kit.boolean(true))?
+            kit.put_item(mut p, "cameras", 0, first)
+            notes.push("No active camera set; using ${kit.show(kit.member(first, "name")?)} as the preview camera.")
         }
     }
     if !p.has("lights") { p.set("lights", kit.list([])) }
     if !p.at("lights").truthy() {
-        let _ = add_light(mut p, "SUN", "PreviewSun", lit(r#"{"rotation": [42.0, 0.0, 32.0]}"#), kit.float(2.2))?
+        let _ = add_light(mut p, "SUN", "PreviewSun", kit.lit(r#"{"rotation": [42.0, 0.0, 32.0]}"#), kit.float(2.2))?
         notes.push("No light found; injected PreviewSun for preview legibility.")
     }
     notes
@@ -79,7 +79,7 @@ struct Shot { file: str, size: str }
 fn shoot(p: kit.Value, output: str, preset: str, frame: kit.Value, percent: kit.Value) -> Shot needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { kit.Fail } {
     let copy = p.clone()
     let _ = set_render(mut copy, preset, kit.dict([("resolution_percentage", percent.clone()), ("film_transparent", kit.boolean(false)), ("output_format", kit.text("PNG"))]))?
-    let file = run_blender(script(copy, output, frame, false)?, output, lit(QUICK).at("timeout").as_i64().to_u64())?
+    let file = run_blender(script(copy, output, frame, false)?, output, kit.lit(QUICK).at("timeout").as_i64().to_u64())?
     Shot { file, size: render_info(copy)?.at("effective_resolution").as_text() }
 }
 fn picture(dir: str, shot: Shot, id: str, role: str, label: str, preset: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } {
@@ -88,7 +88,7 @@ fn picture(dir: str, shot: Shot, id: str, role: str, label: str, preset: str) ->
     if size.len() == 2 {
         let w = kit.parse_int(size[0]) ?? .Null
         let h = kit.parse_int(size[1]) ?? .Null
-        if !w.is_null() && !h.is_null() { extra.set("width", or(w, .Null)); extra.set("height", or(h, .Null)) }
+        if !w.is_null() && !h.is_null() { extra.set("width", kit.or_value(w, .Null)); extra.set("height", kit.or_value(h, .Null)) }
     }
     extra.set("preset", kit.text(preset))
     extra.set("blender_method", kit.text("blender-headless"))
@@ -100,7 +100,7 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
     s.loaded()?
     if recipe != "quick" { fail kit.value_error("Unknown preview recipe: ${kit.str_repr(recipe)}. Available: quick") }
-    let config = lit(QUICK)
+    let config = kit.lit(QUICK)
     let source = project_fingerprint(s)?
     let prepared = kit.prepare_bundle(kit.BundleKey { software: "blender", recipe: recipe.clone(), kind: "capture", source: source.clone(), options: config.clone(), version: VERSION, project: s.file(), root: root.clone() }, force) catch { e => fail kit.os_fail(e) }
     if prepared.at("cached").truthy() {
@@ -112,8 +112,8 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     let notes = ensure_rig(mut p)?
     let dir = prepared.at("bundle_dir").as_text()
     let none = kit.dict([])
-    let scene = get(p, "scene", none)?
-    let frame = to_int(or(get(scene, "frame_current", kit.int(1))?, kit.int(1)))?
+    let scene = kit.get(p, "scene", none)?
+    let frame = kit.to_int(kit.or_value(kit.get(scene, "frame_current", kit.int(1))?, kit.int(1)))?
     let primary = config.at("primary_preset").as_text()
     let secondary = config.at("secondary_preset").as_text()
     let hero = shoot(p, "$dir/artifacts/hero.png", primary, frame, .Null)?
@@ -121,16 +121,16 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     let artifacts = kit.list([picture(dir, hero, "hero", "hero", "Eevee preview", primary), picture(dir, plain, "workbench", "gallery", "Workbench structure view", secondary)])
 
     let metrics = kit.dict([])
-    for pair in [("object_count", "objects"), ("material_count", "materials"), ("camera_count", "cameras"), ("light_count", "lights")] { metrics.set(pair.0, kit.uint(size(get(p, pair.1, kit.list([]))?)?)) }
+    for pair in [("object_count", "objects"), ("material_count", "materials"), ("camera_count", "cameras"), ("light_count", "lights")] { metrics.set(pair.0, kit.uint(kit.size(kit.get(p, pair.1, kit.list([]))?)?)) }
     metrics.set("frame_current", frame.clone())
-    let facts = kit.dict([("recipe", kit.text(recipe)), ("scene_name", get(p, "name", kit.text("untitled"))?), ("frame", frame.clone()), ("hero_resolution", kit.text(hero.size)), ("workbench_resolution", kit.text(plain.size))])
+    let facts = kit.dict([("recipe", kit.text(recipe)), ("scene_name", kit.get(p, "name", kit.text("untitled"))?), ("frame", frame.clone()), ("hero_resolution", kit.text(hero.size)), ("workbench_resolution", kit.text(plain.size))])
     if metrics is .Dict(d) { for i in 0..d.len() { facts.set(d.keys[i], d.values[i].clone()) } }
     let summary = kit.dict([
         ("headline", kit.text("Blender $recipe preview rendered for frame ${kit.show(frame)}")), ("facts", move facts), ("warnings", kit.texts(notes)),
         ("next_actions", kit.texts(["Inspect hero.png for shading, materials, and framing.", "Inspect workbench.png for silhouette and structural problems."])),
     ])
     let project_name = path_name(s)?
-    let context = kit.dict([("frame_range", kit.text(frame_range(scene)?)), ("fps", get(scene, "fps", kit.int(24))?), ("primary_preset", kit.text(primary)), ("secondary_preset", kit.text(secondary))])
+    let context = kit.dict([("frame_range", kit.text(frame_range(scene)?)), ("fps", kit.get(scene, "fps", kit.int(24))?), ("primary_preset", kit.text(primary)), ("secondary_preset", kit.text(secondary))])
     let m = kit.finish_bundle(kit.Finish {
         prepared: prepared.clone(), kind: "capture", software: "blender", recipe: recipe.clone(), artifacts, summary, metrics,
         source: kit.dict([("project_path", kit.opt_text(s.path)), ("project_name", move project_name), ("project_fingerprint", kit.text(source))]),

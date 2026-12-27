@@ -12,7 +12,7 @@ fn add_object(mut p: kit.Value, kind: str, inv: kit.Invocation, place: kit.Value
     three(place.at("location"), "Location must have 3 components [x, y, z]")?
     three(place.at("rotation"), "Rotation must have 3 components [x, y, z]")?
     three(place.at("scale"), "Scale must have 3 components [x, y, z]")?
-    let mesh = lit(PRIMITIVES).at(kind)
+    let mesh = kit.lit(PRIMITIVES).at(kind)
     let valid = mesh.clone()
     if params is .Dict(d) {
         for i in 0..d.len() {
@@ -26,25 +26,25 @@ fn add_object(mut p: kit.Value, kind: str, inv: kit.Invocation, place: kit.Value
     let zero = kit.floats([0.0, 0.0, 0.0])
     let obj = kit.dict([
         ("id", id.clone()), ("name", move unique), ("type", kit.text(if kind == "empty" { "EMPTY" } else { "MESH" })), ("mesh_type", kit.text(kind)),
-        ("location", or(place.at("location"), zero)), ("rotation", or(place.at("rotation"), zero)), ("scale", or(place.at("scale"), kit.floats([1.0, 1.0, 1.0]))),
+        ("location", kit.or_value(place.at("location"), zero)), ("rotation", kit.or_value(place.at("rotation"), zero)), ("scale", kit.or_value(place.at("scale"), kit.floats([1.0, 1.0, 1.0]))),
         ("visible", kit.boolean(true)), ("material", .Null), ("modifiers", kit.list([])), ("keyframes", kit.list([])), ("parent", .Null), ("mesh_params", move mesh),
     ])
     add_item(mut p, "objects", obj)?
     let wanted = inv.text("collection")
-    let collections = get(p, "collections", kit.list([]))?
+    let collections = kit.get(p, "collections", kit.list([]))?
     let target: Option<u64> = .None
     if !wanted.is_empty() {
         let i: u64 = 0
-        for c in each(collections)? {
-            if need(c, "name")? == kit.text(wanted) { target = .Some(i); break }
+        for c in kit.each(collections)? {
+            if kit.member(c, "name")? == kit.text(wanted) { target = .Some(i); break }
             i += 1
         }
         if target.is_none() { fail kit.value_error("Collection not found: $wanted") }
     } else if collections.truthy() { target = .Some(0) }
     if target is .Some(i) {
-        let c = nth(collections, i)?
-        append(mut c, "objects", move id)?
-        put_item(mut p, "collections", i, c)
+        let c = kit.nth(collections, i)?
+        kit.append(mut c, "objects", move id)?
+        kit.put_item(mut p, "collections", i, c)
     }
     obj
 }
@@ -52,31 +52,31 @@ fn add_object(mut p: kit.Value, kind: str, inv: kit.Invocation, place: kit.Value
 /// Runs `change` on the object ids of every collection that holds `id`.
 fn in_collections(mut p: kit.Value, id: kit.Value, change: (mut kit.Value) -> () from { change }) fails { kit.Fail } {
     let i: u64 = 0
-    for c in each(get(p, "collections", kit.list([]))?)? {
-        if each(get(c, "objects", kit.list([]))?)?.any({ x => same(x, id) }) {
+    for c in kit.each(kit.get(p, "collections", kit.list([]))?)? {
+        if kit.each(kit.get(c, "objects", kit.list([]))?)?.any({ x => kit.equal(x, id) }) {
             let held = c.at("objects")
             change(mut held)
             let kept = c.clone()
             kept.set("objects", move held)
-            put_item(mut p, "collections", i, kept)
+            kit.put_item(mut p, "collections", i, kept)
         }
         i += 1
     }
 }
 
 fn remove_object(mut p: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
-    let objects = get(p, "objects", kit.list([]))?
+    let objects = kit.get(p, "objects", kit.list([]))?
     if !objects.truthy() { fail kit.value_error("No objects to remove") }
-    let i = position(index, size(objects)?, "Object")?
-    let gone = nth(objects, i)?
-    if !(objects is .List(_)) { fail no_attribute(objects, "pop") }
+    let i = position(index, kit.size(objects)?, "Object")?
+    let gone = kit.nth(objects, i)?
+    if !(objects is .List(_)) { fail kit.no_attribute(objects, "pop") }
     let _ = objects.remove_item(i)
     p.set("objects", move objects)
-    let id = get(gone, "id")?
+    let id = kit.get(gone, "id")?
     in_collections(mut p, id) { mut held =>
         let at: Option<u64> = .None
         let k: u64 = 0
-        for x in held.items() { if at.is_none() && same(x, id) { at = .Some(k) }; k += 1 }
+        for x in held.items() { if at.is_none() && kit.equal(x, id) { at = .Some(k) }; k += 1 }
         if at is .Some(n) { let _ = held.remove_item(n) }
     }?
     gone
@@ -86,19 +86,19 @@ fn duplicate_object(mut p: kit.Value, index: kit.Value) -> kit.Value fails { kit
     let original = pick(p, "objects", index, "Object")?
     let dup = original.clone()
     let id = next_id(p, "objects")?
-    put(mut dup, "id", id.clone())?
-    dup.set("name", unique_name(p, "objects", "${kit.show(need(original, "name")?)}.copy")?)
-    append(mut p, "objects", dup.clone())?
-    in_collections(mut p, get(original, "id")?) { mut held => held.push(id.clone()) }?
+    kit.put(mut dup, "id", id.clone())?
+    dup.set("name", unique_name(p, "objects", "${kit.show(kit.member(original, "name")?)}.copy")?)
+    kit.append(mut p, "objects", dup.clone())?
+    in_collections(mut p, kit.get(original, "id")?) { mut held => held.push(id.clone()) }?
     dup
 }
 
 fn arithmetic_error(a: kit.Value, sign: str) -> kit.Fail {
     if a is .Str(_) | .List(_) {
-        if sign == "*" { return type_error("can't multiply sequence by non-int of type 'float'") }
-        return type_error("can only concatenate ${type_name(a)} (not \"float\") to ${type_name(a)}")
+        if sign == "*" { return kit.type_error("can't multiply sequence by non-int of type 'float'") }
+        return kit.type_error("can only concatenate ${kit.type_name(a)} (not \"float\") to ${kit.type_name(a)}")
     }
-    type_error("unsupported operand type(s) for $sign: '${type_name(a)}' and 'float'")
+    kit.type_error("unsupported operand type(s) for $sign: '${kit.type_name(a)}' and 'float'")
 }
 fn transform_object(mut p: kit.Value, index: kit.Value, by: kit.Value) -> kit.Value fails { kit.Fail } {
     let obj = pick(p, "objects", index, "Object")?
@@ -109,52 +109,52 @@ fn transform_object(mut p: kit.Value, index: kit.Value, by: kit.Value) -> kit.Va
         let sign = if step.0 == "scale" { "*" } else { "+" }
         let sum: Vec<kit.Value> = []
         for i in 0..3 {
-            let was = nth(need(obj, step.1)?, i)?
-            if !is_number(was) { fail arithmetic_error(was, sign) }
+            let was = kit.nth(kit.member(obj, step.1)?, i)?
+            if !kit.is_number(was) { fail arithmetic_error(was, sign) }
             sum.push(kit.float(if sign == "*" { was.as_f64() * delta.item(i).as_f64() } else { was.as_f64() + delta.item(i).as_f64() }))
         }
         obj.set(step.1, kit.list(move sum))
     }
-    put_item(mut p, "objects", index.as_i64().to_u64(), obj)
+    kit.put_item(mut p, "objects", index.as_i64().to_u64(), obj)
     obj
 }
 
 /// Stores a vector with exactly three components.
 fn put_vector(mut item: kit.Value, prop: str, value: kit.Value, hint: str = "") fails { kit.Fail } {
     if value.len() != 3 { fail kit.value_error("${capitalized(prop)} must have 3 components$hint") }
-    put(mut item, prop, value.clone())?
+    kit.put(mut item, prop, value.clone())?
 }
 
 fn set_object(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) fails { kit.Fail } {
     let obj = pick(p, "objects", index, "Object")?
     match prop {
-        "name" => put(mut obj, "name", value.clone())?,
-        "visible" => put(mut obj, "visible", kit.boolean(is_yes(value)))?,
+        "name" => kit.put(mut obj, "name", value.clone())?,
+        "visible" => kit.put(mut obj, "visible", kit.boolean(kit.is_true(value)))?,
         "location" | "rotation" | "scale" => put_vector(mut obj, prop, value)?,
         "parent" => {
             let parent = kit.Value.Null
             if kit.lower(value.as_text()) != "none" {
-                let n = to_int(value)?
-                let objects = get(p, "objects")?
-                let count = size(objects)?
+                let n = kit.to_int(value)?
+                let objects = kit.get(p, "objects")?
+                let count = kit.size(objects)?
                 let at = position(n, count, "Parent", false)?
                 if at == index.as_i64().to_u64() { fail kit.value_error("Object cannot be its own parent") }
-                parent = need(nth(objects, at)?, "id")?
+                parent = kit.member(kit.nth(objects, at)?, "id")?
             }
-            put(mut obj, "parent", move parent)?
+            kit.put(mut obj, "parent", move parent)?
         },
         _ => fail kit.value_error("Unknown property: $prop. Valid: name, visible, location, rotation, scale, parent"),
     }
-    put_item(mut p, "objects", index.as_i64().to_u64(), obj)
+    kit.put_item(mut p, "objects", index.as_i64().to_u64(), obj)
 }
 
 fn list_objects(p: kit.Value) -> kit.Value fails { kit.Fail } {
-    let objects = get(p, "objects", kit.list([]))?
+    let objects = kit.get(p, "objects", kit.list([]))?
     let out = rows(objects, "Object", true, r#"{"type": "MESH", "mesh_type": "unknown", "location": [0, 0, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1], "visible": true, "material": null}"#)?
     let i: u64 = 0
-    for o in each(objects)? {
-        out[i].set("modifier_count", kit.uint(size(get(o, "modifiers", kit.list([]))?)?))
-        out[i].set("keyframe_count", kit.uint(size(get(o, "keyframes", kit.list([]))?)?))
+    for o in kit.each(objects)? {
+        out[i].set("modifier_count", kit.uint(kit.size(kit.get(o, "modifiers", kit.list([]))?)?))
+        out[i].set("keyframe_count", kit.uint(kit.size(kit.get(o, "keyframes", kit.list([]))?)?))
         i += 1
     }
     kit.list(move out)
@@ -191,15 +191,15 @@ fn create_material(mut p: kit.Value, inv: kit.Invocation, given: kit.Value) -> k
 }
 
 fn assign_material(mut p: kit.Value, material: kit.Value, object: kit.Value) -> kit.Value fails { kit.Fail } {
-    let materials = get(p, "materials", kit.list([]))?
-    let objects = get(p, "objects", kit.list([]))?
-    let m = position(material, size(materials)?, "Material")?
-    let o = position(object, size(objects)?, "Object")?
-    let mat = nth(materials, m)?
-    let obj = nth(objects, o)?
-    put(mut obj, "material", need(mat, "id")?)?
-    put_item(mut p, "objects", o, obj)
-    kit.dict([("material", need(mat, "name")?), ("material_id", mat.at("id")), ("object", need(obj, "name")?), ("object_id", need(obj, "id")?)])
+    let materials = kit.get(p, "materials", kit.list([]))?
+    let objects = kit.get(p, "objects", kit.list([]))?
+    let m = position(material, kit.size(materials)?, "Material")?
+    let o = position(object, kit.size(objects)?, "Object")?
+    let mat = kit.nth(materials, m)?
+    let obj = kit.nth(objects, o)?
+    kit.put(mut obj, "material", kit.member(mat, "id")?)?
+    kit.put_item(mut p, "objects", o, obj)
+    kit.dict([("material", kit.member(mat, "name")?), ("material_id", mat.at("id")), ("object", kit.member(obj, "name")?), ("object_id", kit.member(obj, "id")?)])
 }
 
 /// What `material set` was given, converted as far as the property allows.
@@ -210,22 +210,22 @@ fn material_value(prop: str, s: str) -> kit.Value fails { kit.Fail } {
 }
 fn set_material(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) fails { kit.Fail } {
     let mat = pick(p, "materials", index, "Material")?
-    let props = lit(MATERIAL_PROPS)
+    let props = kit.lit(MATERIAL_PROPS)
     if !props.has(prop) { fail kit.value_error("Unknown material property: $prop. Valid: ${keys_repr(props)}") }
     let limits = props.at(prop)
     let stored = match limits {
         .Null => rgba(value, "")?,
-        .Str(_) => kit.boolean(is_yes(value)),
-        _ => { let x = kit.float(to_float(value)?); within("Property", prop, x, limits.item(0), limits.item(1))?; x },
+        .Str(_) => kit.boolean(kit.is_true(value)),
+        _ => { let x = kit.float(kit.to_float(value)?); within("Property", prop, x, limits.item(0), limits.item(1))?; x },
     }
-    put(mut mat, prop, move stored)?
-    put_item(mut p, "materials", index.as_i64().to_u64(), mat)
+    kit.put(mut mat, prop, move stored)?
+    kit.put_item(mut p, "materials", index.as_i64().to_u64(), mat)
 }
 /// Fails when `x` is outside the limits that aren't Null.
 fn within(what: str, name: str, x: kit.Value, min: kit.Value, max: kit.Value) fails { kit.Fail } {
-    if !min.is_null() && less(x, min)? { fail kit.value_error("$what '$name' minimum is ${kit.show(min)}, got ${kit.show(x)}") }
-    if !max.is_null() && less(max, x)? { fail kit.value_error("$what '$name' maximum is ${kit.show(max)}, got ${kit.show(x)}") }
+    if !min.is_null() && kit.less(x, min)? { fail kit.value_error("$what '$name' minimum is ${kit.show(min)}, got ${kit.show(x)}") }
+    if !max.is_null() && kit.less(max, x)? { fail kit.value_error("$what '$name' maximum is ${kit.show(max)}, got ${kit.show(x)}") }
 }
 fn list_materials(p: kit.Value) -> kit.Value fails { kit.Fail } {
-    kit.list(rows(get(p, "materials", kit.list([]))?, "Material", true, r#"{"type": "principled", "color": [0.8, 0.8, 0.8, 1.0], "metallic": 0.0, "roughness": 0.5, "specular": 0.5}"#)?)
+    kit.list(rows(kit.get(p, "materials", kit.list([]))?, "Material", true, r#"{"type": "principled", "color": [0.8, 0.8, 0.8, 1.0], "metallic": 0.0, "roughness": 0.5, "specular": 0.5}"#)?)
 }

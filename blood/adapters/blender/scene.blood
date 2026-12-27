@@ -25,12 +25,12 @@ fn read_json(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
 fn open_scene(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
     if !kit.exists(path) { fail kit.not_found("Scene file not found: $path") }
     let p = read_json(path)?
-    if !contains(p, "version")? || !contains(p, "scene")? { fail kit.value_error("Invalid scene file: $path") }
+    if !kit.contains(p, "version")? || !kit.contains(p, "scene")? { fail kit.value_error("Invalid scene file: $path") }
     p
 }
 fn save_project(mut p: kit.Value, path: str, sorted: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
-    let meta = need(p, "metadata")?
-    put(mut meta, "modified", kit.text(kit.now_iso()))?
+    let meta = kit.member(p, "metadata")?
+    kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
     p.set("metadata", move meta)
     if kit.is_dir(path) { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
     kit.save_project(kit.abspath(path), kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail kit.os_fail(e) }
@@ -47,16 +47,16 @@ fn Session.save(mut s: Session, path: str) -> str needs { std.sys.Fs, std.sys.En
 
 fn new_scene(inv: kit.Invocation) -> kit.Value needs { std.sys.Clock } fails { kit.Fail } {
     let a = inv.args.clone()
-    let profile = lit(PROFILES).at(inv.text("profile"))
+    let profile = kit.lit(PROFILES).at(inv.text("profile"))
     if !profile.is_null() {
         let i: u64 = 0
         for key in ["resolution_x", "resolution_y", "engine", "samples", "fps"] { a.set(key, profile.item(i)); i += 1 }
     }
     let one = kit.int(1)
-    if less(a.at("resolution_x"), one)? || less(a.at("resolution_y"), one)? { fail kit.value_error("Resolution must be positive: ${size_text(a)?}") }
-    if less(a.at("samples"), one)? { fail kit.value_error("Samples must be positive: ${kit.show(a.at("samples"))}") }
-    if less(a.at("fps"), one)? { fail kit.value_error("FPS must be positive: ${kit.show(a.at("fps"))}") }
-    let p = lit(r#"{"version": "1.0", "name": "",
+    if kit.less(a.at("resolution_x"), one)? || kit.less(a.at("resolution_y"), one)? { fail kit.value_error("Resolution must be positive: ${size_text(a)?}") }
+    if kit.less(a.at("samples"), one)? { fail kit.value_error("Samples must be positive: ${kit.show(a.at("samples"))}") }
+    if kit.less(a.at("fps"), one)? { fail kit.value_error("FPS must be positive: ${kit.show(a.at("fps"))}") }
+    let p = kit.lit(r#"{"version": "1.0", "name": "",
         "scene": {"unit_system": "metric", "unit_scale": 1.0, "frame_start": 1, "frame_end": 250, "frame_current": 1, "fps": 24},
         "render": {"engine": "", "resolution_x": 0, "resolution_y": 0, "resolution_percentage": 100, "samples": 0, "use_denoising": true, "film_transparent": false, "output_format": "PNG", "output_path": "./render/"},
         "world": {"background_color": [0.05, 0.05, 0.05], "use_hdri": false, "hdri_path": null, "hdri_strength": 1.0},
@@ -73,23 +73,23 @@ fn new_scene(inv: kit.Invocation) -> kit.Value needs { std.sys.Clock } fails { k
 
 /// "1920x1080" of render settings.
 fn size_text(render: kit.Value) -> str fails { kit.Fail } {
-    "${kit.show(get(render, "resolution_x", kit.int(1920))?)}x${kit.show(get(render, "resolution_y", kit.int(1080))?)}"
+    "${kit.show(kit.get(render, "resolution_x", kit.int(1920))?)}x${kit.show(kit.get(render, "resolution_y", kit.int(1080))?)}"
 }
 fn frame_range(scene: kit.Value) -> str fails { kit.Fail } {
-    "${kit.show(get(scene, "frame_start", kit.int(1))?)}-${kit.show(get(scene, "frame_end", kit.int(250))?)}"
+    "${kit.show(kit.get(scene, "frame_start", kit.int(1))?)}-${kit.show(kit.get(scene, "frame_end", kit.int(250))?)}"
 }
 
 /// One row per item: its index (if asked), id and name, then the members named in `fields`, a JSON dict of defaults.
 fn rows(items: kit.Value, what: str, indexed: bool, fields: str) -> Vec<kit.Value> fails { kit.Fail } {
-    let defaults = lit(fields)
+    let defaults = kit.lit(fields)
     let out: Vec<kit.Value> = []
     let i: u64 = 0
-    for item in each(items)? {
+    for item in kit.each(items)? {
         let row = kit.dict([])
         if indexed { row.set("index", kit.uint(i)) }
-        row.set("id", get(item, "id", kit.uint(i))?)
-        row.set("name", get(item, "name", kit.text("$what $i"))?)
-        if defaults is .Dict(d) { for k in 0..d.len() { row.set(d.keys[k], get(item, d.keys[k], d.values[k].clone())?) } }
+        row.set("id", kit.get(item, "id", kit.uint(i))?)
+        row.set("name", kit.get(item, "name", kit.text("$what $i"))?)
+        if defaults is .Dict(d) { for k in 0..d.len() { row.set(d.keys[k], kit.get(item, d.keys[k], d.values[k].clone())?) } }
         out.push(move row)
         i += 1
     }
@@ -98,37 +98,37 @@ fn rows(items: kit.Value, what: str, indexed: bool, fields: str) -> Vec<kit.Valu
 
 fn scene_info(p: kit.Value) -> kit.Value fails { kit.Fail } {
     let none = kit.dict([])
-    let scene = get(p, "scene", none)?
-    let render = get(p, "render", none)?
+    let scene = kit.get(p, "scene", none)?
+    let render = kit.get(p, "render", none)?
     let counts = kit.dict([])
-    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, get(p, key, kit.list([]))?) }
+    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, kit.get(p, key, kit.list([]))?) }
     let info = kit.dict([
-        ("name", get(p, "name", kit.text("untitled"))?),
-        ("version", get(p, "version", kit.text("unknown"))?),
+        ("name", kit.get(p, "name", kit.text("untitled"))?),
+        ("version", kit.get(p, "version", kit.text("unknown"))?),
         ("scene", kit.dict([
-            ("unit_system", get(scene, "unit_system", kit.text("metric"))?),
+            ("unit_system", kit.get(scene, "unit_system", kit.text("metric"))?),
             ("frame_range", kit.text(frame_range(scene)?)),
-            ("fps", get(scene, "fps", kit.int(24))?),
-            ("current_frame", get(scene, "frame_current", kit.int(1))?),
+            ("fps", kit.get(scene, "fps", kit.int(24))?),
+            ("current_frame", kit.get(scene, "frame_current", kit.int(1))?),
         ])),
         ("render", kit.dict([
-            ("engine", get(render, "engine", kit.text("CYCLES"))?),
+            ("engine", kit.get(render, "engine", kit.text("CYCLES"))?),
             ("resolution", kit.text(size_text(render)?)),
-            ("samples", get(render, "samples", kit.int(128))?),
-            ("output_format", get(render, "output_format", kit.text("PNG"))?),
+            ("samples", kit.get(render, "samples", kit.int(128))?),
+            ("output_format", kit.get(render, "output_format", kit.text("PNG"))?),
         ])),
     ])
     let objects = counts.at("objects")
-    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, kit.uint(size(counts.at(key))?)) }
+    for key in ["objects", "materials", "cameras", "lights"] { counts.set(key, kit.uint(kit.size(counts.at(key))?)) }
     info.set("counts", move counts)
     info.set("objects", kit.list(rows(objects, "Object", false, r#"{"type": "MESH", "mesh_type": "unknown", "visible": true}"#)?))
-    info.set("metadata", get(p, "metadata", none)?)
+    info.set("metadata", kit.get(p, "metadata", none)?)
     info
 }
 
 fn profiles() -> kit.Value {
     let out: Vec<kit.Value> = []
-    if lit(PROFILES) is .Dict(d) {
+    if kit.lit(PROFILES) is .Dict(d) {
         for i in 0..d.len() {
             let v = d.values[i].clone()
             out.push(kit.dict([("name", kit.text(d.keys[i])), ("resolution", kit.text("${kit.show(v.item(0))}x${kit.show(v.item(1))}")), ("engine", v.item(2)), ("samples", v.item(3)), ("fps", v.item(4))]))
@@ -140,26 +140,26 @@ fn profiles() -> kit.Value {
 /// One more than the largest id of the list `key`.
 fn next_id(p: kit.Value, key: str) -> kit.Value fails { kit.Fail } {
     let top = Option<kit.Value>.None
-    for item in each(get(p, key, kit.list([]))?)? {
-        let id = get(item, "id", kit.int(0))?
-        if top is .Some(best) { if more(id, best)? { top = .Some(move id) } } else { top = .Some(move id) }
+    for item in kit.each(kit.get(p, key, kit.list([]))?)? {
+        let id = kit.get(item, "id", kit.int(0))?
+        if top is .Some(best) { if kit.more(id, best)? { top = .Some(move id) } } else { top = .Some(move id) }
     }
     let .Some(best) = top else { return kit.int(0) }
     match best {
         .Int(n) => kit.int(n + 1),
         .Bool(_) => kit.int(best.as_i64() + 1),
         .Float(x) => kit.float(x + 1.0),
-        .Str(_) => fail type_error("can only concatenate str (not \"int\") to str"),
-        .List(_) => fail type_error("can only concatenate list (not \"int\") to list"),
-        _ => fail type_error("unsupported operand type(s) for +: '${type_name(best)}' and 'int'"),
+        .Str(_) => fail kit.type_error("can only concatenate str (not \"int\") to str"),
+        .List(_) => fail kit.type_error("can only concatenate list (not \"int\") to list"),
+        _ => fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(best)}' and 'int'"),
     }
 }
 /// `base`, or `base.001` and on while the list `key` has that name.
 fn unique_name(p: kit.Value, key: str, base: str) -> kit.Value fails { kit.Fail } {
     let taken: Vec<kit.Value> = []
-    for item in each(get(p, key, kit.list([]))?)? {
-        let name = get(item, "name", kit.text(""))?
-        if name is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(name)}'") }
+    for item in kit.each(kit.get(p, key, kit.list([]))?)? {
+        let name = kit.get(item, "name", kit.text(""))?
+        if name is .List(_) | .Dict(_) { fail kit.type_error("unhashable type: '${kit.type_name(name)}'") }
         taken.push(move name)
     }
     let name = kit.text(base)
@@ -179,11 +179,11 @@ fn position(index: kit.Value, count: u64, what: str, limits: bool = true) -> u64
 }
 /// The item of the list `key` that `index` names.
 fn pick(p: kit.Value, key: str, index: kit.Value, what: str) -> kit.Value fails { kit.Fail } {
-    let items = get(p, key, kit.list([]))?
-    nth(items, position(index, size(items)?, what)?)?
+    let items = kit.get(p, key, kit.list([]))?
+    kit.nth(items, position(index, kit.size(items)?, what)?)?
 }
 /// Adds to the list `key`, which may not exist yet.
 fn add_item(mut p: kit.Value, key: str, item: kit.Value) fails { kit.Fail } {
-    if !contains(p, key)? { put(mut p, key, kit.list([]))? }
-    append(mut p, key, item.clone())?
+    if !kit.contains(p, key)? { kit.put(mut p, key, kit.list([]))? }
+    kit.append(mut p, key, item.clone())?
 }

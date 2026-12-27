@@ -15,7 +15,7 @@ fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.F
         name = file[0..file.len() - kit.extension(file).len()].clone()
         source = kit.dict([("project_path", kit.text(kit.abspath(f)))])
     } else {
-        let given = get(s.project, "name", kit.text("untitled"))?
+        let given = kit.get(s.project, "name", kit.text("untitled"))?
         name = given.as_text()
         source = kit.dict([("project_name", move given), ("project_created", created(s)?)])
     }
@@ -74,7 +74,7 @@ fn update_session(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Cloc
 
 /// The process id in `v`, when it can be one.
 fn process_id(v: kit.Value) -> Option<u64> {
-    let n: Option<kit.Value> = try to_int(v)
+    let n: Option<kit.Value> = try kit.to_int(v)
     if n is .Some(x) { if x.as_i64() > 0 && x.as_i64() <= 2147483647 { return .Some(x.as_i64().to_u64()) } }
     .None
 }
@@ -82,7 +82,7 @@ fn is_running(v: kit.Value) -> bool needs { std.sys.Process } {
     let .Some(pid) = process_id(v) else { return false }
     try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
 }
-fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (to_int(or(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
+fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
 fn link_current(dir: str, bundle: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
@@ -117,25 +117,25 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     link_current(dir, m.at("_bundle_dir").as_text())?
     let old = load_session(dir)?
     let now = kit.text(kit.now_utc())
-    let name = if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { get(s.project, "name", kit.text("Untitled"))? }
+    let name = if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { kit.get(s.project, "name", kit.text("Untitled"))? }
     let _ = trajectory(dir)?
     let info = kit.SessionInfo { software: "blender", recipe: live.recipe.clone(), project_path: kit.opt_text(s.path), project_name: name.clone(), session_name: kit.text(kit.basename(dir)) }
     let step = kit.Step { reason: kit.text(live.reason), command: kit.text(live.command), started_at: now.clone(), finished_at: now.clone() }
     let path = kit.append_trajectory(dir, info, m, move step) catch { e => fail kit.os_fail(e) }
     let latest = path.at("latest_step")
     let history: Vec<kit.Value> = [latest.clone()]
-    for item in each(get(old, "history", kit.list([]))?)? {
-        if history.len() < 12 && get(item, "bundle_id")? != latest.at("bundle_id") { history.push(item.clone()) }
+    for item in kit.each(kit.get(old, "history", kit.list([]))?)? {
+        if history.len() < 12 && kit.get(item, "bundle_id")? != latest.at("bundle_id") { history.push(item.clone()) }
     }
     let poll = poll_ms(live.poll)
-    let refresh = kit.show(to_int(or(live.refresh, or(old.at("refresh_hint_ms"), kit.int(1500))))?)
+    let refresh = kit.show(kit.to_int(kit.or_value(live.refresh, kit.or_value(old.at("refresh_hint_ms"), kit.int(1500))))?)
     let project_flag = if s.file() is .Some(f) { " --project $f" } else { "" }
     let root_flag = if live.root is .Some(r) { " --root-dir $r" } else { "" }
-    let poller = or(old.at("poller"), kit.dict([]))
+    let poller = kit.or_value(old.at("poller"), kit.dict([]))
     poller.set("running", kit.boolean(is_running(poller.at("pid"))))
-    let state = or(old.at("source_state"), kit.dict([]))
+    let state = kit.or_value(old.at("source_state"), kit.dict([]))
     if s.file() is .Some(f) { state.set("source_type", kit.text("project-file")); state.set("project_path", kit.text(f)) }
-    state.set("project_name", get(s.project, "name")?)
+    state.set("project_name", kit.get(s.project, "name")?)
     let seen = file_fingerprint(kit.opt_text(s.path))?
     if !seen.is_null() {
         state.set("last_seen_fingerprint", seen.clone())
@@ -179,9 +179,9 @@ fn live_start(s: Session, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.E
 fn live_push(s: Session, move live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
     // Without a session yet, a push starts a manual one.
     let old = live_status(s, live.recipe, live.root) catch { e => { if e.kind != "FileNotFoundError" { fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() } }; kit.dict([]) } }
-    let mode = or(old.at("live_mode"), kit.text("manual"))
+    let mode = kit.or_value(old.at("live_mode"), kit.text("manual"))
     live.mode = kit.show(mode)
-    live.poll = to_int(or(old.at("source_poll_ms"), kit.int(500)))?
+    live.poll = kit.to_int(kit.or_value(old.at("source_poll_ms"), kit.int(500)))?
     live_start(s, live)?
 }
 
@@ -189,9 +189,9 @@ fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { 
     let dir = live_dir(s, recipe, root)?
     if !kit.is_file("$dir/session.json") { fail kit.not_found("No Blender live preview session found") }
     let v = read_json("$dir/session.json")?
-    let poller = get(v, "poller")?
+    let poller = kit.get(v, "poller")?
     if poller.truthy() {
-        put(mut poller, "running", kit.boolean(is_running(poller.at("pid"))))?
+        kit.put(mut poller, "running", kit.boolean(is_running(poller.at("pid"))))?
         v.set("poller", move poller)
     }
     let t = trajectory(dir)?
@@ -206,7 +206,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     defer std.sys.Fs.close_quiet(move held)
     let v = live_status(s, recipe, root)?
     let now = kit.text(kit.now_utc())
-    let poller = or(v.at("poller"), kit.dict([]))
+    let poller = kit.or_value(v.at("poller"), kit.dict([]))
     let ended = false
     if process_id(poller.at("pid")) is .Some(pid) {
         ended = try { std.sys.Process.kill(pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail kit.Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
@@ -259,10 +259,10 @@ fn spawn_viewer(dir: str, refresh: kit.Value) -> kit.Value needs { std.sys.Fs, s
 fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
     let v = load_session(dir)?
     let now = kit.text(kit.now_utc())
-    if !v.truthy() { return lit(r#"{"action": "exit", "reason": "missing-session"}"#) }
+    if !v.truthy() { return kit.lit(r#"{"action": "exit", "reason": "missing-session"}"#) }
     let beat = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("last_heartbeat", now.clone())])
     for rule in [("status", "active", "session-status", "status"), ("live_mode", "poll", "live-mode", "mode")] {
-        let found = get(v, rule.0)?
+        let found = kit.get(v, rule.0)?
         if found == kit.text(rule.1) { continue }
         beat.set("running", kit.boolean(false))
         beat.set("last_exit_reason", kit.text("${rule.2}:${kit.show(found)}"))
@@ -313,9 +313,9 @@ fn render_change(dir: str, v: kit.Value, path: str) -> kit.Value needs { std.sys
     let s = Session { project: open_scene(path)?, path: .Some(path.clone()) }
     let root = v.at("preview_root_dir").as_text()
     live_start(s, Live {
-        recipe: kit.show(or(v.at("recipe"), kit.text("quick"))), root: if root.is_empty() { .None } else { .Some(root) }, force: false,
-        refresh: to_int(or(v.at("refresh_hint_ms"), kit.int(1500)))?, mode: "poll", poll: to_int(or(v.at("source_poll_ms"), kit.int(500)))?,
-        command: kit.show(or(v.at("monitor_command"), kit.text("cli-anything-blender preview live monitor --session-dir $dir"))), reason: "auto-poll",
+        recipe: kit.show(kit.or_value(v.at("recipe"), kit.text("quick"))), root: if root.is_empty() { .None } else { .Some(root) }, force: false,
+        refresh: kit.to_int(kit.or_value(v.at("refresh_hint_ms"), kit.int(1500)))?, mode: "poll", poll: kit.to_int(kit.or_value(v.at("source_poll_ms"), kit.int(500)))?,
+        command: kit.show(kit.or_value(v.at("monitor_command"), kit.text("cli-anything-blender preview live monitor --session-dir $dir"))), reason: "auto-poll",
     })?
 }
 /// Polls until the session stops, changes mode or disappears.

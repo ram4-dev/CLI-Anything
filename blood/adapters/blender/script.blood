@@ -11,11 +11,11 @@ fn quoted(v: kit.Value) -> str {
 /// A number from the scene. Text that isn't one becomes a string, so Blender refuses it instead of running it.
 fn num(v: kit.Value) -> str { if v is .Str(s) { if kit.parse_float(s).is_none() { return kit.str_repr(s) } }; kit.show(v) }
 /// `v.get(key, default)` as a number, the default being written as JSON.
-fn num_of(v: kit.Value, key: str, default: str) -> str fails { kit.Fail } { num(get(v, key, lit(default))?) }
+fn num_of(v: kit.Value, key: str, default: str) -> str fails { kit.Fail } { num(kit.get(v, key, kit.lit(default))?) }
 /// "(a, b, c)" of the first `n` components, each inside `wrap(..)` if given, with `last` appended.
 fn tuple(v: kit.Value, n: u64 = 3, wrap: str = "", last: str = "") -> str fails { kit.Fail } {
     let parts: Vec<str> = []
-    for i in 0..n { let x = num(nth(v, i)?); parts.push(if wrap.is_empty() { x } else { "$wrap($x)" }) }
+    for i in 0..n { let x = num(kit.nth(v, i)?); parts.push(if wrap.is_empty() { x } else { "$wrap($x)" }) }
     "(${std.text.join(parts, ", ")}$last)"
 }
 fn radians(v: kit.Value) -> str fails { kit.Fail } { tuple(v, 3, "math.radians")? }
@@ -31,7 +31,7 @@ fn is_digit(c: std.text.Char) -> bool {
 }
 /// A name as part of a Python variable.
 fn variable(name: kit.Value) -> str fails { kit.Fail } {
-    let .Str(s) = name else { fail no_attribute(name, "replace") }
+    let .Str(s) = name else { fail kit.no_attribute(name, "replace") }
     let out = ""
     let first = true
     for c in s.chars() {
@@ -69,9 +69,9 @@ fn script(p: kit.Value, output: str, frame: kit.Value, animation: bool) -> str f
 
 fn settings(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
     let none = kit.dict([])
-    let scene = get(p, "scene", none)?
-    let system = get(scene, "unit_system", kit.text("METRIC"))?
-    if !(system is .Str(_)) { fail no_attribute(system, "upper") }
+    let scene = kit.get(p, "scene", none)?
+    let system = kit.get(scene, "unit_system", kit.text("METRIC"))?
+    if !(system is .Str(_)) { fail kit.no_attribute(system, "upper") }
     section(mut out, "Scene Settings")
     out.push("scene = bpy.context.scene")
     out.push("scene.unit_settings.system = ${quoted(kit.text(std.text.upper(system.as_text())))}")
@@ -82,9 +82,9 @@ fn settings(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
     out.push("scene.render.fps = ${num_of(scene, "fps", "24")?}")
     out.push("")
 
-    let render = get(p, "render", none)?
-    let engine = get(render, "engine", kit.text("CYCLES"))?
-    if engine is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(engine)}'") }
+    let render = kit.get(p, "render", none)?
+    let engine = kit.get(render, "engine", kit.text("CYCLES"))?
+    if engine is .List(_) | .Dict(_) { fail kit.type_error("unhashable type: '${kit.type_name(engine)}'") }
     section(mut out, "Render Settings")
     out.push("scene.render.engine = '${match engine.as_text() { "EEVEE" => "BLENDER_EEVEE", "WORKBENCH" => "BLENDER_WORKBENCH", _ => "CYCLES" }}'")
     out.push("scene.render.resolution_x = ${num_of(render, "resolution_x", "1920")?}")
@@ -97,13 +97,13 @@ fn settings(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
     } else if engine.as_text() == "EEVEE" { out.push("scene.eevee.taa_render_samples = ${num_of(render, "samples", "64")?}") }
     out.push("")
 
-    let world = get(p, "world", none)?
-    let background = get(world, "background_color", lit("[0.05, 0.05, 0.05]"))?
+    let world = kit.get(p, "world", none)?
+    let background = kit.get(world, "background_color", kit.lit("[0.05, 0.05, 0.05]"))?
     section(mut out, "World Settings")
     out.push("world = bpy.data.worlds.get('World')\nif world is None:\n    world = bpy.data.worlds.new('World')\n    scene.world = world\nworld.use_nodes = True")
     out.push("bg_node = world.node_tree.nodes.get('Background')\nif bg_node:")
     out.push("    bg_node.inputs[0].default_value = ${tuple(background, 3, "", ", 1.0")?}")
-    let hdri = get(world, "hdri_path")?
+    let hdri = kit.get(world, "hdri_path")?
     if world.at("use_hdri").truthy() && hdri.truthy() {
         out.push("\n# HDRI environment\nenv_tex = world.node_tree.nodes.new('ShaderNodeTexEnvironment')")
         out.push("env_tex.image = bpy.data.images.load(${kit.repr(hdri)})")
@@ -114,14 +114,14 @@ fn settings(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
 }
 
 fn materials(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let all = get(p, "materials", kit.list([]))?
+    let all = kit.get(p, "materials", kit.list([]))?
     section(mut out, "Materials")
     if !all.truthy() { out.push("# (none)"); return }
-    for m in each(all)? {
-        let name = get(m, "name", kit.text("Material"))?
-        let color = get(m, "color", lit("[0.8, 0.8, 0.8, 1.0]"))?
-        let glow = get(m, "emission_color", lit("[0, 0, 0, 1]"))?
-        let strength = get(m, "emission_strength", kit.float(0.0))?
+    for m in kit.each(all)? {
+        let name = kit.get(m, "name", kit.text("Material"))?
+        let color = kit.get(m, "color", kit.lit("[0.8, 0.8, 0.8, 1.0]"))?
+        let glow = kit.get(m, "emission_color", kit.lit("[0, 0, 0, 1]"))?
+        let strength = kit.get(m, "emission_strength", kit.float(0.0))?
         let v = variable(name)?
         out.push("mat_$v = bpy.data.materials.new(name=${quoted(name)})")
         out.push("mat_$v.use_nodes = True")
@@ -132,7 +132,7 @@ fn materials(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
         out.push("    bsdf_$v.inputs['Roughness'].default_value = ${num_of(m, "roughness", "0.5")?}")
         out.push("    bsdf_$v.inputs['Specular IOR Level'].default_value = ${num_of(m, "specular", "0.5")?}")
         out.push("    bsdf_$v.inputs['Alpha'].default_value = ${num_of(m, "alpha", "1.0")?}")
-        if more(strength, kit.int(0))? {
+        if kit.more(strength, kit.int(0))? {
             out.push("    bsdf_$v.inputs['Emission Color'].default_value = ${tuple(glow, 4)?}")
             out.push("    bsdf_$v.inputs['Emission Strength'].default_value = ${num(strength)}")
         }
@@ -159,20 +159,20 @@ fn primitive(kind: str) -> Option<(str, Vec<(str, str, str)>)> {
 fn one_line(v: kit.Value) -> str { kit.show(v).replace("\n", " ").replace("\r", " ") }
 
 fn objects(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let all = get(p, "objects", kit.list([]))?
+    let all = kit.get(p, "objects", kit.list([]))?
     section(mut out, "Objects")
     if !all.truthy() { out.push("# (none)"); return }
     let mats: Vec<(kit.Value, kit.Value)> = []
-    for m in each(get(p, "materials", kit.list([]))?)? { mats.push((need(m, "id")?, need(m, "name")?)) }
+    for m in kit.each(kit.get(p, "materials", kit.list([]))?)? { mats.push((kit.member(m, "id")?, kit.member(m, "name")?)) }
     let i: u64 = 0
-    for o in each(all)? {
-        let kind = get(o, "mesh_type", kit.text("cube"))?
-        let name = get(o, "name", kit.text("Object_$i"))?
+    for o in kit.each(all)? {
+        let kind = kit.get(o, "mesh_type", kit.text("cube"))?
+        let name = kit.get(o, "name", kit.text("Object_$i"))?
         i += 1
-        let at = get(o, "location", lit("[0, 0, 0]"))?
-        let turn = get(o, "rotation", lit("[0, 0, 0]"))?
-        let scale = get(o, "scale", lit("[1, 1, 1]"))?
-        let params = get(o, "mesh_params", kit.dict([]))?
+        let at = kit.get(o, "location", kit.lit("[0, 0, 0]"))?
+        let turn = kit.get(o, "rotation", kit.lit("[0, 0, 0]"))?
+        let scale = kit.get(o, "scale", kit.lit("[1, 1, 1]"))?
+        let params = kit.get(o, "mesh_params", kit.dict([]))?
         out.push("# Object: ${one_line(name)}")
         let .Some(made) = primitive(kind.as_text()) else { out.push("# Unknown mesh type: ${one_line(kind)}"); continue }
         let call = "bpy.ops.${made.0}("
@@ -182,34 +182,34 @@ fn objects(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
         out.push("obj.name = ${quoted(name)}")
         out.push("obj.rotation_euler = ${radians(turn)?}")
         out.push("obj.scale = ${tuple(scale)?}")
-        if !get(o, "visible", kit.boolean(true))?.truthy() { out.push("obj.hide_render = True"); out.push("obj.hide_viewport = True") }
+        if !kit.get(o, "visible", kit.boolean(true))?.truthy() { out.push("obj.hide_render = True"); out.push("obj.hide_viewport = True") }
         let id = o.at("material")
         if !id.is_null() {
             // With a repeated id the last material wins.
             let used = Option<kit.Value>.None
-            for m in mats { if same(m.0, id) { used = .Some(m.1.clone()) } }
+            for m in mats { if kit.equal(m.0, id) { used = .Some(m.1.clone()) } }
             if used is .Some(n) {
                 let v = variable(n)?
                 out.push("if 'mat_$v' in dir():")
                 out.push("    obj.data.materials.append(mat_$v)")
             }
         }
-        for m in each(get(o, "modifiers", kit.list([]))?)? { modifier(m, mut out)? }
+        for m in kit.each(kit.get(o, "modifiers", kit.list([]))?)? { modifier(m, mut out)? }
         out.push("")
     }
 }
 
 fn parenting(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
     let ids: Vec<(kit.Value, kit.Value)> = []
-    let all = each(get(p, "objects", kit.list([]))?)?
-    for i in 0..all.len() { ids.push((get(all[i], "id", kit.uint(i))?, get(all[i], "name", kit.text("Object_$i"))?)) }
+    let all = kit.each(kit.get(p, "objects", kit.list([]))?)?
+    for i in 0..all.len() { ids.push((kit.get(all[i], "id", kit.uint(i))?, kit.get(all[i], "name", kit.text("Object_$i"))?)) }
     section(mut out, "Object Parenting", 61)
     let any = false
     for i in 0..all.len() {
         let id = all[i].at("parent")
         if id.is_null() { continue }
         let parent = kit.Value.Null
-        for x in ids { if same(x.0, id) { parent = x.1.clone() } }
+        for x in ids { if kit.equal(x.0, id) { parent = x.1.clone() } }
         if !parent.truthy() { continue }
         any = true
         out.push("child_obj = bpy.data.objects.get(${quoted(ids[i].1)})")
@@ -233,38 +233,38 @@ fn modifier_lines(kind: str) -> Vec<(str, str, str)> {
     }
 }
 fn modifier(m: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let kind = get(m, "type", kit.text(""))?
-    let params = get(m, "params", kit.dict([]))?
-    out.push("mod = obj.modifiers.new(name=${quoted(get(m, "name", kind)?)}, type=${quoted(get(m, "bpy_type", kit.text(""))?)})")
+    let kind = kit.get(m, "type", kit.text(""))?
+    let params = kit.get(m, "params", kit.dict([]))?
+    out.push("mod = obj.modifiers.new(name=${quoted(kit.get(m, "name", kind)?)}, type=${quoted(kit.get(m, "bpy_type", kit.text(""))?)})")
     for line in modifier_lines(kind.as_text()) { out.push("mod.${line.0} = ${num_of(params, line.1, line.2)?}") }
     match kind.as_text() {
-        "subdivision_surface" => if get(params, "use_creases")?.truthy() { out.push("mod.use_creases = True") },
+        "subdivision_surface" => if kit.get(params, "use_creases")?.truthy() { out.push("mod.use_creases = True") },
         "bevel" => {
-            let limit = get(params, "limit_method", kit.text("NONE"))?
+            let limit = kit.get(params, "limit_method", kit.text("NONE"))?
             out.push("mod.limit_method = ${quoted(limit)}")
             if limit.as_text() == "ANGLE" { out.push("mod.angle_limit = ${num_of(params, "angle_limit", "0.523599")?}") }
         },
-        "decimate" => out.push("mod.decimate_type = ${quoted(get(params, "decimate_type", kit.text("COLLAPSE"))?)}"),
+        "decimate" => out.push("mod.decimate_type = ${quoted(kit.get(params, "decimate_type", kit.text("COLLAPSE"))?)}"),
         "boolean" => {
-            out.push("mod.operation = ${quoted(get(params, "operation", kit.text("DIFFERENCE"))?)}")
-            let operand = get(params, "operand_object", kit.text(""))?
+            out.push("mod.operation = ${quoted(kit.get(params, "operation", kit.text("DIFFERENCE"))?)}")
+            let operand = kit.get(params, "operand_object", kit.text(""))?
             if operand.truthy() { out.push("mod.object = bpy.data.objects.get(${quoted(operand)})") }
-            out.push("mod.solver = ${quoted(get(params, "solver", kit.text("EXACT"))?)}")
+            out.push("mod.solver = ${quoted(kit.get(params, "solver", kit.text("EXACT"))?)}")
         },
         _ => (),
     }
 }
 
 fn cameras(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let all = get(p, "cameras", kit.list([]))?
+    let all = kit.get(p, "cameras", kit.list([]))?
     section(mut out, "Cameras")
     if !all.truthy() { out.push("# (none)"); return }
-    for c in each(all)? {
-        let name = get(c, "name", kit.text("Camera"))?
-        let at = get(c, "location", lit("[0, 0, 5]"))?
-        let turn = get(c, "rotation", lit("[0, 0, 0]"))?
+    for c in kit.each(all)? {
+        let name = kit.get(c, "name", kit.text("Camera"))?
+        let at = kit.get(c, "location", kit.lit("[0, 0, 5]"))?
+        let turn = kit.get(c, "rotation", kit.lit("[0, 0, 0]"))?
         out.push("cam_data = bpy.data.cameras.new(name=${quoted(name)})")
-        out.push("cam_data.type = ${quoted(get(c, "type", kit.text("PERSP"))?)}")
+        out.push("cam_data.type = ${quoted(kit.get(c, "type", kit.text("PERSP"))?)}")
         out.push("cam_data.lens = ${num_of(c, "focal_length", "50.0")?}")
         out.push("cam_data.sensor_width = ${num_of(c, "sensor_width", "36.0")?}")
         out.push("cam_data.clip_start = ${num_of(c, "clip_start", "0.1")?}")
@@ -284,15 +284,15 @@ fn cameras(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
 }
 
 fn lights(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let all = get(p, "lights", kit.list([]))?
+    let all = kit.get(p, "lights", kit.list([]))?
     section(mut out, "Lights")
     if !all.truthy() { out.push("# (none)"); return }
-    for l in each(all)? {
-        let name = get(l, "name", kit.text("Light"))?
-        let kind = get(l, "type", kit.text("POINT"))?
+    for l in kit.each(all)? {
+        let name = kit.get(l, "name", kit.text("Light"))?
+        let kind = kit.get(l, "type", kit.text("POINT"))?
         out.push("light_data = bpy.data.lights.new(name=${quoted(name)}, type=${quoted(kind)})")
         out.push("light_data.energy = ${num_of(l, "power", "1000")?}")
-        out.push("light_data.color = ${tuple(get(l, "color", lit("[1, 1, 1]"))?)?}")
+        out.push("light_data.color = ${tuple(kit.get(l, "color", kit.lit("[1, 1, 1]"))?)?}")
         match kind.as_text() {
             "POINT" => out.push("light_data.shadow_soft_size = ${num_of(l, "radius", "0.25")?}"),
             "SUN" => out.push("light_data.angle = ${num_of(l, "angle", "0.00918")?}"),
@@ -304,33 +304,33 @@ fn lights(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
             "AREA" => {
                 out.push("light_data.size = ${num_of(l, "size", "1.0")?}")
                 out.push("light_data.size_y = ${num_of(l, "size_y", "1.0")?}")
-                out.push("light_data.shape = ${quoted(get(l, "shape", kit.text("RECTANGLE"))?)}")
+                out.push("light_data.shape = ${quoted(kit.get(l, "shape", kit.text("RECTANGLE"))?)}")
             },
             _ => (),
         }
         out.push("light_obj = bpy.data.objects.new(${quoted(name)}, light_data)")
         out.push("bpy.context.collection.objects.link(light_obj)")
-        out.push("light_obj.location = ${tuple(get(l, "location", lit("[0, 0, 3]"))?)?}")
-        out.push("light_obj.rotation_euler = ${radians(get(l, "rotation", lit("[0, 0, 0]"))?)?}")
+        out.push("light_obj.location = ${tuple(kit.get(l, "location", kit.lit("[0, 0, 3]"))?)?}")
+        out.push("light_obj.rotation_euler = ${radians(kit.get(l, "rotation", kit.lit("[0, 0, 0]"))?)?}")
         out.push("")
     }
 }
 
 fn keyframes(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
-    let all = each(get(p, "objects", kit.list([]))?)?
+    let all = kit.each(kit.get(p, "objects", kit.list([]))?)?
     section(mut out, "Keyframes")
     let any = false
     for o in all {
-        let frames = get(o, "keyframes")?
+        let frames = kit.get(o, "keyframes")?
         if !frames.truthy() { continue }
         any = true
-        out.push("obj = bpy.data.objects.get(${quoted(get(o, "name", kit.text("Object"))?)})")
+        out.push("obj = bpy.data.objects.get(${quoted(kit.get(o, "name", kit.text("Object"))?)})")
         out.push("if obj:")
         let from = out.len()
-        for k in each(frames)? {
-            let frame = num(need(k, "frame")?)
-            let prop = need(k, "property")?.as_text()
-            let value = need(k, "value")?
+        for k in kit.each(frames)? {
+            let frame = num(kit.member(k, "frame")?)
+            let prop = kit.member(k, "property")?.as_text()
+            let value = kit.member(k, "value")?
             // Material keyframes are kept in the project but the Python harness never writes them.
             let (target, set) = match prop {
                 "location" | "scale" => (prop.clone(), tuple(value)?),
@@ -349,13 +349,13 @@ fn keyframes(p: kit.Value, mut out: Vec<str>) fails { kit.Fail } {
 }
 
 fn render_output(p: kit.Value, output: str, frame: kit.Value, animation: bool, mut out: Vec<str>) fails { kit.Fail } {
-    let format = get(get(p, "render", kit.dict([]))?, "output_format", kit.text("PNG"))?
-    if format is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(format)}'") }
+    let format = kit.get(kit.get(p, "render", kit.dict([]))?, "output_format", kit.text("PNG"))?
+    if format is .List(_) | .Dict(_) { fail kit.type_error("unhashable type: '${kit.type_name(format)}'") }
     section(mut out, "Render Output")
-    out.push("scene.render.image_settings.file_format = '${if lit(FORMATS).items().contains(format) { format.as_text() } else { "PNG" }}'")
+    out.push("scene.render.image_settings.file_format = '${if kit.lit(FORMATS).items().contains(format) { format.as_text() } else { "PNG" }}'")
     out.push("scene.render.filepath = ${kit.str_repr(output)}")
     if animation { out.push("\n# Render animation\nbpy.ops.render.render(animation=True)") } else {
-        let target = or(frame, get(get(p, "scene", kit.dict([]))?, "frame_current", kit.int(1))?)
+        let target = kit.or_value(frame, kit.get(kit.get(p, "scene", kit.dict([]))?, "frame_current", kit.int(1))?)
         out.push("scene.frame_set(${num(target)})")
         out.push("\n# Render single frame\nbpy.ops.render.render(write_still=True)")
     }

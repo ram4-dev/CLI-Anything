@@ -45,13 +45,14 @@ pub fn python_class(kind: str) -> str {
 /// The two lines for a failure: `(stdout, stderr)`, one of them empty.
 pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
     let (kind, known) = Naming.label(n, e.kind)
-    if !known && n.traceback {
-        return ("", "Traceback (most recent call last):\n${python_class(e.kind)}: ${e.message}\n")
-    }
+    if !known && n.traceback { return crash_lines(e) }
     if js { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
     let prefix = if known { n.error.clone() } else { n.unknown_error.clone() }
     ("", "$prefix: ${e.message}\n")
 }
+
+/// An exception nobody catches, as Python prints it on stderr.
+pub fn crash_lines(e: Fail) -> (str, str) { ("", "Traceback (most recent call last):\n${python_class(e.kind)}: ${e.message}\n") }
 
 /// Prints a failure the way `naming` says.
 pub fn report(n: Naming, e: Fail, js: bool) needs { std.sys.Stdio } {
