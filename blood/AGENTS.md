@@ -26,6 +26,72 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 | `requirements.txt` | optional: Python packages only this harness needs to be compared |
 | `NOTES.md` | same three headings as the others: different on purpose, defects kept, tried on the real thing |
 
+## The shape of `main.blood`
+`kit.start(SPEC, naming, body)` is the whole startup: it parses the command line (answering `--help`, `--describe`
+and usage errors), reads the root option that asks for JSON, runs `body`, prints the `Outcome` it returns and
+reports the `kit.Fail` it returns or raises. Nothing in an adapter parses `argv`, prints an error envelope or
+calls `kit.leave` on its own. The body is the adapter's function, with `inv.ready()` inside it after the root
+callback's work, because Click reports a bad option only after the root callback has run.
+
+```blood
+namespace greet
+
+/// What the commands do. `kit.Fail` is an exception this harness reports; `kit.Exit` leaves with a code.
+fn run(inv: kit.Invocation, js: bool) -> str fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "hello" => {
+            let name = inv.text("name")
+            let count = inv.int("count")
+            if count < 1 { fail kit.value_error("--count must be positive") }
+            if js { return kit.render(kit.dict([("greeting", kit.text("hello, $name")), ("count", kit.int(count))]), "", true) }
+            let out = ""
+            for _ in 0..count.to_u64() { out.push("hello, $name\n") }
+            out
+        },
+        "add" => {
+            let name = inv.text("name")
+            if name.is_empty() { fail kit.runtime_error("no name to add") }
+            kit.render(kit.dict([("added", kit.text(name))]), "Added: $name", js)
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// How this harness names errors in JSON and on stderr: its `handle_error` in Python, as data.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep: ["ValueError", "IndexError"] }
+}
+
+/// The run inside the common startup: what to print, or the failure the harness reports.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
+```
+
+Rules that go with it:
+- `kit.Naming`: `json_flag` is the root option that prints JSON (`use_json`, `json_mode`); `renames` and `keep`
+  are the harness's JSON names for the classes it knows; `keep_all` is for a harness whose `except Exception`
+  gives every class its own name; `unknown`, `error`, `unknown_error` and `traceback` say what an unknown
+  class looks like. `blood/README.md` lists the six harnesses' values.
+- Values read from a file are Python's: use `kit.get`, `kit.member`, `kit.nth`, `kit.size`, `kit.each`,
+  `kit.less`, `kit.more`, `kit.equal`, `kit.sorted_by`, `kit.to_int`, `kit.to_float`, `kit.divide`,
+  `kit.hashable`, `kit.contains`, `kit.put`, `kit.append` and the rest of `kit/py.blood`. Each fails with
+  Python's class and words, so the harness reports the same error it used to.
+- An `Outcome.Done` that carries `err` prints it on stderr after `out`: use it for warnings and for a second
+  failure after the first (`drawio`'s unsaved project).
+- Every line goes through `kit.echo` or `kit.echo_err`, also a progress line and a warning: they drop the
+  terminal codes Click drops when it isn't writing to a terminal.
+
 ## Done means
 1. Every command and option works, with and without `--json`, except the interactive mode.
 2. `parity/cases/NAME.py` covers every command, its errors, multi-step work on one project, and odd input: accents, emoji, negative numbers, empty strings, missing files, broken project files, the app or server absent, slow or answering nonsense.

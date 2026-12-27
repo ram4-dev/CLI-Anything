@@ -4,7 +4,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
 | `net/` | One buffered HTTP request, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
@@ -27,9 +27,74 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
-2. Write `main.blood`: `kit.parse(SPEC, argv)`, the root callback's work, `inv.ready()?`, then `match inv.path`. Order matters: Click runs the root callback before it reads the subcommand.
+2. Write `main.blood`: hand `SPEC` and a `kit.Naming` (the root flag that asks for JSON, and how this harness names each class of error) to `kit.start`, which parses the command line, answers `--help` and `--describe`, runs the body, prints what it returns and reports what failed. Order matters: Click runs the root callback before it reads the subcommand, so `inv.ready()` stays inside the body, after it.
 3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` can carry a check that the difference is the one meant.
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `adapters/NAME/NOTES.md`.
+
+### A complete adapter
+The `main.blood` of a small harness, `cli-anything-greet --json hello [-n NAME] [-c COUNT]` and `add NAME`, with its `SPEC` from `tools/spec.sh`; this exact file, with that spec and package, was built and run before it was written here:
+
+```blood
+/// cli-anything-greet: the smallest complete adapter: the spec, the naming, one command each.
+namespace greet
+
+/// What the commands do. `Fail` is an exception the harness reports; `kit.Exit` leaves with a code.
+fn run(inv: kit.Invocation, js: bool) -> str fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "hello" => {
+            let name = inv.text("name")
+            let count = inv.int("count")
+            if count < 1 { fail kit.value_error("--count must be positive") }
+            if js { return kit.render(kit.dict([("greeting", kit.text("hello, $name")), ("count", kit.int(count))]), "", true) }
+            let out = ""
+            for _ in 0..count.to_u64() { out.push("hello, $name\n") }
+            out
+        },
+        "add" => {
+            let name = inv.text("name")
+            if name.is_empty() { fail kit.runtime_error("no name to add") }
+            kit.render(kit.dict([("added", kit.text(name))]), "Added: $name", js)
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// How this harness names errors in JSON and on stderr (`handle_error` in its Python CLI).
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep: ["ValueError", "IndexError"] }
+}
+
+/// The run inside the common startup: what to print, or the failure the harness reports.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
+```
+
+In the Python harness of that example, `--json` is the root flag `use_json`, a `RuntimeError` is called
+`runtime_error` in JSON, and a `ValueError` or `IndexError` keeps its name; any other class would be
+`unexpected` with the line `Unexpected error: ...`. Per harness today:
+
+| Harness | JSON flag | In JSON | Unknown class | Stderr of an unknown class |
+|---|---|---|---|---|
+| ollama, obsidian, browser | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name | `Error: ...` |
+| drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `EntitiesForbidden` | `unexpected` | `Unexpected error: ...` |
+| openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
+| blender | `use_json` | `file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `unexpected` | Python's `Traceback (most recent call last):` and the class |
+
+The Python exceptions over values that came from a file (a member that isn't a dict, a string where a list was
+expected, `a < b` over mismatched types, `int("x")`, division by zero...) are `kit.get`, `kit.member`, `kit.nth`,
+`kit.size`, `kit.each`, `kit.less`, `kit.more`, `kit.equal`, `kit.to_int`, `kit.to_float`, `kit.divide` and the
+rest of `kit/py.blood`: they fail with Python's class and words.
 
 ### Blood notes learned here
 - Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal.
@@ -39,8 +104,10 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 - `(try f()) is .Ok(x)` tests one failure; `let x: Option<T> = try f()` drops several. In a `catch`, `_ => ?` passes the rest on.
 - A slice of a temporary escapes: name it first, and `.clone()` slices you keep.
 - `std.sys.Fs.stat` doesn't follow links: use the kit's `is_file`, `is_dir`, `exists`.
-- Project files edited by hand hold values of any type: `adapters/openscreen/py.blood` has `get`, `[]`, `len`, `<` and `sorted` with Python's exceptions.
+- Project files edited by hand hold values of any type: `kit/py.blood` has `kit.get`, `kit.member`, `kit.size`, `kit.less`, `kit.sorted_by` and the rest with Python's exceptions.
 - `blood guide TOPIC` explains the language; compiler messages say how to fix things.
+- A closure type can only forward an open failure row (`fails E`): a callback that returns `Result<T, Fail>` and a generic `<E>` over the other failures in it is how `kit.start` lets a body fail with its own `kit.Fail` values. A named `fn` can't be passed where a closure is expected; write `{ x => f(x) }`.
+- Testing `kit.start`: `provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test }`, set the arguments with `std.sys.Env.Test.push_arg("...")` and read `std.sys.Stdio.Capture.stdout_text()` / `stderr_text()`; `kit/start_tests.blood` does it.
 
 ## Compiled programs
 
