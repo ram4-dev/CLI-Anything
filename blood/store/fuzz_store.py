@@ -121,14 +121,34 @@ def yval(depth=3):
         return datetime.datetime(R.randint(1, 9999), R.randint(1, 12), R.randint(1, 28), R.randint(0, 23), R.randint(0, 59), R.randint(0, 59), micro, tzinfo=tz)
     if k == "list":
         return [yval(depth - 1) for _ in range(R.randrange(0, 4))]
-    keys = []
     d = {}
     for _ in range(R.randrange(0, 4)):
-        key = ystr()
-        if key in d:
+        key = ykey() if R.random() < 0.35 else ystr()
+        try:
+            if key in d:
+                continue
+            d[key] = yval(depth - 1)
+        except TypeError:
             continue
-        d[key] = yval(depth - 1)
     return d
+
+
+def ykey():
+    """Mapping keys of any type PyYAML writes, including types that don't compare with each other."""
+    k = R.choice(["str", "int", "float", "bool", "null", "date", "datetime"])
+    if k == "str":
+        return ystr()
+    if k == "int":
+        return R.choice([0, 1, -1, 42, 10**25])
+    if k == "float":
+        return yfloat()
+    if k == "bool":
+        return R.choice([True, False])
+    if k == "null":
+        return None
+    if k == "date":
+        return datetime.date(R.randint(1, 9999), R.randint(1, 12), R.randint(1, 28))
+    return datetime.datetime(R.randint(1, 9999), R.randint(1, 12), R.randint(1, 28), R.randint(0, 23), R.randint(0, 59), R.randint(0, 59))
 
 
 def add_yaml_cases():
@@ -176,6 +196,8 @@ def add_yaml_cases():
         "a: !!bool yes\n", "a: &x [1, 2]\nb: *x\n", "a: 1\na: 2\nb: 3\n",
         "a: |\n  hi\n  there\n", "{a: 1, b: [2, 3]}\n", "a: 'it''s'\n",
         "a: \"tab\\there\"\n", "a: [1, {b: 2, c: [3]}]\n", "a: 🗺\n",
+        "- - '" + chr(0x2028) + "  |'\n", "k: ['" + chr(0x2028) + "  |']\n",
+        "? '" + chr(0x2028) + "  |'\n: 1\n", "k:\n  - '" + chr(0x2028) + "  |'\n",
     ]
     for idx, text in enumerate(raw):
         expected = encode_py(yaml.safe_load(text))
@@ -442,6 +464,17 @@ def toml_doc():
     lines.append(f"inline = {{ x = {ix}, y = {toml_lit(iy, True)} }} # keep inline")
     leaves.append((("inline", "x"), "int", None, ix))
     leaves.append((("inline", "y"), "string", "literal", iy))
+    # Keys that differ only by case: TOML distinguishes them, so the style of one never leaks to the other.
+    upper_style = R.choice(["basic", "literal"])
+    lines.append(f"Case = {toml_lit('upper', upper_style == 'literal')} # keep Case")
+    leaves.append((("Case",), "string", upper_style, "upper"))
+    lower_style = R.choice(["basic", "literal"])
+    lines.append(f"case = {toml_lit('lower', lower_style == 'literal')}")
+    leaves.append((("case",), "string", lower_style, "lower"))
+    # A triple-quoted multiline string: setting it writes a basic string, as tomlkit does.
+    lines.append("multi = '''first")
+    lines.append("second'''")
+    leaves.append((("multi",), "string", "triple", "first\nsecond"))
     lines.append("")
     lines.append("# server section")
     lines.append("[server]")
