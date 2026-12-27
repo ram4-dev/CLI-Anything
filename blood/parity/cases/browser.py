@@ -7,6 +7,8 @@ FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_domshell.py"
 (BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n'); (BIN / "npx").chmod(0o755)
 # Two folders with something called npx that can't be run.
 for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("folder", lambda p: p.mkdir())): (BIN / name).mkdir(); make(BIN / name / "npx")
+# An empty folder for PATHs where npx must not be found: /usr/bin and /bin can have the machine's own.
+EMPTY = BIN / "empty"; EMPTY.mkdir()
 PATH = f"{BIN}:/usr/bin:/bin"
 ENV = {"DOMSHELL_TOKEN": "tok-ñ $1"}
 
@@ -62,8 +64,8 @@ CASES = [
     ("usage errors", every(["nope"], ["fs ls"], ["page"], ["page", "nope"], ["page", "open"], ["page", "open", "a", "b"], ["fs", "ls", "a", "b"], ["fs", "cd"], ["fs", "grep"], ["act", "click"], ["act", "type", "x"], ["act", "type", "x", "y", "z", "w"], ["session", "stop"])
         + [["--jsn"], ["--daemo", "page", "info"], ["-x"], ["page", "--json", "info"], ["page", "info", "--json"], ["fs", "ls", "-1"], ["fs", "grep", "-foo"], ["--json=1", "page", "info"], ["", "x"]]),
     ("every command", every(*ALL)),
-    ("--help as text skips the npx check", [("env", {"PATH": "/usr/bin:/bin"}), ["fs", "pwd"], ["--json", "page", "info", "--", "--help"], ["fs", "grep", "--", "--help"]]),
-    ("without npx", [("env", {"PATH": "/usr/bin:/bin"}), *every(*ALL[:3], ["nope"], ["fs", "nope"], ["session", "status"], []), ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:/bin"}), *both("fs", "pwd"), ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}"}), *both("fs", "ls")]),
+    ("--help as text skips the npx check", [("env", {"PATH": str(EMPTY)}), ["fs", "pwd"], ["--json", "page", "info", "--", "--help"], ["fs", "grep", "--", "--help"]]),
+    ("without npx", [("env", {"PATH": str(EMPTY)}), *every(*ALL[:3], ["nope"], ["fs", "nope"], ["session", "status"], []), ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}"}), *both("fs", "pwd"), ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}"}), *both("fs", "ls")]),
     ("without DOMShell", [fake(version_exit=1), *every(ALL[0], ["page", "nope"], ["session", "daemon-start"]), ["--daemon", "fs", "pwd"], fake(version=""), ["fs", "pwd"], fake(version="\u00f1\n\n"), ["fs", "pwd"]]),
     ("npx too slow", [fake(version_sleep=11), ["--json", "fs", "pwd"]]),
     ("without a token", [("env", {"DOMSHELL_TOKEN": ""}), *every(*ALL, ("session", "daemon-start")), ["--daemon", "page", "info"], ["--json", "--daemon", "fs", "ls"], ["--daemon", "act", "click", "x"], ["--daemon", "fs", "nope"]]),

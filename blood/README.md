@@ -42,3 +42,25 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 - `std.sys.Fs.stat` doesn't follow links: use the kit's `is_file`, `is_dir`, `exists`.
 - Project files edited by hand hold values of any type: `adapters/openscreen/py.blood` has `get`, `[]`, `len`, `<` and `sorted` with Python's exceptions.
 - `blood guide TOPIC` explains the language; compiler messages say how to fix things.
+
+## Compiled programs
+
+`.github/workflows/blood-build.yml` runs on demand (Actions "Run workflow", or `gh workflow run blood-build.yml -R ram4-dev/CLI-Anything --ref blood`) and compiles every adapter on macOS arm64, Linux x86-64 and Linux arm64. Each platform is a workflow artifact named `cli-anything-blood-<platform>` holding `cli-anything-blood-<platform>.tar.gz` and its `.sha256`. They are not releases or packages, and GitHub deletes workflow artifacts after 90 days.
+
+The programs are not signed or notarized. macOS shows a warning the first time one downloaded from the internet is run; signing and publishing releases is a separate decision.
+
+### Download
+
+```sh
+gh run list -R ram4-dev/CLI-Anything --workflow blood-build.yml --status success
+gh run download -R ram4-dev/CLI-Anything <run-id>
+cd cli-anything-blood-linux-x86_64
+sha256sum -c cli-anything-blood-linux-x86_64.tar.gz.sha256   # shasum -a 256 -c on macOS
+tar xzf cli-anything-blood-linux-x86_64.tar.gz
+./cli-anything-blood-linux-x86_64/cli-anything-ollama --help
+./cli-anything-blood-linux-x86_64/cli-anything-ollama --describe
+```
+
+Each archive holds every `cli-anything-<name>` program, `SHA256SUMS` (checksums of the archive's files), `LICENSE` (this repository, Apache-2.0), `LICENSE-BLOOD` and `THIRD-PARTY-NOTICES.md` (Blood, MIT, and what it includes), `UNICODE-LICENSE.txt` and `COMMIT` (the source commit).
+
+They are built with `BLOOD_CPU=generic` and `BLOOD_NO_RELR=1`. Linux x86-64 programs need any x86-64 CPU (baseline x86-64, SSE2; no AVX2), and Linux arm64 programs need any ARMv8-A CPU (no LSE or dot product). macOS arm64 programs need macOS 15 or newer on Apple Silicon. Linux programs are built on Ubuntu 24.04 and need glibc 2.34 or newer.
