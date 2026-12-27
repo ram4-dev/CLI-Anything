@@ -499,42 +499,68 @@ priv fn numeric_cmp(a: Value, b: Value) -> Ordering {
     signed_dec_cmp(int_key_text(a), int_key_text(b))
 }
 
-priv fn key_cmp(a: Value, b: Value) -> Ordering fails { Error } {
+/// Compares two keys the way Python's sorted() does; `.None` when they are not comparable (TypeError).
+priv fn key_cmp(a: Value, b: Value) -> Option<Ordering> {
     match (a, b) {
-        (.Str { value: x }, .Str { value: y }) => std.text.cmp(x, y),
+        (.Str { value: x }, .Str { value: y }) => .Some(std.text.cmp(x, y)),
         (.Bool { value: x }, .Bool { value: y }) => {
-            if x == y { .Equal } else if !x && y { .Less } else { .Greater }
+            if x == y { .Some(.Equal) } else if !x && y { .Some(.Less) } else { .Some(.Greater) }
         },
-        (.Date { text: x }, .Date { text: y }) => std.text.cmp(x, y),
-        (.DateTime { text: x }, .DateTime { text: y }) => std.text.cmp(x, y),
+        (.Date { text: x }, .Date { text: y }) => .Some(std.text.cmp(x, y)),
+        (.DateTime { text: x }, .DateTime { text: y }) => .Some(std.text.cmp(x, y)),
         _ => {
-            if is_num_key(a) && is_num_key(b) { return numeric_cmp(a, b) }
-            fail Error { kind: "TypeError", message: "'<' not supported between instances of '${type_name(a)}' and '${type_name(b)}'" }
+            if is_num_key(a) && is_num_key(b) { return .Some(numeric_cmp(a, b)) }
+            .None
         },
     }
 }
 
-priv fn sort_tree(v: Value, sort_keys: bool) -> Value fails { Error } {
+priv fn numeric_value(v: Value) -> bool {
+    v is .Bool { .. } || v is .Int { .. } || v is .Big { .. } || v is .Float { .. }
+}
+
+/// Python's `sorted(mapping)` raises TypeError when two keys can't be compared; PyYAML then leaves the
+/// mapping in insertion order. Keys are comparable when both are numbers, or both are of the same kind.
+priv fn keys_comparable(a: Value, b: Value) -> bool {
+    if numeric_value(a) && numeric_value(b) { return true }
+    match (a, b) {
+        (.Str { .. }, .Str { .. }) => true,
+        (.Null, .Null) => true,
+        (.Date { .. }, .Date { .. }) => true,
+        (.DateTime { .. }, .DateTime { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn sort_tree(v: Value, sort_keys: bool) -> Value {
     match v {
         .List { items } => {
             let out: Vec<Value> = []
-            for item in items { out.push(sort_tree(item.clone(), sort_keys)?) }
+            for item in items { out.push(sort_tree(item.clone(), sort_keys)) }
             Value.List { items: out }
         },
         .Map { entries } => {
             let out: Vec<(Value, Value)> = []
             for pair in entries {
-                let k = sort_tree(pair.0.clone(), sort_keys)?
-                let val = sort_tree(pair.1.clone(), sort_keys)?
+                let k = sort_tree(pair.0.clone(), sort_keys)
+                let val = sort_tree(pair.1.clone(), sort_keys)
                 out.push((k, val))
             }
-            if sort_keys && out.len() > 1 {
+            let comparable = true
+            if sort_keys {
+                for i in 0..out.len() {
+                    for j in i + 1..out.len() {
+                        if !keys_comparable(out[i].0, out[j].0) { comparable = false }
+                    }
+                }
+            }
+            if sort_keys && comparable && out.len() > 1 {
                 let i: u64 = 1
                 while i < out.len() {
                     let j = i
                     while j > 0 {
-                        match key_cmp(out[j - 1].0, out[j].0)? {
-                            .Greater => {
+                        match key_cmp(out[j - 1].0, out[j].0) {
+                            .Some(.Greater) => {
                                 let tmp = out[j - 1].clone()
                                 out[j - 1] = out[j].clone()
                                 out[j] = tmp
@@ -605,7 +631,7 @@ priv fn emit_node(mut s: EmitState, v: Value, root: bool, sequence: bool, mappin
 /// Writes YAML as `yaml.safe_dump(..., default_flow_style=False, sort_keys=opts.sort_keys,
 /// allow_unicode=opts.allow_unicode, width=opts.width)`.
 pub fn dump(v: Value, move opts: Dump = Dump {}) -> str fails { Error } {
-    let tree = sort_tree(v, opts.sort_keys)?
+    let tree = sort_tree(v, opts.sort_keys)
     let width = if opts.width > 4 { opts.width } else { 80 }
     let s = EmitState {
         out: "", column: 0, whitespace: true, indention: true, indent: .None,

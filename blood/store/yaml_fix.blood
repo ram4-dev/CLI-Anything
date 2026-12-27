@@ -331,7 +331,7 @@ pub fn preprocess(text: str) -> str {
         }
         out.push(b)
         if b == 58 || b == 44 || b == 91 || b == 123 || b == 63 { can_start = true }
-        else if b == 45 && line_start && i + 1 < n && space_or_tab(text.byte(i + 1)) { can_start = true }
+        else if b == 45 && i + 1 < n && space_or_tab(text.byte(i + 1)) { can_start = true }
         else { can_start = false }
         line_start = false
         i += 1
