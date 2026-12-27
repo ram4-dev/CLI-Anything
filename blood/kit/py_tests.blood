@@ -1,0 +1,55 @@
+namespace kit
+
+fn blame(e: Fail) -> str { "${e.kind}: ${e.message}" }
+fn v_said(r: Result<Value, Fail>) -> str { match r { .Ok(v) => "ok:${show(v)}", .Err(e) => blame(e) } }
+fn x_said(r: Result<Vec<Value>, Fail>) -> str { match r { .Ok(v) => "ok:${v.len()}", .Err(e) => blame(e) } }
+fn n_said(r: Result<(), Fail>) -> str { match r { .Ok(_) => "ok", .Err(e) => blame(e) } }
+fn b_said(r: Result<bool, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
+fn s_said(r: Result<str, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
+fn u_said(r: Result<u64, Fail>) -> str { match r { .Ok(v) => "ok:$v", .Err(e) => blame(e) } }
+
+test "member, get, len and iteration blame the type as Python does" {
+    assert v_said(try { member(int(1), "k")? }) == "TypeError: 'int' object is not subscriptable"
+    assert v_said(try { member(text(""), "k")? }) == "TypeError: string indices must be integers, not 'str'"
+    assert v_said(try { member(list([]), "k")? }) == "TypeError: list indices must be integers or slices, not str"
+    assert v_said(try { member(dict([]), "k")? }) == "KeyError: 'k'"
+    assert v_said(try { member(dict([("k", float(1.5))]), "k")? }) == "ok:1.5"
+    assert v_said(try { get(int(1), "k")? }) == "AttributeError: 'int' object has no attribute 'get'"
+    assert v_said(try { get(dict([]), "k", int(3))? }) == "ok:3"
+    assert u_said(try { size(int(1))? }) == "TypeError: object of type 'int' has no len()"
+    assert v_said(try { nth(list([]), 0)? }) == "IndexError: list index out of range"
+    assert v_said(try { nth(text(""), 0)? }) == "IndexError: string index out of range"
+    assert x_said(try { each(.Null)? }) == "TypeError: 'NoneType' object is not iterable"
+    assert b_said(try { contains(int(5), "a")? }) == "TypeError: argument of type 'int' is not iterable"
+    assert n_said(try { hashable(list([]))? }) == "TypeError: unhashable type: 'list'"
+    assert n_said(try { hashable(dict([]))? }) == "TypeError: unhashable type: 'dict'"
+    assert u_said(try { size(text("ñ🗺"))? }) == "ok:2"
+    assert each(dict([("a", int(1))]))?.len() == 1
+}
+
+test "put and append refuse what isn't a container" {
+    let wrong_list = list([])
+    assert n_said(try { put(mut wrong_list, "k", .Null)? }) == "TypeError: list indices must be integers or slices, not str"
+    let number = int(1)
+    assert n_said(try { put(mut number, "k", .Null)? }) == "TypeError: 'int' object does not support item assignment"
+    let wrong = dict([("k", int(1))])
+    assert n_said(try { append(mut wrong, "k", .Null)? }) == "AttributeError: 'int' object has no attribute 'append'"
+}
+
+test "equality and order compare ints exactly, and complain like Python" {
+    assert equal(int(1), float(1.0)) && equal(boolean(true), int(1))
+    assert equal(Value.Big { digits: "100000000000000000000" }, float(1e20))
+    assert !equal(Value.Big { digits: "100000000000000000001" }, float(1e20))
+    assert equal(list([int(1), dict([("a", float(2.0))])]), list([float(1.0), dict([("a", int(2))])]))
+    assert !equal(text("1"), int(1))
+    assert b_said(try { less(int(1), float(1.5))? }) == "ok:true"
+    assert b_said(try { less(Value.Big { digits: "100000000000000000000" }, float(1.0 / 0.0))? }) == "ok:true"
+    // 2^53 + 1 is more than the float 2^53.
+    assert b_said(try { less(float(9007199254740992.0), Value.Big { digits: "9007199254740993" })? }) == "ok:true"
+    assert b_said(try { less(float(0.0 / 0.0), int(1))? }) == "ok:false"
+    assert b_said(try { less(text("Z"), text("a"))? }) == "ok:true"
+    assert b_said(try { less(list([int(1), int(2)]), list([int(1), int(3)]))? }) == "ok:true"
+    assert b_said(try { less(int(1), text("a"))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
+    assert b_said(try { more(text("a"), int(1))? }) == "TypeError: '>' not supported between instances of 'str' and 'int'"
+    assert b_said(try { less(list([int(1)]), list([text("a")]))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
+}
