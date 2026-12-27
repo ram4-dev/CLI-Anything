@@ -1,0 +1,132 @@
+/// Reading replies the way requests does: charset, headers and raise_for_status.
+namespace net
+
+priv fn charset_param(content_type: str) -> Option<str> {
+    let first = true
+    for part in content_type.split(";") {
+        if first { first = false; continue }
+        let pair = part.split_once("=") catch { std.NotFound { .. } => continue }
+        if std.text.eq_ignore_ascii_case(pair.before.trim(), "charset") {
+            let v: str = pair.after.trim().trim_matches("\"\'")
+            if !v.is_empty() { return .Some(std.text.lower(v)) }
+        }
+    }
+    Option.None
+}
+
+priv fn mime_of(content_type: str) -> str {
+    let semi = content_type.find(";") catch { std.NotFound { .. } => return std.text.lower(content_type.trim()) }
+    std.text.lower(content_type[0..semi].trim())
+}
+
+/// requests' get_encoding_from_headers: charset wins, text defaults to ISO-8859-1, JSON to UTF-8.
+priv fn default_encoding(content_type: str) -> str {
+    if charset_param(content_type) is .Some(c) { return c }
+    let mime: str = mime_of(content_type)
+    if mime.contains("text") { return "iso-8859-1" }
+    if mime.contains("application/json") || mime.ends_with("+json") { return "utf-8" }
+    ""
+}
+
+priv fn cp1252_table() -> Vec<u32> {
+    [
+        0x20ACu32, 0xFFFDu32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+        0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0xFFFDu32, 0x017Du32, 0xFFFDu32,
+        0xFFFDu32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+        0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0xFFFDu32, 0x017Eu32, 0x0178u32,
+    ]
+}
+
+priv fn decode_latin1(bytes: [u8]) -> str {
+    let out: str = std.text.with_capacity(bytes.len())
+    for i in 0..bytes.len { std.text.push_scalar(mut out, bytes[i].to_u32()) }
+    out
+}
+
+priv fn decode_ascii(bytes: [u8]) -> str {
+    let out: str = std.text.with_capacity(bytes.len())
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        std.text.push_scalar(mut out, if b < 128u8 { b.to_u32() } else { 0xFFFDu32 })
+    }
+    out
+}
+
+priv fn decode_cp1252(bytes: [u8]) -> str {
+    let table: Vec<u32> = cp1252_table()
+    let out: str = std.text.with_capacity(bytes.len())
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            std.text.push_scalar(mut out, table[b.to_u64() - 0x80u64])
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn decode_utf16(bytes: [u8], be: bool, require_bom: bool) -> str {
+    let start: u64 = 0
+    let big: bool = be
+    if require_bom {
+        if bytes.len >= 2u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 { start = 2; big = false }
+        else if bytes.len >= 2u64 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 { start = 2; big = true }
+    }
+    let units: Vec<u16> = []
+    let i: u64 = start
+    while i + 1u64 < bytes.len {
+        let u: u16 = if big {
+            (bytes[i].to_u16() << 8u16) | bytes[i + 1u64].to_u16()
+        } else {
+            bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u16)
+        }
+        units.push_linear(u)
+        i += 2u64
+    }
+    if i < bytes.len { units.push_linear(0xFFFDu16) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Decodes bytes with one codec name, replacing what the codec refuses, like Python with errors='replace'.
+priv fn decode_with(bytes: [u8], encoding: str) -> str {
+    let name: str = std.text.lower(encoding.trim())
+    match name {
+        "utf-8" | "utf8" | "utf_8" | "utf-8-sig" => {
+            if name == "utf-8-sig" && bytes.len >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+                return std.text.from_utf8_lossy(bytes[3..bytes.len])
+            }
+            std.text.from_utf8_lossy(bytes)
+        },
+        "iso-8859-1" | "iso8859-1" | "latin-1" | "latin1" | "l1" => decode_latin1(bytes),
+        "windows-1252" | "cp1252" => decode_cp1252(bytes),
+        "ascii" | "us-ascii" => decode_ascii(bytes),
+        "utf-16" => decode_utf16(bytes, false, true),
+        "utf-16-le" | "utf-16le" => decode_utf16(bytes, false, false),
+        "utf-16-be" | "utf-16be" => decode_utf16(bytes, true, false),
+        _ => std.text.from_utf8_lossy(bytes),
+    }
+}
+
+/// Decodes a response body. With no charset in the headers, requests detects the encoding; here
+/// UTF-8 is tried first and ISO-8859-1 is the fallback for text without a charset.
+pub fn decode_text(bytes: [u8], content_type: str) -> str {
+    let enc: str = default_encoding(content_type)
+    if !enc.is_empty() { return decode_with(bytes, enc) }
+    // requests' apparent_encoding for the common cases: valid UTF-8 is UTF-8, else latin-1.
+    let valid: bool = try { let _ = std.text.from_utf8_slice(bytes)?; true } catch { std.Malformed { .. } => false }
+    if valid { return std.text.from_utf8_lossy(bytes) }
+    decode_latin1(bytes)
+}
+
+pub fn Reply.raise_for_status(r: Reply) fails { kit.Fail } {
+    if r.status >= 400u16 && r.status < 500u16 {
+        let reason: str = http.reason(r.status)
+        fail kit.Fail { kind: "HTTPError", message: "${r.status} Client Error: $reason for url: ${r.url}" }
+    }
+    if r.status >= 500u16 && r.status < 600u16 {
+        let reason: str = http.reason(r.status)
+        fail kit.Fail { kind: "HTTPError", message: "${r.status} Server Error: $reason for url: ${r.url}" }
+    }
+    ()
+}

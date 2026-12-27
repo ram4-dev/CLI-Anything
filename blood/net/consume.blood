@@ -1,0 +1,233 @@
+/// Consuming a reply: buffered, line by line or to a file.
+namespace net
+
+// ── Reading bodies ───────────────────────────────────────────────────────────
+
+priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    loop {
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let n: u64 = chunk.data.len()
+        if out.len() + n > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if n > 0u64 { out.push_bytes(chunk.data.view_of()) }
+        if chunk.done { break }
+    }
+    out
+}
+
+/// Splits a stream of bytes into lines as they arrive, without keeping the response in memory.
+/// Calls `on_line` with each line's text, without its ending; false ends the read.
+priv fn read_lines(mut handle: http.BodyHandle, content_type: str, max_bytes: u64, on_line: str -> bool from { on_line }) -> () needs { http.Client } fails { Error } {
+    let encoding: str = default_encoding(content_type)
+    let pending: Vec<u8> = []
+    let total: u64 = 0
+    let stop: bool = false
+    loop {
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let n: u64 = chunk.data.len()
+        total += n
+        if total > max_bytes { fail Error.Other { detail: "response body too large" } }
+        pending.push_bytes(chunk.data.view_of())
+        let start: u64 = 0
+        let scan: u64 = 0
+        while scan < pending.len() {
+            let b: u8 = pending[scan]
+            if b == 10u8 {
+                let line_bytes: [u8] = pending.view_range(start, scan)
+                let line: str = decode_line(line_bytes, encoding)
+                if !on_line(line) { stop = true; break }
+                scan += 1u64
+                start = scan
+                continue
+            }
+            if b == 13u8 {
+                if scan + 1u64 >= pending.len() && !chunk.done { break }
+                let line_bytes: [u8] = pending.view_range(start, scan)
+                let line: str = decode_line(line_bytes, encoding)
+                if !on_line(line) { stop = true; break }
+                scan += 1u64
+                if scan < pending.len() && pending[scan] == 10u8 { scan += 1u64 }
+                start = scan
+                continue
+            }
+            scan += 1u64
+        }
+        if stop { break }
+        if start > 0u64 {
+            let rest: Vec<u8> = Vec.with_capacity_u8(pending.len() - start)
+            rest.push_bytes(pending.view_range(start, pending.len()))
+            pending = move rest
+        }
+        if chunk.done {
+            if pending.len() > 0u64 {
+                let line_bytes: [u8] = pending.view_range(0u64, pending.len())
+                let _ = on_line(decode_line(line_bytes, encoding))
+            }
+            break
+        }
+    }
+}
+
+priv fn decode_line(bytes: [u8], encoding: str) -> str {
+    if encoding.is_empty() { return decode_text(bytes, "") }
+    decode_with(bytes, encoding)
+}
+
+// ── The three ways to consume a reply ────────────────────────────────────────
+
+priv enum Hop {
+    Response { status: u16, headers: http.ClientHeaders, body: Vec<u8> },
+    Follow { status: u16, headers: http.ClientHeaders, method: http.Method, url: str, headers2: Vec<(str, str)>, body: Option<Vec<u8>> },
+}
+
+priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64) -> Reply needs { http.Client } fails { Error } {
+    let p: Prepared = prepare(r, base_headers, base_auth)?
+    let cur_method: http.Method = p.method
+    let cur_url: str = p.url.clone()
+    let cur_headers: Vec<(str, str)> = p.headers.clone()
+    let cur_body: Option<Vec<u8>> = p.body.clone()
+    let hops: u32 = 0u32
+    loop {
+        let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
+        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let hop: Hop = provide { http.Client.DecompressWith(http.DecompressConfig { max_bytes: p.max_bytes }) } {
+            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move handle)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects)?
+            match step {
+                Step.Stop => {
+                    let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                    Hop.Response { status, headers, body }
+                },
+                Step.Follow { method, url, headers: next_headers, body: next_body } => Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body },
+            }
+        }
+        match hop {
+            Hop.Response { status, headers, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                let ct: str = content_type_of(headers)
+                let text: str = if body.is_empty() { "" } else { decode_text(body.view_of(), ct) }
+                return Reply { status, content_type: ct, text, headers: headers_of(headers), url: cur_url, body }
+            },
+            Hop.Follow { status, headers, method, url, headers2, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                cur_method = method
+                cur_url = url
+                cur_headers = headers2
+                cur_body = body
+                hops += 1u32
+                continue
+            },
+        }
+    }
+}
+
+priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, path: str) -> Reply needs { http.Client, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let p: Prepared = prepare(r, base_headers, base_auth)?
+    let cur_method: http.Method = p.method
+    let cur_url: str = p.url.clone()
+    let cur_headers: Vec<(str, str)> = p.headers.clone()
+    let cur_body: Option<Vec<u8>> = p.body.clone()
+    let hops: u32 = 0u32
+    loop {
+        let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
+        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let hop: Hop = provide { http.Client.DecompressWith(http.DecompressConfig { max_bytes: p.max_bytes }) } {
+            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move handle)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects)?
+            match step {
+                Step.Follow { method, url, headers: next_headers, body: next_body } => Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body },
+                Step.Stop => {
+                    if status >= 400u16 {
+                        let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                        Hop.Response { status, headers, body }
+                    } else {
+                        let fd: std.os.Fd = std.sys.Fs.open(path, .Truncate)?
+                        defer { std.sys.Fs.close_quiet(move fd) }
+                        let total: u64 = 0
+                        loop {
+                            let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+                            let n: u64 = chunk.data.len()
+                            total += n
+                            if total > p.max_bytes { fail Error.Other { detail: "response body too large" } }
+                            if n > 0u64 { std.sys.Fs.write_all(fd, chunk.data.view_of())? }
+                            if chunk.done { break }
+                        }
+                        let empty: Vec<u8> = []
+                        Hop.Response { status, headers, body: move empty }
+                    }
+                },
+            }
+        }
+        match hop {
+            Hop.Response { status, headers, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                let ct: str = content_type_of(headers)
+                let text: str = if body.is_empty() { "" } else { decode_text(body.view_of(), ct) }
+                return Reply { status, content_type: ct, text, headers: headers_of(headers), url: cur_url, body }
+            },
+            Hop.Follow { status, headers, method, url, headers2, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                cur_method = method
+                cur_url = url
+                cur_headers = headers2
+                cur_body = body
+                hops += 1u32
+                continue
+            },
+        }
+    }
+}
+
+priv fn stream_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, on_line: str -> bool from { on_line }) -> Reply needs { http.Client } fails { Error } {
+    let p: Prepared = prepare(r, base_headers, base_auth)?
+    let cur_method: http.Method = p.method
+    let cur_url: str = p.url.clone()
+    let cur_headers: Vec<(str, str)> = p.headers.clone()
+    let cur_body: Option<Vec<u8>> = p.body.clone()
+    let hops: u32 = 0u32
+    loop {
+        let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
+        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let hop: Hop = provide { http.Client.DecompressWith(http.DecompressConfig { max_bytes: p.max_bytes }) } {
+            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move handle)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects)?
+            match step {
+                Step.Follow { method, url, headers: next_headers, body: next_body } => Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body },
+                Step.Stop => {
+                    if status >= 400u16 {
+                        let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                        Hop.Response { status, headers, body }
+                    } else {
+                        let ct: str = content_type_of(headers)
+                        read_lines(mut handle, ct, p.max_bytes, on_line)?
+                        let empty: Vec<u8> = []
+                        Hop.Response { status, headers, body: move empty }
+                    }
+                },
+            }
+        }
+        match hop {
+            Hop.Response { status, headers, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                let ct: str = content_type_of(headers)
+                let text: str = if body.is_empty() { "" } else { decode_text(body.view_of(), ct) }
+                return Reply { status, content_type: ct, text, headers: headers_of(headers), url: cur_url, body }
+            },
+            Hop.Follow { status, headers, method, url, headers2, body } => {
+                if use_jar { store_cookies(mut jar, cur_url, headers, now) }
+                cur_method = method
+                cur_url = url
+                cur_headers = headers2
+                cur_body = body
+                hops += 1u32
+                continue
+            },
+        }
+    }
+}

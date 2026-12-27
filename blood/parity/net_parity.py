@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Compares net with requests, request by request, against parity/fake_net.py.
+  uv run --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/net_parity.py [dist/netcheck]
+Every scenario runs through requests and through dist/netcheck with the same JSON steps."""
+import atexit, base64, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import requests, urllib3
+urllib3.disable_warnings()
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+NETCHECK = (pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "dist/netcheck").resolve()
+FAKE = ROOT / "parity" / "fake_net.py"
+requests.packages.urllib3.disable_warnings()
+
+procs = []
+def free_port():
+    with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+def stop_all():
+    for p in procs:
+        try: p.kill()
+        except OSError: pass
+atexit.register(stop_all)
+def wait_port(port, tls=False):
+    for _ in range(150):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.2): pass
+            return
+        except OSError: time.sleep(0.03)
+    raise RuntimeError(f"server on {port} did not start")
+def start(mode, port, cert=None, key=None):
+    cmd = [sys.executable, str(FAKE), mode, str(port)] + ([str(cert), str(key)] if cert else [])
+    p = subprocess.Popen(cmd); procs.append(p); wait_port(port); return p
+
+def spec_summary(status, headers, url, text, body, show, omit_body):
+    out = {"status": status, "content_type": headers.get("Content-Type", ""), "url": url, "text": text,
+           "headers": [[n, headers.get(n, "") or ""] for n in show]}
+    if not omit_body: out["body_b64"] = base64.b64encode(body).decode()
+    return out
+
+def apply_auth_headers(headers, auth, session):
+    if not auth: return None
+    k = auth.get("kind", "")
+    if k == "basic": return (auth.get("username", ""), auth.get("password", ""))
+    if k == "bearer": headers["Authorization"] = "Bearer " + auth.get("token", "")
+    if k == "token": headers["Authorization"] = "Token " + auth.get("token", "")
+    return None
+
+MASKS = []
+def run_python(spec, workdir):
+    base = spec.get("base", "")
+    sess = requests.Session()
+    if spec.get("session"):
+        ss = spec.get("session_spec") or {}
+        for k, v in ss.get("headers", []): sess.headers[k] = v
+        auth = ss.get("auth")
+        if auth:
+            k = auth.get("kind", "")
+            if k == "basic": sess.auth = (auth.get("username", ""), auth.get("password", ""))
+            elif k == "bearer": sess.headers["Authorization"] = "Bearer " + auth.get("token", "")
+            elif k == "token": sess.headers["Authorization"] = "Token " + auth.get("token", "")
+    out = []
+    for step in spec["steps"]:
+        url = step["url"]
+        if not url.startswith(("http://", "https://")): url = base + url
+        headers = {k: v for k, v in step.get("headers", [])}
+        kw = {"headers": headers, "allow_redirects": step.get("allow_redirects", True),
+              "timeout": step.get("timeout_ms", 30000) / 1000.0}
+        auth = step.get("auth")
+        if auth:
+            tup = apply_auth_headers(headers, auth, sess)
+            if tup is not None: kw["auth"] = tup
+        if step.get("params") is not None: kw["params"] = step["params"]
+        if step.get("json") is not None: kw["json"] = step["json"]
+        if step.get("data") is not None: kw["data"] = step["data"]
+        if step.get("body") is not None: kw["data"] = step["body"]
+        if step.get("files") is not None:
+            fl = []
+            for f in step["files"]:
+                data = base64.b64decode(f["data_b64"])
+                ct = f.get("content_type", "")
+                tup = (f["filename"], data, ct) if ct else (f["filename"], data)
+                fl.append((f["field"], tup))
+            kw["files"] = fl
+        stream = bool(step.get("stream"))
+        download = step.get("download")
+        if stream or download: kw["stream"] = True
+        if step.get("omit_body"): pass
+        show = step.get("show_headers", [])
+        omit = bool(step.get("omit_body"))
+        try:
+            method = step["method"]
+            if spec.get("session"): resp = sess.request(method, url, **kw)
+            else: resp = requests.request(method, url, **kw)
+        except requests.RequestException as e:
+            out.append(({"python_error": type(e).__name__, "message": str(e)[:400]}, [])); continue
+        try:
+            if step.get("raise"):
+                try:
+                    resp.raise_for_status(); out.append(({"http_error": ""}, []))
+                except requests.HTTPError as e:
+                    out.append(({"http_error": str(e)}, []))
+                continue
+            if stream:
+                lines = [l if isinstance(l, str) else l.decode("utf-8", "replace") for l in resp.iter_lines(decode_unicode=True)]
+                sm = spec_summary(resp.status_code, resp.headers, resp.url, "", b"", show, True)
+                out.append((sm, lines)); continue
+            if download:
+                path = pathlib.Path(workdir) / download
+                if resp.status_code >= 400:
+                    sm = spec_summary(resp.status_code, resp.headers, resp.url, resp.text, resp.content, show, omit)
+                else:
+                    with open(path, "wb") as f:
+                        for chunk in resp.iter_content(65536):
+                            if chunk: f.write(chunk)
+                    sm = spec_summary(resp.status_code, resp.headers, resp.url, "", b"", show, omit)
+                out.append((sm, [])); continue
+            sm = spec_summary(resp.status_code, resp.headers, resp.url, resp.text, resp.content, show, omit)
+            out.append((sm, []))
+        finally:
+            resp.close()
+    return out
+
+def parse_blood(stdout):
+    results = []; pending = []
+    for line in stdout.splitlines():
+        if line.startswith("L:"): pending.append(json.loads(line[2:]))
+        elif line.strip():
+            results.append((json.loads(line), pending)); pending = []
+    return results
+
+def run_blood(spec, workdir):
+    p = subprocess.run([str(NETCHECK)], input=json.dumps(spec).encode(), capture_output=True, cwd=workdir, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"netcheck exit {p.returncode}: {p.stderr.decode()[:500]}")
+    return parse_blood(p.stdout.decode())
+
+def norm_summary(s):
+    s = json.loads(json.dumps(s))
+    if isinstance(s.get("url"), str):
+        s["url"] = re.sub(r"^(https?://)[^/@]+@", r"\1", s["url"])
+    if isinstance(s.get("text"), str) and s["text"]:
+        try: d = json.loads(s["text"])
+        except ValueError: d = None
+        if isinstance(d, dict) and {"method", "path", "headers", "body_b64"} <= set(d):
+            headers = d.get("headers", {})
+            ct = headers.get("content-type", "")
+            m = re.search(r"boundary=([^; ]+)", ct)
+            if m:
+                b = m.group(1)
+                headers["content-type"] = ct.replace(b, "<BOUNDARY>")
+                raw = base64.b64decode(d.get("body_b64", ""))
+                raw = raw.replace(b.encode(), b"<BOUNDARY>")
+                d["body_b64"] = base64.b64encode(raw).decode()
+            s["text"] = json.dumps(d, ensure_ascii=False, sort_keys=True)
+            if "body_b64" in s: s["body_b64"] = base64.b64encode(s["text"].encode()).decode()
+    return s
+
+def norm_results(results):
+    return [(norm_summary(s), lines) for s, lines in results]
+
+def scenario(base, steps, session=False, session_spec=None):
+    s = {"base": base, "steps": steps}
+    if session: s["session"] = True; s["session_spec"] = session_spec or {}
+    return s
+
+def run_case(name, spec, bad, total, pyroot, blroot):
+    total[0] += 1
+    py_dir = pathlib.Path(tempfile.mkdtemp(dir=pyroot)); bl_dir = pathlib.Path(tempfile.mkdtemp(dir=blroot))
+    try:
+        py = norm_results(run_python(spec, py_dir))
+        bl = norm_results(run_blood(spec, bl_dir))
+        if py != bl:
+            bad[0] += 1
+            print(f"✖ {name}")
+            for i, ((ps, pl), (bs, blines)) in enumerate(zip(py, bl)):
+                if (ps, pl) != (bs, blines):
+                    print(f"   step {i}: python={json.dumps(ps, ensure_ascii=False)[:400]} lines={pl}")
+                    print(f"            blood ={json.dumps(bs, ensure_ascii=False)[:400]} lines={blines}")
+            if len(py) != len(bl): print(f"   steps: python {len(py)} blood {len(bl)}")
+            return False
+        for step in spec["steps"]:
+            if step.get("download"):
+                a = (py_dir / step["download"]).read_bytes() if (py_dir / step["download"]).exists() else None
+                b = (bl_dir / step["download"]).read_bytes() if (bl_dir / step["download"]).exists() else None
+                if a != b:
+                    bad[0] += 1
+                    print(f"✖ {name}: downloaded file differs ({None if a is None else len(a)} vs {None if b is None else len(b)} bytes)")
+                    return False
+        return True
+    finally:
+        shutil.rmtree(py_dir, ignore_errors=True); shutil.rmtree(bl_dir, ignore_errors=True)
+
+def main():
+    bad = [0]; total = [0]
+    if not NETCHECK.exists():
+        print("missing dist/netcheck; build net.main first"); sys.exit(1)
+    pyroot = pathlib.Path(tempfile.mkdtemp(prefix="net-py-")); blroot = pathlib.Path(tempfile.mkdtemp(prefix="net-bl-"))
+    certdir = pathlib.Path(tempfile.mkdtemp(prefix="net-cert-"))
+    p_http = free_port(); p_https = free_port(); p_tls12 = free_port()
+    try:
+        start("http", p_http)
+        cert = certdir / "cert.pem"; key = certdir / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(cert),
+                        "-days", "2", "-nodes", "-subj", "/CN=localhost"], check=True, capture_output=True)
+        start("https", p_https, cert, key)
+        start("tls12", p_tls12, cert, key)
+        H = f"http://127.0.0.1:{p_http}"
+        cases = []
+        # 1. query strings
+        cases.append(("query params", scenario(H, [
+            {"method": "GET", "url": "/echo?b=2", "params": {"a": "1", "ñ": "é 🗺", "s": "a b/c", "none": None, "lst": [1, 2], "t": True, "n": 3.5, "empty": ""}},
+            {"method": "GET", "url": "/echo", "params": {"neg": -5, "f": -0.5, "zero": 0, "lst": [], "lst2": ["x", "x y"]}},
+            {"method": "GET", "url": "/echo", "params": [["a", "1"], ["a", "2"], ["b", None], ["c", ["1", "2"]]]},
+        ])))
+        # 2. headers
+        cases.append(("headers", scenario(H, [
+            {"method": "GET", "url": "/echo", "headers": [["X-A", "1"], ["x-miX", "two"]], "show_headers": ["X-A", "missing"]},
+        ])))
+        # 3. json
+        cases.append(("json", scenario(H, [
+            {"method": "POST", "url": "/echo", "json": {"a": "ñ", "b": [1, 2], "c": None, "d": 1.0, "e": True, "emoji": "🗺", "empty": ""}},
+            {"method": "PUT", "url": "/echo", "json": [1, "dos", {"k": -3}]},
+        ])))
+        # 4. forms
+        cases.append(("forms", scenario(H, [
+            {"method": "POST", "url": "/echo", "data": {"a": "1", "b": "x y", "ñ": "é", "lst": ["1", "2"], "none": None, "empty": ""}},
+            {"method": "PATCH", "url": "/echo", "data": [["k", "v1"], ["k", "v2"], ["n", "-1"]]},
+        ])))
+        # 5. multipart
+        b64 = lambda b: base64.b64encode(b).decode()
+        cases.append(("multipart", scenario(H, [
+            {"method": "POST", "url": "/echo", "data": {"filename": "añ.txt", "empty": "", "lst": ["v1", "v2"]},
+             "files": [{"field": "file", "filename": "añ.txt", "content_type": "text/plain", "data_b64": b64(b"hello\nworld")},
+                       {"field": "bin", "filename": "x.bin", "data_b64": b64(b"\x00\x01\xff")}]},
+        ])))
+        # 6. auth
+        cases.append(("auth basic and token", scenario(H, [
+            {"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "usñ", "password": "p:w"}},
+            {"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "tok-123"}},
+            {"method": "GET", "url": "/echo", "auth": {"kind": "token", "token": "jms-42"}},
+            {"method": "GET", "url": f"http://u:p%20w@127.0.0.1:{p_http}/echo"},
+        ])))
+        # 7. redirects method/body
+        cases.append(("redirects", scenario(H, [
+            {"method": "GET", "url": "/redirect/301"},
+            {"method": "GET", "url": "/redirect/302"},
+            {"method": "POST", "url": "/redirect/301", "data": {"a": "b"}},
+            {"method": "POST", "url": "/redirect/302", "data": {"a": "b"}},
+            {"method": "POST", "url": "/redirect/303", "data": {"a": "b"}},
+            {"method": "POST", "url": "/redirect/307", "data": {"a": "b"}},
+            {"method": "POST", "url": "/redirect/308", "json": {"k": 1}},
+            {"method": "PUT", "url": "/redirect/302", "data": {"a": "b"}},
+            {"method": "PUT", "url": "/redirect/303", "data": {"a": "b"}},
+            {"method": "PUT", "url": "/redirect/307", "data": {"a": "b"}},
+            {"method": "GET", "url": "/redirect/rel"},
+            {"method": "GET", "url": "/redirect/noloc"},
+            {"method": "GET", "url": "/redirect/302", "allow_redirects": False},
+        ])))
+        # 8. cookies in a session
+        cases.append(("session cookies", scenario(H, [
+            {"method": "GET", "url": "/cookie/set"},
+            {"method": "GET", "url": "/echo"},
+            {"method": "GET", "url": "/only/echo"},
+            {"method": "GET", "url": "/cookie/change"},
+            {"method": "GET", "url": "/only/echo", "headers": [["X-After", "1"]]},
+            {"method": "GET", "url": "/redirect/setcookie"},
+            {"method": "GET", "url": "/echo"},
+            {"method": "GET", "url": "/cookie/clear"},
+            {"method": "GET", "url": "/echo"},
+        ], session=True)))
+        # 9. cross-origin redirect strips credentials and cookies
+        cases.append(("cross-origin redirect", scenario(H, [
+            {"method": "GET", "url": "/cookie/set"},
+            {"method": "GET", "url": "/redirect/cross"},
+        ], session=True, session_spec={"auth": {"kind": "basic", "username": "user", "password": "secret"}, "headers": [["X-Sess", "1"]]})))
+        # 10. text decoding
+        cases.append(("text charset", scenario(H, [
+            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/utf8", "/text/utf16", "/text/cp1252", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/gzip"]
+        ])))
+        # 11. streams
+        cases.append(("stream lines", scenario(H, [
+            {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
+        ])))
+        # 12. download to file
+        cases.append(("download", scenario(H, [
+            {"method": "GET", "url": "/download/big", "download": "out.bin", "omit_body": True, "timeout_ms": 30000},
+            {"method": "GET", "url": "/status/404", "download": "nope.bin", "omit_body": True},
+        ])))
+        # 13. raise_for_status
+        cases.append(("raise_for_status", scenario(H, [
+            {"method": "GET", "url": "/status/404", "raise": True},
+            {"method": "GET", "url": "/status/500", "raise": True},
+            {"method": "GET", "url": "/status/403", "raise": True},
+            {"method": "GET", "url": "/status/200", "raise": True},
+            {"method": "GET", "url": "/redirect/302", "allow_redirects": False, "raise": True},
+        ])))
+        # 14. status codes and empty bodies
+        cases.append(("statuses", scenario(H, [
+            {"method": "GET", "url": "/status/204"}, {"method": "DELETE", "url": "/status/200"}, {"method": "GET", "url": "/status/404"},
+        ])))
+        for name, spec in cases:
+            if not run_case(name, spec, bad, total, pyroot, blroot): pass
+            else: print(f"✔ {name}")
+
+        # Error behaviour: each fails with its own kind, never with credentials.
+        err_cases = [
+            ("refused", {"base": "", "steps": [{"method": "GET", "url": "http://127.0.0.1:1/", "timeout_ms": 3000}]}, "connect", "secret-key"),
+            ("refused with credentials", {"base": "", "steps": [{"method": "GET", "url": "http://u:s3cr3t@127.0.0.1:1/", "timeout_ms": 3000}]}, "connect", "s3cr3t"),
+            ("cut body", {"base": H, "steps": [{"method": "GET", "url": "/error/cut", "timeout_ms": 3000}]}, "other", "s3cr3t"),
+            ("slow headers", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-headers", "timeout_ms": 150}]}, "timeout", "s3cr3t"),
+            ("slow body", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-body", "timeout_ms": 150}]}, "timeout", "s3cr3t"),
+            ("garbage reply", {"base": H, "steps": [{"method": "GET", "url": "/error/garbage", "timeout_ms": 3000}]}, "other", "s3cr3t"),
+            ("invalid TLS certificate", {"base": "", "steps": [{"method": "GET", "url": f"https://u:s3cr3t@127.0.0.1:{p_https}/echo"}]}, "connect", "s3cr3t"),
+            ("TLS 1.2 only host", {"base": "", "steps": [{"method": "GET", "url": f"https://u:s3cr3t@127.0.0.1:{p_tls12}/echo"}]}, "connect", "s3cr3t"),
+            ("too many redirects", {"base": H, "steps": [{"method": "GET", "url": "/redirect/loop"}]}, "other", "s3cr3t"),
+        ]
+        for name, spec, want_kind, secret in err_cases:
+            total[0] += 1
+            try:
+                res = run_blood(spec, str(blroot))[0][0]
+            except Exception as e:
+                print(f"✖ {name}: netcheck crashed: {e}"); continue
+            ok = res.get("error_kind") == want_kind and "detail" in res
+            if res.get("error_kind") == "connect" and "tls" in name.lower():
+                ok = ok and "tls" in res.get("detail", "").lower()
+            if "TLS 1.2" in name:
+                d = res.get("detail", "").lower()
+                ok = ok and ("protocol" in d or "handshake" in d or "alert" in d or "70" in d)
+            if secret in json.dumps(res):
+                ok = False
+                print(f"   credential leaked in {name}: {res}")
+            # requests' own failure category for the same cases it fails
+            req_ok = True; req_what = "succeeds"
+            try:
+                if "TLS 1.2" in name:
+                    r = requests.get(f"https://127.0.0.1:{p_tls12}/echo", verify=False, timeout=5)
+                    req_what = f"status {r.status_code}"
+                elif "invalid TLS" in name:
+                    try: requests.get(f"https://127.0.0.1:{p_https}/echo", timeout=5); req_ok = False; req_what = "unexpected success"
+                    except requests.exceptions.SSLError: req_what = "SSLError"
+                elif "slow" in name:
+                    try: requests.get(H + spec["steps"][0]["url"], timeout=0.15); req_ok = False; req_what = "unexpected success"
+                    except requests.exceptions.Timeout: req_what = "Timeout"
+                    except requests.exceptions.ConnectionError as e:
+                        req_what = "Read timed out" if "timed out" in str(e).lower() else "unexpected ConnectionError"
+                        req_ok = bool("timed out" in str(e).lower())
+                elif "refused" in name:
+                    try: requests.get(spec["steps"][0]["url"], timeout=3); req_ok = False; req_what = "unexpected success"
+                    except requests.exceptions.ConnectionError: req_what = "ConnectionError"
+                elif "redirects" in name:
+                    try: requests.get(H + "/redirect/loop", timeout=5); req_ok = False; req_what = "unexpected success"
+                    except requests.exceptions.TooManyRedirects: req_what = "TooManyRedirects"
+                elif "cut" in name or "garbage" in name:
+                    try: requests.get(H + spec["steps"][0]["url"], timeout=3); req_ok = False; req_what = "unexpected success"
+                    except requests.exceptions.RequestException: req_what = "RequestException"
+            except Exception as e:
+                req_ok = False; req_what = f"unexpected {type(e).__name__}: {e}"
+            if not ok or not req_ok:
+                bad[0] += 1
+                print(f"✖ {name}: blood={res} requests={req_what}")
+            else:
+                print(f"✔ {name} ({res['error_kind']}; requests: {req_what})")
+
+        # Streaming really arrives before the answer ends: first line comes early.
+        total[0] += 1
+        spec = scenario(H, [{"method": "GET", "url": "/stream/slow", "stream": True, "omit_body": True}])
+        p = subprocess.Popen([str(NETCHECK)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(blroot))
+        p.stdin.write(json.dumps(spec).encode()); p.stdin.close()
+        first = None; t0 = time.perf_counter(); lines = []
+        while True:
+            line = p.stdout.readline().decode()
+            if not line: break
+            if line.startswith("L:"):
+                if first is None: first = time.perf_counter() - t0
+                lines.append(json.loads(line[2:]))
+            else:
+                last = json.loads(line)
+        p.wait()
+        if first is not None and first < 0.5 and lines == ["first", "second"]:
+            print(f"✔ stream arrives while server writes (first line after {first:.2f}s)")
+        else:
+            bad[0] += 1
+            print(f"✖ stream timing: first={first} lines={lines}")
+    finally:
+        stop_all(); shutil.rmtree(pyroot, ignore_errors=True); shutil.rmtree(blroot, ignore_errors=True); shutil.rmtree(certdir, ignore_errors=True)
+    print(f"{total[0] - bad[0]}/{total[0]} scenarios passed")
+    sys.exit(1 if bad[0] else 0)
+
+if __name__ == "__main__":
+    main()

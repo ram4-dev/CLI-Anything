@@ -1,0 +1,302 @@
+/// Building what goes on the wire: query strings, forms, multipart and auth, with requests' bytes.
+namespace net
+
+priv fn unhex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// urllib.parse.unquote: `%XX` to bytes, then UTF-8 with replacement; '+' stays plus.
+priv fn unquote(s: str) -> str {
+    let bytes: [u8] = s
+    let raw: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == '%' && i + 2u64 < bytes.len {
+            let hi: Option<u8> = unhex(bytes[i + 1u64])
+            let lo: Option<u8> = unhex(bytes[i + 2u64])
+            if hi is .Some(h) && lo is .Some(l) {
+                raw.push_byte((h << 4u8) | l)
+                i += 3u64
+                continue
+            }
+        }
+        raw.push_byte(bytes[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Python's quote_plus with safe='': unreserved kept, space to '+', UTF-8 bytes as %XX.
+priv fn encode_form_component(mut out: str, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+}
+
+/// One key's values as requests encodes them: a list repeats the key, null is skipped.
+priv fn pair_values(v: kit.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Null => (),
+        .List(items) => {
+            for item in items {
+                if item is .Null { continue }
+                out.push(kit.show(item))
+            }
+        },
+        other => out.push(kit.show(other)),
+    }
+    out
+}
+
+/// Dict/list-of-pairs to (key, value) entries, keeping order.
+priv fn value_pairs(v: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Dict(d) => {
+            for i in 0..d.keys.len() {
+                for s in pair_values(d.values[i].clone()) { out.push((d.keys[i].clone(), s.clone())) }
+            }
+        },
+        .List(items) => {
+            for item in items {
+                let pair: Vec<kit.Value> = item.items()
+                if pair.len() >= 2u64 {
+                    let key: str = kit.show(pair[0])
+                    for s in pair_values(pair[1].clone()) { out.push((key.clone(), s.clone())) }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn encode_pairs(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        encode_form_component(mut out, pairs[i].0)
+        out.push("=")
+        encode_form_component(mut out, pairs[i].1)
+    }
+    out
+}
+
+/// Appends `params` to a URL exactly where requests' prepare_url does.
+priv fn add_query(url: str, params: kit.Value) -> str {
+    let pairs: Vec<(str, str)> = value_pairs(params)
+    if pairs.is_empty() { return url.clone() }
+    let encoded: str = encode_pairs(pairs)
+    let (base, frag): (str, str) = split_fragment(url)
+    let out: str = base.clone()
+    if base.contains("?") {
+        if base.ends_with("?") || base.ends_with("&") { out.push(encoded) } else { out.push("&"); out.push(encoded) }
+    } else {
+        out.push("?")
+        out.push(encoded)
+    }
+    if !frag.is_empty() { out.push("#"); out.push(frag) }
+    out
+}
+
+priv fn split_fragment(url: str) -> (str, str) {
+    let p = url.split_once("#") catch { std.NotFound { .. } => return (url.clone(), "") }
+    (p.before.clone(), p.after.clone())
+}
+
+/// Splits `userinfo@host` and removes it from the URL, keeping a percent-decoded user and password.
+/// Returns the URL without userinfo and the two pieces when there were any.
+priv fn strip_userinfo(url: str) -> (str, Option<(str, str)>) {
+    let scheme_end = url.find("://") ?? return (url.clone(), .None)
+    let auth_start: u64 = scheme_end + 3u64
+    let bytes: [u8] = url
+    let auth_end: u64 = loop (i: u64 = auth_start) {
+        if i >= bytes.len { break bytes.len }
+        let b: u8 = bytes[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let at: Option<u64> = loop (i: u64 = auth_start) {
+        if i >= auth_end { break Option.None }
+        if bytes[i] == '@' { break Option.Some(i) }
+        continue(i + 1u64)
+    }
+    let .Some(at_pos) = at else { return (url.clone(), .None) }
+    let info: str = url[auth_start..at_pos]
+    let pair = info.split_once(":") catch { std.NotFound { .. } => std.text.Pair { before: info.clone(), after: "" } }
+    let user: str = unquote(pair.before)
+    let pass: str = unquote(pair.after)
+    let out: str = ""
+    out.push(url[0..auth_start])
+    out.push(url[at_pos + 1u64..url.len])
+    (out, .Some((user, pass)))
+}
+
+priv fn basic_auth_value(user: str, password: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity_u8(user.len + password.len + 1u64)
+    push_latin1(mut raw, user)
+    raw.push_byte(':')
+    push_latin1(mut raw, password)
+    "Basic ${std.enc.base64_str(raw.view_of(), .Standard)}"
+}
+
+/// requests encodes basic-auth names and passwords as latin-1; anything wider falls back to UTF-8.
+priv fn push_latin1(mut out: Vec<u8>, s: str) {
+    for c in s.chars() {
+        if c <= 255u32 {
+            out.push_byte(c.to_u8())
+        } else {
+            let bytes: str = ""
+            std.text.push_scalar(mut bytes, c)
+            out.push_str(bytes)
+        }
+    }
+}
+
+
+priv fn auth_header(auth: Auth) -> Option<str> {
+    match auth {
+        Auth.None => Option.None,
+        Auth.Basic { username, password } => Option.Some(basic_auth_value(username, password)),
+        Auth.Bearer { token } => Option.Some("Bearer $token"),
+        Auth.Token { token } => Option.Some("Token $token"),
+    }
+}
+
+/// Header helpers: requests keeps one value per name, matching names ASCII case-insensitively.
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return true } }
+    false
+}
+
+priv fn get_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+priv fn set_header(mut headers: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) {
+            headers[i].1 = value.clone()
+            return
+        }
+    }
+    headers.push((name.clone(), value.clone()))
+}
+
+priv fn remove_header(mut headers: Vec<(str, str)>, name: str) {
+    let kept: Vec<(str, str)> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, name) { kept.push((h.0.clone(), h.1.clone())) }
+    }
+    headers.clear()
+    for h in kept { headers.push(h.clone()) }
+}
+
+priv fn merged_headers(base: Vec<(str, str)>, over: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for h in over { set_header(mut out, h.0, h.1) }
+    out
+}
+
+/// One multipart part's body (without the closing boundary).
+priv fn push_utf8(mut out: Vec<u8>, s: str) { out.push_str(s) }
+
+fn multipart_boundary(seed: Vec<u8>) -> str {
+    let digest: [u8; 20] = std.crypto.sha1(seed.view_of())
+    let hex: str = std.enc.hex_str(digest[0..16])
+    hex
+}
+
+priv fn build_multipart(fields: Vec<(str, str)>, files: Vec<File>) -> (Vec<u8>, str) {
+    let seed: Vec<u8> = []
+    for f in fields { seed.push_str(f.0); seed.push_str(f.1) }
+    for file in files { seed.push_str(file.field); seed.push_str(file.filename); seed.push_bytes(file.data.view_of()) }
+    let boundary: str = multipart_boundary(seed)
+    let body: Vec<u8> = []
+    for f in fields {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"")
+        body.push_str(f.0)
+        body.push_str("\"\r\n\r\n")
+        body.push_str(f.1)
+        body.push_str("\r\n")
+    }
+    for file in files {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"")
+        body.push_str(file.field)
+        body.push_str("\"; filename=\"")
+        body.push_str(file.filename)
+        body.push_str("\"\r\n")
+        if !file.content_type.is_empty() {
+            body.push_str("Content-Type: ")
+            body.push_str(file.content_type)
+            body.push_str("\r\n")
+        }
+        body.push_str("\r\n")
+        body.push_bytes(file.data.view_of())
+        body.push_str("\r\n")
+    }
+    body.push_str("--$boundary--\r\n")
+    (move body, "multipart/form-data; boundary=$boundary")
+}
+
+/// The body and the content type requests would produce, or `None` for no body.
+priv fn body_of(body: Option<str>, data: kit.Value, json: kit.Value, files: Vec<File>) -> (Option<Vec<u8>>, Option<str>) fails { Error } {
+    if body is .Some(raw) {
+        let bytes: Vec<u8> = Vec.with_capacity_u8(raw.len)
+        bytes.push_str(raw)
+        return (.Some(move bytes), Option.None)
+    }
+    if data is .Str(s) && files.is_empty() {
+        let bytes: Vec<u8> = Vec.with_capacity_u8(s.len)
+        bytes.push_str(s)
+        return (.Some(move bytes), Option.None)
+    }
+    if !files.is_empty() {
+        let fields: Vec<(str, str)> = value_pairs(data)
+        let (body, ct): (Vec<u8>, str) = build_multipart(fields, files)
+        return (.Some(move body), .Some(ct))
+    }
+    if !json.is_null() {
+        let encoded: str = kit.dumps(json)
+        let bytes: Vec<u8> = Vec.with_capacity_u8(encoded.len)
+        bytes.push_str(encoded)
+        return (.Some(move bytes), .Some("application/json"))
+    }
+    if !data.is_null() {
+        let pairs: Vec<(str, str)> = value_pairs(data)
+        let encoded: str = encode_pairs(pairs)
+        let bytes: Vec<u8> = Vec.with_capacity_u8(encoded.len)
+        bytes.push_str(encoded)
+        return (.Some(move bytes), .Some("application/x-www-form-urlencoded"))
+    }
+    (.None, Option.None)
+}
+
+priv fn parse_method(name: str) -> http.Method fails { Error } {
+    match std.text.ascii_upper_str(name) {
+        "GET" => .Get,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "HEAD" => .Head,
+        "OPTIONS" => .Options,
+        "TRACE" => .Trace,
+        _ => fail Error.Other { detail: "unsupported HTTP method: $name" },
+    }
+}
