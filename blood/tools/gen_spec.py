@@ -1,12 +1,18 @@
 """Turn a Click CLI into the spec the Blood kit interprets: parameters, types, and the help, usage and error
 texts Click would print (at its non-terminal width). Run with a Python that can import the adapter:
-  gen_spec.py package.module:cli prog-name blood_namespace > spec.blood"""
+  gen_spec.py package.module[:cli] prog-name blood_namespace > spec.blood"""
 import importlib, json, os, sys
 os.environ["COLUMNS"] = "80"; os.environ.pop("PYTHONPATH_EXTRA", None)
 import click
 
-mod, attr = sys.argv[1].split(":"); prog, ns = sys.argv[2], sys.argv[3]
-cli = getattr(importlib.import_module(mod), attr)
+mod, _, attr = sys.argv[1].partition(":"); prog, ns = sys.argv[2], sys.argv[3]
+module = importlib.import_module(mod)
+if attr: cli = getattr(module, attr)
+else:  # `cli`, or the one command that isn't part of another
+    own = [v for v in vars(module).values() if isinstance(v, click.Command)]
+    inside = {id(c) for v in own if isinstance(v, click.Group) for c in v.commands.values()}
+    top = list({id(v): v for v in own if id(v) not in inside}.values())
+    cli = vars(module).get("cli") if isinstance(vars(module).get("cli"), click.Command) else top[0] if len(top) == 1 else sys.exit(f"which command is the root? {[v.name for v in top]}")
 
 def default(p, ctx):
     d = p.get_default(ctx)

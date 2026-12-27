@@ -29,7 +29,7 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 ## Done means
 1. Every command and option works, with and without `--json`, except the interactive mode.
 2. `parity/cases/NAME.py` covers every command, its errors, multi-step work on one project, and odd input: accents, emoji, negative numbers, empty strings, missing files, broken project files, the app or server absent, slow or answering nonsense.
-3. `blood/verify.sh NAME` ends with `ALL GREEN`.
+3. `blood/verify.sh NAME` ends with `ALL GREEN`. CI runs it on Linux and macOS.
 4. `NOTES.md` is honest. Real application here: try it, on test data of your own. Not here: say so.
 5. No process, server or temporary file of yours is left behind.
 
@@ -37,7 +37,7 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 
 ## Limits
 - No real accounts, keys, profiles or data of a person. Harnesses for online services are tested against a stand-in, never the service.
-- Don't open or change applications already running, install into the system, or publish anything.
+- Don't open or change applications already running, install into the system, or publish anything. A real program you can run from a temporary folder (`npx`, `uvx`, a portable download) with its own home is fine, and better than a stand-in alone.
 - Temporary files under a name of your own (`/tmp/NAME-...`): `/tmp/be.sh` collided once.
 - Blood's TLS is unaudited and speaks only TLS 1.3. Note a host that needs less.
 - This repository is public. No secrets, personal data or machine names, and no recipe for a security hole that upstream still has: tell your Captain instead.

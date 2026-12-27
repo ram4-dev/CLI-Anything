@@ -17,6 +17,8 @@ import argparse, concurrent.futures, difflib, importlib.util, os, pathlib, re, s
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE.parent / "tools"))
+from entry import entry
 COMMON = [(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?", "<TIME>")]
 # Known and accepted: the interactive mode is not ported, so the root help differs.
 def drop_repl(s): return re.sub(r"\n\n\n+", "\n\n", "\n".join(l for l in s.split("\n") if not l.startswith("  repl ") and "REPL" not in l))
@@ -27,9 +29,9 @@ def load(name):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("-j", type=int, default=1); a.add_argument("--time", action="store_true"); a = a.parse_args()
-    m = load(a.name); mod = a.name.replace("-", "_")
+    m = load(a.name); mod, start = entry(a.name)
     impls = {
-        "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; import cli_anything.{mod}.{mod}_cli as m; getattr(m, 'main', None) and m.main() or m.cli()"],
+        "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; from {mod} import {start} as start; start()"],
         "blood": [str(HERE.parent / "dist" / f"cli-anything-{a.name}")],
     }
     harness = REPO / a.name / "agent-harness"

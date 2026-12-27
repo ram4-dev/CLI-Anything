@@ -1,10 +1,11 @@
 /// Lets tools/fuzz_kit.py compare the kit with Python: one JSON request per line on stdin, one answer per line.
 namespace kitcheck
 
-fn answer(line: str) -> str {
+fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let q = kit.loads(line) ?? kit.Value.Null
     let s = q.at("s").as_text()
     match q.at("op").as_text() {
+        "spec" => try { let _ = kit.parse(s, ["--describe"])?; "" } catch { kit.Exit { out, err, .. } => kit.dumps(kit.text(if err.is_empty() { out } else { err })) },
         "json" => try { let v = kit.loads(s)?; kit.dumps(kit.texts([kit.fingerprint(v), kit.dumps(v), kit.dumps(v, .{ indent: 2, sort_keys: true, ascii: false }), kit.show(v)])) } catch { kit.BadJson { message } => kit.dumps(kit.text(message)) },
         "lower" => kit.dumps(kit.text(kit.lower(s))),
         "fixed" => { let x = q.at("x").as_f64(); kit.dumps(kit.list([kit.text(kit.fixed(x, q.at("n").as_i64().to_u64())), kit.float(kit.round(x, q.at("n").as_i64().to_u64()))])) },
