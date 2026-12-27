@@ -367,7 +367,8 @@ def main():
         for name, spec in cases:
             if not run_case(name, spec, bad, total, pyroot, blroot): pass
             else: print(f"✔ {name}")
-        # A download that is cut leaves no file behind, unlike requests' half file.
+        # A download that is cut leaves no file behind (and an existing target and a user's
+        # `<path>.part` untouched), unlike requests' half file.
         total[0] += 1
         cut_spec = scenario(H, [{"method": "GET", "url": "/error/download-cut", "download": "cut.bin", "omit_body": True, "timeout_ms": 3000}])
         bl_dir = pathlib.Path(tempfile.mkdtemp(dir=blroot))
@@ -375,8 +376,15 @@ def main():
         try:
             bl_res = run_blood(cut_spec, str(bl_dir))[0][0]
             left = sorted(p.name for p in bl_dir.iterdir())
-            if bl_res.get("error_kind") == "other" and not left:
-                print("✔ cut download fails and leaves no file")
+            ok = bl_res.get("error_kind") == "other" and not left
+            # A pre-existing target and a user's own cut.bin.part survive a cut download.
+            (bl_dir / "cut.bin").write_bytes(b"OLD"); (bl_dir / "cut.bin.part").write_bytes(b"KEEP")
+            run_blood(cut_spec, str(bl_dir))
+            if (bl_dir / "cut.bin").read_bytes() != b"OLD" or (bl_dir / "cut.bin.part").read_bytes() != b"KEEP" or sorted(p.name for p in bl_dir.iterdir()) != ["cut.bin", "cut.bin.part"]:
+                ok = False
+                print(f"✖ cut download clobbered an existing file: {sorted(p.name for p in bl_dir.iterdir())}")
+            if ok:
+                print("✔ cut download fails and leaves existing files untouched")
             else:
                 bad[0] += 1
                 print(f"✖ cut download: result={bl_res} files={left}")

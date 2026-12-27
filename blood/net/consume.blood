@@ -140,12 +140,13 @@ priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mu
     }
 }
 
-/// Streams a successful body to a file without keeping it in memory. The bytes go to
-/// `<path>.part` and are renamed onto `path` only once the whole body arrived, so a cut timeout
-/// or error leaves no half file behind (and an existing file untouched), unlike a direct write.
+/// Streams a successful body to a file without keeping it in memory. Bytes go to an exclusive
+/// sibling temp created with CreateNew (never clobbering an existing file) and the target is
+/// renamed into place only once the whole body arrived; a cut, timeout or error removes the
+/// temp and leaves any existing target untouched.
 priv fn copy_to_file(mut handle: http.BodyHandle, path: str, max_bytes: u64) -> () needs { http.Client, std.sys.Fs } fails { Error } {
-    let temp: str = "$path.part"
-    let fd: std.os.Fd = std.sys.Fs.open(temp, .Truncate) catch { e => fail Error.Other { detail: "cannot open $temp: ${std.text.show(e)}" } }
+    let temp: str = temp_path_for(path)
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .CreateNew) catch { e => fail Error.Other { detail: "cannot create $temp: ${std.text.show(e)}" } }
     defer std.sys.Fs.close_quiet(move fd)
     errdefer std.sys.Fs.remove(temp) ?? ()
     let total: u64 = 0
@@ -159,7 +160,18 @@ priv fn copy_to_file(mut handle: http.BodyHandle, path: str, max_bytes: u64) -> 
         }
         if chunk.done { break }
     }
+    // POSIX allows renaming while the fd is open; the defer closes it after.
     std.sys.Fs.rename(temp, path) catch { e => fail Error.Other { detail: "cannot rename $temp: ${std.text.show(e)}" } }
+}
+
+/// A fresh sibling name next to `path`, so two downloads (or a leftover file) never collide
+/// and nothing existing is overwritten.
+priv fn temp_path_for(path: str) -> str needs { std.sys.Fs } {
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(path)
+    let leaf: str = kit.basename(path)
+    let dir: str = kit.parent(path)
+    let name: str = ".$leaf.part-$pid-$seed"
+    if dir.is_empty() { name } else { "$dir/$name" }
 }
 
 priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, path: str) -> Reply needs { http.Client, std.sys.Fs } fails { Error, std.sys.IoError } {
