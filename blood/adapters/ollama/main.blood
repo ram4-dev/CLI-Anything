@@ -95,7 +95,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
         "model show" => kit.render(api(host, "POST", "/api/show", kit.dict([("name", kit.text(name))]), 30)?, "Model: $name", as_json),
         "model pull" => {
             let whole = as_json || inv.flag("no_stream")
-            if !whole { std.sys.Stdio.write_out("Pulling $name...\n")? }
+            if !whole { kit.echo("Pulling $name...\n")? }
             let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(!whole))]), if whole { 600 } else { 300 })?
             if whole { return kit.render(r, "Pulled: $name", as_json) }
             let out = ""
@@ -158,28 +158,21 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
     }
 }
 
+/// The run inside the common startup: a failure the harness reports, an `Exit`, or what it prints.
+fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let given = inv.root.at("host").as_text()
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, as_json, if given.is_empty() { DEFAULT_HOST } else { given })? })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        std.sys.IoError { .. } => .Ok(kit.Outcome.Done { code: 1 }),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            let as_json = inv.root.at("use_json").truthy()
-            let given = inv.root.at("host").as_text()
-            inv.ready()?
-            try {
-                std.sys.Stdio.write_out(run(inv, as_json, if given.is_empty() { DEFAULT_HOST } else { given })?)?
-                0
-            } catch {
-                kit.Fail { kind, message } => {
-                    let label = if kind == "RuntimeError" { "runtime_error" } else { kind.clone() }
-                    if as_json { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n")? }
-                    else { std.sys.Stdio.eprintln("Error: $message") }
-                    1
-                },
-                _ => ?,
-            }
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } => 1,
-        }
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, as_json) })
     }
 }
