@@ -1,6 +1,33 @@
 /// Lets tools/fuzz_kit.py compare the kit with Python: one JSON request per line on stdin, one answer per line.
 namespace kitcheck
 
+fn ok(v: kit.Value) -> kit.Value { kit.list([kit.text("ok"), kit.text(kit.repr(v))]) }
+fn ok_word() -> kit.Value { kit.list([kit.text("ok"), kit.text("hashable")]) }
+fn bad(f: kit.Fail) -> kit.Value { kit.list([kit.text("err"), kit.text("${f.kind}: ${f.message}")]) }
+
+/// One Python operation over the values of a request: the answer as CPython would show it, or its exception.
+fn py(q: kit.Value) -> kit.Value {
+    let op = q.at("do").as_text()
+    let v = q.at("v")
+    let w = q.at("w")
+    let k = q.at("k").as_text()
+    if op == "get" { return try { ok(kit.get(v, k, q.at("d"))?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "member" { return try { ok(kit.member(v, k)?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "nth" { return try { ok(kit.nth(v, q.at("i").as_i64().to_u64())?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "size" { return try { kit.list([kit.text("ok"), kit.text("${kit.size(v)?}")]) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "each" { return try { ok(kit.list(kit.each(v)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "less" { return try { ok(kit.boolean(kit.less(v, w)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "more" { return try { ok(kit.boolean(kit.more(v, w)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "equal" { return ok(kit.boolean(kit.equal(v, w))) }
+    if op == "contains" { return try { ok(kit.boolean(kit.contains(v, k)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "hash" { return try { kit.hashable(v)?; ok_word() } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "div_int" { return try { ok(kit.float(kit.divide(v, q.at("b").as_f64(), "int")?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "div_float" { return try { ok(kit.float(kit.divide(v, q.at("x").as_f64(), "float")?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "int" { return try { ok(kit.to_int(v)?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "float" { return try { ok(kit.float(kit.to_float(v)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    bad(kit.value_error("unknown op"))
+}
+
 fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let q = kit.loads(line) ?? kit.Value.Null
     let s = q.at("s").as_text()
@@ -20,6 +47,7 @@ fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Env } {
             kit.dumps(kit.text(try { kit.decode_text(bytes)? } catch { kit.Fail { message, .. } => message.clone() }))
         },
         "number" => kit.dumps(kit.texts([kit.show(kit.parse_int(s) ?? .Null), kit.show(if kit.parse_float(s) is .Some(x) { kit.float(x) } else { .Null })])),
+        "py" => kit.dumps(py(q)),
         "fault" => kit.dumps(kit.opt_text(kit.xml_fault(s))),
         _ => kit.dumps(kit.text(kit.iso(q.at("x").as_i64()))),
     }

@@ -49,8 +49,41 @@ def broken():
 def fault(s):
     try: defused(s.encode()); return None
     except (ET.ParseError, ValueError) as e: return str(e)
+
+# Python's own answer for the ops of the kit: ["ok", repr] or ["err", "Class: message"].
+def py_ans(f):
+    try: return ["ok", repr(f())]
+    except Exception as e: return ["err", f"{type(e).__name__}: {e}"]
+def py_value():
+    k = R.randrange(9)
+    if k < 3: return num()
+    if k < 5: return txt(6, bad="'") if R.random() < .5 else "".join(R.choice("01ab ñ-+9 ") for _ in range(R.randrange(5)))
+    if k in (5, 6): return R.choice([None, True, False])
+    if k == 7: return [py_value() for _ in range(R.randrange(3))]
+    return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
+def py_q():
+    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float"])
+    v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
+    d = py_value(); b = R.choice([0, 1, 2, -3, 7]); x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
+    q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": float(b), "x": x}
+    if op == "get": want = py_ans(lambda: getattr(v, "get")(k, d))
+    elif op == "member": want = py_ans(lambda: v[k])
+    elif op == "nth": want = py_ans(lambda: v[i])
+    elif op == "size": want = py_ans(lambda: len(v))
+    elif op == "each": want = py_ans(lambda: list(v))
+    elif op == "less": want = py_ans(lambda: v < w)
+    elif op == "more": want = py_ans(lambda: v > w)
+    elif op == "equal": want = ["ok", repr(v == w)]
+    elif op == "contains": want = py_ans(lambda: k in v)
+    elif op == "hash": want = ["ok", "hashable"] if not isinstance(v, (list, dict)) else ["err", f"TypeError: unhashable type: '{type(v).__name__}'"]
+    elif op == "div_int": want = py_ans(lambda: v / b)
+    elif op == "div_float": want = py_ans(lambda: v / x)
+    elif op == "int": want = py_ans(lambda: int(v))
+    else: want = py_ans(lambda: float(v))
+    return q, want
 Q = []
 for _ in range(N):
+    Q.append(py_q())
     v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
     i = R.randrange(len(s) + 1); b = s[:i] + R.choice([",", "}", "\"", "x", "", "\\"]) + s[i + R.randrange(2):]
     try: w = json.loads(b); want = [fp(w), json.dumps(w), json.dumps(w, indent=2, sort_keys=True, ensure_ascii=False), str(w)]
