@@ -223,45 +223,50 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
     kit.render(a.data, a.message, js)
 }
 
-/// Prints an error the way the harness does.
-fn report(e: kit.Fail, js: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (label, prefix) = match e.kind {
-        "FileNotFoundError" => ("file_not_found", "Error"),
-        "FileExistsError" => ("file_exists", "Error"),
-        "ValueError" | "IndexError" | "RuntimeError" | "EntitiesForbidden" => (e.kind.clone(), "Error"),
-        _ => ("unexpected", "Unexpected error"),
+/// How this harness names each class of exception, and what it says for one it doesn't know.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "json_mode", unknown: "unexpected", error: "Error", unknown_error: "Unexpected error", renames: [
+        ("FileNotFoundError", "file_not_found"), ("FileExistsError", "file_exists"),
+    ], keep: ["ValueError", "IndexError", "RuntimeError", "EntitiesForbidden"] }
+}
+
+/// Prints an error the way the harness does, as the text it leaves: (stdout, stderr).
+fn report(e: kit.Fail, js: bool) -> (str, str) { kit.error_lines(naming(), e, js) }
+
+/// One run: open `--project`, do the command, save what changed, then print and report. The save happens also when
+/// the command failed.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let id = inv.root.at("session_id").as_text()
+    let s = Session { id: if id.is_empty() { "session_${std.sys.Clock.wall().ns / 1_000_000_000}" } else { id }, path: .None, file: .None, modified: false }
+    let given = inv.root.at("project_path").as_text()
+    let said = ""
+    let wrong: Option<kit.Fail> = .None
+    let leaving: Option<kit.Exit> = .None
+    try {
+        if !given.is_empty() { s.open(given)? }
+        inv.ready() catch { e => { leaving = .Some(e) } }
+        if leaving.is_none() { said = run(inv, js, mut s)? }
+    } catch {
+        kit.Fail { kind, message } => { wrong = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) },
+        kit.Exit { code, out, err } => { leaving = .Some(kit.Exit { code, out: out.clone(), err: err.clone() }) },
+        std.os.Errno { .. } => return .Ok(kit.Outcome.Done { code: 1 }),
     }
-    if js { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(e.message)), ("type", kit.text(label))]))}\n")? }
-    else { std.sys.Stdio.write_err_bytes("$prefix: ${e.message}\n")? }
+    if leaving is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
+    // Save before printing: a reader that left must not cost the change.
+    let unsaved: Option<kit.Fail> = .None
+    if !given.is_empty() && s.modified && !inv.root.at("dry_run").truthy() {
+        try { let _ = s.save()? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind, message }) } }
+    }
+    let out = said
+    let err = ""
+    if wrong is .Some(e) { let (o, r) = report(e, js); out.push(o); err.push(r) }
+    if unsaved is .Some(e) { let (o, r) = report(e, false); out.push(o); err.push(r) }
+    let code: u8 = if wrong.is_some() || unsaved.is_some() { 1 } else { 0 }
+    .Ok(kit.Outcome.Done { out, err, code })
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            let js = inv.root.at("json_mode").truthy()
-            let id = inv.root.at("session_id").as_text()
-            let s = Session { id: if id.is_empty() { "session_${std.sys.Clock.wall().ns / 1_000_000_000}" } else { id }, path: .None, file: .None, modified: false }
-            let given = inv.root.at("project_path").as_text()
-            let said = ""
-            let wrong: Option<kit.Fail> = .None
-            try {
-                if !given.is_empty() { s.open(given)? }
-                inv.ready()?
-                said = run(inv, js, mut s)?
-            } catch { kit.Fail { kind, message } => { wrong = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) }, _ => ? }
-            // Save before printing: a reader that left must not cost the change.
-            let unsaved: Option<kit.Fail> = .None
-            if !given.is_empty() && s.modified && !inv.root.at("dry_run").truthy() {
-                try { let _ = s.save()? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
-            }
-            std.sys.Stdio.write_out(said)?
-            if wrong is .Some(e) { report(e, js)? }
-            if unsaved is .Some(e) { report(e, false)? }
-            if wrong.is_some() || unsaved.is_some() { 1 } else { 0 }
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } | std.os.Errno { .. } => 1,
-        }
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }
