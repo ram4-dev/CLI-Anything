@@ -53,6 +53,10 @@ test "equality and order compare ints exactly, and complain like Python" {
     assert b_said(try { less(int(1), text("a"))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
     assert b_said(try { more(text("a"), int(1))? }) == "TypeError: '>' not supported between instances of 'str' and 'int'"
     assert b_said(try { less(list([int(1)]), list([text("a")]))? }) == "TypeError: '<' not supported between instances of 'int' and 'str'"
+    // `>` says itself, inside a list too: Python's message names the outer list.
+    assert b_said(try { more(list([dict([])]), text("+"))? }) == "TypeError: '>' not supported between instances of 'list' and 'str'"
+    assert b_said(try { more(list([dict([])]), list([text("+")]))? }) == "TypeError: '>' not supported between instances of 'dict' and 'str'"
+    assert b_said(try { more(list([int(2), int(1)]), list([int(2)]))? }) == "ok:true"
 }
 
 test "int and float of text refuse with Python's words" {

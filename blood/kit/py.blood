@@ -175,27 +175,31 @@ pub fn equal(a: Value, b: Value) -> bool {
     a == b
 }
 
-/// `a < b`; `sign` is the operator as written, for the error.
-pub fn less(a: Value, b: Value, sign: str = "<") -> bool fails { Fail } {
-    if is_int(a) && is_int(b) { return cmp_decimal(int_digits(a), int_digits(b)) < 0 }
+/// `a < b`
+pub fn less(a: Value, b: Value) -> bool fails { Fail } { order(a, b, "<")? }
+/// `a > b`
+pub fn more(a: Value, b: Value) -> bool fails { Fail } { order(a, b, ">")? }
+
+/// The order `sign` asks: "<" or ">", with the message naming the operator and the sides as written.
+fn order(a: Value, b: Value, sign: str) -> bool fails { Fail } {
+    let down = sign == "<"
+    if is_int(a) && is_int(b) { let c = cmp_decimal(int_digits(a), int_digits(b)); return if down { c < 0 } else { c > 0 } }
     if is_number(a) && is_number(b) {
-        if a is .Float(x) && b is .Float(y) { return x < y }
-        if a is .Float(x) { return cmp_int_float(b, x) is .Some(c) && c > 0 }
-        if b is .Float(y) { return cmp_int_float(a, y) is .Some(c) && c < 0 }
-        return false
+        let c: i64 = if a is .Float(x) && b is .Float(y) {
+            if std.f64.is_nan(x) || std.f64.is_nan(y) { return false }
+            if x < y { -1 } else if x > y { 1 } else { 0 }
+        } else if a is .Float(x) { if std.f64.is_nan(x) { 0 } else { match cmp_int_float(b, x) { .Some(k) => -k, .None => 0 } } }
+        else if b is .Float(y) { match cmp_int_float(a, y) { .Some(k) => k, .None => 0 } }
+        else { 0 }
+        return if down { c < 0 } else { c > 0 }
     }
-    if a is .Str(x) && b is .Str(y) { return std.text.cmp(x, y) is .Less }
+    if a is .Str(x) && b is .Str(y) { return (std.text.cmp(x, y) is .Less) == down && x != y }
     if a is .List(xs) { if b is .List(ys) {
-        for i in 0..std.num.min(xs.len(), ys.len()) { if !equal(xs[i], ys[i]) { return less(xs[i], ys[i], "<")? } }
-        return xs.len() < ys.len()
+        for i in 0..std.num.min(xs.len(), ys.len()) { if !equal(xs[i], ys[i]) { return order(xs[i], ys[i], sign)? } }
+        return if down { xs.len() < ys.len() } else { xs.len() > ys.len() }
     } }
-    // `a > b` is asked as `less(b, a, ">")`: the message names the sides as written.
-    if sign == ">" { fail type_error("'>' not supported between instances of '${type_name(b)}' and '${type_name(a)}'") }
     fail type_error("'$sign' not supported between instances of '${type_name(a)}' and '${type_name(b)}'")
 }
-/// `a > b`
-pub fn more(a: Value, b: Value) -> bool fails { Fail } { less(b, a, ">")? }
-
 /// `sorted(items, key=...)`. Insertion: these lists are short, and usually in order already.
 pub fn sorted_by(items: Vec<Value>, keys: Vec<Value>) -> Vec<Value> fails { Fail } {
     let order: Vec<u64> = []
