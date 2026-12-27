@@ -110,6 +110,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if route == "/stream/ndjson-breaks":
             # Go writes U+0085 and U+2028 raw inside JSON strings; iter_lines() must not split there.
             return self.reply(200, b"{\"t\": \"a\xc2\x85b\"}\n{\"t\": \"c\xe2\x80\xa8d\"}\n", [("Content-Type", "application/x-ndjson")])
+        if route == "/stream/latin1":
+            return self.reply(200, b"caf\xe9\n\xf1\n", [("Content-Type", "text/plain; charset=ISO-8859-1")])
         if route == "/stream/lines":
             parts = ["uno\n".encode(), "ñandú\n".encode(), b"\n", b"tres"]
             total = sum(len(p) for p in parts)

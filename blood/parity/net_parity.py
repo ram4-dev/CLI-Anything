@@ -107,11 +107,9 @@ def run_python(spec, workdir):
                 continue
             if stream:
                 # The harnesses call iter_lines() with no arguments: bytes, split on LF/CR/CRLF only.
-                enc = resp.encoding or "utf-8"
-                lines = []
-                for l in resp.iter_lines():
-                    try: lines.append(l.decode(enc, "replace"))
-                    except LookupError: lines.append(l.decode("utf-8", "replace"))
+                # Harnesses decode those bytes as UTF-8 themselves (minimax/novita .decode("utf-8"),
+                # ollama json.loads(line)); compare that.
+                lines = [l.decode("utf-8", "replace") for l in resp.iter_lines()]
                 sm = spec_summary(resp.status_code, resp.headers, resp.url, "", b"", show, True)
                 out.append((sm, lines)); continue
             if download:
@@ -332,6 +330,7 @@ def main():
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
             {"method": "GET", "url": "/stream/breaks", "stream": True, "omit_body": True},
             {"method": "GET", "url": "/stream/ndjson-breaks", "stream": True, "omit_body": True},
+            {"method": "GET", "url": "/stream/latin1", "stream": True, "omit_body": True},
         ])))
         # 12. download to file, with no size limit like requests (a 270 MiB body)
         cases.append(("download", scenario(H, [
