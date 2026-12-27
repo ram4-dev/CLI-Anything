@@ -66,23 +66,23 @@ priv fn path_of(target: str) -> str {
 }
 
 priv fn store_cookies(mut jar: http.CookieJar, url: str, headers: http.ClientHeaders, now: i64) {
-    let base: str = split_fragment(url).0
-    let u: http.Url = http.parse_url(base) catch { _ => return }
-    let path: str = path_of(u.target)
-    let is_https: bool = u.scheme is http.Scheme.Https
+    let base: str = strip_fragment(url)
+    let (parts, _): (Parts, Option<(str, str)>) = split_url(base) catch { _ => return }
+    let path: str = path_of(parts.path)
+    let is_https: bool = parts.scheme == "https"
     for sc in headers.get_all("Set-Cookie") {
-        let _ = jar.store_set_cookie(u.host, path, is_https, sc, now)
+        let _ = jar.store_set_cookie(parts.host, path, is_https, sc, now)
     }
 }
 
 priv fn headers_with_cookies(base_headers: Vec<(str, str)>, jar: http.CookieJar, url: str, now: i64) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = base_headers.clone()
     if has_header(out, "Cookie") { return out }
-    let base: str = split_fragment(url).0
-    let u: http.Url = http.parse_url(base) catch { _ => return out }
-    let path: str = path_of(u.target)
-    let is_https: bool = u.scheme is http.Scheme.Https
-    if jar.cookie_header(u.host, path, is_https, now) is .Some(value) {
+    let base: str = strip_fragment(url)
+    let (parts, _): (Parts, Option<(str, str)>) = split_url(base) catch { _ => return out }
+    let path: str = path_of(parts.path)
+    let is_https: bool = parts.scheme == "https"
+    if jar.cookie_header(parts.host, path, is_https, now) is .Some(value) {
         set_header(mut out, "Cookie", value)
     }
     out
@@ -90,20 +90,23 @@ priv fn headers_with_cookies(base_headers: Vec<(str, str)>, jar: http.CookieJar,
 
 // ── Redirects as requests does them ──────────────────────────────────────────
 
-priv fn should_strip_auth(old: http.Url, next: http.Url) -> bool {
+/// requests' should_strip_auth: strip when host, scheme or port changes, except the plain
+/// http-to-https upgrade on the default ports of the same host.
+priv fn should_strip_auth(old: Parts, next: Parts) -> bool {
+    let old_port: u16 = match old.port { .Some(p) => p, .None => if old.scheme == "https" { 443u16 } else { 80u16 } }
+    let next_port: u16 = match next.port { .Some(p) => p, .None => if next.scheme == "https" { 443u16 } else { 80u16 } }
     if old.host != next.host { return true }
-    if old.scheme is .Http && old.port == 80u16 && next.scheme is .Https && next.port == 443u16 { return false }
-    if old.scheme is .Http && next.scheme is .Http && old.port == next.port { return false }
-    if old.scheme is .Https && next.scheme is .Https && old.port == next.port { return false }
+    if old.scheme == "http" && old_port == 80u16 && next.scheme == "https" && next_port == 443u16 { return false }
+    if old.scheme == next.scheme && old_port == next_port { return false }
     true
 }
 
 priv enum Step {
     Stop,
-    Follow { method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>> },
+    Follow { method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, location: str },
 }
 
-priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, hops: u32, allow_redirects: bool) -> Step fails { Error } {
+priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, hops: u32, allow_redirects: bool, prev_frag: str) -> Step fails { Error } {
     if !allow_redirects || !http.is_redirect(status) { return Step.Stop }
     let location: str = match resp_headers.get("Location") {
         .Some(v) => v,
@@ -111,16 +114,9 @@ priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: htt
     }
     if location.is_empty() { return Step.Stop }
     if hops >= 30u32 { fail Error.Other { detail: "Exceeded 30 redirects." } }
-    let (url_no_frag, old_frag): (str, str) = split_fragment(url)
-    let base: http.Url = http.parse_url(url_no_frag) catch { _ => fail Error.Other { detail: "invalid URL" } }
-    let (loc_no_frag, loc_frag): (str, str) = split_fragment(location)
-    let resolved: http.Url = http.resolve_location(base, loc_no_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
-    let next_url: str = "${http.url_text(resolved)}"
-    let frag: str = if !loc_frag.is_empty() { loc_frag } else { old_frag }
-    if !frag.is_empty() {
-        next_url.push("#")
-        next_url.push(frag)
-    }
+    let current_frag: str = fragment_of(url)
+    let resolved: (str, str) = resolve_redirect(url, location, current_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+    let next_url: str = resolved.0
     let next_method: http.Method = method
     if status == 303u16 && !(method is http.Method.Head) { next_method = http.Method.Get }
     if status == 302u16 && !(method is http.Method.Head) { next_method = http.Method.Get }
@@ -134,9 +130,11 @@ priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: htt
         remove_header(mut next_headers, "Transfer-Encoding")
     }
     remove_header(mut next_headers, "Cookie")
-    if should_strip_auth(base, resolved) {
+    let (old_parts, _): (Parts, Option<(str, str)>) = parse_normalized(url) catch { _ => fail Error.Other { detail: "invalid URL" } }
+    let (new_parts, _): (Parts, Option<(str, str)>) = parse_normalized(next_url) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+    if should_strip_auth(old_parts, new_parts) {
         remove_header(mut next_headers, "Authorization")
         remove_header(mut next_headers, "Proxy-Authorization")
     }
-    Step.Follow { method: next_method, url: next_url, headers: next_headers, body: next_body }
+    Step.Follow { method: next_method, url: next_url, headers: next_headers, body: next_body, location: location.clone() }
 }

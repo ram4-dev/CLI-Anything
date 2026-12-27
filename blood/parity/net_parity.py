@@ -90,7 +90,7 @@ def run_python(spec, workdir):
             method = step["method"]
             if spec.get("session"): resp = sess.request(method, url, **kw)
             else: resp = requests.request(method, url, **kw)
-        except requests.RequestException as e:
+        except Exception as e:
             out.append(({"python_error": type(e).__name__, "message": str(e)[:400]}, [])); continue
         try:
             if step.get("raise"):
@@ -135,6 +135,9 @@ def run_blood(spec, workdir):
 
 def norm_summary(s):
     s = json.loads(json.dumps(s))
+    if "python_error" in s:
+        # requests raises; net reports the same text as an error detail.
+        return {"error_kind": "other", "detail": s.get("message", "")}
     if isinstance(s.get("url"), str):
         s["url"] = re.sub(r"^(https?://)[^/@]+@", r"\1", s["url"])
     if isinstance(s.get("text"), str) and s["text"]:
@@ -210,6 +213,10 @@ def main():
             {"method": "GET", "url": "/echo?b=2", "params": {"a": "1", "ñ": "é 🗺", "s": "a b/c", "none": None, "lst": [1, 2], "t": True, "n": 3.5, "empty": ""}},
             {"method": "GET", "url": "/echo", "params": {"neg": -5, "f": -0.5, "zero": 0, "lst": [], "lst2": ["x", "x y"]}},
             {"method": "GET", "url": "/echo", "params": [["a", "1"], ["a", "2"], ["b", None], ["c", ["1", "2"]]]},
+            {"method": "GET", "url": "/echo", "params": {"a": {"k": 1, "j": 2}}},
+            {"method": "GET", "url": "/echo", "params": "x=1&y=2 a"},
+            {"method": "GET", "url": "/echo?x=1&", "params": {"a": "1"}},
+            {"method": "GET", "url": "/echo", "params": {"a": True, "b": 1.0}},
         ])))
         # 2. headers
         cases.append(("headers", scenario(H, [
@@ -224,6 +231,10 @@ def main():
         cases.append(("forms", scenario(H, [
             {"method": "POST", "url": "/echo", "data": {"a": "1", "b": "x y", "ñ": "é", "lst": ["1", "2"], "none": None, "empty": ""}},
             {"method": "PATCH", "url": "/echo", "data": [["k", "v1"], ["k", "v2"], ["n", "-1"]]},
+            {"method": "POST", "url": "/echo", "data": {}},
+            {"method": "POST", "url": "/echo", "data": {"a": {"k": 1, "j": 2}}},
+            {"method": "POST", "url": "/echo", "data": {"a": 1}, "json": {"b": 2}},
+            {"method": "POST", "url": "/echo", "data": {"a": "x", "b": "y"}},
         ])))
         # 5. multipart
         b64 = lambda b: base64.b64encode(b).decode()
@@ -232,12 +243,30 @@ def main():
              "files": [{"field": "file", "filename": "añ.txt", "content_type": "text/plain", "data_b64": b64(b"hello\nworld")},
                        {"field": "bin", "filename": "x.bin", "data_b64": b64(b"\x00\x01\xff")}]},
         ])))
+        # 5b. multipart escaping and error
+        cases.append(("multipart escaping", scenario(H, [
+            {"method": "POST", "url": "/echo", "files": [{"field": "file", "filename": 'a"b.txt', "data_b64": b64(b"x")}]},
+            {"method": "POST", "url": "/echo", "files": [{"field": "file", "filename": "c\r\nX-Inj: 1.txt", "data_b64": b64(b"x")}]},
+            {"method": "POST", "url": "/echo", "files": [{"field": 'n"me\r\n', "filename": "f.txt", "data_b64": b64(b"y")}]},
+            {"method": "POST", "url": "/echo", "files": [{"field": "f", "filename": "a.txt", "content_type": "text/plain", "data_b64": b64(b"1")}], "data": {"k": "v"}},
+        ])))
+        # 5c. requests rejects a string data with files
+        cases.append(("files with string data", scenario(H, [
+            {"method": "POST", "url": "/echo", "files": [{"field": "f", "filename": "a.txt", "data_b64": b64(b"1")}], "data": "x"},
+        ])))
         # 6. auth
         cases.append(("auth basic and token", scenario(H, [
             {"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "usñ", "password": "p:w"}},
             {"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "tok-123"}},
             {"method": "GET", "url": "/echo", "auth": {"kind": "token", "token": "jms-42"}},
             {"method": "GET", "url": f"http://u:p%20w@127.0.0.1:{p_http}/echo"},
+            {"method": "GET", "url": f"http://u:p@ss@127.0.0.1:{p_http}/echo"},
+            {"method": "GET", "url": "/echo/a b?q=é x"},
+            {"method": "GET", "url": "/echo/ñ"},
+            {"method": "GET", "url": "/echo/a%20b"},
+            {"method": "GET", "url": "/%7E%41%2f%zz"},
+            {"method": "GET", "url": "/echo/a/../b"},
+            {"method": "GET", "url": f"http://127.0.0.1:{p_http}"},
         ])))
         # 7. redirects method/body
         cases.append(("redirects", scenario(H, [
@@ -254,6 +283,8 @@ def main():
             {"method": "GET", "url": "/redirect/rel"},
             {"method": "GET", "url": "/redirect/noloc"},
             {"method": "GET", "url": "/redirect/302", "allow_redirects": False},
+            {"method": "GET", "url": "/redirect/userinfo"},
+            {"method": "GET", "url": "/redirect/404"},
         ])))
         # 8. cookies in a session
         cases.append(("session cookies", scenario(H, [
@@ -274,7 +305,7 @@ def main():
         ], session=True, session_spec={"auth": {"kind": "basic", "username": "user", "password": "secret"}, "headers": [["X-Sess", "1"]]})))
         # 10. text decoding
         cases.append(("text charset", scenario(H, [
-            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/utf8", "/text/utf16", "/text/cp1252", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/gzip"]
+            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/gzip"]
         ])))
         # 11. streams
         cases.append(("stream lines", scenario(H, [
@@ -285,13 +316,23 @@ def main():
             {"method": "GET", "url": "/download/big", "download": "out.bin", "omit_body": True, "timeout_ms": 30000},
             {"method": "GET", "url": "/status/404", "download": "nope.bin", "omit_body": True},
         ])))
-        # 13. raise_for_status
+        # 13. raise_for_status: Python's HTTPStatus phrases, custom server phrases, URL form
         cases.append(("raise_for_status", scenario(H, [
             {"method": "GET", "url": "/status/404", "raise": True},
             {"method": "GET", "url": "/status/500", "raise": True},
             {"method": "GET", "url": "/status/403", "raise": True},
+            {"method": "GET", "url": "/status/418", "raise": True},
+            {"method": "GET", "url": "/status/422", "raise": True},
+            {"method": "GET", "url": "/status/413", "raise": True},
+            {"method": "GET", "url": "/status/414", "raise": True},
+            {"method": "GET", "url": "/status/429", "raise": True},
+            {"method": "GET", "url": "/status/451", "raise": True},
+            {"method": "GET", "url": "/status/408", "raise": True},
+            {"method": "GET", "url": "/status/599", "raise": True},
             {"method": "GET", "url": "/status/200", "raise": True},
             {"method": "GET", "url": "/redirect/302", "allow_redirects": False, "raise": True},
+            {"method": "GET", "url": f"http://127.0.0.1:{p_http}/status/404", "raise": True},
+            {"method": "GET", "url": f"http://localhost:{p_http}/status/404", "raise": True},
         ])))
         # 14. status codes and empty bodies
         cases.append(("statuses", scenario(H, [
@@ -301,39 +342,51 @@ def main():
             if not run_case(name, spec, bad, total, pyroot, blroot): pass
             else: print(f"✔ {name}")
 
-        # Error behaviour: each fails with its own kind, never with credentials.
-        err_cases = [
-            ("refused", {"base": "", "steps": [{"method": "GET", "url": "http://127.0.0.1:1/", "timeout_ms": 3000}]}, "connect", "secret-key"),
-            ("refused with credentials", {"base": "", "steps": [{"method": "GET", "url": "http://u:s3cr3t@127.0.0.1:1/", "timeout_ms": 3000}]}, "connect", "s3cr3t"),
-            ("cut body", {"base": H, "steps": [{"method": "GET", "url": "/error/cut", "timeout_ms": 3000}]}, "other", "s3cr3t"),
-            ("slow headers", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-headers", "timeout_ms": 150}]}, "timeout", "s3cr3t"),
-            ("slow body", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-body", "timeout_ms": 150}]}, "timeout", "s3cr3t"),
-            ("garbage reply", {"base": H, "steps": [{"method": "GET", "url": "/error/garbage", "timeout_ms": 3000}]}, "other", "s3cr3t"),
-            ("invalid TLS certificate", {"base": "", "steps": [{"method": "GET", "url": f"https://u:s3cr3t@127.0.0.1:{p_https}/echo"}]}, "connect", "s3cr3t"),
+        # Error behaviour: each fails with its own kind, never with credentials. The secret is
+        # really in the request (userinfo in the URL, or a header) and must not appear in the reply.
+        secret_tests = [
+            ("refused", {"base": "", "steps": [{"method": "GET", "url": "http://127.0.0.1:1/", "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "connect", "s3cr3t-token"),
+            ("refused with credentials", {"base": "", "steps": [{"method": "GET", "url": "http://u:s3cr3t@127.0.0.1:1/", "headers": [["Authorization", "Bearer s3cr3t-token"]]}]}, "connect", "s3cr3t"),
+            ("cut body", {"base": H, "steps": [{"method": "GET", "url": "/error/cut", "timeout_ms": 3000, "auth": {"kind": "basic", "username": "u", "password": "s3cr3t"}}]}, "other", "s3cr3t"),
+            ("slow headers", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-headers", "timeout_ms": 150, "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "timeout", "s3cr3t-token"),
+            ("slow body", {"base": H, "steps": [{"method": "GET", "url": "/error/slow-body", "timeout_ms": 150, "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "timeout", "s3cr3t-token"),
+            ("garbage reply", {"base": H, "steps": [{"method": "GET", "url": "/error/garbage", "timeout_ms": 3000, "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "other", "s3cr3t-token"),
+            ("invalid TLS certificate", {"base": "", "steps": [{"method": "GET", "url": f"https://u:s3cr3t@127.0.0.1:{p_https}/echo", "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "connect", "s3cr3t"),
             ("TLS 1.2 only host", {"base": "", "steps": [{"method": "GET", "url": f"https://u:s3cr3t@127.0.0.1:{p_tls12}/echo"}]}, "connect", "s3cr3t"),
-            ("too many redirects", {"base": H, "steps": [{"method": "GET", "url": "/redirect/loop"}]}, "other", "s3cr3t"),
+            ("too many redirects", {"base": H, "steps": [{"method": "GET", "url": "/redirect/loop", "auth": {"kind": "bearer", "token": "s3cr3t-token"}}]}, "other", "s3cr3t-token"),
         ]
-        for name, spec, want_kind, secret in err_cases:
+        # First prove the secret does reach the server, so a leak in the error is really testable.
+        total[0] += 1
+        probe = scenario(H, [{"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "s3cr3t-token"}}, {"method": "GET", "url": f"http://u:s3cr3t@127.0.0.1:{p_http}/echo"}])
+        prow = norm_results(run_blood(probe, str(blroot)))
+        seen = json.dumps(prow)
+        second_auth = json.loads(prow[1][0]["text"])["headers"].get("authorization", "")
+        if "s3cr3t-token" in seen and second_auth == "Basic dTpzM2NyM3Q=":
+            print("✔ the stand-in server sees the credentials its error cases send")
+        else:
+            bad[0] += 1
+            print(f"✖ the stand-in server did not see the credentials: {seen[:300]}")
+        for name, spec, want_kind, secret in secret_tests:
             total[0] += 1
             try:
                 res = run_blood(spec, str(blroot))[0][0]
             except Exception as e:
+                bad[0] += 1
                 print(f"✖ {name}: netcheck crashed: {e}"); continue
-            ok = res.get("error_kind") == want_kind and "detail" in res
-            if res.get("error_kind") == "connect" and "tls" in name.lower():
-                ok = ok and "tls" in res.get("detail", "").lower()
+            ok = res.get("error_kind") == want_kind and bool(res.get("detail", ""))
             if "TLS 1.2" in name:
                 d = res.get("detail", "").lower()
-                ok = ok and ("protocol" in d or "handshake" in d or "alert" in d or "70" in d)
+                ok = ok and "tls" in d and ("handshake" in d or "alert" in d or "protocol" in d)
+            if "invalid TLS" in name:
+                ok = ok and "tls" in res.get("detail", "").lower() and "certificate" in res.get("detail", "").lower()
             if secret in json.dumps(res):
                 ok = False
                 print(f"   credential leaked in {name}: {res}")
-            # requests' own failure category for the same cases it fails
-            req_ok = True; req_what = "succeeds"
+            # requests' own failure category for the same case, when requests fails too
+            req_ok = True; req_what = ""
             try:
                 if "TLS 1.2" in name:
-                    r = requests.get(f"https://127.0.0.1:{p_tls12}/echo", verify=False, timeout=5)
-                    req_what = f"status {r.status_code}"
+                    req_what = "requests (OpenSSL) speaks TLS 1.2 and succeeds"
                 elif "invalid TLS" in name:
                     try: requests.get(f"https://127.0.0.1:{p_https}/echo", timeout=5); req_ok = False; req_what = "unexpected success"
                     except requests.exceptions.SSLError: req_what = "SSLError"
@@ -341,8 +394,7 @@ def main():
                     try: requests.get(H + spec["steps"][0]["url"], timeout=0.15); req_ok = False; req_what = "unexpected success"
                     except requests.exceptions.Timeout: req_what = "Timeout"
                     except requests.exceptions.ConnectionError as e:
-                        req_what = "Read timed out" if "timed out" in str(e).lower() else "unexpected ConnectionError"
-                        req_ok = bool("timed out" in str(e).lower())
+                        req_ok = "timed out" in str(e).lower(); req_what = "Read timed out" if req_ok else "unexpected ConnectionError"
                 elif "refused" in name:
                     try: requests.get(spec["steps"][0]["url"], timeout=3); req_ok = False; req_what = "unexpected success"
                     except requests.exceptions.ConnectionError: req_what = "ConnectionError"
@@ -358,7 +410,7 @@ def main():
                 bad[0] += 1
                 print(f"✖ {name}: blood={res} requests={req_what}")
             else:
-                print(f"✔ {name} ({res['error_kind']}; requests: {req_what})")
+                print(f"✔ {name} ({res['error_kind']}; {res.get('detail', '')[:70]}; requests: {req_what or 'n/a'})")
 
         # Streaming really arrives before the answer ends: first line comes early.
         total[0] += 1

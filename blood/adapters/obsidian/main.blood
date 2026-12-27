@@ -30,7 +30,7 @@ fn encode_path(path: str) -> str fails { kit.Fail } {
     out
 }
 
-fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.key}"), ("Accept", "application/json")]
     if !content_type.is_empty() { headers.push(("Content-Type", content_type.clone())) }
     let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone() }) catch {
@@ -49,7 +49,7 @@ fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<st
     if method == "GET" || method == "POST" { kit.dict([("content", kit.text(reply.text))]) } else { kit.dict([("status", kit.text("ok"))]) }
 }
 
-fn note(s: Server, method: str, path: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+fn note(s: Server, method: str, path: str, body: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     api(s, method, "/vault/${encode_path(path)?}", if body.is_some() { "text/markdown" } else { "" }, body)?
 }
 
@@ -86,7 +86,7 @@ fn hits(r: kit.Value, simple: bool) -> str {
     out
 }
 
-fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std.sys.Fs } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     if inv.path != "session status" && s.key.is_empty() { fail kit.runtime_error("API key required. Use --api-key or set OBSIDIAN_API_KEY env var.") }
     let path = inv.text("path")
     match inv.path {

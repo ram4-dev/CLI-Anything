@@ -3,7 +3,7 @@
 Answers /echo... with what the request had; other paths exercise redirects, cookies, text, errors."""
 import base64, gzip, http.server, json, socket, ssl, sys, time
 
-NOISE = {"host", "user-agent", "accept", "accept-encoding", "connection", "content-length"}
+NOISE = {"host", "user-agent", "accept", "connection"}
 BIG = bytes((i * 31 + 7) % 256 for i in range(4 * 1024 * 1024))
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -45,16 +45,32 @@ class H(http.server.BaseHTTPRequestHandler):
         if route.startswith("/status/"):
             code = int(route.rsplit("/", 1)[1])
             return self.reply(code, "" if code == 204 else f"status {code}", [("Content-Type", "text/plain")])
+        if route.startswith("/phrase/"):
+            parts = route.split("/")
+            code = int(parts[2]); phrase = parts[3] if len(parts) > 3 else None
+            self.send_response(code, phrase); self.send_header("Content-Length", "0"); self.end_headers(); return
         texts = {
             "/text/latin1": (b"caf\xe9 \xf1", "text/plain; charset=ISO-8859-1"),
             "/text/latin1-none": (b"caf\xe9 \xf1", "text/plain"),
+            "/text/latin1-alias": (b"caf\xe9 \xf1", "text/plain; charset=latin_1"),
+            "/text/latin1-alias2": (b"caf\xe9 \xf1", "text/plain; charset=ISO_8859_1"),
             "/text/utf8": ("ñandú 🗺".encode(), "text/plain; charset=utf-8"),
             "/text/utf16": ("hola ñ".encode("utf-16"), "text/plain; charset=utf-16"),
+            "/text/utf16be": (b"\x00h\x00\xf1", "text/plain; charset=utf-16-be"),
+            "/text/utf32": ("hola ñ".encode("utf-32"), "text/plain; charset=utf-32"),
+            "/text/utf32le": ("hola ñ".encode("utf-32-le"), "text/plain; charset=utf-32-le"),
+            "/text/utf32be": ("hola ñ".encode("utf-32-be"), "text/plain; charset=utf-32-be"),
             "/text/cp1252": (b"\x80\x93hi\x94", "text/plain; charset=windows-1252"),
+            "/text/cp1251": (b"\xcf\xf0\xe8\xe2\xe5\xf2", "text/plain; charset=windows-1251"),
+            "/text/koi8": (b"\xf0\xd2\xc9\xd7\xc5\xd4", "text/plain; charset=KOI8-R"),
+            "/text/latin15": (b"\xa4 caf\xe9", "text/plain; charset=iso-8859-15"),
+            "/text/dup-charset": ("caf\u00e9".encode("utf-8"), "text/plain; charset=iso-8859-1; charset=utf-8"),
             "/text/bogus": (b"\xffabc", "text/plain; charset=bogus"),
             "/text/bom": (b"\xef\xbb\xbfhola", "text/plain; charset=utf-8"),
             "/text/replace": (b"a\xffb", "text/plain; charset=utf-8"),
             "/text/json": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "application/json"),
+            "/text/json-charset": (json.dumps({"a": "ñ"}, ensure_ascii=True).encode(), "application/json; charset=ISO-8859-1"),
+            "/text/plusjson": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "application/vnd.api+json"),
         }
         if route in texts:
             b, ct = texts[route]
@@ -71,6 +87,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(302, "noloc", [("Content-Type", "text/plain")])
         if route == "/redirect/cross":
             return self.reply(302, "", [("Location", f"http://localhost:{self.server.server_port}/echo?cross=1")])
+        if route == "/redirect/userinfo":
+            return self.reply(302, "", [("Location", f"http://u:pw@127.0.0.1:{self.server.server_port}/echo?after=userinfo")])
+        if route == "/redirect/404":
+            return self.reply(302, "", [("Location", "/status/404")])
         if route == "/redirect/setcookie":
             return self.reply(302, "", [("Location", "/echo?after=cookie"), ("Set-Cookie", "hop=1; Path=/")])
         if route == "/cookie/set":
@@ -112,6 +132,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"hi"); self.wfile.flush(); time.sleep(0.8); self.wfile.write(b"12345678")
             except OSError: pass
             return
+        if route == "/error/stream-cut":
+            self.send_response(200); self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            self.wfile.write(b"5\r\nuno\n\r\n"); self.wfile.flush()
+            self.close_connection = True; return
         if route == "/error/garbage":
             try:
                 self.wfile.write(b"NOT HTTP AT ALL\r\n\r\n"); self.wfile.flush()
