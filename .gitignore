@@ -43,6 +43,7 @@
 !/cli-hub/
 !/blood/
 !/.rstack/
+!/docs/
 !/cli-hub-matrix/
 !/skills/
 !/skills/**
