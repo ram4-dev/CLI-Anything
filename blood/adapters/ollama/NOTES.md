@@ -2,9 +2,7 @@
 
 ## Different from Python on purpose
 
-| Command | Python | Blood |
-|---|---|---|
-| streamed output | prints tokens as they arrive | prints them when the answer ends |
+None known.
 
 ## Defects kept for compatibility
 

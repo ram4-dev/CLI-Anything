@@ -27,6 +27,20 @@ fn api(host: str, method: str, endpoint: str, body: kit.Value, seconds: u64) -> 
     }
     json(reply.text)?
 }
+/// One streamed API call: each NDJSON line reaches `on_line` as it arrives.
+fn stream_api(host: str, endpoint: str, body: kit.Value, seconds: u64, on_line: str -> bool from { on_line }) -> net.Reply needs { http.Client } fails { kit.Fail } {
+    let base = std.text.trim_matches(host, "/")
+    let reply = net.stream_lines(net.Request {
+        method: "POST".clone(), url: "$base$endpoint", headers: [("Content-Type", "application/json")], body: .Some(kit.dumps(body)), timeout_ms: seconds * 1000,
+    }, on_line) catch {
+        net.Error.Connect { .. } => fail kit.runtime_error("Cannot connect to Ollama at $host. Is Ollama running? Start it with: ollama serve"),
+        net.Error.Timeout => fail kit.runtime_error("Request to Ollama timed out: POST $endpoint"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+    if !reply.ok() { fail kit.runtime_error("Ollama API error ${reply.status} on POST $endpoint: ${reply.text}") }
+    reply
+}
+
 fn json(s: str) -> kit.Value fails { kit.Fail } {
     kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
 }
@@ -68,18 +82,6 @@ fn messages(inv: kit.Invocation) -> kit.Value needs { std.sys.Fs } fails { kit.F
     kit.list(move out)
 }
 
-/// The text of a streamed answer, ending in a newline.
-fn streamed(chunks: kit.Value) -> str fails { kit.Fail } {
-    let out = ""
-    let all: Vec<kit.Value> = if chunks is .List(_) { chunks.items() } else { [chunks.clone()] }
-    for c in all {
-        if c.has("error") && c.at("message").is_null() { fail kit.runtime_error(c.at("error").as_text()) }
-        if c.has("response") { out.push(c.at("response").as_text()) } else { out.push(c.at("message").at("content").as_text()) }
-    }
-    out.push("\n")
-    out
-}
-
 fn table(head: str, rule: u64, move rows: Vec<str>) -> str { "$head\n${std.text.repeat("─", rule)}\n${std.text.join(rows, "\n")}\n" }
 
 fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { kit.Fail, kit.Exit, std.sys.IoError } {
@@ -95,18 +97,28 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
         "model show" => kit.render(api(host, "POST", "/api/show", kit.dict([("name", kit.text(name))]), 30)?, "Model: $name", as_json),
         "model pull" => {
             let whole = as_json || inv.flag("no_stream")
-            if !whole { std.sys.Stdio.write_out("Pulling $name...\n")? }
-            let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(!whole))]), if whole { 600 } else { 300 })?
-            if whole { return kit.render(r, "Pulled: $name", as_json) }
-            let out = ""
-            let last = ""
-            for c in r.items() {
-                if c.has("error") { fail kit.runtime_error(c.at("error").as_text()) }
-                let status = c.at("status").as_text()
-                if status != last { out.push("  $status\n"); last = status.clone() }
+            if whole {
+                let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(false))]), 600)?
+                return kit.render(r, "Pulled: $name", as_json)
             }
-            out.push("\nDone: $name\n")
-            out
+            std.sys.Stdio.write_out("Pulling $name...\n")?
+            let last = ""
+            let stream_error: Option<str> = .None
+            let body = kit.dict([("name", kit.text(name)), ("stream", kit.boolean(true))])
+            let _ = stream_api(host, "/api/pull", body, 300, { line =>
+                if line.trim().is_empty() { return true }
+                let c = kit.loads(line) catch { kit.BadJson { message } => { stream_error = .Some(message.clone()); return false } }
+                if c.has("error") { stream_error = .Some(c.at("error").as_text()); return false }
+                let status = c.at("status").as_text()
+                if status != last {
+                    std.sys.Stdio.write_out("  $status\n") ?? { stream_error = .Some("io error"); return false }
+                    last = status.clone()
+                }
+                true
+            })?
+            if stream_error is .Some(message) { fail kit.runtime_error(message) }
+            std.sys.Stdio.write_out("\nDone: $name\n")?
+            ""
         },
         "model rm" => kit.render(api(host, "DELETE", "/api/delete", kit.dict([("name", kit.text(name))]), 30)?, "Deleted: $name", as_json),
         "model copy" => {
@@ -128,16 +140,31 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
             if inv.path == "generate text" {
                 endpoint = "/api/generate"
                 body.set("prompt", inv.args.at("prompt"))
-                body.set("stream", kit.boolean(!whole))
                 if !inv.args.at("system").is_null() { body.set("system", inv.args.at("system")) }
             } else {
                 body.set("messages", messages(inv)?)
-                body.set("stream", kit.boolean(!whole))
             }
+            body.set("stream", kit.boolean(!whole))
             let options = sampling(inv)
             if !options.is_null() { body.set("options", move options) }
-            let r = api(host, "POST", endpoint, body, 300)?
-            if whole { kit.render(r, "", as_json) } else { streamed(r)? }
+            if whole {
+                let r = api(host, "POST", endpoint, body, 300)?
+                return kit.render(r, "", as_json)
+            }
+            let stream_error: Option<str> = .None
+            let _ = stream_api(host, endpoint, body, 300, { line =>
+                if line.trim().is_empty() { return true }
+                let c = kit.loads(line) catch { kit.BadJson { message } => { stream_error = .Some(message.clone()); return false } }
+                if c.has("error") && c.at("message").is_null() { stream_error = .Some(c.at("error").as_text()); return false }
+                let token = if c.has("response") { c.at("response").as_text() } else { c.at("message").at("content").as_text() }
+                if !token.is_empty() {
+                    std.sys.Stdio.write_out(token) ?? { stream_error = .Some("io error"); return false }
+                }
+                true
+            })?
+            if stream_error is .Some(message) { fail kit.runtime_error(message) }
+            std.sys.Stdio.write_out("\n")?
+            ""
         },
         "embed text" => {
             let input = inv.texts("input_texts")
@@ -159,7 +186,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         try {
             let inv = kit.parse(SPEC, std.os.args())?
             let as_json = inv.root.at("use_json").truthy()
