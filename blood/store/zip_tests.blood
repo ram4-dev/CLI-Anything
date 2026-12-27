@@ -138,6 +138,42 @@ print('ok')
     }
 }
 
+test "limits are configurable, and a rewrite keeps entries but drops metadata" {
+    provide { std.sys.Host } {
+        let dir = folder("limits")?
+        let path = "$dir/a.zip"
+        let a = new()
+        a.put_text("big.txt", std.text.repeat("x", 200), .Deflated)?
+        a.put_text("small.txt", "hi", .Stored)?
+        a.write(path)?
+
+        let small: Result<Archive, Error> = try read_with(path, Limits { max_entry_bytes: 10, max_inflated_bytes: 100, max_inflate_bytes: 100, ..Limits.default() })
+        match small {
+            .Ok(found) => { assert found.names().len() == 2 },
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message.contains("declares 200 bytes"),
+        }
+        let tight: Result<Archive, Error> = try read_with(path, Limits { max_entry_bytes: 10, max_inflated_bytes: 10, max_inflate_bytes: 10, max_archive_bytes: 1024, max_entries: 10 })
+        match tight {
+            .Ok(found) => {
+                let r: Result<Vec<u8>, Error> = try found.bytes("big.txt")
+                match r {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.kind == "LargeZipFile",
+                }
+            },
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message.contains("declares 200 bytes"),
+        }
+        let again = read(path)?
+        assert again.names() == ["big.txt", "small.txt"]
+        let rewritten = new()
+        rewritten.put_text("small.txt", "hi", .Stored)?
+        rewritten.write("$dir/b.zip")?
+        let check = read("$dir/b.zip")?
+        assert check.names() == ["small.txt"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "refuses corrupt archives and reports missing entries" {
     provide { std.sys.Host } {
         let dir = folder("errors")?

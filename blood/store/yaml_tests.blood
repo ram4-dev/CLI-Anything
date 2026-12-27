@@ -95,6 +95,28 @@ test "folds raw NEL, LS and PS like PyYAML, and keeps escapes unfolded" {
     assert load(nested)? == map([(s("a"), s("x${ls}  y")), (s("b"), s("x${nel}  y"))])
 }
 
+test "floats and long keys follow PyYAML" {
+    assert load("-.5")? == s("-.5")
+    assert load("+.5")? == s("+.5")
+    assert load("-.5e+3")? == s("-.5e+3")
+    assert load(".5")? == f(0.5)
+    assert load("-1.5")? == f(-1.5)
+    assert load("!!float 1")? == f(1.0)
+    assert load("!!float 1_0")? == f(10.0)
+    assert load("!!float -.5")? == f(-0.5)
+    let key122 = std.text.repeat("a", 122)
+    let key123 = std.text.repeat("a", 123)
+    assert dump(map([(s(key122), i(1))]))? == "${key122}: 1\n"
+    assert dump(map([(s(key123), i(1))]))? == "? ${key123}\n: 1\n"
+    let yaml_opts = Dump { allow_unicode: true }
+    let back = load(dump(map([(s(key123), i(1))]))?)?
+    assert back == map([(s(key123), i(1))])
+    // Multiline flow collections parse only when indented past the parent block, as the yaml package requires.
+    assert load("a: [ 1, 2 ]")? == map([(s("a"), list([i(1), i(2)]))])
+    let err = try { load("a: [\n 1\n]")?; false } catch { Error { kind, .. } => kind == "YAMLError" }
+    assert err
+}
+
 test "converts to and from kit values" {
     let v = load("a: 1\nb: ['x', null]\nc: 2024-01-02\n")?
     let k = Value.to_kit(v)
