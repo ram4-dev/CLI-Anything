@@ -69,7 +69,7 @@ def run_python(spec, workdir):
         if not url.startswith(("http://", "https://")): url = base + url
         headers = {k: v for k, v in step.get("headers", [])}
         kw = {"headers": headers, "allow_redirects": step.get("allow_redirects", True),
-              "timeout": step.get("timeout_ms", 30000) / 1000.0}
+              "timeout": None if step.get("timeout_ms") is None else step["timeout_ms"] / 1000.0}
         auth = step.get("auth")
         if auth:
             tup = apply_auth_headers(headers, auth, sess)
@@ -319,10 +319,11 @@ def main():
         cases.append(("stream lines", scenario(H, [
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
         ])))
-        # 12. download to file
+        # 12. download to file, with no size limit like requests (a 270 MiB body)
         cases.append(("download", scenario(H, [
             {"method": "GET", "url": "/download/big", "download": "out.bin", "omit_body": True, "timeout_ms": 30000},
             {"method": "GET", "url": "/status/404", "download": "nope.bin", "omit_body": True},
+            {"method": "GET", "url": "/download/huge", "download": "huge.bin", "omit_body": True, "timeout_ms": 120000},
         ])))
         # 13. raise_for_status: Python's HTTPStatus phrases, custom server phrases, URL form
         cases.append(("raise_for_status", scenario(H, [
@@ -349,6 +350,21 @@ def main():
         for name, spec in cases:
             if not run_case(name, spec, bad, total, pyroot, blroot): pass
             else: print(f"✔ {name}")
+        # A download that is cut leaves no file behind, unlike requests' half file.
+        total[0] += 1
+        cut_spec = scenario(H, [{"method": "GET", "url": "/error/download-cut", "download": "cut.bin", "omit_body": True, "timeout_ms": 3000}])
+        bl_dir = pathlib.Path(tempfile.mkdtemp(dir=blroot))
+        py_dir = pathlib.Path(tempfile.mkdtemp(dir=pyroot))
+        try:
+            bl_res = run_blood(cut_spec, str(bl_dir))[0][0]
+            left = sorted(p.name for p in bl_dir.iterdir())
+            if bl_res.get("error_kind") == "other" and not left:
+                print("✔ cut download fails and leaves no file")
+            else:
+                bad[0] += 1
+                print(f"✖ cut download: result={bl_res} files={left}")
+        finally:
+            shutil.rmtree(bl_dir, ignore_errors=True); shutil.rmtree(py_dir, ignore_errors=True)
 
         # Error behaviour: each fails with its own kind, never with credentials. The secret is
         # really in the request (userinfo in the URL, or a header) and must not appear in the reply.

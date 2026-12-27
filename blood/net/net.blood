@@ -41,7 +41,8 @@ pub struct Request {
     url: str,
     headers: Vec<(str, str)> = [],
     body: Option<str> = .None,
-    timeout_ms: u64 = 30_000,
+    /// Per-phase timeout in milliseconds; `0` is no timeout, as in requests.
+    timeout_ms: u64 = 0,
     /// Query parameters as requests' `params=`: a dict, a list of pairs, or a string.
     /// A string is percent-encoded as text (latin-1 is not assumed); dicts and lists are encoded
     /// the way requests urlencodes them with UTF-8.
@@ -52,7 +53,8 @@ pub struct Request {
     data: kit.Value = .Null,
     files: Vec<File> = [],
     auth: Auth = Auth.None,
-    max_bytes: u64 = 268_435_456,
+    /// Ceiling on the response body in bytes; `0` is no ceiling, as in requests.
+    max_bytes: u64 = 0,
     allow_redirects: bool = true,
 }
 
@@ -197,10 +199,15 @@ priv fn prepare(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth) -> P
     Prepared { method: http_method, url: full_url, headers: out_headers, body: maybe_body, timeout, max_bytes, allow_redirects }
 }
 
+/// pkg/http wants a finite limit; requests has none unless asked. 0 means the largest cap.
+pub fn cap_of(max_bytes: u64) -> u64 {
+    if max_bytes == 0u64 { std.u64.MAX } else { max_bytes }
+}
+
 priv fn make_request(p: Prepared, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>) -> http.ClientRequest fails { Error } {
     let req: http.ClientRequest = http.ClientRequest.new(method, url)
         .with_timeout(p.timeout)
-        .with_max_response_bytes(p.max_bytes)
+        .with_max_response_bytes(cap_of(p.max_bytes))
     if body is .Some(bytes) {
         // pkg/http adds a Content-Type to a body when the caller set none: octet-stream for
         // bytes, text/plain for text. requests adds none for a raw body; the difference is in

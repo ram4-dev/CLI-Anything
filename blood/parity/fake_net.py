@@ -113,11 +113,26 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "13"); self.end_headers()
             self.wfile.write(b"first\n"); self.wfile.flush(); time.sleep(0.8)
             self.wfile.write(b"second\n"); self.wfile.flush(); return
+        if route == "/download/huge":
+            # 270 MiB, past the 256 MiB a buffered reply allows: a download has no such limit.
+            n = 270 * 1024 * 1024
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(n)); self.end_headers()
+            chunk = bytes((i * 31 + 7) % 256 for i in range(65536))
+            sent = 0
+            while sent < n:
+                take = min(n - sent, len(chunk)); self.wfile.write(chunk[:take]); sent += take
+            return
         if route == "/download/big":
             self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(BIG))); self.end_headers()
             for i in range(0, len(BIG), 65536): self.wfile.write(BIG[i:i + 65536])
             return
+        if route == "/error/download-cut":
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", "100"); self.end_headers()
+            self.wfile.write(b"hello"); self.wfile.flush()
+            self.close_connection = True; return
         if route == "/error/cut":
             self.send_response(200); self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "100"); self.end_headers()

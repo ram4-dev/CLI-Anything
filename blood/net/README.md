@@ -5,15 +5,18 @@ Python harnesses need it.
 
 - `Request`: `method`, `url`, `headers`, `params` (a dict, a list of pairs, or a string), `json`,
   `data` (form fields), `files` (multipart), `body`, `auth` (`Basic`, `Bearer`, `Token` or an
-  `Authorization` header), `timeout_ms`, `allow_redirects`, `max_bytes`. `params`, `json` and `data`
-  take `kit.Value`.
+  `Authorization` header), `timeout_ms` (`0`, the default, is no timeout as in requests),
+  `allow_redirects`, `max_bytes` (`0`, the default, is no limit as in requests). `params`, `json`
+  and `data` take `kit.Value`.
 - `net.send(r)` buffers a reply (`Reply.status`, `headers`, `content_type`, `text`, `body`, `url`,
   `ok()`, `header()`, `json()`, `raise_for_status()`). `text` is decoded by the response charset;
   without one, ASCII is ASCII, valid UTF-8 is UTF-8, BOM-marked UTF-16 is UTF-16, and the rest is
   ISO-8859-1.
 - `net.stream_lines(r, on_line)` calls `on_line` with each line as it arrives (no line ending)
   without buffering the whole answer. Non-2xx answers are buffered for the error message.
-- `net.download(r, path)` streams a successful body to a file and never keeps it in memory.
+- `net.download(r, path)` streams a successful body to a file and never keeps it in memory, with no
+  size limit. Bytes go to `<path>.part` and are renamed onto `path` when the body ends, so a cut or
+  timeout leaves no half file (requests leaves the partial file).
 - `net.Session.new()` keeps headers, default auth and cookies across the requests of one command;
   `Session.send`, `.stream_lines` and `.download` take the same `Request`.
 

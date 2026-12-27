@@ -8,7 +8,7 @@ priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs {
     loop {
         let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
         let n: u64 = chunk.data.len()
-        if out.len() + n > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if max_bytes > 0u64 && out.len() + n > max_bytes { fail Error.Other { detail: "response body too large" } }
         if n > 0u64 { out.push_bytes(chunk.data.view_of()) }
         if chunk.done { break }
     }
@@ -26,7 +26,7 @@ priv fn read_lines(mut handle: http.BodyHandle, content_type: str, max_bytes: u6
         let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
         let n: u64 = chunk.data.len()
         total += n
-        if total > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if max_bytes > 0u64 && total > max_bytes { fail Error.Other { detail: "response body too large" } }
         pending.push_bytes(chunk.data.view_of())
         let start: u64 = 0
         let scan: u64 = 0
@@ -82,7 +82,7 @@ priv enum Hop {
 
 /// Content codings requests decodes, so Accept-Encoding matches its "gzip, deflate".
 priv fn decompress_config(max_bytes: u64) -> http.DecompressConfig {
-    http.DecompressConfig { max_bytes, encodings: http.ContentEncodings { gzip: true, zstd: false, deflate: true } }
+    http.DecompressConfig { max_bytes: cap_of(max_bytes), encodings: http.ContentEncodings { gzip: true, zstd: false, deflate: true } }
 }
 
 priv fn reply_of(status: u16, headers: http.ClientHeaders, move body: Vec<u8>, url: str) -> Reply {
@@ -137,6 +137,28 @@ priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mu
     }
 }
 
+/// Streams a successful body to a file without keeping it in memory. The bytes go to
+/// `<path>.part` and are renamed onto `path` only once the whole body arrived, so a cut timeout
+/// or error leaves no half file behind (and an existing file untouched), unlike a direct write.
+priv fn copy_to_file(mut handle: http.BodyHandle, path: str, max_bytes: u64) -> () needs { http.Client, std.sys.Fs } fails { Error } {
+    let temp: str = "$path.part"
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .Truncate) catch { e => fail Error.Other { detail: "cannot open $temp: ${std.text.show(e)}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    let total: u64 = 0
+    loop {
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let n: u64 = chunk.data.len()
+        total += n
+        if max_bytes > 0u64 && total > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if n > 0u64 {
+            std.sys.Fs.write_all(fd, chunk.data.view_of()) catch { e => fail Error.Other { detail: "cannot write $temp: ${std.text.show(e)}" } }
+        }
+        if chunk.done { break }
+    }
+    std.sys.Fs.rename(temp, path) catch { e => fail Error.Other { detail: "cannot rename $temp: ${std.text.show(e)}" } }
+}
+
 priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, path: str) -> Reply needs { http.Client, std.sys.Fs } fails { Error, std.sys.IoError } {
     let p: Prepared = prepare(r, base_headers, base_auth)?
     let cur_method: http.Method = p.method
@@ -163,17 +185,7 @@ priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth
                         let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
                         Hop.Response { status, headers, body }
                     } else {
-                        let fd: std.os.Fd = std.sys.Fs.open(path, .Truncate)?
-                        defer { std.sys.Fs.close_quiet(move fd) }
-                        let total: u64 = 0
-                        loop {
-                            let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
-                            let n: u64 = chunk.data.len()
-                            total += n
-                            if total > p.max_bytes { fail Error.Other { detail: "response body too large" } }
-                            if n > 0u64 { std.sys.Fs.write_all(fd, chunk.data.view_of())? }
-                            if chunk.done { break }
-                        }
+                        copy_to_file(mut handle, path, p.max_bytes)?
                         let empty: Vec<u8> = []
                         Hop.Response { status, headers, body: move empty }
                     }

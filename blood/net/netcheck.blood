@@ -39,8 +39,8 @@ fn request_of(step: kit.Value, base: str) -> Request {
     let url: str = step.at("url").as_text()
     let full: str = if url.starts_with("http://") || url.starts_with("https://") { url } else if base.is_empty() { url } else { "$base$url" }
     let headers: Vec<(str, str)> = pairs_of(step.at("headers"))
-    let timeout_ms: u64 = if step.at("timeout_ms").is_null() { 30_000u64 } else { step.at("timeout_ms").as_i64().to_u64() }
-    let max_bytes: u64 = if step.at("max_bytes").is_null() { 268_435_456u64 } else { step.at("max_bytes").as_i64().to_u64() }
+    let timeout_ms: u64 = if step.at("timeout_ms").is_null() { 0u64 } else { step.at("timeout_ms").as_i64().to_u64() }
+    let max_bytes: u64 = if step.at("max_bytes").is_null() { 0u64 } else { step.at("max_bytes").as_i64().to_u64() }
     let allow_redirects: bool = if step.at("allow_redirects").is_null() { true } else { step.at("allow_redirects").truthy() }
     Request {
         method: step.at("method").as_text(), url: full, headers,
