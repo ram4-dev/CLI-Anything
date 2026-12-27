@@ -10,6 +10,17 @@
 | several unknown modifier parameters | listed in an order that changes on every run | listed as given |
 | live session files | written in place, without a lock: a poller's heartbeat can undo a command | replaced whole, under a lock |
 | background poller | started as `python -m ...` when the program isn't on PATH | starts itself |
+| an error the harness doesn't know (a bug) | Python's traceback on stderr, also with `--json` | **still** `Traceback (most recent call last):` and the class on stderr, even with `--json`: kept on purpose, see below |
+
+## Why this one keeps the `Traceback` heading
+
+The common startup of `kit` gives every harness a clean error (`Error: ...` on stderr, or JSON under `--json`),
+and an unknown class as `Unexpected error: ...`. Blender keeps the `Traceback (most recent call last):` heading
+for classes it doesn't know (`Error`, `TypeError`, `KeyError`, `OverflowError`...), also when `--json` is given,
+because they are the bugs of Python's own code, and the harness has never reported them any other way: a script
+that reads the traceback would notice. It costs one flag in `kit.Naming` (`traceback: true`); the classes it does
+know (`file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `JSONDecodeError`,
+`UnicodeDecodeError`) are reported by the common envelope like the rest.
 
 ## Defects kept for compatibility
 
