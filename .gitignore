@@ -42,6 +42,7 @@
 !/cli-hub-meta-skill/
 !/cli-hub/
 !/blood/
+!/.rstack/
 !/cli-hub-matrix/
 !/skills/
 !/skills/**
