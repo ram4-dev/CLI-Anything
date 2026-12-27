@@ -427,24 +427,25 @@ priv fn apply_tag(suffix: str, text: str) -> Value fails { Error } {
     fail fail_scalar("ConstructorError", "could not determine a constructor for the tag '!$suffix'")
 }
 
-priv fn strip_break_indent(text: str) -> str {
+/// PyYAML treats a raw LS or PS as a line break in plain and block scalars: spaces around it disappear.
+priv fn fold_raw_breaks(text: str) -> str {
+    let cs: Vec<u32> = []
+    for c in text.chars() { let n: u32 = c; cs.push(n) }
     let out = ""
-    let skip = false
-    for c in text.chars() {
-        let n: u32 = c
-        if n == 0x2028 || n == 0x2029 {
-            out.push(std.text.from_scalar(n))
-            skip = true
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i]
+        if c == 0x2028 || c == 0x2029 {
+            while !out.is_empty() && (out.byte(out.len() - 1) == 32 || out.byte(out.len() - 1) == 9) {
+                out = out[0..out.len() - 1].clone()
+            }
+            std.text.push_scalar(mut out, c)
+            i += 1
+            while i < cs.len() && (cs[i] == 32 || cs[i] == 9) { i += 1 }
             continue
         }
-        if n == 0x85 {
-            out.push(" ")
-            skip = true
-            continue
-        }
-        if skip && (n == 32 || n == 9) { continue }
-        skip = false
-        std.text.push_scalar(mut out, n)
+        std.text.push_scalar(mut out, c)
+        i += 1
     }
     out
 }
@@ -460,8 +461,8 @@ priv fn parse_scalar(text: str, style: yaml.ScalarStyle, tag: Option<str>) -> Va
         fail fail_scalar("ConstructorError", "could not determine a constructor for the tag '$full'")
     }
     match style {
-        .Plain => apply_tag(plain_tag(text), text)?,
-        .Single | .Double => Value.Str { value: strip_break_indent(text) },
-        _ => Value.Str { value: text.clone() },
+        .Plain => apply_tag(plain_tag(text), fold_raw_breaks(text))?,
+        .Single | .Double => Value.Str { value: text.clone() },
+        _ => Value.Str { value: fold_raw_breaks(text) },
     }
 }

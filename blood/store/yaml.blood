@@ -132,7 +132,8 @@ priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error
 
 /// What `yaml.safe_load` returns for a single document (empty input is Null).
 pub fn load(text: str) -> Value fails { Error } {
-    let doc = yaml.parse(text) catch { e => fail yaml_error(e) }
+    let prepared = preprocess(text)
+    let doc = yaml.parse(prepared) catch { e => fail yaml_error(e) }
     if doc.doc_count() > 1 {
         fail Error { kind: "ComposerError", message: "expected a single document in the stream" }
     }

@@ -71,6 +71,30 @@ test "dump matches yaml.safe_dump" {
     assert dump(map([(s("long"), s("word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "))]), uni)? == "long: 'word word word word word word word word word word word word word word word\n  word word word word word word word word word word word word word word word '\n"
 }
 
+test "folds raw NEL, LS and PS like PyYAML, and keeps escapes unfolded" {
+    let ls = std.text.from_scalar(0x2028)
+    let ps = std.text.from_scalar(0x2029)
+    let nel = std.text.from_scalar(0x85)
+    let q = "'"
+    let dq = "\""
+    let bs = "\\"
+    assert load("${q}a${ls}  b${q}")? == s("a${ls}b")
+    assert load("${q}a${ps}  b${q}")? == s("a${ps}b")
+    assert load("${q}a${nel}  b${q}")? == s("a b")
+    assert load("${q}a${nel}${nel}  b${q}")? == s("a\nb")
+    assert load("${dq}a${ls}  b${dq}")? == s("a${ls}b")
+    assert load("${dq}a${nel}  b${dq}")? == s("a b")
+    assert load("${dq}a${bs}N  b${dq}")? == s("a${nel}  b")
+    assert load("${dq}a${bs}L  b${dq}")? == s("a${ls}  b")
+    assert load("a${nel}b")? == s("a b")
+    assert load("a${ls}  b")? == s("a${ls}b")
+    assert load("|\n  a${nel}  b\n")? == s("a\nb\n")
+    assert load("|\n  a${ls}  b\n")? == s("a${ls}b\n")
+    let nested = dump(map([(s("a"), s("x${ls}  y")), (s("b"), s("x${nel}  y"))]), Dump { allow_unicode: true })?
+    assert nested == "a: \"x\\L  y\"\nb: \"x\\N  y\"\n"
+    assert load(nested)? == map([(s("a"), s("x${ls}  y")), (s("b"), s("x${nel}  y"))])
+}
+
 test "converts to and from kit values" {
     let v = load("a: 1\nb: ['x', null]\nc: 2024-01-02\n")?
     let k = Value.to_kit(v)
