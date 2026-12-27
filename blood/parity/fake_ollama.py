@@ -17,6 +17,12 @@ class H(http.server.BaseHTTPRequestHandler):
         b = self.body()
         if self.path == "/api/embed": n = 1 if isinstance(b["input"], str) else len(b["input"]); return self.reply(200, {"model": b["model"], "embeddings": [[0.1, -2e-05, 1.0, 3.14159265, 1e-7, 5]] * n})
         if b.get("model") == "missing" or b.get("name") == "missing": return self.reply(404, {"error": "model not found"})
+        if b.get("model") == "ansi":
+            parts = ["\u001b[31mHo", "la\u001b[0m ", "🗺"]
+            if b.get("stream"):
+                key = (lambda t: {"message": {"role": "assistant", "content": t}}) if self.path == "/api/chat" else (lambda t: {"response": t})
+                return self.reply(200, b"".join(json.dumps({**key(t), "done": i == 2}).encode() + b"\n" for i, t in enumerate(parts)), "application/x-ndjson")
+            return self.reply(200, {"message": {"role": "assistant", "content": "".join(parts)} if self.path == "/api/chat" else "x", "response": "".join(parts)})
         if b.get("stream"):
             key = (lambda t: {"message": {"role": "assistant", "content": t}}) if self.path == "/api/chat" else (lambda t: {"response": t} if self.path == "/api/generate" else {"status": t})
             return self.reply(200, b"".join(json.dumps({**key(t), "done": i == 2}).encode() + b"\n" for i, t in enumerate(["Ho", "la ", "🗺"])), "application/x-ndjson")

@@ -63,6 +63,16 @@ test "a bad command line leaves with the usage error before the body runs" {
     }
 }
 
+test "raw output keeps its terminal codes, echo output drops them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json" }
+        let code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "\x1b[32mverde\x1b[0m\n", raw: "\x1b[31mrojo\x1b[0m", err: "aviso\n" }) } })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "verde\n\x1b[31mrojo\x1b[0m"
+        assert std.sys.Stdio.Capture.stderr_text()? == "aviso\n"
+    }
+}
+
 test "the envelope says unexpected and a traceback when asked" {
     let e = Fail { kind: "MemoryError", message: "sin luz" }
     assert error_lines(Naming { json_flag: "j" }, e, false) == ("", "Unexpected error: sin luz\n")

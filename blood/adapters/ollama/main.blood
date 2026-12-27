@@ -137,7 +137,11 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
             let options = sampling(inv)
             if !options.is_null() { body.set("options", move options) }
             let r = api(host, "POST", endpoint, body, 300)?
-            if whole { kit.render(r, "", as_json) } else { streamed(r)? }
+            if whole { kit.render(r, "", as_json) } else {
+                // Python writes each token with `sys.stdout.write`: raw, so no terminal code in the answer is dropped.
+                kit.write_raw(streamed(r)?)?
+                ""
+            }
         },
         "embed text" => {
             let input = inv.texts("input_texts")

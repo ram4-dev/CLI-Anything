@@ -82,7 +82,9 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         if !missing.is_empty() {
             let (out, err) = lines(missing, "dependency_error", "Error: ", js)
             if js { return .Ok(kit.Outcome.Done { out, code: 1 }) }
-            return .Ok(kit.Outcome.Done { out: "\nInstall DOMShell Chrome extension:\n  https://chromewebstore.google.com/detail/domshell\n", err, code: 1 })
+            // The error on stderr comes first, then the hint on stdout, as Python prints them.
+            try { kit.echo_err(err)? } catch { std.sys.IoError { .. } => () }
+            return .Ok(kit.Outcome.Done { out: "\nInstall DOMShell Chrome extension:\n  https://chromewebstore.google.com/detail/domshell\n", code: 1 })
         }
     }
     let sh = Shell.new()

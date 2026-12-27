@@ -4,8 +4,10 @@
 namespace kit
 
 /// What a run leaves: text for stdout and stderr, a code, or an `Exit` that prints as it is.
+/// `out` goes through `kit.echo`, which drops the terminal codes `click.echo` drops; `raw` goes to stdout as
+/// it is, for what the Python harness writes with `sys.stdout.write` (a streamed answer).
 pub enum Outcome {
-    Done { out: str = "", err: str = "", code: u8 = 0 },
+    Done { out: str = "", raw: str = "", err: str = "", code: u8 = 0 },
     Leave { exit: Exit },
 }
 
@@ -60,6 +62,14 @@ pub fn report(n: Naming, e: Fail, js: bool) needs { std.sys.Stdio } {
     try { echo(out)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }
 }
 
+/// `sys.stdout.write(s)`: text as it is, terminal codes included (`click.echo` would drop them).
+pub fn write_raw(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_out(s)? } }
+
+/// Prints an `Outcome.Done`: `out`, `raw`, then `err`, in that order.
+pub fn write_done(o: Outcome) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o is .Done { try { echo(o.out)?; write_raw(o.raw)?; echo_err(o.err)? } catch { std.sys.IoError { .. } => () } }
+}
+
 /// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
 /// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
 pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -67,7 +77,7 @@ pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outco
     let js = inv.root.at(naming.json_flag).truthy()
     match body(inv, js) {
         .Ok(Outcome.Leave { exit }) => leave(exit),
-        .Ok(Outcome.Done { out, err, code }) => { try { echo(out)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }; code },
+        .Ok(Outcome.Done { out, raw, err, code }) => { try { echo(out)?; write_raw(raw)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }; code },
         .Err(e) => { report(naming, e, js); 1 },
     }
 }
