@@ -35,6 +35,14 @@ test "an unknown command fails at once, a bad option waits for the root" {
     }
 }
 
+test "terminal codes are dropped like click does" {
+    assert strip_ansi("\x1b[31mmal\x1b[0m ñ\x1b[?25l") == "mal ñ"
+    assert strip_ansi("\x1b[3;x \x1b[ñ \x1b[") == " \x1b[ñ \x1b["
+    assert strip_ansi("\x1b[?1ha", "0123456789;") == "\x1b[?1ha"
+}
+
+test "lower case like str.lower" { assert lower("ÑİΣ") == "ñi\u{307}ς" }
+
 test "numbers read like Python" {
     for s in ["", "1+", "++1", "1__0", "_1", "1_", "0x1", "1.0"] { assert parse_int(s).is_none() }
     assert show(parse_int(" +1_000 ") ?? .Null) == "1000"

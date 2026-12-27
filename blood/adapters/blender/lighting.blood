@@ -70,7 +70,7 @@ fn add_light(mut p: kit.Value, kind: str, name: str, place: kit.Value, power: ki
     three(place.at("color"), "Color must have 3 components [R, G, B]")?
     unit_range(place.at("color"))?
     if power.as_f64() < 0.0 { fail kit.value_error("Power must be non-negative: ${kit.show(power)}") }
-    let unique = unique_name(p, "lights", if name.is_empty() { capitalized(std.text.lower(kind)) } else { name })?
+    let unique = unique_name(p, "lights", if name.is_empty() { capitalized(kit.lower(kind)) } else { name })?
     let light = kit.dict([
         ("id", next_id(p, "lights")?), ("name", move unique), ("type", kit.text(kind)),
         ("location", or(place.at("location"), kit.floats([0.0, 0.0, 3.0]))), ("rotation", or(place.at("rotation"), kit.floats([0.0, 0.0, 0.0]))),

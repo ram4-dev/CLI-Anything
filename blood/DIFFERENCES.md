@@ -26,3 +26,10 @@
 | drawio | `export render`, app file without `#!` that isn't a binary | `Exec format error` | the system hands it to `sh`: it may run, or fail with other words |
 | drawio | files in encodings other than UTF-8, UTF-16, ASCII, Latin-1 | opens other single-byte ones | refuses them as unknown |
 | drawio | order of words inside `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>` | checked | not checked |
+| browser | `--daemon`, `session daemon-start` | the connection dies as soon as it opens: tracebacks, and a new server for each line sent | one server for the whole command. A line is sent again only if the first server never got it |
+| browser | a failed call to DOMShell | `unhandled errors in a TaskGroup (1 sub-exception)` | the reason, such as `Connection closed` or the server's message |
+| browser | a server that never answers | waits forever | gives up after 5 minutes per request |
+| browser | checking that DOMShell is there | runs `npx` twice, the second time for a version it doesn't show | runs it once |
+| browser | lines on the server's stdout that aren't messages | one notice and a traceback each | the notice |
+| browser | a request from the server it doesn't know | answers "invalid parameters" and prints its validation errors | answers "method not found" |
+| browser | warnings of the MCP library (ids that aren't numbers, a group that ended before its signal) | on stderr | none |

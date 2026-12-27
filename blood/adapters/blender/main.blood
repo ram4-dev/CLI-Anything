@@ -251,9 +251,9 @@ pub fn main() -> u8 {
                 },
                 kit.Exit { code, out, err } => fail kit.Exit { code, out: out.clone(), err: err.clone() },
             }
-            std.sys.Stdio.write_out(match answer { .Data { message, data } => kit.render(data, message, js), .Raw { text } => text.clone() })?
+            kit.echo(match answer { .Data { message, data } => kit.render(data, message, js), .Raw { text } => text.clone() })?
             if s.modified && !inv.root.at("dry_run").truthy() && s.file().is_some() {
-                let _ = s.save("") catch { e => { std.sys.Stdio.eprintln("Warning: Auto-save failed: ${e.message}"); "" } }
+                let _ = s.save("") catch { e => { kit.echo_err("Warning: Auto-save failed: ${e.message}\n")?; "" } }
             }
             0
         } catch {

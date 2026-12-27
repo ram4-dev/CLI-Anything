@@ -1,0 +1,23 @@
+namespace browser
+
+/// Leaves the daemon on a server that answers the greeting and then does `after`, and runs a line.
+fn on_server(after: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { mcp.Error } {
+    let hello = r#"read -r m; printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18"}}'; read -r m"#
+    let c = mcp.connect(mcp.Server { command: "/bin/sh", args: ["-c", "$hello; $after"] })?
+    let sh = Shell.new()
+    defer Shell.close(move sh)
+    Shell.keep(mut sh, move c)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let r = Shell.run(mut sh, "click x") catch { kit.Fail { message, .. } => return message.clone() }
+    r.text
+}
+
+test "a line is repeated on another server only if the daemon never got it" {
+    // Without a token there is no other server to start, so trying to shows as that error.
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            assert on_server("exit 0")?.starts_with("DOMSHELL_TOKEN")
+            assert on_server("read -r m; exit 0")?.starts_with("DOMShell MCP call failed: Connection closed")
+        }
+    }
+}

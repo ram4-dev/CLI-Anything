@@ -43,9 +43,28 @@ pub fn render(v: Value, message: str, json: bool) -> str {
     if message.is_empty() { human(v) } else { "$message\n${human(v)}" }
 }
 
+/// Without the terminal codes `ESC [ params letter`.
+pub fn strip_ansi(s: str, params: str = "0123456789;?") -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try std.text.find_from(s, "\x1b[", from)) is .Ok(at) {
+        let end = at + 2
+        while end < s.len() && s.byte(end) < 128 && params.contains(std.text.from_scalar(s.byte(end).to_u32())) { end += 1 }
+        let code = end < s.len() && std.text.is_ascii_alpha(s.byte(end))
+        out.push(s[from..if code { at } else { at + 2 }])
+        from = if code { end + 1 } else { at + 2 }
+    }
+    out.push(s[from..s.len()])
+    out
+}
+/// `click.echo(s, nl=False)`: terminal codes that came with the data only reach a terminal.
+pub fn echo(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(if std.sys.Stdio.is_tty(1) { s.clone() } else { strip_ansi(s) })? }
+/// The same on stderr.
+pub fn echo_err(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(if std.sys.Stdio.is_tty(2) { s.clone() } else { strip_ansi(s) })? }
+
 /// Prints and leaves: what `main` does with an `Exit`.
 pub fn leave(e: Exit) -> u8 needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(e.out)?; std.sys.Stdio.write_err_bytes(e.err)? } catch { std.sys.IoError { .. } => () }
+    try { echo(e.out)?; echo_err(e.err)? } catch { std.sys.IoError { .. } => () }
     e.code
 }
 

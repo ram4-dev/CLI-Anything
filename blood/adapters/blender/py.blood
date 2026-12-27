@@ -117,7 +117,7 @@ fn to_int(v: kit.Value) -> kit.Value fails { kit.Fail } {
     }
 }
 /// `str(v).lower() in ("true", "1", "yes")`
-fn is_yes(v: kit.Value) -> bool { let s = std.text.lower(kit.show(v)); s == "true" || s == "1" || s == "yes" }
+fn is_yes(v: kit.Value) -> bool { let s = kit.lower(kit.show(v)); s == "true" || s == "1" || s == "yes" }
 /// `a or b`
 fn or(a: kit.Value, b: kit.Value) -> kit.Value { if a.truthy() { a.clone() } else { b.clone() } }
 

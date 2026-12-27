@@ -282,6 +282,35 @@ pub fn str_repr(s: str) -> str {
     out
 }
 
+/// `str.lower()`. The standard library goes letter by letter; Python also turns "İ" into two characters and a "Σ" that
+/// ends a word into "ς".
+pub fn lower(s: str) -> str {
+    let plain = std.text.lower(s.replace("İ", "i\u{307}"))
+    if !s.contains("Σ") { return plain }
+    let from: Vec<u32> = []
+    for c in s.replace("İ", "i\u{307}").chars() { let n: u32 = c; from.push(n) }
+    let out = ""
+    let i: u64 = 0
+    for c in plain.chars() {
+        std.text.push_scalar(mut out, if from[i] == 0x3a3 && final_sigma(from, i) { 0x3c2 } else { c })
+        i += 1
+    }
+    out
+}
+/// Whether the letter at `at` has a letter before and none after, leaving out the marks that don't break a word.
+priv fn final_sigma(text: Vec<u32>, at: u64) -> bool {
+    let before = at
+    while before > 0 && joins_word(text[before - 1]) { before -= 1 }
+    if before == 0 || !has_case(text[before - 1]) { return false }
+    let after = at + 1
+    while after < text.len() && joins_word(text[after]) { after += 1 }
+    after == text.len() || !has_case(text[after])
+}
+priv fn has_case(c: u32) -> bool { let s = std.text.from_scalar(c); std.text.lower(s) != s || std.text.upper(s) != s }
+priv fn joins_word(c: u32) -> bool {
+    c == 39 || c == 46 || c == 58 || c == 94 || c == 96 || c == 0xa8 || c == 0xad || c == 0xaf || c == 0xb4 || c == 0xb7 || c == 0xb8
+        || (c >= 0x2b0 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f) || c == 0x2018 || c == 0x2019 || c == 0x2024 || c == 0x2027 || (c >= 0xfe00 && c <= 0xfe0f)
+}
 /// `str.strip()`: Unicode white space too.
 pub fn strip(s: str) -> str {
     let from = s.len()

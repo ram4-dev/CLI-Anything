@@ -1,0 +1,35 @@
+namespace kit
+
+const TINY: str = r#"{"prog": "p", "nodes": [
+  {"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p", "no_args": false, "alone": true, "loose": false, "extra": true, "help_opts": ["--help"], "params": []},
+  {"path": "a", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p a", "no_args": true, "alone": false, "loose": false, "extra": true, "help_opts": ["--help"], "params": []},
+  {"path": "a b", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p a b", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+
+/// What went wrong, and whether it was before the root callback's turn.
+fn outcome(argv: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let inv = parse(TINY, argv) catch { Exit { err, .. } => return (err.clone(), true) }
+    inv.ready() catch { Exit { err, .. } => return (err.clone(), false) }
+    (inv.path.clone(), false)
+}
+
+test "an unknown first word is reported before the root callback runs, an unknown second one after" {
+    provide { std.sys.Host } {
+        assert outcome(["a", "b"]).0 == "a b"
+        let (first, early) = outcome(["x"])
+        assert early && first.contains("No such command 'x'.")
+        let (second, too_early) = outcome(["a", "x"])
+        assert !too_early && second.contains("No such command 'x'.")
+    }
+}
+
+test "one word with a space is not a command path" {
+    provide { std.sys.Host } { assert outcome(["a b"]).0.contains("No such command 'a b'.") }
+}
+
+test "which skips files nobody may run" {
+    provide { std.sys.Host } {
+        assert which("sh").is_some()
+        assert which("/etc/hosts").is_none()
+        assert which("/bin").is_none()
+    }
+}

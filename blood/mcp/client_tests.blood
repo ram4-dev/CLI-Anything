@@ -1,0 +1,111 @@
+namespace mcp
+
+// The servers here are shell scripts: each `read` takes one message and each `say` answers with a fixed one.
+const HELLO: str = r#"say() { printf '%s\n' "$1"; }
+read -r m; say '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"sh"}}}'; read -r m
+"#
+fn shell(script: str) -> Server { slow_shell(script, 5000) }
+fn slow_shell(script: str, limit_ms: u64) -> Server { Server { command: "/bin/sh", args: ["-c", "$HELLO$script"], limit_ms } }
+fn alive(pid: u32) -> bool needs { std.sys.Process } { let r: Option<()> = try std.sys.Process.kill(pid.to_u64(), 0); r.is_some() }
+
+/// Calls tool `t` once, closes, and gives the text or the error, and whether the server is still there.
+fn once(s: Server, argument: str = "x") -> (str, bool) needs { std.sys.Process, std.sys.Clock } {
+    let c = connect(s) catch { e => return ("connect: ${Error.message(e)}", false) }
+    let pid = Client.pid(c)
+    let r: Result<kit.Value, Error> = try Client.call_tool(mut c, "t", kit.dict([("q", kit.text(argument))]))
+    Client.close(move c)
+    (match r { .Ok(v) => text_of(v), .Err(e) => Error.message(e) }, alive(pid))
+}
+const ANSWER: str = r#"read -r m; say '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hola "},{"type":"image"},{"type":"text","text":"ñ"}]}}'
+"#
+
+test "calls a tool, and the server is gone after close" {
+    provide { std.sys.Host } {
+        let c = connect(shell(ANSWER))?
+        assert c.server.at("serverInfo").at("name").as_text() == "sh"
+        let pid = Client.pid(c)
+        assert alive(pid)
+        let r: Result<kit.Value, Error> = try Client.call_tool(mut c, "t", kit.dict([]))
+        Client.close(move c)
+        assert text_of(r?) == "hola ñ"
+        assert !alive(pid)
+    }
+}
+
+test "answers the server's own requests and skips what isn't for it" {
+    // The script echoes back, as the tool's text, the answers it got to its ping and its question.
+    let script = r#"read -r m; echo "starting on 3001"; say '{"jsonrpc":"2.0","method":"notifications/message"}'; say '{"jsonrpc":"2.0","id":7,"result":{}}'
+say '{"jsonrpc":"2.0","id":"p","method":"ping"}'; read -r a; say '{"jsonrpc":"2.0","id":9,"method":"roots/list"}'; read -r b
+printf '{"jsonrpc":"2.0","id":"1","result":{"content":[{"text":"%s"}]}}\n' "$(printf '%s%s' "$a" "$b" | tr -d '"')""#
+    provide { std.sys.Host } {
+        assert once(shell(script)).0 == "{jsonrpc:2.0,id:p,result:{}}{jsonrpc:2.0,id:9,error:{code:-32600,message:List roots not supported}}"
+    }
+}
+
+test "follows the pages of tools/list" {
+    let script = r#"read -r m; say '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"}],"nextCursor":"2"}}'
+read -r m; case "$m" in *'"cursor":"2"'*) say '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"b"}]}}';; esac"#
+    provide { std.sys.Host } {
+        let c = connect(shell(script))?
+        defer Client.close(move c)
+        let names = Client.list_tools(mut c)?.map({ t => t.at("name").as_text() })
+        assert names.len() == 2 && names[1] == "b"
+    }
+}
+
+test "says why a call failed" {
+    provide { std.sys.Host } {
+        assert once(shell("read -r m; say '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"no quiero\"}}'")).0 == "no quiero"
+        assert once(shell("read -r m; exit 3")).0 == "Connection closed"
+        assert once(shell("read -r m; printf '{\"jsonrpc\"'")).0 == "Connection closed"
+        assert once(shell("read -r m; say '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'")).0.contains("no content")
+        assert once(shell("read -r m; printf '\\377\\n'")).0.contains("not UTF-8")
+        assert once(Server { command: "/no/such/program" }).0.starts_with("connect: [Errno 2]")
+        assert once(Server { command: "/bin/sh", args: ["-c", "exit 1"] }).0 == "connect: Connection closed"
+        assert once(Server { command: "/bin/sh", args: ["-c", "read -r m; echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":\"1999-01-01\"}}'"] }).0.contains("1999-01-01")
+    }
+}
+
+test "a server that left before the request gives Unsent, which is safe to repeat" {
+    provide { std.sys.Host } {
+        let c = connect(shell("exit 0"))?
+        defer Client.close(move c)
+        std.sys.Clock.sleep(std.time.millis(200))
+        let r: Result<kit.Value, Error> = try Client.call_tool(mut c, "t", kit.dict([]))
+        assert r is .Err(Error.Unsent)
+    }
+}
+
+test "a silent server runs out of time, even while it sends other things, and is reaped" {
+    provide { std.sys.Host } {
+        let (said, left) = once(slow_shell("read -r m; read -r m", 200))
+        assert said == "Timed out after 0.2 seconds waiting for the answer to tools/call"
+        assert !left
+        let chatter = "read -r m; while say '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}'; do sleep 0.02; done"
+        assert once(slow_shell(chatter, 200)).0.starts_with("Timed out")
+    }
+}
+
+test "a server that ignores everything is killed with its children" {
+    provide { std.sys.Host } {
+        let c = connect(shell("trap '' TERM HUP; (trap '' TERM HUP; while :; do sleep 0.1; done) & read -r m; say \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"result\\\":{\\\"content\\\":[{\\\"text\\\":\\\"$!\\\"}]}}\"; while :; do sleep 0.1; done"))?
+        let pid = Client.pid(c)
+        let r: Result<kit.Value, Error> = try Client.call_tool(mut c, "t", kit.dict([]))
+        let before = alive(pid)
+        Client.close(move c)
+        let child = std.num.parse_i64(text_of(r?))?.to_u32()
+        assert before && child != pid
+        // The grandchild is launchd's to reap, which may take a moment.
+        std.sys.Clock.sleep(std.time.millis(300))
+        assert !alive(pid) && !alive(child)
+    }
+}
+
+test "a flood on stderr or long messages don't block it" {
+    provide { std.sys.Host } {
+        assert once(shell("head -c 3000000 /dev/zero >&2; $ANSWER")).0 == "hola ñ"
+        // Both ways at once: the server sends its answer while the request is still being written.
+        let echo = "head -c 1000000 /dev/zero | tr '\\0' ' '; echo; $ANSWER"
+        assert once(shell(echo), std.text.repeat("ñ", 500_000)).0 == "hola ñ"
+    }
+}

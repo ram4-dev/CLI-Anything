@@ -1,0 +1,15 @@
+/// Lets tools/fuzz_urls.py compare the browser harness's URL check with Python's: a JSON string per line on stdin, and
+/// per line of the answer the reason to refuse it, or null.
+namespace urlcheck
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    try {
+        let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?.view_of())
+        let out = ""
+        for line in input.split("\n") {
+            if !line.is_empty() { out.push("${kit.dumps(kit.opt_text(browser.url_problem((kit.loads(line) ?? kit.Value.Null).as_text())))}\n") }
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}

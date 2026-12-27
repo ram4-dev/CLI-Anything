@@ -1,0 +1,1 @@
+Package { name: "urlcheck", entry: "urlcheck.main", deps: [Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }, Dep { name: "browser", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }] }

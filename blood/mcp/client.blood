@@ -1,0 +1,223 @@
+/// A Model Context Protocol client over a child process's stdin and stdout, one JSON message per line.
+///
+///     let c = mcp.connect(mcp.Server { command: "npx", args: ["-y", "some-server"] })?
+///     defer mcp.Client.close(move c)
+///     let answer = mcp.Client.call_tool(mut c, "search", kit.dict([("q", kit.text("x"))]))?
+///
+/// One request at a time. `Client` is linear: the compiler makes every path close it, and closing always reaps the
+/// server and whatever it left running in its process group.
+namespace mcp
+
+pub const PROTOCOL: str = "2025-11-25"
+/// How long a server gets to leave by itself, first after its stdin closes and then after SIGTERM.
+const GRACE_NS: u64 = 2_000_000_000
+const MAX_LINE: u64 = 256 * 1024 * 1024
+
+pub struct Server {
+    command: str,
+    args: Vec<str> = [],
+    /// The server's whole environment, as `NAME=value`. None passes this program's.
+    env: Option<Vec<str>> = .None,
+    /// Lets the server write to this program's stderr; otherwise what it writes there is discarded.
+    show_stderr: bool = false,
+    /// The most a request may take, counted from when it's sent. 0 waits forever.
+    limit_ms: u64 = 60_000,
+    client_name: str = "mcp",
+    client_version: str = "0.1.0",
+}
+
+pub enum Error {
+    /// The server could not be started.
+    Spawn { detail: str },
+    /// The server had already gone, so the request was never sent and may be repeated on another one.
+    Unsent,
+    /// The server left, or closed its stdout, before answering. The request may have had effect.
+    Closed,
+    Timeout { method: str, ms: u64 },
+    /// A JSON-RPC error answer.
+    Refused { code: i64, message: str },
+    /// An answer without what the protocol requires, or an unusable stream.
+    Malformed { detail: str },
+}
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Spawn(d) => d.clone(),
+        .Unsent | .Closed => "Connection closed",
+        .Timeout { method, ms } => "Timed out after ${kit.fixed(ms.to_f64() / 1000.0, 1)} seconds waiting for the answer to $method",
+        .Refused { message, .. } => message.clone(),
+        .Malformed(d) => d.clone(),
+    }
+}
+
+pub linear struct Client {
+    priv child: std.sys.IoChild,
+    priv input: std.bytes.Bytes,
+    priv next_id: i64,
+    priv limit_ms: u64,
+    /// What the server said about itself when initialized.
+    pub server: kit.Value,
+    /// Lines on the server's stdout that weren't messages, such as logs printed to the wrong stream. They're skipped.
+    pub strange: u64,
+}
+
+/// Starts the server and initializes the session.
+pub fn connect(s: Server) -> Client needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let cmd = std.sys.command(s.command)
+    for a in s.args { std.sys.arg(mut cmd, a) }
+    cmd.env = s.env.clone()
+    // In its own session a Ctrl-C at the terminal doesn't reach it: it ends when this program does, as its stdin closes.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: if s.show_stderr { .Inherit } else { .Null },
+        own_group: true, reset_sigpipe: true, detached: true,
+    }) catch { e => fail Error.Spawn { detail: kit.os_error(e) } }
+    let c = Client { child: move child, input: std.bytes.Bytes.new(), next_id: 0, limit_ms: s.limit_ms, server: .Null, strange: 0 }
+    errdefer Client.close(move c)
+    let hello = Client.request(mut c, "initialize", kit.dict([
+        ("protocolVersion", kit.text(PROTOCOL)), ("capabilities", kit.dict([])),
+        ("clientInfo", kit.dict([("name", kit.text(s.client_name)), ("version", kit.text(s.client_version))])),
+    ]))?
+    let version = hello.at("protocolVersion").as_text()
+    if version != "2024-11-05" && version != "2025-03-26" && version != "2025-06-18" && version != PROTOCOL {
+        fail Error.Malformed { detail: "Unsupported protocol version from the server: $version" }
+    }
+    c.server = move hello
+    Client.notify(mut c, "notifications/initialized", .Null)?
+    c
+}
+
+pub fn Client.pid(c: Client) -> u32 { std.sys.IoChild.pid(c.child) }
+
+/// Every tool the server lists, following its pages.
+pub fn Client.list_tools(mut c: Client) -> Vec<kit.Value> needs { std.sys.Clock } fails { Error } {
+    let tools: Vec<kit.Value> = []
+    let cursor = ""
+    while true {
+        let page = Client.request(mut c, "tools/list", if cursor.is_empty() { .Null } else { kit.dict([("cursor", kit.text(cursor))]) })?
+        if !(page.at("tools") is .List(_)) { fail Error.Malformed { detail: "The server's tools/list answer has no tools" } }
+        for t in page.at("tools").items() { tools.push(t.clone()) }
+        let next = page.at("nextCursor").as_text()
+        if next.is_empty() || next == cursor { return tools }
+        cursor = move next
+    }
+    tools
+}
+
+/// The tool's result: `content`, and maybe `structuredContent` and `isError` (a failure the tool itself reports).
+pub fn Client.call_tool(mut c: Client, name: str, move arguments: kit.Value) -> kit.Value needs { std.sys.Clock } fails { Error } {
+    let r = Client.request(mut c, "tools/call", kit.dict([("name", kit.text(name)), ("arguments", move arguments)]))?
+    if !(r.at("content") is .List(_)) { fail Error.Malformed { detail: "The server's tools/call answer has no content" } }
+    r
+}
+
+/// The text parts of a tool's result, joined.
+pub fn text_of(result: kit.Value) -> str {
+    let out = ""
+    for part in result.at("content").items() { out.push(part.at("text").as_text()) }
+    out
+}
+
+/// Sends a request and waits for its answer, serving meanwhile what the server asks. Null `params` are left out.
+pub fn Client.request(mut c: Client, method: str, move params: kit.Value) -> kit.Value needs { std.sys.Clock } fails { Error } {
+    let id = c.next_id
+    c.next_id += 1
+    let message = kit.dict([("jsonrpc", kit.text("2.0")), ("id", kit.int(id)), ("method", kit.text(method))])
+    if !params.is_null() { message.set("params", move params) }
+    let start = std.sys.Clock.now()
+    Client.send(mut c, message)?
+    while true {
+        let left: Option<u64> = if c.limit_ms == 0 { .None } else {
+            let spent = std.sys.Clock.now() - start
+            let limit = c.limit_ms * 1_000_000
+            .Some(if spent >= limit { 0 } else { limit - spent })
+        }
+        let line = Client.read_line(mut c, left) catch {
+            Error.Timeout { .. } => fail Error.Timeout { method: method.clone(), ms: c.limit_ms },
+            _ => ?,
+        }
+        let m = kit.loads(line) ?? kit.Value.Null
+        if m.at("jsonrpc").as_text() != "2.0" { c.strange += 1; continue }
+        if m.has("method") {
+            if m.has("id") { Client.answer(mut c, m)? }
+            continue
+        }
+        // Some servers turn the number into text.
+        if kit.show(m.at("id")) != "$id" { continue }
+        if m.has("error") { fail Error.Refused { code: m.at("error").at("code").as_i64(), message: m.at("error").at("message").as_text() } }
+        return m.at("result")
+    }
+    .Null
+}
+
+pub fn Client.notify(mut c: Client, method: str, move params: kit.Value) fails { Error } {
+    let message = kit.dict([("jsonrpc", kit.text("2.0")), ("method", kit.text(method))])
+    if !params.is_null() { message.set("params", move params) }
+    Client.send(mut c, message)?
+}
+
+/// Ends the session: closes stdin, then SIGTERM, then SIGKILL. The server is gone when this returns.
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let Client { child, input: _, next_id: _, limit_ms: _, server: _, strange: _ } = move c
+    std.sys.IoChild.close_stdin(mut child)
+    if !left_within(mut child, GRACE_NS) {
+        let _ = try std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), 15)
+        let _ = left_within(mut child, GRACE_NS)
+    }
+    // Reaps it, killing first what's still alive in its process group.
+    std.sys.IoChild.abort(move child)
+}
+priv fn left_within(mut child: std.sys.IoChild, ns: u64) -> bool {
+    let r: Option<std.sys.Exit> = std.sys.IoChild.wait_within(mut child, ns) catch { _ => return false }
+    r.is_some()
+}
+
+priv fn refuse(code: i64, why: str) -> kit.Value { kit.dict([("code", kit.int(code)), ("message", kit.text(why))]) }
+
+/// Answers a request of the server's: this client offers no more than `ping`.
+priv fn Client.answer(mut c: Client, m: kit.Value) fails { Error } {
+    let error = match m.at("method").as_text() {
+        "ping" => kit.Value.Null,
+        "sampling/createMessage" => refuse(-32600, "Sampling not supported"),
+        "elicitation/create" => refuse(-32600, "Elicitation not supported"),
+        "roots/list" => refuse(-32600, "List roots not supported"),
+        _ => refuse(-32601, "Method not found"),
+    }
+    let reply = kit.dict([("jsonrpc", kit.text("2.0")), ("id", m.at("id"))])
+    if error.is_null() { reply.set("result", kit.dict([])) } else { reply.set("error", move error) }
+    Client.send(mut c, reply)?
+}
+
+priv fn Client.send(mut c: Client, message: kit.Value) fails { Error } {
+    let line = std.bytes.of_str("${kit.dumps(message, .{ ascii: false, tight: true })}\n")
+    std.sys.IoChild.write_all(mut c.child, line.view_of()) catch { _ => fail Error.Unsent }
+}
+
+/// The next line of the server's stdout, without its newline. `left` is the time there is, in nanoseconds.
+priv fn Client.read_line(mut c: Client, left: Option<u64>) -> str needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let seen: u64 = 0
+    while true {
+        for i in seen..c.input.len() {
+            if c.input.byte(i) == '\n' {
+                let line = c.input.to_str_range(0, i) catch { _ => fail Error.Malformed { detail: "The server sent text that is not UTF-8" } }
+                let rest = c.input.len() - i - 1
+                c.input.copy_within(0, i + 1, rest)
+                c.input.truncate(rest)
+                return line
+            }
+        }
+        seen = c.input.len()
+        if seen > MAX_LINE { fail Error.Malformed { detail: "The server sent a message over ${MAX_LINE / 1024 / 1024} MB" } }
+        let got: Result<u64, std.sys.IoError> = match left {
+            .None => try std.sys.IoChild.read_stdout_some(mut c.child, mut c.input),
+            .Some(ns) => {
+                let spent = std.sys.Clock.now() - start
+                try std.sys.IoChild.read_stdout_within(mut c.child, mut c.input, if spent >= ns { 0 } else { ns - spent })
+            },
+        }
+        match got {
+            .Ok(n) => { if n == 0 { fail Error.Closed } },
+            .Err(e) => { if e.kind is .TimedOut { fail Error.Timeout { method: "", ms: 0 } } else { fail Error.Closed } },
+        }
+    }
+    ""
+}

@@ -78,8 +78,8 @@ pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.
     let (root, rest) = level(spec, top, argv, mut given)?
     inv.root = move root
     if rest.is_empty() { return inv }
-    // Click looks the first command up before it runs the root callback; from there on errors wait for `ready`.
-    if !spec.nodes.any({ n => n.path == rest[0] }) { fail usage(top, spec, "No such command ${str_repr(rest[0])}.") }
+    // Click finds the first command word before it runs the root callback; from there on errors wait for `ready`.
+    if child(spec, "", rest[0]) is .None { fail usage(top, spec, "No such command ${str_repr(rest[0])}.") }
     match (try descend(spec, move rest)) {
         .Ok(found) => {
             inv.path = found.path.clone()
@@ -92,6 +92,14 @@ pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.
     inv
 }
 
+/// The command `name` of the group at `at`. One word with a space in it, as in `prog "object add"`, names nothing.
+priv fn child(spec: Spec, at: str, name: str) -> Option<u64> {
+    if name.contains(" ") { return .None }
+    let path = if at.is_empty() { name.clone() } else { "$at $name" }
+    for i in 1..spec.nodes.len() { if spec.nodes[i].path == path { return .Some(i) } }
+    .None
+}
+
 priv struct Found { path: str, args: Value, given: Vec<str>, rest: Vec<str> }
 
 priv fn descend(spec: Spec, move words: Vec<str>) -> Found needs { std.sys.Fs, std.sys.Env } fails { Exit } {
@@ -100,9 +108,7 @@ priv fn descend(spec: Spec, move words: Vec<str>) -> Found needs { std.sys.Fs, s
     while true {
         let name = words[0].clone()
         let path = if at.is_empty() { name.clone() } else { "$at $name" }
-        let found: Option<u64> = .None
-        for i in 0..spec.nodes.len() { if spec.nodes[i].path == path { found = .Some(i) } }
-        let .Some(i) = found else { fail usage(spec.nodes[owner], spec, "No such command ${str_repr(name)}.") }
+        let .Some(i) = child(spec, at, name) else { fail usage(spec.nodes[owner], spec, "No such command ${str_repr(name)}.") }
         let given: Vec<str> = []
         let (args, rest) = level(spec, spec.nodes[i], words.slice(1, words.len()), mut given)?
         if !spec.nodes[i].group { return Found { path, args, given, rest } }

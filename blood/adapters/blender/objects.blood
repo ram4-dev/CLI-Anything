@@ -133,7 +133,7 @@ fn set_object(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) f
         "location" | "rotation" | "scale" => put_vector(mut obj, prop, value)?,
         "parent" => {
             let parent = kit.Value.Null
-            if std.text.lower(value.as_text()) != "none" {
+            if kit.lower(value.as_text()) != "none" {
                 let n = to_int(value)?
                 let objects = get(p, "objects")?
                 let count = size(objects)?

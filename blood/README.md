@@ -6,14 +6,15 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 |---|---|
 | `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
 | `net/` | One buffered HTTP request, over `pkg/http` |
+| `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files |
-| `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data |
+| `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
 ```bash
 export BLOOD=/path/to/blood            # 0.0.24, pinned in workspace.blood
 ./build.sh                             # dist/cli-anything-NAME
-parity/run.sh NAME [-k TEXT] [-v]      # needs uv
+parity/run.sh NAME [-k TEXT] [-v] [-j N]   # needs uv; browser takes 10 to 20 minutes
 ```
 The package cache (`BLOOD_PKG_CACHE`) must be outside this checkout.
 
@@ -28,6 +29,8 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `DIFFERENCES.md`.
 
 ### Blood notes learned here
+- Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal.
+- A `linear` value in an `Option` field can't be overwritten: `std.mem.replace` it and close what comes out.
 - `match` and `is` can't mutate what they look at. Edit nested values with `v.edit("key") { mut x => ... }`, `v.edit_item(i) { mut x => ... }`, or copy with `at`, change and `set` back (position is kept).
 - `Value.at` and `items` return copies; a missing member is `Null`.
 - `(try f()) is .Ok(x)` tests one failure; `let x: Option<T> = try f()` drops several. In a `catch`, `_ => ?` passes the rest on.
