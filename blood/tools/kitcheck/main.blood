@@ -19,6 +19,10 @@ fn py(q: kit.Value) -> kit.Value {
     if op == "less" { return try { ok(kit.boolean(kit.less(v, w)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "more" { return try { ok(kit.boolean(kit.more(v, w)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "equal" { return ok(kit.boolean(kit.equal(v, w))) }
+    if op == "sorted" { let ks = q.at("ks").items(); return try { ok(kit.list(kit.sorted_by(ks.clone(), ks)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "put" { let vv = v.clone(); let val = q.at("d"); return try { kit.put(mut vv, k, val.clone())?; ok(vv) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "append" { let vv = v.clone(); let val = q.at("d"); return try { kit.append(mut vv, k, val.clone())?; ok(vv) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "pixels" { let px = q.at("x").as_f64(); return try { ok(kit.float(kit.pixels(px)?.to_f64())) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "contains" { return try { ok(kit.boolean(kit.contains(v, k)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "hash" { return try { kit.hashable(v)?; ok_word() } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "div_int" { return try { ok(kit.float(kit.divide(v, q.at("b").as_f64(), "int")?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }

@@ -117,6 +117,7 @@ def shared_bundle():
 
 BAD = [["--project", f, "project", "info"] for f in ("nada", "vacio", "lista", ".")]
 CASES += [
+    ("zoom list with mixed startMs", [file(zoomRegions=[region("a", 2, 10), region("b", -1, 10), region("c", 1.5, 10), region("d", None, 10)]), *on("zoom", "list")]),
     ("the project of --project can't be opened", [("write", "vacio", ""), ("write", "lista", "[]")] + BAD + [["--json", *a] for a in BAD] + [["--project", "nada", "zoom", "nope"]]),
     ("-s saves every change", [MEDIA, file(trimRegions=[region("t", 1, 2)], annotationRegions=[region("a", 1, 2)]), S + ["trim", "remove", "t"], S + ["annotation", "remove", "a"], S + ["project", "set-video", "v.mp4"], P + ["project", "info"]]),
 ]

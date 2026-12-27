@@ -89,3 +89,18 @@ test "division names the sides, and overflow says which division it was" {
     assert f_said(try { divide(int(0), -5.0, "int")? }) == "ok:-0.0"
     assert f_said(try { divide(float(0.0), -5.0, "int")? }) == "ok:-0.0"
 }
+
+test "sorted_by compares like CPython's timsort: mixed keys name the same pair" {
+    let bad = try { let _ = sorted_by([int(2), int(-1), float(1.5), .Null], [int(2), int(-1), float(1.5), .Null])?; "" } catch { Fail { message, .. } => message.clone() }
+    assert bad == "'<' not supported between instances of 'NoneType' and 'float'"
+    // 65 keys merge two runs; an unsorted merge would break the order and the comparisons.
+    let keys: Vec<Value> = []
+    let items: Vec<Value> = []
+    for i in 0..65 { keys.push(int(((i * 37) % 65).to_i64())); items.push(int(i.to_i64())) }
+    let got = sorted_by(items.clone(), keys.clone())?
+    for i in 0..got.len() - 1 { assert less(keys[got[i].as_i64().to_u64()], keys[got[i + 1].as_i64().to_u64()])? || equal(keys[got[i].as_i64().to_u64()], keys[got[i + 1].as_i64().to_u64()]) }
+    // A descending run and a stable order for equal keys.
+    let same: Vec<Value> = [int(1), text("a"), int(1), text("b")]
+    let k2: Vec<Value> = [int(1), int(1), int(1), int(1)]
+    assert show(list(sorted_by(same, k2)?)) == "[1, 'a', 1, 'b']"
+}

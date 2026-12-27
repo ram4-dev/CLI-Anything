@@ -1,5 +1,5 @@
 """Random values, numbers, XML and dates through CPython and the Blood kit: every answer must be the same text."""
-import datetime, hashlib, json, random, struct, subprocess, sys
+import copy, datetime, hashlib, json, operator, random, struct, subprocess, sys
 from xml.etree import ElementTree as ET
 from defusedxml.ElementTree import fromstring as defused
 ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1); N = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
@@ -62,10 +62,14 @@ def py_value():
     if k == 7: return [py_value() for _ in range(R.randrange(3))]
     return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
 def py_q():
-    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float"])
+    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append", "pixels"])
     v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
     d = py_value(); b = R.choice([0, 1, 2, -3, 7]); x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
-    q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": float(b), "x": x}
+    # Keys of mixed types, and lists long enough to reach merging (minrun is 32..64) and galloping.
+    pool = [py_value() for _ in range(R.randrange(1, 5))]
+    if R.random() < .3: pool = [R.randrange(3), float(R.randrange(3)) + 0.5, "a", None, R.randrange(3)]
+    ks = [R.choice(pool) for _ in range(R.choice([0, 1, 2, 3, 4, 5, 8, 20, 70, 200]))]
+    q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": float(b), "x": x, "ks": ks}
     if op == "get": want = py_ans(lambda: getattr(v, "get")(k, d))
     elif op == "member": want = py_ans(lambda: v[k])
     elif op == "nth": want = py_ans(lambda: v[i])
@@ -79,7 +83,11 @@ def py_q():
     elif op == "div_int": want = py_ans(lambda: v / b)
     elif op == "div_float": want = py_ans(lambda: v / x)
     elif op == "int": want = py_ans(lambda: int(v))
-    else: want = py_ans(lambda: float(v))
+    elif op == "float": want = py_ans(lambda: float(v))
+    elif op == "sorted": want = py_ans(lambda: sorted(ks))
+    elif op == "put": want = py_ans(lambda: (operator.setitem(vv := copy.deepcopy(v), k, d), vv)[1])
+    elif op == "append": want = py_ans(lambda: (vv := copy.deepcopy(v), vv[k].append(d), vv)[2])
+    else: want = py_ans(lambda: float(min(max(int(x), -10**15), 10**15)))
     return q, want
 Q = []
 for _ in range(N):
