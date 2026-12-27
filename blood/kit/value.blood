@@ -163,7 +163,7 @@ priv fn take_digits(s: str, mut at: u64, mut out: str) -> bool {
 }
 /// `int(s)`: spaces around, a sign and "1_000" are fine. None is Python's ValueError.
 pub fn parse_int(s: str) -> Option<Value> {
-    let t = strip(s)
+    let t = ascii_digits(ws_trim(s))
     let at: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
     let digits = ""
     if !take_digits(t, mut at, mut digits) || at < t.len() { return .None }
@@ -180,7 +180,7 @@ pub fn trunc(v: Value) -> Value {
 }
 /// `float(s)`. None is Python's ValueError.
 pub fn parse_float(s: str) -> Option<f64> {
-    let t = std.text.lower(strip(s))
+    let t = std.text.lower(ascii_digits(ws_trim(s)))
     let negative = t.starts_with("-")
     let at: u64 = if negative || t.starts_with("+") { 1 } else { 0 }
     let word = t[at..t.len()].clone()
@@ -275,6 +275,7 @@ pub fn str_repr(s: str) -> str {
         else if c == 9 { out.push("\\t") }
         else if c == 39 && quote == "'" { out.push("\\'") }
         else if c < 32 || (c >= 127 && c <= 160) || c == 173 { out.push("\\x"); out.push(hex(c, 2)) }
+        else if c >= 0x10000 && !printable_wide(c) { out.push("\\U"); out.push(hex(c, 8)) }
         else if unprintable(c) { out.push("\\u"); out.push(hex(c, 4)) }
         else { std.text.push_scalar(mut out, c) }
     }
@@ -328,6 +329,14 @@ pub fn strip(s: str) -> str {
 priv fn unprintable(c: u32) -> bool {
     c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f)
         || c == 0x3000 || c == 0xfeff || (c >= 0xe000 && c <= 0xf8ff) || c >= 0xfff0 && c <= 0xfffb
+}
+/// In the planes above the basic one, `repr` escapes tags, variation selectors, private use and unassigned ends;
+/// the table of assigned scalars isn't here, so what looks like text (letters, marks, pictures) stays.
+priv fn printable_wide(c: u32) -> bool {
+    if (c >= 0xe0000 && c <= 0xe007f) || (c >= 0xe0100 && c <= 0xe01ef) { return false }
+    if (c >= 0xf0000 && c <= 0xffffd) || (c >= 0x100000 && c <= 0x10fffd) { return false }
+    if c >= 0x10fffe { return false }
+    c >= 0x10000
 }
 priv fn hex(n: u32, width: u64) -> str {
     let digits = "0123456789abcdef"

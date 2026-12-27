@@ -104,3 +104,28 @@ test "sorted_by compares like CPython's timsort: mixed keys name the same pair" 
     let k2: Vec<Value> = [int(1), int(1), int(1), int(1)]
     assert show(list(sorted_by(same, k2)?)) == "[1, 'a', 1, 'b']"
 }
+
+test "int and float read Unicode digits and refuse control spaces as Python does" {
+    assert v_said(try { to_int(text("١٢"))? }) == "ok:12"
+    assert v_said(try { to_int(text("１_２"))? }) == "ok:12"
+    assert v_said(try { to_int(text("\u{a0} ٧ "))? }) == "ok:7"
+    assert v_said(try { to_int(text("\u{1c}12"))? }) == "ValueError: invalid literal for int() with base 10: '\\x1c12'"
+    assert v_said(try { to_int(text("12\u{1f}"))? }) == "ValueError: invalid literal for int() with base 10: '12\\x1f'"
+    assert f_said(try { to_float(text("١.٥e٢"))? }) == "ok:150.0"
+    assert f_said(try { to_float(text("\u{1c}1"))? }) == "ValueError: could not convert string to float: '\\x1c1'"
+    assert f_said(try { to_float(text("١_٢"))? }) == "ok:12.0"
+    assert f_said(try { to_float(text("١__٢"))? }) == "ValueError: could not convert string to float: '١__٢'"
+}
+
+test "str_repr escapes what Python repres as escapes" {
+    let cases: Vec<(str, str)> = [
+        ("a\u{a0}b", "'a\\xa0b'"), ("a\u{3000}b", "'a\\u3000b'"), ("a\u{feff}b", "'a\\ufeffb'"),
+        ("a\u{200b}b", "'a\\u200bb'"), ("a\u{2060}b", "'a\\u2060b'"), ("a\u{1680}b", "'a\\u1680b'"), ("a\u{2028}b", "'a\\u2028b'"),
+        ("a\u{7f}b", "'a\\x7fb'"), ("a\u{ad}b", "'a\\xadb'"), ("a\u{85}b", "'a\\x85b'"), ("a\u{1}b", "'a\\x01b'"),
+        ("a\u{1f5fa}b", "'a\u{1f5fa}b'"), ("a\u{e0001}b", "'a\\U000e0001b'"), ("a\u{300}b", "'a\u{300}b'"),
+        ("a\u{e000}b", "'a\\ue000b'"),
+    ]
+    for c in cases { assert str_repr(c.0) == c.1 }
+    // Unassigned or private scalars above U+FFFF (U+10FFFD, a tag in U+E0000) and unassigned ones below (U+D7FF) escape
+    // in Python; the table of all scalars is not here, so only the tags and private-use blocks are copied.
+}
