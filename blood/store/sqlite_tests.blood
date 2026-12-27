@@ -265,7 +265,37 @@ test "named parameters fail like CPython's sequence bindings, and duplicate colu
     }
 }
 
-test "waits for another writer up to the busy timeout" {
+/// A Python writer that holds a real write transaction for `seconds`, then commits. It writes a row so
+/// both rollback-journal mode and WAL have a journal the other connection has to wait for. It runs in
+/// the background and the pid is returned; the test waits for `dir/locked_<mode>` before touching the file.
+fn hold_writer(dir: str, path: str, mode: str, seconds: f64) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let script = r#"
+import sqlite3, sys, time
+mode, path, ready, seconds, tag = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), int(sys.argv[5])
+c = sqlite3.connect(path, isolation_level=None)
+if mode == "wal":
+    c.execute("PRAGMA journal_mode=WAL")
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO t(x) VALUES(?)", (tag,))
+open(ready, "w").close()
+time.sleep(seconds)
+if mode == "wal":
+    c.execute("COMMIT")
+else:
+    c.execute("COMMIT")
+open(ready.replace("locked_", "unlocked_"), "w").close()
+c.close()
+"#
+    let w = try kit.write_text("$dir/holder.py", script)
+    match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
+    std.sys.Fs.remove("$dir/locked_$mode") catch { _ => () }
+    std.sys.Fs.remove("$dir/unlocked_$mode") catch { _ => () }
+    let line = "python3 \"$dir/holder.py\" \"$mode\" \"$path\" \"$dir/locked_$mode\" \"$seconds\" 900 >/dev/null 2>&1 & echo $!"
+    let ran = try kit.run(["/bin/sh", "-c", line], 10)
+    match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
+}
+
+test "waits for another writer: open, open_rw, rollback journal and WAL, and the content is all there" {
     provide { std.sys.Host } {
         let dir = folder("busy")?
         let path = "$dir/app.db"
@@ -275,30 +305,144 @@ test "waits for another writer up to the busy timeout" {
             let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
             db.commit()?
         }
-        // A child takes the write lock for about a second and releases it on its own.
-        let py = r#"
-import sqlite3, sys, time
-c = sqlite3.connect(sys.argv[1])
-c.execute('BEGIN IMMEDIATE')
-open(sys.argv[2], 'w').close()
-time.sleep(0.8)
-c.rollback()
-c.close()
-"#
-        kit.write_text("$dir/holder.py", py)?
-        let started = kit.run(["python3", "$dir/holder.py", path.clone(), "$dir/locked"], 10)?
-        assert started.code == 0
-        assert wait_for("$dir/locked", 10_000)
+        // Rollback-journal mode, read-only open: another process writes inside a transaction for 1 s.
+        assert hold_writer(dir, path.clone(), "delete", 1.0)?.code == 0
+        assert wait_for("$dir/locked_delete", 10_000)
+        let t0 = std.sys.Clock.now()
+        let ro = open(path)?
+        defer Db.close(move ro)
+        assert (std.sys.Clock.now() - t0) / 1_000_000 >= 600
+        assert wait_for("$dir/unlocked_delete", 5_000)
+        // Rollback-journal mode, writable open: same wait, then our row lands too.
+        assert hold_writer(dir, path.clone(), "delete", 1.0)?.code == 0
+        assert wait_for("$dir/locked_delete", 10_000)
+        let t0b = std.sys.Clock.now()
         let db = open_rw(path)?
         defer Db.close(move db)
-        let done: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(1)", [])
-        match done {
+        assert (std.sys.Clock.now() - t0b) / 1_000_000 >= 600
+        let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+        db.commit()?
+        assert wait_for("$dir/unlocked_delete", 5_000)
+
+        // WAL: a Python process holds the write lock for 1 s; our implicit transaction retries.
+        kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0
+        assert hold_writer(dir, path.clone(), "wal", 1.0)?.code == 0
+        assert wait_for("$dir/locked_wal", 10_000)
+        let t1 = std.sys.Clock.now()
+        let db2 = open_rw(path)?
+        defer Db.close(move db2)
+        match (try db2.execute("INSERT INTO t(x) VALUES(2)", [])) {
             .Ok(_) => assert true,
             .Err(e) => assert false,
         }
-        db.commit()?
-        assert db.query("SELECT count(*) AS n FROM t", [])?[0].values[0] == kit.int(1)
+        db2.commit()?
+        assert !db2.in_transaction()
+        assert (std.sys.Clock.now() - t1) / 1_000_000 >= 600
+
+        // Final content: the Python writers' rows and both of ours, in order.
+        let checker = open(path)?
+        defer Db.close(move checker)
+        let rows = checker.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows.len() == 5
+        assert kit.show(rows[0].values[0]) == "1"
+        assert kit.show(rows[1].values[0]) == "2"
+        assert kit.show(rows[2].values[0]) == "900"
+        assert kit.show(rows[3].values[0]) == "900"
+        assert kit.show(rows[4].values[0]) == "900"
         std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fails at once" {
+    provide { std.sys.Host } {
+        let dir = folder("busy-timeout")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            db.commit()?
+        }
+        let started = hold_writer(dir, path.clone(), "delete", 0.7)?
+        assert started.code == 0
+        assert wait_for("$dir/locked_delete", 10_000)
+        // Zero timeout: fails without waiting.
+        let t0 = std.sys.Clock.now()
+        match (try open_with_timeout(path, 0)) {
+            .Ok(db) => { Db.close(move db); assert false },
+            .Err(e) => assert e.kind == "OperationalError" && e.message == "database is locked",
+        }
+        assert (std.sys.Clock.now() - t0) / 1_000_000 < 200
+        // 10 s timeout waits out the rest of the hold.
+        let t1 = std.sys.Clock.now()
+        let db = open_rw_with_timeout(path, 10_000)?
+        defer Db.close(move db)
+        assert (std.sys.Clock.now() - t1) / 1_000_000 >= 300
+        let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
+        db.commit()?
+        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "several writers at once, Python and Blood, in WAL: every row lands once" {
+    provide { std.sys.Host } {
+        let dir = folder("writers")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            db.commit()?
+        }
+        kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0
+        let script = r#"
+import sqlite3, sys, time
+path, who = sys.argv[1], int(sys.argv[2])
+c = sqlite3.connect(path, isolation_level=None, timeout=30)
+for i in range(10):
+    for attempt in range(400):
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO t(x) VALUES(?)", (who * 1000 + i,))
+            c.execute("COMMIT")
+            break
+        except sqlite3.OperationalError:
+            try: c.execute("ROLLBACK")
+            except Exception: pass
+            time.sleep(0.01)
+c.close()
+"#
+        kit.write_text("$dir/pywriter.py", script)?
+        let sh = r#"
+(setsid python3 "$1/pywriter.py" "$2" 8 >/dev/null 2>&1; setsid python3 "$1/pywriter.py" "$2" 9 >/dev/null 2>&1; echo done > "$1/pywriters_done") >/dev/null 2>&1 < /dev/null &
+"#
+        let started = kit.run(["/bin/sh", "-c", sh, "sh", dir.clone(), path.clone()], 10)?
+        assert started.code == 0
+        // Blood writes its rows while the two Python writers run; each write gets a fresh open and
+        // waits out locks, so interleaved opens and WAL lock waits are both exercised.
+        for who in 1..4 {
+            let db = open_rw_with_timeout(path, 10_000)?
+            defer Db.close(move db)
+            for i in 0..10 {
+                let _ = db.execute("INSERT INTO t(x) VALUES(?)", [kit.int((who * 1000 + i).to_i64())])?
+                db.commit()?
+            }
+        }
+        assert wait_for("$dir/pywriters_done", 30_000)
+        let checker = open(path)?
+        defer Db.close(move checker)
+        let rows = checker.query("SELECT x FROM t", [])?
+        assert rows.len() == 50
+        let seen: Vec<str> = []
+        for r in rows {
+            let v = kit.show(r.values[0])
+            assert !seen.contains(v)
+            seen.push(v)
+        }
         std.sys.Fs.remove_tree(dir)?
     }
 }

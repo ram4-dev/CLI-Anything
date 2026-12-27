@@ -19,6 +19,7 @@ pub struct Exec {
 pub linear struct Db {
     priv inner: bsqlite.Database,
     priv rw: bool,
+    priv timeout_ms: i64,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -94,26 +95,69 @@ priv fn stamp_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let inner = bsqlite.Database.open(path) catch { e => fail open_error_at(path, e, false) }
-    inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
-    Db { inner, rw: false }
+pub const DEFAULT_TIMEOUT_MS: i64 = 5000
+pub const MAX_TIMEOUT_MS: i64 = 2_147_483_647
+
+priv fn clamp_timeout(ms: i64) -> i64 { std.num.clamp(ms, 0, MAX_TIMEOUT_MS) }
+
+/// Opens a read-only database, waiting up to `timeout_ms` for another writer to let go. A write
+/// transaction in another process holds a lock that `bsqlite` cannot open across, so the open is
+/// retried until the timeout, as CPython's sqlite3 waits for locks.
+pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timeout = clamp_timeout(timeout_ms)
+    let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
+    loop {
+        let attempt = try bsqlite.Database.open(path)
+        match attempt {
+            .Ok(inner) => {
+                inner.set_busy_timeout(std.time.millis(timeout))
+                break Db { inner, rw: false, timeout_ms: timeout }
+            },
+            .Err(e) => {
+                if !(e is .Busy) { fail open_error_at(path, e, false) }
+                if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+        }
+    }
 }
 
-pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn open(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    open_with_timeout(path, DEFAULT_TIMEOUT_MS)?
+}
+
+/// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
+pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timeout = clamp_timeout(timeout_ms)
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
-        inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
-        return Db { inner, rw: true }
+        inner.set_busy_timeout(std.time.millis(timeout))
+        return Db { inner, rw: true, timeout_ms: timeout }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
     if !parent.is_empty() && !kit.is_dir(parent) {
         fail Error { kind: "OperationalError", message: "unable to open database file" }
     }
-    let inner = bsqlite.Database.open_rw(path) catch { e => fail open_error_at(path, e, true) }
-    inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
-    Db { inner, rw: true }
+    let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
+    loop {
+        let attempt = try bsqlite.Database.open_rw(path)
+        match attempt {
+            .Ok(inner) => {
+                inner.set_busy_timeout(std.time.millis(timeout))
+                break Db { inner, rw: true, timeout_ms: timeout }
+            },
+            .Err(e) => {
+                if !(e is .Busy) { fail open_error_at(path, e, true) }
+                if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+        }
+    }
+}
+
+pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    open_rw_with_timeout(path, DEFAULT_TIMEOUT_MS)?
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
@@ -226,11 +270,9 @@ priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     false
 }
 
-/// How long a connected database waits for another writer to finish, as CPython's sqlite3.connect does.
-pub const DEFAULT_TIMEOUT_MS: i64 = 5000
-
 pub fn Db.set_busy_timeout(mut db: Db, ms: i64) {
-    let clamped = std.num.clamp(ms, 0, 2_147_483_647)
+    let clamped = clamp_timeout(ms)
+    db.timeout_ms = clamped
     db.inner.set_busy_timeout(std.time.millis(clamped))
 }
 
@@ -270,10 +312,51 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     let returning = is_dml && has_word(toks, "RETURNING")
     let write = is_dml || is_ddl || (is_pragma && sql.contains("="))
     if is_dml && !db.in_transaction() {
-        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
-        match began {
-            .Ok(_) => (),
-            .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
+        // An implicit transaction of our own: if another writer holds the WAL write lock, the engine
+        // refuses the first write with Busy and the snapshot is stale. Nothing was committed, so roll
+        // back and start again until the connection's timeout runs out, as CPython does.
+        let deadline = std.sys.Clock.now() + db.timeout_ms.to_u64() * 1_000_000
+        loop {
+            let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+            match began {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if e is .Busy && std.sys.Clock.now() < deadline {
+                        std.sys.Clock.sleep(std.time.millis(20))
+                        continue
+                    }
+                    fail map_error(mut db, "BEGIN", [], e, false)
+                },
+            }
+            if returning {
+                let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.returning_params(sql, owned.view_of())
+                match res {
+                    .Ok(rs) => {
+                        let rows = rows_to_dicts(rs)?
+                        return Exec { rows, changes: db.inner.changes(), last_insert_rowid: db.inner.last_insert_rowid() }
+                    },
+                    .Err(e) => {
+                        if e is .Busy && std.sys.Clock.now() < deadline {
+                            let _ = try db.inner.exec("ROLLBACK")
+                            std.sys.Clock.sleep(std.time.millis(20))
+                            continue
+                        }
+                        fail map_error(mut db, sql, params, e, write)
+                    },
+                }
+            }
+            let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+            match res {
+                .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
+                .Err(e) => {
+                    if e is .Busy && std.sys.Clock.now() < deadline && !db.inner.is_poisoned() {
+                        let _ = try db.inner.exec("ROLLBACK")
+                        std.sys.Clock.sleep(std.time.millis(20))
+                        continue
+                    }
+                    fail map_error(mut db, sql, params, e, write)
+                },
+            }
         }
     }
     if is_dml {
