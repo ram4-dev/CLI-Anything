@@ -37,6 +37,7 @@ _blood_env() {
   export BLOOD="$tool/blood" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$cache/pkgs"
   # One compiler store per checkout: worktrees don't share a lock.
   export BLOOD_DB_DIR="$cache/db/$(printf %s "$here" | cksum | cut -d' ' -f1)"
-  mkdir -p "$BLOOD_PKG_CACHE" "$cache/db"
+  # Blood refuses caches others can write to, which is what `mkdir` makes under a umask of 0002.
+  mkdir -p "$BLOOD_PKG_CACHE" "$cache/db" && chmod go-w "$cache" "$cache/db" "$BLOOD_PKG_CACHE"
 }
 _blood_env; _r=$?; unset -f _blood_env _get; unset _ver _uv; return $_r 2>/dev/null || exit $_r
