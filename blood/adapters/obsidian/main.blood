@@ -150,37 +150,40 @@ fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std
     }
 }
 
+/// What to print, or the failure the harness reports. `ca_error` is why OBSIDIAN_CA_FILE couldn't be read.
+fn serve(inv: kit.Invocation, js: bool, ca_error: str) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let host = inv.root.at("host").as_text()
+    let key = inv.root.at("api_key").as_text()
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if !ca_error.is_empty() { return .Err(kit.runtime_error(ca_error)) }
+    let s = Server { host: if host.is_empty() { DEFAULT_HOST } else { host }, key: if key.is_empty() { std.sys.Env.var("OBSIDIAN_API_KEY") ?? "" } else { key } }
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, js, s)? })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            let js = inv.root.at("use_json").truthy()
-            let host = inv.root.at("host").as_text()
-            let key = inv.root.at("api_key").as_text()
-            inv.ready()?
-            let s = Server { host: if host.is_empty() { DEFAULT_HOST } else { host }, key: if key.is_empty() { std.sys.Env.var("OBSIDIAN_API_KEY") ?? "" } else { key } }
-            try {
-                let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-                let answer = if std.sys.Env.var_non_empty("OBSIDIAN_CA_FILE") is .Some(ca) {
-                    let pem = std.sys.Fs.read_text(ca) catch { _ => fail kit.runtime_error("Cannot read OBSIDIAN_CA_FILE: $ca") }
-                    provide { PinnedRoot(pem), http.DnsLookup, http.ClientFetch(config) } { run(inv, js, s)? }
-                } else {
-                    provide { http.DnsLookup, http.ClientFetch(config) } { run(inv, js, s)? }
-                }
-                std.sys.Stdio.write_out(answer)?
-                0
-            } catch {
-                kit.Fail { kind, message } => {
-                    let label = if kind == "RuntimeError" { "runtime_error" } else { kind.clone() }
-                    if js { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n")? }
-                    else { std.sys.Stdio.eprintln("Error: $message") }
-                    1
-                },
-                _ => ?,
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let naming = kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep_all: true }
+        let pem = ""
+        let has_ca = false
+        let ca_error = ""
+        if std.sys.Env.var_non_empty("OBSIDIAN_CA_FILE") is .Some(ca) {
+            pem = std.sys.Fs.read_text(ca) catch { _ => { ca_error = "Cannot read OBSIDIAN_CA_FILE: $ca"; "" } }
+            has_ca = ca_error.is_empty()
+        }
+        if has_ca {
+            provide { PinnedRoot(pem), http.DnsLookup, http.ClientFetch(config) } {
+                kit.start(SPEC, naming, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js, ca_error.clone()) })
             }
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } => 1,
+        } else {
+            provide { http.DnsLookup, http.ClientFetch(config) } {
+                kit.start(SPEC, naming, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js, ca_error.clone()) })
+            }
         }
     }
 }
