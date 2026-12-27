@@ -230,6 +230,7 @@ def main():
             {"method": "GET", "url": "/echo?a=1", "params": "q=%C3%B1"},
             {"method": "GET", "url": "/echo?x=1&", "params": {"a": "1"}},
             {"method": "GET", "url": "/echo", "params": {"a": True, "b": 1.0}},
+            {"method": "GET", "url": "/echo", "params": {"a": [1, None, 2], "b": [None], "c": [[1, None], 3], "d": [{"x": 1}, None]}},
         ])))
         # 2. headers
         cases.append(("headers", scenario(H, [
@@ -249,6 +250,7 @@ def main():
             {"method": "POST", "url": "/echo", "data": {"a": {"k": 1, "j": 2}}},
             {"method": "POST", "url": "/echo", "data": {"a": 1}, "json": {"b": 2}},
             {"method": "POST", "url": "/echo", "data": {"a": "x", "b": "y"}},
+            {"method": "POST", "url": "/echo", "data": {"a": [1, None, 2], "b": [None], "c": [[1, None], 3]}},
         ])))
         # 5. multipart
         b64 = lambda b: base64.b64encode(b).decode()
@@ -263,6 +265,7 @@ def main():
             {"method": "POST", "url": "/echo", "files": [{"field": "file", "filename": "c\r\nX-Inj: 1.txt", "data_b64": b64(b"x")}]},
             {"method": "POST", "url": "/echo", "files": [{"field": 'n"me\r\n', "filename": "f.txt", "data_b64": b64(b"y")}]},
             {"method": "POST", "url": "/echo", "files": [{"field": "f", "filename": "a.txt", "content_type": "text/plain", "data_b64": b64(b"1")}], "data": {"k": "v"}},
+            {"method": "POST", "url": "/echo", "files": [{"field": "f", "filename": "a.txt", "data_b64": b64(b"1")}], "data": {"a": [1, None, 2], "b": [None], "c": [[1, 2]]}},
         ])))
         # 5c. requests rejects a string data with files
         cases.append(("files with string data", scenario(H, [

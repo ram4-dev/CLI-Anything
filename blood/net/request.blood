@@ -28,6 +28,7 @@ priv fn expand_scalar(v: kit.Value) -> Option<Vec<str>> {
             let out: Vec<str> = []
             for item in items {
                 match item {
+                    .Null => continue,
                     .List(inner) => for x in inner { out.push(kit.show(x)) },
                     .Dict(d) => for k in d.keys { out.push(k.clone()) },
                     other => out.push(kit.show(other)),
@@ -217,6 +218,40 @@ priv fn build_multipart(fields: Vec<(str, str)>, files: Vec<File>) -> (Vec<u8>, 
     (move body, "multipart/form-data; boundary=$boundary")
 }
 
+/// Multipart text fields as requests' _encode_files builds them: a scalar is one field, a dict
+/// iterates its keys, a list iterates its items without flattening nested lists (they become
+/// str(item), like "[1, 2]"), and None is skipped.
+priv fn multipart_fields(data: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match data {
+        .Dict(d) => {
+            for i in 0..d.keys.len() {
+                match d.values[i].clone() {
+                    .Null => (),
+                    .List(items) => for item in items { if !(item is .Null) { out.push((d.keys[i].clone(), kit.show(item))) } },
+                    .Dict(v) => for k in v.keys { out.push((d.keys[i].clone(), k.clone())) },
+                    other => out.push((d.keys[i].clone(), kit.show(other))),
+                }
+            }
+        },
+        .List(items) => {
+            for item in items {
+                let pair: Vec<kit.Value> = item.items()
+                if pair.len() < 2u64 { continue }
+                let key: str = kit.show(pair[0])
+                match pair[1].clone() {
+                    .Null => (),
+                    .List(vs) => for v in vs { if !(v is .Null) { out.push((key.clone(), kit.show(v))) } },
+                    .Dict(v) => for k in v.keys { out.push((key.clone(), k.clone())) },
+                    other => out.push((key.clone(), kit.show(other))),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
 /// The body and the content type requests would produce, or `None` for no body.
 priv fn body_of(body: Option<str>, data: kit.Value, json: kit.Value, files: Vec<File>) -> (Option<Vec<u8>>, Option<str>) fails { Error } {
     if body is .Some(raw) {
@@ -226,7 +261,7 @@ priv fn body_of(body: Option<str>, data: kit.Value, json: kit.Value, files: Vec<
     }
     if !files.is_empty() {
         if data is .Str(_) { fail Error.Other { detail: "Data must not be a string." } }
-        let fields: Vec<(str, str)> = value_pairs(data)
+        let fields: Vec<(str, str)> = multipart_fields(data)
         let (mp_body, ct): (Vec<u8>, str) = build_multipart(fields, files)
         return (.Some(move mp_body), .Some(ct))
     }
