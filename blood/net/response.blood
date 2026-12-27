@@ -12,8 +12,9 @@ priv fn charset_param(content_type: str) -> Option<str> {
         let pair = trimmed.split_once("=") catch { std.NotFound { .. } => continue }
         let key: str = strip_chars(pair.before)
         if std.text.eq_ignore_ascii_case(key, "charset") {
-            let v: str = strip_chars(pair.after)
-            if !v.is_empty() { found = Option.Some(v.clone()) }
+            // An empty charset= is kept: requests returns it as '', and .text then decodes
+            // as UTF-8 with replacement (LookupError falls back to str(content)).
+            found = Option.Some(strip_chars(pair.after))
         }
     }
     found
@@ -36,7 +37,7 @@ priv fn is_strip_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == 10u8 || b =
 /// requests does (`Text/Plain` is not matched); anything else is left empty for the caller to guess.
 pub fn header_encoding(content_type: str) -> str {
     if content_type.is_empty() { return "" }
-    if charset_param(content_type) is .Some(c) { return c }
+    if charset_param(content_type) is .Some(c) { return c.clone() }
     let semi = content_type.find(";") catch { std.NotFound { .. } => content_type.len }
     let mime: str = content_type[0..semi].clone()
     if mime.contains("text") { return "ISO-8859-1" }
@@ -133,6 +134,7 @@ pub fn response_encoding(content_type: str) -> str {
 /// one; otherwise guessed — ASCII is ASCII, valid UTF-8 is UTF-8, valid UTF-16 with a BOM is
 /// UTF-16, and anything else is ISO-8859-1.
 pub fn decode_text(bytes: [u8], content_type: str) -> str {
+    if charset_param(content_type) is .Some(c) { return decode_with(bytes, c) }
     let enc: str = header_encoding(content_type)
     if !enc.is_empty() { return decode_with(bytes, enc) }
     decode_guess(bytes)

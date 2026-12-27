@@ -72,6 +72,8 @@ class H(http.server.BaseHTTPRequestHandler):
             "/text/json-charset": (json.dumps({"a": "ñ"}, ensure_ascii=True).encode(), "application/json; charset=ISO-8859-1"),
             "/text/plusjson": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "application/vnd.api+json"),
             "/text/upper": ("ñandú 🗺".encode(), "Text/Plain"),
+            "/text/empty-charset": (b"\xf1and\xfa", "text/plain; charset="),
+            "/text/empty-charset-json": (b"\xf1and\xfa", "application/json; charset="),
             "/text/json-upper": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "Application/JSON"),
         }
         if route in texts:
