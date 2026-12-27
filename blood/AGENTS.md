@@ -29,8 +29,10 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 ## The shape of `main.blood`
 `kit.start(SPEC, naming, body)` is the whole startup: it parses the command line (answering `--help`, `--describe`
 and usage errors), reads the root option that asks for JSON, runs `body`, prints the `Outcome` it returns and
-reports the `kit.Fail` it returns or raises. Nothing in an adapter parses `argv`, prints an error envelope or
-calls `kit.leave` on its own. The body is the adapter's function, with `inv.ready()` inside it after the root
+reports the `kit.Fail` it returns: a failure thrown in the body is caught there and returned as `.Err`, since an
+open failure row can't cross the callback. Nothing in an adapter parses `argv`, prints an error envelope or calls
+`kit.leave` on its own. `Outcome.Done` has `out` (through `kit.echo`, which drops terminal codes like `click.echo`),
+`raw` (through `sys.stdout.write`, codes kept: a streamed answer) and `err` (stderr, through `kit.echo_err`). The body is the adapter's function, with `inv.ready()` inside it after the root
 callback's work, because Click reports a bad option only after the root callback has run.
 
 ```blood

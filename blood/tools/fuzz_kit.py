@@ -57,7 +57,7 @@ def py_ans(f):
 def py_value():
     k = R.randrange(9)
     if k < 3: return num()
-    if k < 5: return txt(6, bad="'") if R.random() < .5 else "".join(R.choice("01ab ñ-+9 ") for _ in range(R.randrange(5)))
+    if k < 5: return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c") for _ in range(R.randrange(6)))
     if k in (5, 6): return R.choice([None, True, False])
     if k == 7: return [py_value() for _ in range(R.randrange(3))]
     return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
