@@ -241,6 +241,81 @@ test "reports sqlite3's usual errors and messages" {
     }
 }
 
+test "named parameters fail like CPython's sequence bindings, and duplicate columns keep the first" {
+    provide { std.sys.Host } {
+        let db = open_rw(":memory:")?
+        defer Db.close(move db)
+        let r: Result<Exec, Error> = try db.execute("SELECT :x", [kit.int(5)])
+        assert err_is(r, "ProgrammingError", "Binding 1 (':x') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders.")
+        let r: Result<Exec, Error> = try db.execute("SELECT ?, :x", [kit.int(1), kit.int(2)])
+        assert err_is(r, "ProgrammingError", "Binding 2 (':x') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders.")
+        let r: Result<Exec, Error> = try db.execute("SELECT :x, :y", [kit.int(1)])
+        assert err_is(r, "ProgrammingError", "Incorrect number of bindings supplied. The current statement uses 2, and there are 1 supplied.")
+        let rows = db.query("SELECT 1 AS a, 2 AS a", [])?
+        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+        let r: Result<Exec, Error> = try db.execute("SELECT abs(-9223372036854775808)", [])
+        assert err_is(r, "OperationalError", "integer overflow")
+        let r: Result<Exec, Error> = try db.execute("SELECT 1;;", [])
+        assert err_is(r, "ProgrammingError", "You can only execute one statement at a time.")
+        let rows = db.query(";", [])?
+        assert rows.is_empty()
+        let r: Result<Exec, Error> = try db.execute("SELECT 1 AS a, 2 AS b", [])
+        let ok = match r { .Ok(_) => true, .Err(_) => false }
+        assert ok
+    }
+}
+
+test "waits for another writer up to the busy timeout" {
+    provide { std.sys.Host } {
+        let dir = folder("busy")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            db.commit()?
+        }
+        // A child takes the write lock for about a second and releases it on its own.
+        let py = r#"
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+c.execute('BEGIN IMMEDIATE')
+open(sys.argv[2], 'w').close()
+time.sleep(0.8)
+c.rollback()
+c.close()
+"#
+        kit.write_text("$dir/holder.py", py)?
+        let started = kit.run(["python3", "$dir/holder.py", path.clone(), "$dir/locked"], 10)?
+        assert started.code == 0
+        assert wait_for("$dir/locked", 10_000)
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        let done: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(1)", [])
+        match done {
+            .Ok(_) => assert true,
+            .Err(e) => assert false,
+        }
+        db.commit()?
+        assert db.query("SELECT count(*) AS n FROM t", [])?[0].values[0] == kit.int(1)
+        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "VACUUM inside a transaction is refused like CPython" {
+    provide { std.sys.Host } {
+        let db = open_rw(":memory:")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE t(a INTEGER)", [])?
+        db.commit()?
+        db.begin()?
+        let r: Result<Exec, Error> = try db.execute("VACUUM", [])
+        db.rollback()?
+        assert err_is(r, "OperationalError", "cannot VACUUM from within a transaction")
+    }
+}
+
 fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     match (try open_rw(path)) {
         .Ok(db) => { Db.close(move db); false },
@@ -337,6 +412,15 @@ test "reads WAL frames of a database another process holds open, respects its lo
             db.commit()?
             let check = db.query("PRAGMA integrity_check", [])?
             assert check.len() == 1 && cell(check[0], "integrity_check") == kit.text("ok")
+        }
+        {
+            let again = open(path)?
+            defer Db.close(move again)
+            let names = again.query("SELECT name FROM items ORDER BY name", [])?
+            assert names.len() == 3
+            assert cell(names[0], "name") == kit.text("after-lock")
+            assert cell(names[1], "name") == kit.text("from-blood")
+            assert cell(names[2], "name") == kit.text("from-python")
         }
 
         kit.write_text("$dir/done", "1")?

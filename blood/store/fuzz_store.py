@@ -305,7 +305,7 @@ def add_sqlite_cases():
         blood_path = os.path.join(tmp, f"sqlite-blood-{idx}.db")
         expected = run_py_sqlite(exp_path, ops)
 
-        def check(got, expected=expected, idx=idx, ops=ops):
+        def check(got, expected=expected, idx=idx, ops=ops, exp_path=exp_path, blood_path=blood_path):
             if "error" in got:
                 return f"sqlite {idx}: open error {got['error']}"
             res = got.get("results")
@@ -327,6 +327,34 @@ def add_sqlite_cases():
                         return f"sqlite {idx} op {i} {ops[i]}: changes py={exp['changes']} blood={g.get('changes')}"
                     if cmp_last and g.get("last") != exp["last"]:
                         return f"sqlite {idx} op {i} {ops[i]}: last py={exp['last']} blood={g.get('last')}"
+            # CPython must read the database Blood wrote: same schema, same rows, integrity ok.
+            def snapshot(path):
+                c = sqlite3.connect(path)
+                c.row_factory = sqlite3.Row
+                schema = sorted(tuple(r) for r in c.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+                try:
+                    rows = sorted((dict(r) for r in c.execute("SELECT id, name, n, k FROM t")), key=lambda r: (r["id"] is None, r["id"]))
+                except sqlite3.Error:
+                    rows = None
+                integrity = [r[0] for r in c.execute("PRAGMA integrity_check")]
+                c.close()
+                return schema, rows, integrity
+            cycle = 0
+            while True:
+                try:
+                    py_state = snapshot(exp_path)
+                    blood_state = snapshot(blood_path)
+                    break
+                except sqlite3.Error:
+                    cycle += 1
+                    if cycle > 2:
+                        return f"sqlite {idx}: CPython cannot read Blood's database"
+            if blood_state[2] != ["ok"]:
+                return f"sqlite {idx}: CPython integrity_check on Blood's database: {blood_state[2]}"
+            if blood_state[0] != py_state[0]:
+                return f"sqlite {idx}: CPython sees schema {blood_state[0]!r} != py {py_state[0]!r}"[:1500]
+            if blood_state[1] != py_state[1]:
+                return f"sqlite {idx}: CPython sees rows in Blood's database {blood_state[1]!r} != py {py_state[1]!r}"[:1500]
             return None
 
         add({"op": "sqlite", "path": blood_path, "mode": "rw", "ops": ops}, check)
@@ -347,15 +375,38 @@ def add_sqlite_cases():
 
 # ── TOML ────────────────────────────────────────────────────────────────────
 
-TOML_STRINGS = ["alpha", "b c", "ñandú 🗺", 'quote"x', "apos'x", "back\\slash", "a=b", "a#b", "", "  pad  ", "tab\there"]
+TOML_STRINGS = ["alpha", "b c", "ñandú 🗺", 'quote"x', "apos'x", "back\\slash", "a=b", "a#b", "", "  pad  ", "tab\there", "nl\nhere", "ctrl\x1b[0m", "bell\x07", "del\x7f", "cr\rhere"]
 
 
 def toml_basic(s):
-    return json.dumps(s, ensure_ascii=False)
+    # TOML basic strings escape control characters; JSON leaves DEL raw and uses different escapes.
+    out = ['"']
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif o < 0x20 or o == 0x7F:
+            out.append("\\u%04x" % o)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def toml_lit(s, literal):
-    if literal and "'" not in s and "\n" not in s and "\r" not in s:
+    if literal and "'" not in s and all(ord(c) >= 0x20 and ord(c) != 0x7F for c in s):
         return "'" + s + "'"
     return toml_basic(s)
 
@@ -442,12 +493,9 @@ def add_toml_cases():
         segs, kind, style, old = R.choice(leaves)
         path = path_str(segs)
         if kind == "string":
-            if style == "basic":
-                new = R.choice(TOML_STRINGS)
-                mode, val = "string", new
-            else:
-                new = R.choice(["alpha", "b c", "ñandú 🗺", "back\\slash", "a=b", "a#b", "", "  pad  "])
-                mode, val = "raw", toml_lit(new, True)
+            # Both styles go through the typed setter, so tomlkit's quote-style choice is compared too.
+            new = R.choice(TOML_STRINGS)
+            mode, val = "string", new
         elif kind == "int":
             new = R.randint(-100, 1000)
             mode, val = "int", new
