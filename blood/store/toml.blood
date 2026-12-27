@@ -1,0 +1,78 @@
+/// TOML through `toml`: parse to kit values and change or delete a value without touching comments, spacing or
+/// line endings, the way tomlkit does.
+namespace store.toml
+
+/// A TOML failure with a `kind` ("TOMLDecodeError", "NotFound", "Conflict").
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+priv fn edit_error(e: toml.EditError) -> Error {
+    match e {
+        .Parse { error } => Error { kind: "TOMLDecodeError", message: "line ${error.line} column ${error.col}: ${error.msg}" },
+        .NotFound { path } => Error { kind: "NotFound", message: "key '$path' not found" },
+        .Conflict { path, msg } => Error { kind: "Conflict", message: "$msg at '$path'" },
+    }
+}
+
+priv fn parse_error(e: toml.Error) -> Error {
+    Error { kind: "TOMLDecodeError", message: "line ${e.line} column ${e.col}: ${e.msg}" }
+}
+
+priv fn to_value(v: toml.Value) -> kit.Value {
+    match v {
+        .Str { v } => kit.text(v.clone()),
+        .Int { v } => kit.int(v),
+        .Float { v } => kit.float(v),
+        .Bool { v } => kit.boolean(v),
+        .DateTime { raw, .. } => kit.text(raw.clone()),
+        .Array { items } => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(to_value(item.clone())) }
+            kit.list(move out)
+        },
+        .Table { entries } => {
+            let d = kit.Dict.new()
+            for e in entries { d.set(e.key.clone(), to_value(e.value.clone())) }
+            kit.Value.Dict { dict: move d }
+        },
+    }
+}
+
+/// `tomlkit.parse`: tables are kit dicts in document order; date-times stay their source text.
+pub fn parse(text: str) -> kit.Value fails { Error } {
+    let v = toml.parse(text) catch { e => fail parse_error(e) }
+    to_value(v)
+}
+
+/// Replace the value at `path` with the TOML literal `raw_value`, keeping every other byte.
+pub fn set_value(text: str, path: str, raw_value: str) -> str fails { Error } {
+    toml.set_value(text, path, raw_value) catch { e => fail edit_error(e) }
+}
+
+/// Replace the value at `path` with a TOML basic string, keeping comments and layout.
+pub fn set_string(text: str, path: str, value: str) -> str fails { Error } {
+    toml.set_string_with(text, path, value, .V1_1) catch { e => fail edit_error(e) }
+}
+
+pub fn set_int(text: str, path: str, value: i64) -> str fails { Error } {
+    set_value(text, path, "$value")?
+}
+
+pub fn set_bool(text: str, path: str, value: bool) -> str fails { Error } {
+    set_value(text, path, if value { "true" } else { "false" })?
+}
+
+pub fn set_float(text: str, path: str, value: f64) -> str fails { Error } {
+    set_value(text, path, kit.float_repr(value))?
+}
+
+/// Remove `path`, keeping the comments on everything else.
+pub fn delete_path(text: str, path: str) -> str fails { Error } {
+    toml.delete_path(text, path) catch { e => fail edit_error(e) }
+}
+
+/// Canonical formatting, keeping comments (`toml.format`).
+pub fn format(text: str) -> str fails { Error } {
+    toml.format(text) catch { e => fail parse_error(e) }
+}

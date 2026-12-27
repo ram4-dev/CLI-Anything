@@ -1,0 +1,410 @@
+/// Maps bsqlite's closed error set to the class and message Python's sqlite3 raises for the usual cases.
+namespace store.sqlite
+
+priv struct RefTable { priv name: str, priv alias: str }
+
+priv fn is_rowid_name(name: str) -> bool {
+    same_name(name, "rowid") || same_name(name, "_rowid_") || same_name(name, "oid")
+}
+
+priv fn syntax_message(toks: Vec<Tok>, at: u64) -> str {
+    for t in toks {
+        if t.end > at { return "near \"${t.text}\": syntax error" }
+    }
+    "incomplete input"
+}
+
+priv fn cte_names(toks: Vec<Tok>) -> Vec<str> {
+    let out: Vec<str> = []
+    if first_word(toks) != "WITH" { return out }
+    let i: u64 = 1
+    while i < toks.len() {
+        if toks[i].kind == TK_WORD && (toks[i].upper == "RECURSIVE" || toks[i].upper == "SELECT") { i += 1; continue }
+        let .Some(name) = ident_at(toks, i) else { i += 1; continue }
+        let after = i + 1
+        if after < toks.len() && is_sym(toks[after], "(") { after = find_close(toks, after) + 1 }
+        if after < toks.len() && toks[after].kind == TK_WORD && toks[after].upper == "AS" {
+            out.push(name)
+            i = after + 1
+            if i < toks.len() && is_sym(toks[i], "(") { i = find_close(toks, i) + 1 }
+            if i < toks.len() && is_sym(toks[i], ",") { i += 1; continue }
+            break
+        }
+        break
+    }
+    out
+}
+
+priv fn ref_tables(toks: Vec<Tok>) -> Vec<RefTable> {
+    let out: Vec<RefTable> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == TK_SYM && t.text == "(" { depth += 1; i += 1; continue }
+        if t.kind == TK_SYM && t.text == ")" { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == 0 && t.kind == TK_WORD && (t.upper == "FROM" || t.upper == "JOIN" || t.upper == "INTO" || t.upper == "UPDATE") {
+            let .Some(pair) = qualified_at(toks, i + 1) else { i += 1; continue }
+            let name = pair.0
+            let j = pair.1
+            let with_alias = name.clone()
+            if j < toks.len() && toks[j].kind == TK_WORD && toks[j].upper == "AS" { j += 1 }
+            if j < toks.len() {
+                if ident_at(toks, j) is .Some(al) { with_alias = al; j += 1 }
+            }
+            out.push(RefTable { name, alias: with_alias })
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn table_for_qualifier(tables: Vec<TableCols>, refs: Vec<RefTable>, qual: str) -> Option<TableCols> {
+    for r in refs {
+        if same_name(r.alias, qual) || same_name(r.name, qual) {
+            if find_table(tables, r.name) is .Some(i) { return .Some(tables[i].clone()) }
+        }
+    }
+    if find_table(tables, qual) is .Some(i) { return .Some(tables[i].clone()) }
+    .None
+}
+
+priv fn in_list(items: Vec<str>, name: str) -> bool {
+    for s in items { if same_name(s, name) { return true } }
+    false
+}
+
+priv fn insert_column_list(toks: Vec<Tok>, table: TableCols) -> Option<(str, str)> {
+    let first = first_word(toks)
+    if first != "INSERT" { return .None }
+    let .Some(tname) = target_table(toks) else { return .None }
+    let into: u64 = toks.len()
+    for i in 0..toks.len() { if toks[i].kind == TK_WORD && toks[i].upper == "INTO" { into = i; break } }
+    if into == toks.len() { return .None }
+    let .Some(pair) = qualified_at(toks, into + 1) else { return .None }
+    let at = pair.1
+    if at >= toks.len() || !is_sym(toks[at], "(") { return .None }
+    let close = find_close(toks, at)
+    let ranges = expr_ranges(toks, at, close)
+    for rg in ranges {
+        if rg.0 < rg.1 {
+            if ident_at(toks, rg.0) is .Some(col) {
+                if column_named(table, col) is .None { return .Some((tname, col)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn missing_message(mut db: Db, sql: str, toks: Vec<Tok>) -> str needs { std.sys.Fs } {
+    let first = first_word(toks)
+    if first == "DROP" {
+        let kind: str = if toks.len() > 1 && toks[1].kind == TK_WORD { std.text.lower(toks[1].upper) } else { "" }
+        if toks.len() > 2 && toks[2].kind == TK_WORD && (toks[2].upper == "TABLE" || toks[2].upper == "INDEX" || toks[2].upper == "VIEW" || toks[2].upper == "TRIGGER") {
+            let obj = std.text.lower(toks[2].upper)
+            if ident_at(toks, 3) is .Some(name) { return "no such $obj: $name" }
+        }
+        if kind == "table" || kind == "index" || kind == "view" || kind == "trigger" {
+            if ident_at(toks, 2) is .Some(name) { return "no such $kind: $name" }
+        }
+    }
+    let tables = load_tables(mut db)
+    let ctes = cte_names(toks)
+    if first == "CREATE" {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && toks[i].upper == "ON" {
+                if i + 1 < toks.len() {
+                    if qualified_at(toks, i + 1) is .Some(pair) {
+                        let name = pair.0
+                        if find_table(tables, name) is .None && !in_list(ctes, name) {
+                            return "no such table: main.$name"
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let refs = ref_tables(toks)
+    for r in refs {
+        if same_name(r.name, "sqlite_master") || same_name(r.name, "sqlite_schema") { continue }
+        if in_list(ctes, r.name) { continue }
+        if find_table(tables, r.name) is .None { return "no such table: ${r.name}" }
+    }
+    // A column list on INSERT is the one place Python calls the table out.
+    if first == "INSERT" {
+        if target_table(toks) is .Some(tname) {
+            if find_table(tables, tname) is .Some(ti) {
+                if insert_column_list(toks, tables[ti]) is .Some(bad) {
+                    return "table ${bad.0} has no column named ${bad.1}"
+                }
+            }
+        }
+    }
+    let known_cols: Vec<str> = []
+    let allow: Vec<str> = []
+    for r in refs {
+        allow.push(r.name.clone())
+        allow.push(r.alias.clone())
+        if find_table(tables, r.name) is .Some(ti) {
+            for c in tables[ti].cols { known_cols.push(c.clone()) }
+        }
+    }
+    for c in ctes { allow.push(c.clone()) }
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == TK_WORD || t.kind == TK_IDQ {
+            let name = if t.kind == TK_WORD { t.text.clone() } else { unquote_ident(t) }
+            let u = t.upper.clone()
+            if t.kind == TK_WORD && is_keyword(u) {
+                if u == "AS" && i + 1 < toks.len() { i += 2; continue }
+                i += 1
+                continue
+            }
+            // table.column or table.*
+            if i + 2 < toks.len() && is_sym(toks[i + 1], ".") && (toks[i + 2].kind == TK_WORD || toks[i + 2].kind == TK_IDQ || is_sym(toks[i + 2], "*")) {
+                if is_sym(toks[i + 2], "*") { i += 3; continue }
+                let col = if toks[i + 2].kind == TK_WORD { toks[i + 2].text.clone() } else { unquote_ident(toks[i + 2]) }
+                if is_rowid_name(col) { i += 3; continue }
+                match table_for_qualifier(tables, refs, name) {
+                    .Some(tb) => {
+                        if column_named(tb, col) is .None { return "no such column: ${name}.${col}" }
+                    },
+                    .None => return "no such column: ${name}.${col}",
+                }
+                i += 3
+                continue
+            }
+            if i + 1 < toks.len() && is_sym(toks[i + 1], "(") {
+                if in_list(allow, name) || in_list(known_cols, name) || is_rowid_name(name) { i += 1; continue }
+                return "no such function: $name"
+            }
+            if in_list(allow, name) || in_list(known_cols, name) || is_rowid_name(name) { i += 1; continue }
+            return "no such column: $name"
+        }
+        i += 1
+    }
+    "no such table or column"
+}
+
+priv fn ambiguous_message(mut db: Db, toks: Vec<Tok>) -> str needs { std.sys.Fs } {
+    let tables = load_tables(mut db)
+    let refs = ref_tables(toks)
+    let ctes = cte_names(toks)
+    let allow: Vec<str> = []
+    for r in refs { allow.push(r.name.clone()); allow.push(r.alias.clone()) }
+    for c in ctes { allow.push(c.clone()) }
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind != TK_WORD && t.kind != TK_IDQ { continue }
+        let name = if t.kind == TK_WORD { t.text.clone() } else { unquote_ident(t) }
+        if t.kind == TK_WORD && is_keyword(t.upper) { continue }
+        if in_list(allow, name) || is_rowid_name(name) { continue }
+        if i + 1 < toks.len() && is_sym(toks[i + 1], ".") { continue }
+        let owners: u64 = 0
+        for r in refs {
+            if find_table(tables, r.name) is .Some(ti) {
+                if column_named(tables[ti], name) is .Some(_) { owners += 1 }
+            }
+        }
+        if owners >= 2 { return "ambiguous column name: $name" }
+    }
+    "ambiguous column name"
+}
+
+priv fn unsupported_message(toks: Vec<Tok>) -> str {
+    if has_pair(toks, "WITH", "RECURSIVE") { return "WITH RECURSIVE is not supported by bsqlite" }
+    if has_pair(toks, "ATTACH", "DATABASE") || has_word(toks, "ATTACH") { return "ATTACH is not supported by bsqlite" }
+    if has_word(toks, "DETACH") { return "DETACH is not supported by bsqlite" }
+    if has_word(toks, "ANALYZE") { return "ANALYZE is not supported by bsqlite" }
+    if has_word(toks, "EXPLAIN") { return "EXPLAIN is not supported by bsqlite" }
+    if has_pair(toks, "VACUUM", "INTO") { return "VACUUM INTO is not supported by bsqlite" }
+    if has_word(toks, "REGEXP") { return "REGEXP is not supported by bsqlite" }
+    if has_word(toks, "TEMP") || has_word(toks, "TEMPORARY") { return "TEMP objects are not supported by bsqlite" }
+    if has_pair(toks, "RIGHT", "JOIN") { return "RIGHT JOIN is not supported by bsqlite" }
+    if has_pair(toks, "FULL", "JOIN") { return "FULL JOIN is not supported by bsqlite" }
+    if has_pair(toks, "NATURAL", "JOIN") { return "NATURAL JOIN is not supported by bsqlite" }
+    "unsupported SQLite feature"
+}
+
+priv fn ddl_exists(toks: Vec<Tok>) -> Error {
+    let obj: str = "table"
+    let name: str = ""
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind == TK_WORD && (t.upper == "TABLE" || t.upper == "INDEX" || t.upper == "VIEW" || t.upper == "TRIGGER") {
+            obj = std.text.lower(t.upper)
+            let j = i + 1
+            if j + 2 < toks.len() && toks[j].kind == TK_WORD && toks[j].upper == "IF" {
+                j += 3
+            }
+            if qualified_at(toks, j) is .Some(pair) { name = pair.0 }
+            break
+        }
+    }
+    if name.is_empty() { return Error { kind: "OperationalError", message: "$obj already exists" } }
+    Error { kind: "OperationalError", message: "$obj $name already exists" }
+}
+
+priv fn extract_check(create_sql: str) -> Option<str> {
+    let up = std.text.upper(create_sql)
+    let found: Option<u64> = try std.text.find(up, "CHECK")
+    let .Some(at) = found else { return .None }
+    let i = at + 5
+    let n = create_sql.len()
+    while i < n && create_sql.byte(i) != '(' { i += 1 }
+    if i >= n { return .None }
+    let start = i + 1
+    let depth: u64 = 1
+    i = start
+    let quote: u8 = 0
+    while i < n && depth > 0 {
+        let b = create_sql.byte(i)
+        if quote != 0 {
+            if b == quote { if i + 1 < n && create_sql.byte(i + 1) == quote { i += 2; continue }; quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { quote = b; i += 1; continue }
+        if b == '(' { depth += 1 }
+        if b == ')' { depth -= 1; if depth == 0 { let inner = create_sql[start..i].trim().clone(); return if inner.is_empty() { .None } else { .Some(inner) } } }
+        i += 1
+    }
+    .None
+}
+
+priv fn unique_error(mut db: Db, t: TableCols, assigns: Vec<Assign>) -> Error needs { std.sys.Fs } {
+    let sets = unique_sets(mut db, t)
+    let fallback: Vec<str> = []
+    for set in sets {
+        let values: Vec<bsqlite.OwnedVal> = []
+        let ok = true
+        let has_null = false
+        for col in set {
+            if assigned(assigns, col) is .Some(ev) {
+                if ev is .Null { has_null = true; ok = false; break }
+                if expr_owned(ev) is .Some(ov) { values.push(ov) } else { ok = false; break }
+            } else { ok = false; break }
+        }
+        if ok && !has_null {
+            if fallback.is_empty() { for c in set { fallback.push(c.clone()) } }
+            let qb = "SELECT 1 FROM ${quote_ident(t.name)} WHERE "
+            for i in 0..set.len() {
+                if i > 0 { qb.push(" AND ") }
+                qb.push(quote_ident(set[i]))
+                qb.push(" IS ?")
+            }
+            qb.push(" LIMIT 1")
+            let rows = raw_rows_params(mut db, qb, values)
+            if !rows.is_empty() { return unique_message(t.name, set) }
+        } else if fallback.is_empty() && !has_null {
+            // Remember an all-supplied set even when its values couldn't be evaluated.
+            let all = true
+            let cols: Vec<str> = []
+            for col in set {
+                if assigned(assigns, col) is .Some(_) { cols.push(col.clone()) } else { all = false }
+            }
+            if all { for c in cols { fallback.push(c.clone()) } }
+        }
+    }
+    if !fallback.is_empty() { return unique_message(t.name, fallback) }
+    Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+}
+
+priv fn unique_message(table: str, cols: Vec<str>) -> Error {
+    let msg = "UNIQUE constraint failed: "
+    for i in 0..cols.len() {
+        if i > 0 { msg.push(", ") }
+        msg.push("$table.${cols[i]}")
+    }
+    Error { kind: "IntegrityError", message: msg }
+}
+
+priv fn not_null_error(t: TableCols, assigns: Vec<Assign>) -> Error {
+    for a in assigns {
+        if a.val is .Null {
+            if column_named(t, a.col) is .Some(i) {
+                if t.not_null[i] { return Error { kind: "IntegrityError", message: "NOT NULL constraint failed: ${t.name}.${t.cols[i]}" } }
+            }
+        }
+    }
+    for i in 0..t.cols.len() {
+        if t.not_null[i] && assigned(assigns, t.cols[i]) is .None {
+            return Error { kind: "IntegrityError", message: "NOT NULL constraint failed: ${t.name}.${t.cols[i]}" }
+        }
+    }
+    Error { kind: "IntegrityError", message: "NOT NULL constraint failed" }
+}
+
+priv fn map_constraint(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Error needs { std.sys.Fs } {
+    let first = first_word(toks)
+    if first == "CREATE" { return ddl_exists(toks) }
+    let kind = db.inner.last_constraint_kind()
+    let tname: Option<str> = target_table(toks)
+    if tname is .Some(tn) {
+        let tables = load_tables(mut db)
+        if find_table(tables, tn) is .Some(ti) {
+            let t = tables[ti].clone()
+            let assigns = parse_assignments(toks, params, first, t)
+            match kind {
+                .Some(.NotNull) => return not_null_error(t, assigns),
+                .Some(.Unique) => return unique_error(mut db, t, assigns),
+                .Some(.PrimaryKey) => return unique_error(mut db, t, assigns),
+                .Some(.RowId) => return unique_error(mut db, t, assigns),
+                .Some(.ForeignKey) => return Error { kind: "IntegrityError", message: "FOREIGN KEY constraint failed" },
+                .Some(.Check) => {
+                    if extract_check(t.create_sql) is .Some(expr) { return Error { kind: "IntegrityError", message: "CHECK constraint failed: $expr" } }
+                    return Error { kind: "IntegrityError", message: "CHECK constraint failed" }
+                },
+                .Some(.DataType) => return Error { kind: "OperationalError", message: "datatype mismatch" },
+                .Some(.Trigger) => return Error { kind: "IntegrityError", message: "constraint failed" },
+                _ => (),
+            }
+        }
+    }
+    match kind {
+        .Some(.ForeignKey) => Error { kind: "IntegrityError", message: "FOREIGN KEY constraint failed" },
+        .Some(.Check) => Error { kind: "IntegrityError", message: "CHECK constraint failed" },
+        .Some(.DataType) => Error { kind: "OperationalError", message: "datatype mismatch" },
+        .Some(.NotNull) => Error { kind: "IntegrityError", message: "NOT NULL constraint failed" },
+        .Some(.Unique) => Error { kind: "IntegrityError", message: "UNIQUE constraint failed" },
+        .Some(.PrimaryKey) => Error { kind: "IntegrityError", message: "UNIQUE constraint failed" },
+        .Some(.RowId) => Error { kind: "IntegrityError", message: "UNIQUE constraint failed" },
+        _ => Error { kind: "IntegrityError", message: "constraint failed" },
+    }
+}
+
+priv fn map_error(mut db: Db, sql: str, params: Vec<kit.Value>, e: bsqlite.Error, write: bool) -> Error needs { std.sys.Fs } {
+    let toks = lex(sql)
+    let first = first_word(toks)
+    if !db.rw && write && (e is .Transaction || e is .Io) {
+        return Error { kind: "OperationalError", message: "attempt to write a readonly database" }
+    }
+    match e {
+        .Sql { at } => Error { kind: "OperationalError", message: syntax_message(toks, at) },
+        .NotFound => Error { kind: "OperationalError", message: missing_message(mut db, sql, toks) },
+        .Constraint => map_constraint(mut db, sql, toks, params),
+        .Ambiguous => Error { kind: "OperationalError", message: ambiguous_message(mut db, toks) },
+        .Unsupported => Error { kind: "OperationalError", message: unsupported_message(toks) },
+        .Busy => Error { kind: "OperationalError", message: "database is locked" },
+        .Io => Error { kind: "OperationalError", message: "disk I/O error" },
+        .Full => Error { kind: "OperationalError", message: "database or disk is full" },
+        .InvalidHeader => Error { kind: "DatabaseError", message: "file is not a database" },
+        .Truncated => Error { kind: "DatabaseError", message: "file is not a database" },
+        .Corrupt => Error { kind: "DatabaseError", message: "database disk image is malformed" },
+        .Usage => Error { kind: "ProgrammingError", message: "Error: usage error" },
+        .Transaction => {
+            if first == "BEGIN" { Error { kind: "OperationalError", message: "cannot start a transaction within a transaction" } }
+            else if first == "COMMIT" || first == "END" { Error { kind: "OperationalError", message: "cannot commit - no transaction is active" } }
+            else if first == "ROLLBACK" { Error { kind: "OperationalError", message: "cannot rollback - no transaction is active" } }
+            else { Error { kind: "OperationalError", message: "invalid transaction state" } }
+        },
+        .Mismatch => Error { kind: "OperationalError", message: "datatype mismatch" },
+        .IntegerOverflow => Error { kind: "OverflowError", message: "integer overflow" },
+        .ResourceLimit => Error { kind: "OperationalError", message: "query exceeds resource limit" },
+        .BrokenPipe => Error { kind: "OperationalError", message: "broken pipe" },
+    }
+}

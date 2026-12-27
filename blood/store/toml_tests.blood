@@ -1,0 +1,77 @@
+namespace store.toml
+
+fn err_is(r: Result<str, Error>, kind: str) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.kind == kind }
+}
+
+fn parse_err_is(r: Result<kit.Value, Error>, kind: str) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.kind == kind }
+}
+
+fn cell(d: kit.Dict, key: str) -> kit.Value {
+    for i in 0..d.len() { if d.keys[i] == key { return d.values[i].clone() } }
+    kit.Value.Null
+}
+
+const DOC: str = "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
+
+test "changes a value without losing comments or format, like tomlkit" {
+    assert set_value(DOC, "title", "'build2'")? == "# top\ntitle = 'build2' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
+    assert set_string(DOC, "server.host", "b c")? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"b c\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
+    assert set_int(DOC, "server.port", 42)? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 42\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
+    assert set_bool(DOC, "server.inline.x", true)? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = true, y = 'z' } # in\n"
+    assert set_value(DOC, "server.flags[0]", "9")? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [9, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
+    assert set_float("f = 1.5 # c\n", "f", 2.25)? == "f = 2.25 # c\n"
+    let jobs = "[[job]]\nname = 'a' # c\n[[job]]\nname = 'b'\n"
+    assert set_value(jobs, "job[0].name", "'x'")? == "[[job]]\nname = 'x' # c\n[[job]]\nname = 'b'\n"
+}
+
+test "inserts and deletes paths while keeping the rest of the document" {
+    let text = "# header\na = 1 # keep\n\n[server]\nb = 2 # keep too\n"
+    let added = set_int(text, "server.c", 3)?
+    assert added.starts_with("# header\na = 1 # keep\n\n[server]\nb = 2 # keep too\n")
+    assert added.contains("c = 3")
+    let doc = parse(added)?
+    match doc {
+        .Dict(d) => {
+            let server = cell(d, "server")
+            match server {
+                .Dict(s) => assert cell(s, "c") == kit.int(3),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let removed = delete_path(text, "server.b")?
+    assert removed.starts_with("# header\na = 1 # keep")
+    assert removed.contains("[server]")
+    assert !removed.contains("b = 2")
+}
+
+test "parses TOML into kit values and reports errors clearly" {
+    let doc = parse("title = 'x'\ncount = 2\nratio = 1.5\non = true\nwhen = 2024-01-02\nlist = [1, 2]\n[t]\nk = 'v'\n")?
+    match doc {
+        .Dict(d) => {
+            assert cell(d, "title") == kit.text("x")
+            assert cell(d, "count") == kit.int(2)
+            assert cell(d, "ratio") == kit.float(1.5)
+            assert cell(d, "on") == kit.boolean(true)
+            assert cell(d, "when") == kit.text("2024-01-02")
+            match cell(d, "list") {
+                .List(items) => assert items.len() == 2 && items[1] == kit.int(2),
+                _ => assert false,
+            }
+            match cell(d, "t") {
+                .Dict(t) => assert cell(t, "k") == kit.text("v"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let bad: Result<kit.Value, Error> = try parse("a = ")
+    assert parse_err_is(bad, "TOMLDecodeError")
+    let missing: Result<str, Error> = try delete_path("a = 1\n", "nope")
+    assert err_is(missing, "NotFound")
+    let conflict: Result<str, Error> = try set_value("a = 1\n", "a.b", "2")
+    assert err_is(conflict, "Conflict")
+}

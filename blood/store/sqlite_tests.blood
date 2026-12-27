@@ -1,0 +1,262 @@
+namespace store.sqlite
+
+fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/store-sqlite-$name-${kit.uuid_hex()?}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn err_is(r: Result<Exec, Error>, kind: str, message: str) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e.kind == kind && e.message == message,
+    }
+}
+
+fn cell(d: kit.Dict, key: str) -> kit.Value {
+    for i in 0..d.len() { if d.keys[i] == key { return d.values[i].clone() } }
+    kit.Value.Null
+}
+
+fn wait_for(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < ms {
+        if kit.exists(path) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+    kit.exists(path)
+}
+
+fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    let r: Option<()> = try std.sys.Process.kill(pid, 0)
+    r.is_some()
+}
+
+fn open_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs } {
+    let db = open(path) catch { e => return e.kind == kind && e.message == message }
+    Db.close(move db)
+    false
+}
+
+test "opens read-only and read-write, binds parameters, and returns rows as kit dicts" {
+    provide { std.sys.Host } {
+        let dir = folder("basic")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let made = db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, n REAL, extra TEXT)", [])?
+            assert made.changes == -1
+            let ins = db.execute("INSERT INTO t(name, n, extra) VALUES(?, ?, ?)", [kit.text("ñandú 🗺"), kit.float(-1.5), kit.Value.Null])?
+            assert ins.changes == 1 && ins.last_insert_rowid == 1
+            db.commit()?
+            let rows = db.query("SELECT id, name, n, extra FROM t WHERE id = ?", [kit.int(1)])?
+            assert rows.len() == 1
+            assert cell(rows[0], "id") == kit.int(1)
+            assert cell(rows[0], "name") == kit.text("ñandú 🗺")
+            assert cell(rows[0], "n") == kit.float(-1.5)
+            assert cell(rows[0], "extra") == kit.Value.Null
+        }
+        {
+            let ro = open(path)?
+            defer Db.close(move ro)
+            assert ro.is_readonly()
+            let one = ro.query_one("SELECT name FROM t", [])?
+            match one {
+                .Some(row) => assert cell(row, "name") == kit.text("ñandú 🗺"),
+                .None => assert false,
+            }
+            let refused: Result<Exec, Error> = try ro.execute("INSERT INTO t(name) VALUES(?)", [kit.text("no")])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "transactions follow sqlite3: implicit on DML, commit, rollback, and close rolls back" {
+    provide { std.sys.Host } {
+        let dir = folder("tx")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(a INTEGER)", [])?
+            assert !db.in_transaction()
+            let _ = db.execute("INSERT INTO t(a) VALUES(1)", [])?
+            assert db.in_transaction()
+            db.rollback()?
+            assert !db.in_transaction()
+            assert db.query("SELECT a FROM t", [])?.is_empty()
+            let _ = db.execute("INSERT INTO t(a) VALUES(2)", [])?
+            db.commit()?
+            assert !db.in_transaction()
+            db.begin()?
+            let _ = db.execute("INSERT INTO t(a) VALUES(3)", [])?
+            let nested: Result<(), Error> = try db.begin()
+            match nested {
+                .Err(e) => assert e.kind == "OperationalError" && e.message == "cannot start a transaction within a transaction",
+                .Ok(_) => assert false,
+            }
+            db.commit()?
+            db.commit()?
+            db.rollback()?
+            assert db.query("SELECT a FROM t ORDER BY a", [])?.len() == 2
+            let _ = db.execute("INSERT INTO t(a) VALUES(4)", [])?
+        }
+        {
+            let again = open(path)?
+            defer Db.close(move again)
+            assert again.query("SELECT a FROM t ORDER BY a", [])?.len() == 2
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "reports sqlite3's usual errors and messages" {
+    provide { std.sys.Host } {
+        let dir = folder("errors")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, k TEXT CHECK(k != 'x'))", [])?
+            let _ = db.execute("INSERT INTO t(name, k) VALUES(?, ?)", [kit.text("a"), kit.text("ok")])?
+            db.commit()?
+
+            let r: Result<Exec, Error> = try db.execute("SELECT * FROM nope", [])
+            assert err_is(r, "OperationalError", "no such table: nope")
+            let r: Result<Exec, Error> = try db.execute("SELECT nope FROM t", [])
+            assert err_is(r, "OperationalError", "no such column: nope")
+            let r: Result<Exec, Error> = try db.execute("SELECT t.nope FROM t", [])
+            assert err_is(r, "OperationalError", "no such column: t.nope")
+            let r: Result<Exec, Error> = try db.execute("SELEC 1", [])
+            assert err_is(r, "OperationalError", "near \"SELEC\": syntax error")
+            let r: Result<Exec, Error> = try db.execute("SELECT", [])
+            assert err_is(r, "OperationalError", "incomplete input")
+            let r: Result<Exec, Error> = try db.execute("SELECT * FROM t WHERE", [])
+            assert err_is(r, "OperationalError", "incomplete input")
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(bad) VALUES(1)", [])
+            assert err_is(r, "OperationalError", "table t has no column named bad")
+            let r: Result<Exec, Error> = try db.execute("UPDATE t SET bad = 1", [])
+            assert err_is(r, "OperationalError", "no such column: bad")
+            let r: Result<Exec, Error> = try db.execute("DROP TABLE nope", [])
+            assert err_is(r, "OperationalError", "no such table: nope")
+            let r: Result<Exec, Error> = try db.execute("CREATE TABLE t(id INT)", [])
+            assert err_is(r, "OperationalError", "table t already exists")
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(name) VALUES('a')", [])
+            assert err_is(r, "IntegrityError", "UNIQUE constraint failed: t.name")
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(name) VALUES(NULL)", [])
+            assert err_is(r, "IntegrityError", "NOT NULL constraint failed: t.name")
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(name, k) VALUES('b', 'x')", [])
+            assert err_is(r, "IntegrityError", "CHECK constraint failed: k != 'x'")
+            let r: Result<Exec, Error> = try db.execute("SELECT * FROM t WHERE name = ?", [])
+            assert err_is(r, "ProgrammingError", "Incorrect number of bindings supplied. The current statement uses 1, and there are 0 supplied.")
+            let r: Result<Exec, Error> = try db.execute("SELECT 1", [kit.int(2)])
+            assert err_is(r, "ProgrammingError", "Incorrect number of bindings supplied. The current statement uses 0, and there are 1 supplied.")
+            let r: Result<Exec, Error> = try db.execute("SELECT 1; SELECT 2", [])
+            assert err_is(r, "ProgrammingError", "You can only execute one statement at a time.")
+            let r: Result<Exec, Error> = try db.execute("SELECT ?", [kit.list([])])
+            assert err_is(r, "ProgrammingError", "Error binding parameter 1: type 'list' is not supported")
+            let r: Result<Exec, Error> = try db.execute("SELECT ?", [kit.Value.Big { digits: "999999999999999999999999" }])
+            assert err_is(r, "OverflowError", "Python int too large to convert to SQLite INTEGER")
+            let r: Result<Exec, Error> = try db.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c", [])
+            assert err_is(r, "OperationalError", "WITH RECURSIVE is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("ATTACH 'other.db' AS other", [])
+            assert err_is(r, "OperationalError", "ATTACH is not supported by bsqlite")
+
+            db.rollback()?
+            let _ = db.execute("PRAGMA foreign_keys = ON", [])?
+            let _ = db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)", [])?
+            let _ = db.execute("CREATE TABLE child(pid INTEGER REFERENCES parent(id))", [])?
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO child(pid) VALUES(99)", [])
+            assert err_is(r, "IntegrityError", "FOREIGN KEY constraint failed")
+            db.rollback()?
+        }
+        assert open_error_is("$dir/missing.db", "OperationalError", "unable to open database file")
+        kit.write_text("$dir/bad.db", "not a database at all, not even close to one")?
+        assert open_error_is("$dir/bad.db", "DatabaseError", "file is not a database")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+fn wal_holder_script() -> str {
+    r#"
+import os, sqlite3, sys, time
+db, ready, lock, unlock, locked, unlocked, done, exited = sys.argv[1:9]
+c = sqlite3.connect(db, timeout=5)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+c.execute("INSERT INTO items(name) VALUES('from-python')")
+c.commit()
+open(ready, "w").close()
+locked_now = False
+deadline = time.time() + 30
+while time.time() < deadline:
+    if os.path.exists(done): break
+    if not locked_now and os.path.exists(lock):
+        c.execute("BEGIN IMMEDIATE")
+        open(locked, "w").close()
+        locked_now = True
+    if locked_now and os.path.exists(unlock):
+        c.rollback()
+        open(unlocked, "w").close()
+        locked_now = False
+    time.sleep(0.02)
+c.close()
+open(exited, "w").close()
+"#
+}
+
+test "reads WAL frames of a database another process holds open, respects its lock, and writes cleanly" {
+    provide { std.sys.Host } {
+        let dir = folder("wal")?
+        let path = "$dir/app.db"
+        kit.write_text("$dir/holder.py", wal_holder_script())?
+        let line = "python3 -u \"$dir/holder.py\" \"$path\" \"$dir/ready\" \"$dir/lock\" \"$dir/unlock\" \"$dir/locked\" \"$dir/unlocked\" \"$dir/done\" \"$dir/exited\" >/dev/null 2>&1 & echo $!"
+        let started = kit.run(["/bin/sh", "-c", line], 10)?
+        assert started.code == 0
+        let pid: Option<u64> = try std.num.parse_u64(started.stdout.trim())
+        assert pid.is_some()
+        assert wait_for("$dir/ready", 10_000)
+
+        {
+            let ro = open(path)?
+            defer Db.close(move ro)
+            let rows = ro.query("SELECT name FROM items", [])?
+            assert rows.len() == 1 && cell(rows[0], "name") == kit.text("from-python")
+        }
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("INSERT INTO items(name) VALUES(?)", [kit.text("from-blood")])?
+            db.commit()?
+            let check = db.query("PRAGMA integrity_check", [])?
+            assert check.len() == 1 && cell(check[0], "integrity_check") == kit.text("ok")
+
+            kit.write_text("$dir/lock", "1")?
+            assert wait_for("$dir/locked", 10_000)
+            let busy: Result<Exec, Error> = try db.execute("INSERT INTO items(name) VALUES(?)", [kit.text("blocked")])
+            assert err_is(busy, "OperationalError", "database is locked")
+            db.rollback()?
+            kit.write_text("$dir/unlock", "1")?
+            assert wait_for("$dir/unlocked", 10_000)
+            let _ = db.execute("INSERT INTO items(name) VALUES(?)", [kit.text("after-lock")])?
+            db.commit()?
+            let check = db.query("PRAGMA integrity_check", [])?
+            assert check.len() == 1 && cell(check[0], "integrity_check") == kit.text("ok")
+        }
+
+        kit.write_text("$dir/done", "1")?
+        assert wait_for("$dir/exited", 10_000)
+        let proc_id = pid ?? 0
+        let waited: u64 = 0
+        while waited < 2000 && alive(proc_id) {
+            std.sys.Clock.sleep(std.time.millis(20))
+            waited += 20
+        }
+        assert !alive(proc_id)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

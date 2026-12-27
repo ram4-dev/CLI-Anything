@@ -1,0 +1,199 @@
+/// YAML through the `yaml` package with PyYAML's SafeLoader rules: `load` reads what `yaml.safe_load` reads and
+/// `dump` writes what `yaml.safe_dump` writes, including dates, date-times and YAML 1.1 booleans.
+namespace store.yaml
+
+@derive(std.Eq)
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Big { digits: str },
+    Str { value: str },
+    Date { text: str },
+    DateTime { text: str },
+    List { items: Vec<Value> },
+    Map { entries: Vec<(Value, Value)> },
+}
+
+/// A YAML failure with a `kind` ("YAMLError", "ValueError", "ConstructorError", "TypeError"...).
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+@derive(Copy)
+pub struct Dump {
+    pub sort_keys: bool = true,
+    pub allow_unicode: bool = false,
+    pub width: u64 = 80,
+}
+
+priv fn yaml_error(e: yaml.Error) -> Error {
+    Error { kind: "YAMLError", message: "line ${e.line} column ${e.col}: ${e.msg}" }
+}
+
+priv fn check_collection_tag(tag: Option<str>, want: str) -> () fails { Error } {
+    if tag is .Some(full) {
+        if full == "!" { return }
+        let prefix = "tag:yaml.org,2002:"
+        if full.starts_with(prefix) && full[prefix.len()..full.len()] == want { return }
+        fail Error { kind: "ConstructorError", message: "could not determine a constructor for the tag '$full'" }
+    }
+}
+
+priv fn numeric_key(v: Value) -> Option<f64> {
+    match v {
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Int { value } => .Some(value.to_f64()),
+        .Float { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn key_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Date { text: x }, .Date { text: y }) => x == y,
+        (.DateTime { text: x }, .DateTime { text: y }) => x == y,
+        (.Bool { .. }, .Bool { .. }) => numeric_key(a) == numeric_key(b),
+        (.Int { .. }, .Int { .. }) => numeric_key(a) == numeric_key(b),
+        (.Float { .. }, .Float { .. }) => numeric_key(a) == numeric_key(b),
+        (.Big { digits: x }, .Big { digits: y }) => x == y,
+        _ => {
+            if numeric_key(a) is .Some(x) && numeric_key(b) is .Some(y) { return x == y }
+            false
+        },
+    }
+}
+
+priv fn put_entry(mut entries: Vec<(Value, Value)>, key: Value, value: Value) {
+    for i in 0..entries.len() {
+        if key_equal(entries[i].0, key) {
+            entries[i] = (entries[i].0.clone(), value.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn hashable(k: Value) -> () fails { Error } {
+    match k {
+        .List { .. } => fail Error { kind: "TypeError", message: "unhashable type: 'list'" },
+        .Map { .. } => fail Error { kind: "TypeError", message: "unhashable type: 'dict'" },
+        _ => (),
+    }
+}
+
+priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error } {
+    if depth > 256 { fail Error { kind: "RecursionError", message: "maximum recursion depth exceeded" } }
+    let resolved = if doc.kind(id) is .Alias {
+        match doc.resolve(id) {
+            .Some(r) => r,
+            .None => fail Error { kind: "ConstructorError", message: "found undefined alias" },
+        }
+    } else { id }
+    let tag_opt: Option<str> = match doc.tag(resolved) {
+        .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+        .None => .None,
+    }
+    match doc.kind(resolved) {
+        .Scalar => {
+            let style = doc.scalar_style(resolved)
+            let text = doc.as_str(resolved) ?? ""
+            parse_scalar(text, style, tag_opt)?
+        },
+        .Seq => {
+            check_collection_tag(tag_opt, "seq")?
+            let items: Vec<Value> = []
+            let count = doc.child_count(resolved)
+            for i in 0..count {
+                if doc.at(resolved, i) is .Some(child) { items.push(build(doc, child, depth + 1)?) }
+            }
+            Value.List { items }
+        },
+        .Map => {
+            check_collection_tag(tag_opt, "map")?
+            let entries: Vec<(Value, Value)> = []
+            let pairs = doc.child_count(resolved) / 2
+            for i in 0..pairs {
+                let .Some(knode) = doc.at(resolved, i * 2) else { continue }
+                let .Some(vnode) = doc.at(resolved, i * 2 + 1) else { continue }
+                let key = build(doc, knode, depth + 1)?
+                hashable(key)?
+                let value = build(doc, vnode, depth + 1)?
+                put_entry(mut entries, key, value)
+            }
+            Value.Map { entries }
+        },
+        _ => fail Error { kind: "ConstructorError", message: "unexpected node" },
+    }
+}
+
+/// What `yaml.safe_load` returns for a single document (empty input is Null).
+pub fn load(text: str) -> Value fails { Error } {
+    let doc = yaml.parse(text) catch { e => fail yaml_error(e) }
+    if doc.doc_count() > 1 {
+        fail Error { kind: "ComposerError", message: "expected a single document in the stream" }
+    }
+    let .Some(root) = doc.root_id() else { return Value.Null }
+    build(doc, root, 0)?
+}
+
+pub fn Value.to_kit(v: Value) -> kit.Value {
+    match v {
+        .Null => kit.Value.Null,
+        .Bool { value } => kit.boolean(value),
+        .Int { value } => kit.int(value),
+        .Float { value } => kit.float(value),
+        .Big { digits } => kit.Value.Big { digits: digits.clone() },
+        .Str { value } => kit.text(value.clone()),
+        .Date { text } => kit.text(text.clone()),
+        .DateTime { text } => kit.text(text.clone()),
+        .List { items } => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(Value.to_kit(item.clone())) }
+            kit.list(move out)
+        },
+        .Map { entries } => {
+            let d = kit.Dict.new()
+            for pair in entries {
+                let k = match pair.0 {
+                    .Str { value } => value.clone(),
+                    .Int { value } => "$value",
+                    .Big { digits } => digits.clone(),
+                    .Bool { value } => if value { "true" } else { "false" },
+                    .Float { value } => kit.float_repr(value),
+                    .Date { text } => text.clone(),
+                    .DateTime { text } => text.clone(),
+                    _ => "",
+                }
+                d.set(k, Value.to_kit(pair.1.clone()))
+            }
+            kit.Value.Dict { dict: move d }
+        },
+    }
+}
+
+pub fn Value.from_kit(v: kit.Value) -> Value {
+    match v {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool { value },
+        .Int { value } => Value.Int { value },
+        .Float { value } => Value.Float { value },
+        .Big { digits } => Value.Big { digits: digits.clone() },
+        .Str { value } => Value.Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = []
+            for item in items { out.push(Value.from_kit(item.clone())) }
+            Value.List { items: out }
+        },
+        .Dict { dict } => {
+            let entries: Vec<(Value, Value)> = []
+            for i in 0..dict.len() {
+                entries.push((Value.Str { value: dict.keys[i].clone() }, Value.from_kit(dict.values[i].clone())))
+            }
+            Value.Map { entries }
+        },
+    }
+}

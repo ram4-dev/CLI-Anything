@@ -1,0 +1,239 @@
+/// SQLite through `bsqlite`: Python sqlite3's usual errors, parameters, rows as kit dicts and its implicit
+/// transaction on INSERT/UPDATE/DELETE. Unsupported SQL (such as `WITH RECURSIVE`) says so plainly.
+namespace store.sqlite
+
+/// A Python sqlite3 exception: `kind` is its class name ("OperationalError", "IntegrityError"...).
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+/// What a cursor leaves behind: rows as kit dicts, `changes` like `cursor.rowcount` (-1 when not DML), and the
+/// connection's last inserted rowid.
+pub struct Exec {
+    pub rows: Vec<kit.Dict>,
+    pub changes: i64,
+    pub last_insert_rowid: i64,
+}
+
+/// One connection. Linear: every path closes it; closing rolls back an open transaction, as Python does.
+pub linear struct Db {
+    priv inner: bsqlite.Database,
+    priv rw: bool,
+}
+
+priv fn open_error(e: bsqlite.Error) -> Error {
+    match e {
+        .Io => Error { kind: "OperationalError", message: "unable to open database file" },
+        .Full => Error { kind: "OperationalError", message: "database or disk is full" },
+        .Truncated => Error { kind: "DatabaseError", message: "file is not a database" },
+        .InvalidHeader => Error { kind: "DatabaseError", message: "file is not a database" },
+        .Corrupt => Error { kind: "DatabaseError", message: "database disk image is malformed" },
+        .Unsupported => Error { kind: "DatabaseError", message: "unsupported SQLite feature" },
+        _ => Error { kind: "OperationalError", message: bsqlite.error_text(e) },
+    }
+}
+
+pub fn open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    let inner = bsqlite.Database.open(path) catch { e => fail open_error(e) }
+    Db { inner, rw: false }
+}
+
+pub fn open_rw(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    if path == ":memory:" {
+        let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
+        return Db { inner, rw: true }
+    }
+    if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
+    let parent = kit.parent(path)
+    if !parent.is_empty() && !kit.is_dir(parent) {
+        fail Error { kind: "OperationalError", message: "unable to open database file" }
+    }
+    let inner = bsqlite.Database.open_rw(path) catch { e => fail open_error(e) }
+    Db { inner, rw: true }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    let Db { inner, .. } = move db
+    bsqlite.Database.close(move inner)
+}
+
+pub fn Db.is_readonly(db: Db) -> bool { !db.rw }
+pub fn Db.in_transaction(db: Db) -> bool { db.inner.is_in_transaction() }
+pub fn Db.last_insert_rowid(db: Db) -> i64 { db.inner.last_insert_rowid() }
+pub fn Db.changes(db: Db) -> i64 { db.inner.changes() }
+
+pub fn Db.begin(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if db.in_transaction() { fail Error { kind: "OperationalError", message: "cannot start a transaction within a transaction" } }
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
+    }
+}
+
+pub fn Db.commit(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if !db.in_transaction() { return }
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("COMMIT")
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_error(mut db, "COMMIT", [], e, true),
+    }
+}
+
+pub fn Db.rollback(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    if !db.in_transaction() { return }
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("ROLLBACK")
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail map_error(mut db, "ROLLBACK", [], e, false),
+    }
+}
+
+priv fn bind_one(v: kit.Value, index: u64) -> Result<bsqlite.OwnedVal, Error> {
+    match v {
+        .Null => .Ok(bsqlite.OwnedVal.Null),
+        .Bool { value } => .Ok(bsqlite.OwnedVal.Int(if value { 1 } else { 0 })),
+        .Int { value } => .Ok(bsqlite.OwnedVal.Int(value)),
+        .Big { digits } => {
+            let n: Option<i64> = try std.num.parse_i64(digits)
+            match n {
+                .Some(x) => .Ok(bsqlite.OwnedVal.Int(x)),
+                .None => .Err(Error { kind: "OverflowError", message: "Python int too large to convert to SQLite INTEGER" }),
+            }
+        },
+        .Float { value } => .Ok(bsqlite.OwnedVal.Real(value)),
+        .Str { value } => .Ok(bsqlite.OwnedVal.text(value)),
+        .List(_) => .Err(Error { kind: "ProgrammingError", message: "Error binding parameter $index: type 'list' is not supported" }),
+        .Dict(_) => .Err(Error { kind: "ProgrammingError", message: "Error binding parameter $index: type 'dict' is not supported" }),
+    }
+}
+
+priv fn bind_params(params: Vec<kit.Value>) -> Result<Vec<bsqlite.OwnedVal>, Error> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for i in 0..params.len() {
+        match bind_one(params[i], i + 1) {
+            .Ok(v) => out.push(v),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cell_to_kit(v: bsqlite.OwnedVal, col: str) -> kit.Value fails { Error } {
+    match v {
+        .Null => kit.Value.Null,
+        .Int(n) => kit.int(n),
+        .Real(x) => kit.float(x),
+        .Text(bytes) => {
+            let text: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+            match text {
+                .Some(s) => kit.text(s),
+                .None => fail Error { kind: "OperationalError", message: "Could not decode to UTF-8 column '$col'" },
+            }
+        },
+        .Blob(_) => fail Error { kind: "NotImplementedError", message: "BLOB values are not supported in kit.Value (column '$col')" },
+    }
+}
+
+priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
+    let out: Vec<kit.Dict> = []
+    let names: Vec<str> = []
+    for c in rs.columns { names.push(c.name.clone()) }
+    for row in rs.rows {
+        let d = kit.Dict.new()
+        for c in 0..names.len() {
+            let name = names[c].clone()
+            let val = if c < row.vals.len() { cell_to_kit(row.vals[c].clone(), name.clone())? } else { kit.Value.Null }
+            d.set(name, move val)
+        }
+        out.push(move d)
+    }
+    out
+}
+
+priv fn with_is_dml(toks: Vec<Tok>) -> bool {
+    let depth: u64 = 0
+    for t in toks {
+        if t.kind == TK_SYM && t.text == "(" { depth += 1; continue }
+        if t.kind == TK_SYM && t.text == ")" { if depth > 0 { depth -= 1 }; continue }
+        if depth == 0 && t.kind == TK_WORD && (t.upper == "INSERT" || t.upper == "UPDATE" || t.upper == "DELETE" || t.upper == "REPLACE") { return true }
+    }
+    false
+}
+
+pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs } fails { Error } {
+    let toks = lex(sql)
+    let required = param_count(toks)
+    if required != params.len() {
+        fail Error { kind: "ProgrammingError", message: "Incorrect number of bindings supplied. The current statement uses $required, and there are ${params.len()} supplied." }
+    }
+    let first = first_word(toks)
+    let trigger = first == "CREATE" && has_word(toks, "TRIGGER")
+    if !trigger && has_extra_statement(toks) {
+        fail Error { kind: "ProgrammingError", message: "You can only execute one statement at a time." }
+    }
+    let owned = match bind_params(params) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if toks.is_empty() {
+        return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
+    }
+    let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
+    let is_pragma = first == "PRAGMA"
+    let is_query = first == "SELECT" || first == "VALUES" || (first == "WITH" && !is_dml)
+    let is_tx = first == "BEGIN" || first == "COMMIT" || first == "END" || first == "ROLLBACK" || first == "SAVEPOINT" || first == "RELEASE"
+    let is_ddl = !is_dml && !is_pragma && !is_query && !is_tx
+    let returning = is_dml && has_word(toks, "RETURNING")
+    let write = is_dml || is_ddl || (is_pragma && sql.contains("="))
+    if is_dml && !db.in_transaction() {
+        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+        match began {
+            .Ok(_) => (),
+            .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
+        }
+    }
+    if is_dml {
+        if returning {
+            let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.returning_params(sql, owned.view_of())
+            match res {
+                .Ok(rs) => {
+                    let rows = rows_to_dicts(rs)?
+                    return Exec { rows, changes: db.inner.changes(), last_insert_rowid: db.inner.last_insert_rowid() }
+                },
+                .Err(e) => fail map_error(mut db, sql, params, e, write),
+            }
+        }
+        let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+        match res {
+            .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
+            .Err(e) => fail map_error(mut db, sql, params, e, write),
+        }
+    }
+    if is_pragma || is_query {
+        let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params(sql, owned.view_of())
+        match res {
+            .Ok(rs) => {
+                let rows = rows_to_dicts(rs)?
+                return Exec { rows, changes: -1, last_insert_rowid: db.inner.last_insert_rowid() }
+            },
+            .Err(e) => fail map_error(mut db, sql, params, e, write),
+        }
+    }
+    let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+    match res {
+        .Ok(_) => Exec { rows: [], changes: -1, last_insert_rowid: db.inner.last_insert_rowid() },
+        .Err(e) => fail map_error(mut db, sql, params, e, write),
+    }
+}
+
+pub fn Db.query(mut db: Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs } fails { Error } {
+    let out = db.execute(sql, params)?
+    let Exec { rows, .. } = out
+    rows
+}
+
+pub fn Db.query_one(mut db: Db, sql: str, params: Vec<kit.Value>) -> Option<kit.Dict> needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql, params)?
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}

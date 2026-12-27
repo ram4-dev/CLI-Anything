@@ -1,0 +1,83 @@
+namespace store.yaml
+
+fn s(x: str) -> Value { Value.Str { value: x.clone() } }
+fn i(x: i64) -> Value { Value.Int { value: x } }
+fn f(x: f64) -> Value { Value.Float { value: x } }
+fn b(x: bool) -> Value { Value.Bool { value: x } }
+fn list(xs: Vec<Value>) -> Value { Value.List { items: xs.clone() } }
+fn map(pairs: Vec<(Value, Value)>) -> Value { Value.Map { entries: pairs.clone() } }
+
+test "loads what yaml.safe_load loads: maps, lists, scalars, dates, booleans and tags" {
+    let v = load("a: yes\nb: null\nc: 2024-01-02\nd: 2024-01-02T03:04:05Z\ne: 1_000\nf: 0x10\ng: .inf\nh: 012\ni: ~\nj: true\nk: \"true\"\nl: 1.0\nm: 2024-01-02 03:04:05\n")?
+    let expected = map([
+        (s("a"), b(true)),
+        (s("b"), Value.Null),
+        (s("c"), Value.Date { text: "2024-01-02" }),
+        (s("d"), Value.DateTime { text: "2024-01-02 03:04:05+00:00" }),
+        (s("e"), i(1000)),
+        (s("f"), i(16)),
+        (s("g"), f(std.f64.INFINITY)),
+        (s("h"), i(10)),
+        (s("i"), Value.Null),
+        (s("j"), b(true)),
+        (s("k"), s("true")),
+        (s("l"), f(1.0)),
+        (s("m"), Value.DateTime { text: "2024-01-02 03:04:05" }),
+    ])
+    assert v == expected
+    assert load("items:\n- 1\n- two\n- [3, 4]\n")? == map([(s("items"), list([i(1), s("two"), list([i(3), i(4)])]))])
+    assert load("")? == Value.Null
+    assert load("# only a comment\n")? == Value.Null
+    assert load("2024-1-2")? == s("2024-1-2")
+    assert load("2024-01-02T03:04:05.123456789-05:30")? == Value.DateTime { text: "2024-01-02 03:04:05.123456-05:30" }
+    assert load("a: !!str 123\nb: !!int \"12\"\nc: !!float '1.5'\nd: !!bool yes\n")? == map([
+        (s("a"), s("123")), (s("b"), i(12)), (s("c"), f(1.5)), (s("d"), b(true)),
+    ])
+    assert load("a: &x [1, 2]\nb: *x\n")? == map([(s("a"), list([i(1), i(2)])), (s("b"), list([i(1), i(2)]))])
+    assert load("a: 1\na: 2\nb: 3\n")? == map([(s("a"), i(2)), (s("b"), i(3))])
+}
+
+test "dump matches yaml.safe_dump" {
+    assert dump(s("hello"))? == "hello\n...\n"
+    assert dump(s("true"))? == "'true'\n"
+    assert dump(s("2024-01-02"))? == "'2024-01-02'\n"
+    assert dump(s(""))? == "''\n"
+    assert dump(Value.Null)? == "null\n...\n"
+    assert dump(b(true))? == "true\n...\n"
+    assert dump(i(-5))? == "-5\n...\n"
+    assert dump(f(1.0))? == "1.0\n...\n"
+    assert dump(f(-0.0))? == "-0.0\n...\n"
+    assert dump(f(1e20))? == "1.0e+20\n...\n"
+    assert dump(f(1e-7))? == "1.0e-07\n...\n"
+    assert dump(f(std.f64.INFINITY))? == ".inf\n...\n"
+    assert dump(f(std.f64.NEG_INFINITY))? == "-.inf\n...\n"
+    assert dump(f(std.f64.NAN))? == ".nan\n...\n"
+    assert dump(Value.Date { text: "2024-01-02" })? == "2024-01-02\n...\n"
+    assert dump(Value.DateTime { text: "2024-01-02 03:04:05+00:00" })? == "2024-01-02 03:04:05+00:00\n...\n"
+    assert dump(list([i(1), i(2), i(3)]))? == "- 1\n- 2\n- 3\n"
+    assert dump(map([(s("b"), i(1)), (s("a"), i(2))]))? == "a: 2\nb: 1\n"
+    let opts = Dump { sort_keys: false }
+    assert dump(map([(s("b"), i(1)), (s("a"), i(2))]), opts)? == "b: 1\na: 2\n"
+    assert dump(map([(s("k"), list([i(1), i(2)])), (s("m"), map([(s("x"), i(1))]))]))? == "k:\n- 1\n- 2\nm:\n  x: 1\n"
+    assert dump(list([list([i(1), i(2)]), map([(s("a"), i(1))])]))? == "- - 1\n  - 2\n- a: 1\n"
+    assert dump(map([(s("a"), list([])), (s("b"), map([])), (s("c"), list([list([])])), (s("d"), map([(s("e"), map([]))]))]))? == "a: []\nb: {}\nc:\n- []\nd:\n  e: {}\n"
+    assert dump(s("ñandú 🗺"))? == "\"\\xF1and\\xFA \\U0001F5FA\"\n"
+    let uni = Dump { allow_unicode: true }
+    assert dump(s("ñandú 🗺"), uni)? == "ñandú 🗺\n...\n"
+    assert dump(map([(s("u"), s("ñandú 🗺"))]), uni)? == "u: ñandú 🗺\n"
+    assert dump(map([(s("k"), s("line1\nline2"))]), uni)? == "k: 'line1\n\n  line2'\n"
+    assert dump(map([(s(""), s("empty key"))]), uni)? == "? ''\n: empty key\n"
+    assert dump(map([(i(1), s("bool key"))]))? == "1: bool key\n"
+    assert dump(map([(s("long"), s("word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "))]), uni)? == "long: 'word word word word word word word word word word word word word word word\n  word word word word word word word word word word word word word word word '\n"
+}
+
+test "converts to and from kit values" {
+    let v = load("a: 1\nb: ['x', null]\nc: 2024-01-02\n")?
+    let k = Value.to_kit(v)
+    assert k.at("a") == kit.int(1)
+    assert k.at("c") == kit.text("2024-01-02")
+    let back = Value.from_kit(k)
+    assert back == Value.from_kit(k)
+    let text = dump(Value.from_kit(kit.dict([("x", kit.list([kit.int(1), kit.text("ñ")]))])), Dump { allow_unicode: true })?
+    assert text == "x:\n- 1\n- ñ\n"
+}

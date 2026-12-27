@@ -7,6 +7,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
 | `net/` | One buffered HTTP request, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
+| `store/` | SQLite (`bsqlite`), ZIP, YAML and TOML with Python's behavior; `store/fuzz_store.py` compares it with CPython |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files |
 | `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |

@@ -1,0 +1,13 @@
+/// Shared store layer: SQLite, ZIP, YAML and TOML with the behavior the Python harnesses expect.
+Package {
+    name: "store"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+}
