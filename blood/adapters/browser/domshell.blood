@@ -66,7 +66,7 @@ fn Shell.run(mut sh: Shell, line: str) -> Reply needs { std.sys.Env, std.sys.Pro
             // Only a line that never left may be sent again: repeating a click could buy twice.
             if answer is .Err(mcp.Error.Unsent) {
                 mcp.Client.close(move c)
-                std.sys.Stdio.eprintln("DOMShell daemon call failed, respawning per-command: Connection closed")
+                kit.echo_err("DOMShell daemon call failed, respawning per-command: Connection closed\n") catch { std.sys.IoError { .. } => () }
             } else {
                 Shell.keep(mut sh, move c)
                 return answer?
@@ -97,7 +97,7 @@ fn Shell.ask(mut sh: Shell, mut c: mcp.Client, line: str) -> Reply needs { std.s
 }
 /// Lines the server put on its stdout that weren't messages: usually a log, which explains a server that misbehaves.
 fn tell_strange(mut c: mcp.Client) needs { std.sys.Stdio } {
-    for _ in 0..c.strange { std.sys.Stdio.eprintln("Failed to parse JSONRPC message from server") }
+    for _ in 0..c.strange { kit.echo_err("Failed to parse JSONRPC message from server\n") catch { std.sys.IoError { .. } => () } }
     c.strange = 0
 }
 /// The MCP SDK's check after a call: a tool that declares an output schema must return structured content.
@@ -109,7 +109,7 @@ fn check_schema(tools: Vec<kit.Value>, result: kit.Value) needs { std.sys.Stdio 
         }
         return
     }
-    std.sys.Stdio.eprintln("Tool domshell_execute not listed by server, cannot validate any structured content")
+    kit.echo_err("Tool domshell_execute not listed by server, cannot validate any structured content\n") catch { std.sys.IoError { .. } => () }
 }
 
 /// DOMShell's errors are red text, whatever they say.
