@@ -215,6 +215,20 @@ priv fn ambiguous_message(mut db: Db, toks: Vec<Tok>) -> str needs { std.sys.Fs 
     "ambiguous column name"
 }
 
+priv fn call_name_after(toks: Vec<Tok>, i: u64) -> str {
+    if i + 1 < toks.len() && toks[i].kind == TK_WORD && (toks[i].upper == "" || !is_keyword(toks[i].upper) || toks[i].upper == "JSON") && toks[i + 1].kind == TK_SYM && toks[i + 1].text == "(" {
+        return std.text.lower(toks[i].text)
+    }
+    ""
+}
+
+priv fn contains_fn(toks: Vec<Tok>, lower_name: str) -> bool {
+    for i in 0..toks.len() {
+        if call_name_after(toks, i) == lower_name { return true }
+    }
+    false
+}
+
 priv fn unsupported_message(toks: Vec<Tok>) -> str {
     if has_pair(toks, "WITH", "RECURSIVE") { return "WITH RECURSIVE is not supported by bsqlite" }
     if has_pair(toks, "ATTACH", "DATABASE") || has_word(toks, "ATTACH") { return "ATTACH is not supported by bsqlite" }
@@ -227,6 +241,88 @@ priv fn unsupported_message(toks: Vec<Tok>) -> str {
     if has_pair(toks, "RIGHT", "JOIN") { return "RIGHT JOIN is not supported by bsqlite" }
     if has_pair(toks, "FULL", "JOIN") { return "FULL JOIN is not supported by bsqlite" }
     if has_pair(toks, "NATURAL", "JOIN") { return "NATURAL JOIN is not supported by bsqlite" }
+    if has_word(toks, "MATCH") { return "MATCH outside FTS5 is not supported by bsqlite" }
+    if has_word(toks, "COLLATE") {
+        for i in 0..toks.len() - 1 {
+            if toks[i].kind == TK_WORD && toks[i].upper == "COLLATE" {
+                let next = toks[i + 1].upper.clone()
+                if next != "NOCASE" && next != "BINARY" && next != "RTRIM" {
+                    return "custom collation ${toks[i + 1].text} is not supported by bsqlite"
+                }
+            }
+        }
+    }
+    if contains_fn(toks, "json_group_array") { return "json_group_array is not supported by bsqlite" }
+    if contains_fn(toks, "json_group_object") { return "json_group_object is not supported by bsqlite" }
+    if contains_fn(toks, "json_pretty") { return "json_pretty is not supported by bsqlite" }
+    for i in 0..toks.len() {
+        let name = call_name_after(toks, i)
+        if name.starts_with("jsonb") { return "$name is not supported by bsqlite" }
+    }
+    // group_concat(... ORDER BY ...): an ORDER BY inside the aggregate.
+    if contains_fn(toks, "group_concat") {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && toks[i].upper == "GROUP_CONCAT" {
+                let depth: u64 = 0
+                let j = i + 1
+                while j < toks.len() {
+                    if toks[j].kind == TK_SYM && toks[j].text == "(" { depth += 1 }
+                    else if toks[j].kind == TK_SYM && toks[j].text == ")" { depth -= 1; if depth == 0 { break } }
+                    else if depth > 0 && toks[j].kind == TK_WORD && toks[j].upper == "ORDER" { return "ORDER BY inside a function is not supported by bsqlite" }
+                    j += 1
+                }
+            }
+        }
+    }
+    // A subquery directly inside VALUES (...), a correlated subquery with LIMIT/ORDER BY, expression indexes.
+    let first = first_word(toks)
+    if first == "INSERT" {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && toks[i].upper == "VALUES" {
+                let j = i + 1
+                while j + 1 < toks.len() && toks[j].kind == TK_SYM && toks[j].text == "(" {
+                    if toks[j + 1].kind == TK_SYM && toks[j + 1].text == "(" { return "a subquery inside VALUES is not supported by bsqlite" }
+                    break
+                }
+            }
+        }
+    }
+    if first == "CREATE" {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && toks[i].upper == "INDEX" {
+                for j in i..toks.len() {
+                    if toks[j].kind == TK_SYM && toks[j].text == "(" {
+                        let depth: u64 = 0
+                        let k = j
+                        while k < toks.len() {
+                            if toks[k].kind == TK_SYM && toks[k].text == "(" { depth += 1 }
+                            else if toks[k].kind == TK_SYM && toks[k].text == ")" { depth -= 1; if depth == 0 { break } }
+                            else if depth > 1 { return "an index on an expression is not supported by bsqlite" }
+                            k += 1
+                        }
+                        break
+                    }
+                }
+                break
+            }
+        }
+    }
+    // A subquery in IN/EXISTS that refers to the outer query: bsqlite only allows plain per-row SELECT
+    // projections there, and LIMIT or ORDER BY on top are refused too.
+    if has_word(toks, "IN") || has_word(toks, "EXISTS") {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && toks[i].upper == "SELECT" {
+                let limit_seen = has_word(toks, "LIMIT")
+                let has_dot = false
+                for j in i..toks.len() {
+                    if toks[j].kind == TK_SYM && toks[j].text == ")" { break }
+                    if toks[j].kind == TK_SYM && toks[j].text == "." { has_dot = true }
+                }
+                if limit_seen && has_dot { return "a correlated subquery with LIMIT or ORDER BY is not supported by bsqlite" }
+                if has_dot { return "a correlated subquery in IN/EXISTS is not supported by bsqlite" }
+            }
+        }
+    }
     "unsupported SQLite feature"
 }
 
@@ -403,7 +499,7 @@ priv fn map_error(mut db: Db, sql: str, params: Vec<kit.Value>, e: bsqlite.Error
             else { Error { kind: "OperationalError", message: "invalid transaction state" } }
         },
         .Mismatch => Error { kind: "OperationalError", message: "datatype mismatch" },
-        .IntegerOverflow => Error { kind: "OverflowError", message: "integer overflow" },
+        .IntegerOverflow => Error { kind: "OperationalError", message: "integer overflow" },
         .ResourceLimit => Error { kind: "OperationalError", message: "query exceeds resource limit" },
         .BrokenPipe => Error { kind: "OperationalError", message: "broken pipe" },
     }

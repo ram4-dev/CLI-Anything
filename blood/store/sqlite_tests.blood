@@ -209,6 +209,22 @@ test "reports sqlite3's usual errors and messages" {
             assert err_is(r, "OperationalError", "WITH RECURSIVE is not supported by bsqlite")
             let r: Result<Exec, Error> = try db.execute("ATTACH 'other.db' AS other", [])
             assert err_is(r, "OperationalError", "ATTACH is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT json_group_array(name) FROM t", [])
+            assert err_is(r, "OperationalError", "json_group_array is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT group_concat(name ORDER BY id) FROM t", [])
+            assert err_is(r, "OperationalError", "ORDER BY inside a function is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(name) VALUES((SELECT max(id) FROM t))", [])
+            assert err_is(r, "OperationalError", "a subquery inside VALUES is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("CREATE INDEX ix ON t(lower(name))", [])
+            assert err_is(r, "OperationalError", "an index on an expression is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT id FROM t WHERE id IN (SELECT id FROM t AS x WHERE x.id = t.id LIMIT 1)", [])
+            assert err_is(r, "OperationalError", "a correlated subquery with LIMIT or ORDER BY is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT id FROM t WHERE id IN (SELECT id FROM t AS x WHERE x.id >= t.id)", [])
+            assert err_is(r, "OperationalError", "a correlated subquery in IN/EXISTS is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT name FROM t ORDER BY name COLLATE custom", [])
+            assert err_is(r, "OperationalError", "custom collation custom is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT name FROM t WHERE name MATCH 'x'", [])
+            assert err_is(r, "OperationalError", "MATCH outside FTS5 is not supported by bsqlite")
 
             db.rollback()?
             let _ = db.execute("PRAGMA foreign_keys = ON", [])?
@@ -221,6 +237,36 @@ test "reports sqlite3's usual errors and messages" {
         assert open_error_is("$dir/missing.db", "OperationalError", "unable to open database file")
         kit.write_text("$dir/bad.db", "not a database at all, not even close to one")?
         assert open_error_is("$dir/bad.db", "DatabaseError", "file is not a database")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match (try open_rw(path)) {
+        .Ok(db) => { Db.close(move db); false },
+        .Err(e) => e.kind == "DatabaseError" && e.message == message,
+    }
+}
+
+test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, FTS3/FTS4, R*Tree" {
+    provide { std.sys.Host } {
+        let dir = folder("unsupported")?
+        let make_expr = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE t(a TEXT)'); c.execute('CREATE INDEX ix ON t(lower(a))'); c.commit(); c.close()"
+        kit.write_text("$dir/make_expr.py", make_expr)?
+        assert kit.run(["python3", "$dir/make_expr.py", "$dir/expr.db"], 20)?.code == 0
+        assert open_rw_error_is("$dir/expr.db", "an index on an expression is not supported by bsqlite")
+        let make_auto = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('PRAGMA auto_vacuum = FULL'); c.execute('CREATE TABLE t(a)'); c.commit(); c.close()"
+        kit.write_text("$dir/make_auto.py", make_auto)?
+        assert kit.run(["python3", "$dir/make_auto.py", "$dir/auto.db"], 20)?.code == 0
+        assert open_rw_error_is("$dir/auto.db", "auto_vacuum databases are not supported by bsqlite")
+        let make_fts = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE VIRTUAL TABLE t USING fts4(a)'); c.commit(); c.close()"
+        kit.write_text("$dir/make_fts.py", make_fts)?
+        assert kit.run(["python3", "$dir/make_fts.py", "$dir/fts4.db"], 20)?.code == 0
+        assert open_rw_error_is("$dir/fts4.db", "FTS3/FTS4 virtual tables are not supported by bsqlite (only FTS5)")
+        let make_rtree = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE VIRTUAL TABLE t USING rtree(id, minx, maxx)'); c.commit(); c.close()"
+        kit.write_text("$dir/make_rtree.py", make_rtree)?
+        assert kit.run(["python3", "$dir/make_rtree.py", "$dir/rtree.db"], 20)?.code == 0
+        assert open_rw_error_is("$dir/rtree.db", "R*Tree virtual tables are not supported by bsqlite")
         std.sys.Fs.remove_tree(dir)?
     }
 }

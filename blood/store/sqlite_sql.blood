@@ -8,6 +8,7 @@ priv const TK_IDQ: u8 = 2
 priv const TK_NUM: u8 = 3
 priv const TK_SYM: u8 = 4
 priv const TK_PARAM: u8 = 5
+priv const TK_NAMED: u8 = 6
 
 priv struct Tok {
     priv text: str,
@@ -34,7 +35,6 @@ priv fn lex(sql: str) -> Vec<Tok> {
     let out: Vec<Tok> = []
     let i: u64 = 0
     let n = sql.len()
-    let auto: u64 = 1
     while i < n {
         let b = sql.byte(i)
         if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 { i += 1; continue }
@@ -80,10 +80,15 @@ priv fn lex(sql: str) -> Vec<Tok> {
                 let num = sql[digits..i]
                 std.num.parse_u64(num) ?? 1
             } else {
-                auto
+                0
             }
-            if slot >= auto { auto = slot + 1 }
             out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_PARAM, start, end: i, slot })
+            continue
+        }
+        if (b == ':' || b == '$' || b == '@') && i + 1 < n && is_ident_start(sql.byte(i + 1)) {
+            i += 2
+            while i < n && is_ident_cont(sql.byte(i)) { i += 1 }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_NAMED, start, end: i })
             continue
         }
         if is_digit(b) || (b == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
@@ -115,19 +120,54 @@ priv fn lex(sql: str) -> Vec<Tok> {
     out
 }
 
-priv fn param_count(toks: Vec<Tok>) -> u64 {
-    let high: u64 = 0
-    for t in toks { if t.kind == TK_PARAM && t.slot > high { high = t.slot } }
-    high
+pub struct ParamPlan {
+    pub required: u64,
+    pub named: Option<(u64, str)>,
+    pub named_count: u64,
+}
+
+/// Numbers the parameters the way CPython's sqlite3 module does: `?` fills the next slot, `?N` fixes its
+/// slot, and each distinct named parameter (":x", "$a", "@b") takes the next slot. `named` is the first
+/// named parameter's binding number and text.
+pub fn plan_params(toks: Vec<Tok>) -> ParamPlan {
+    let next: u64 = 1
+    let names: Vec<str> = []
+    let slots: Vec<u64> = []
+    let named: Option<(u64, str)> = .None
+    let named_count: u64 = 0
+    for t in toks {
+        if t.kind == TK_PARAM {
+            if t.slot == 0 {
+                next += 1
+            } else if t.slot >= next {
+                next = t.slot + 1
+            }
+            continue
+        }
+        if t.kind == TK_NAMED {
+            let found: Option<u64> = .None
+            for i in 0..names.len() { if names[i] == t.text { found = .Some(slots[i]) } }
+            if found is .Some(_) { continue }
+            let slot = next
+            names.push(t.text.clone())
+            slots.push(slot)
+            named_count += 1
+            if named is .None { named = .Some((slot, t.text.clone())) }
+            next += 1
+        }
+    }
+    ParamPlan { required: next - 1, named, named_count }
+}
+
+priv fn is_only_semicolons(toks: Vec<Tok>) -> bool {
+    for t in toks { if !(t.kind == TK_SYM && t.text == ";") { return false } }
+    true
 }
 
 priv fn has_extra_statement(toks: Vec<Tok>) -> bool {
     for i in 0..toks.len() {
         if toks[i].kind == TK_SYM && toks[i].text == ";" {
-            for j in i + 1..toks.len() {
-                if toks[j].kind == TK_SYM && toks[j].text == ";" { continue }
-                return true
-            }
+            return i + 1 < toks.len()
         }
     }
     false

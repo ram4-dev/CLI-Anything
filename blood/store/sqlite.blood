@@ -21,6 +21,52 @@ pub linear struct Db {
     priv rw: bool,
 }
 
+priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return "unsupported SQLite feature" }
+    if data.len() >= 68 {
+        let largest_root = (data[52].to_u32() << 24) | (data[53].to_u32() << 16) | (data[54].to_u32() << 8) | data[55].to_u32()
+        let incr_vacuum = (data[64].to_u32() << 24) | (data[65].to_u32() << 16) | (data[66].to_u32() << 8) | data[67].to_u32()
+        if largest_root != 0 || incr_vacuum != 0 { return "auto_vacuum databases are not supported by bsqlite" }
+    }
+    let db = bsqlite.Database.open(path) catch { _ => return if opening { "this database cannot be opened for writing by bsqlite" } else { "unsupported SQLite feature" } }
+    defer bsqlite.Database.close(move db)
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params("SELECT type, sql FROM sqlite_master WHERE sql IS NOT NULL", [])
+    match res {
+        .Err(_) => (),
+        .Ok(rs) => {
+            let found: Option<str> = .None
+            for row in rs.rows {
+                if found is .Some(_) { break }
+                if row.vals.len() < 2 { continue }
+                let ty = match row.vals[0] { .Text(b) => std.text.from_utf8_lossy(b.view_of()), _ => "" }
+                let sql = match row.vals[1] { .Text(b) => std.text.from_utf8_lossy(b.view_of()), _ => "" }
+                let up = std.text.upper(sql)
+                if ty == "table" && up.contains("VIRTUAL TABLE") {
+                    if up.contains("USING FTS4") || up.contains("USING FTS3") { found = .Some("FTS3/FTS4 virtual tables are not supported by bsqlite (only FTS5)") }
+                    else if up.contains("USING RTREE") { found = .Some("R*Tree virtual tables are not supported by bsqlite") }
+                    else { found = .Some("virtual tables other than FTS5 and json_each/json_tree are not supported by bsqlite") }
+                    break
+                }
+                if ty == "index" {
+                    let open_at: Option<u64> = try std.text.find(up, "(")
+                    if open_at is .Some(at) {
+                        let close_at: Option<u64> = try std.text.find_from(up, ")", at)
+                        if close_at is .Some(end) {
+                            let inner = up[at + 1..end].clone()
+                            if inner.contains("(") { found = .Some("an index on an expression is not supported by bsqlite"); break }
+                        }
+                    }
+                }
+            }
+            match found {
+                .Some(msg) => return msg,
+                .None => (),
+            }
+        },
+    }
+    if opening { "this database cannot be opened for writing by bsqlite" } else { "unsupported SQLite feature" }
+}
+
 priv fn open_error(e: bsqlite.Error) -> Error {
     match e {
         .Io => Error { kind: "OperationalError", message: "unable to open database file" },
@@ -31,6 +77,11 @@ priv fn open_error(e: bsqlite.Error) -> Error {
         .Unsupported => Error { kind: "DatabaseError", message: "unsupported SQLite feature" },
         _ => Error { kind: "OperationalError", message: bsqlite.error_text(e) },
     }
+}
+
+priv fn open_error_at(path: str, e: bsqlite.Error, opening: bool) -> Error needs { std.sys.Fs } {
+    if e is .Unsupported { return Error { kind: "DatabaseError", message: describe_unsupported(path, opening) } }
+    open_error(e)
 }
 
 priv fn stamp_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
@@ -44,13 +95,15 @@ priv fn stamp_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
 }
 
 pub fn open(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let inner = bsqlite.Database.open(path) catch { e => fail open_error(e) }
+    let inner = bsqlite.Database.open(path) catch { e => fail open_error_at(path, e, false) }
+    inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
     Db { inner, rw: false }
 }
 
 pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
+        inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
         return Db { inner, rw: true }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
@@ -58,7 +111,8 @@ pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Erro
     if !parent.is_empty() && !kit.is_dir(parent) {
         fail Error { kind: "OperationalError", message: "unable to open database file" }
     }
-    let inner = bsqlite.Database.open_rw(path) catch { e => fail open_error(e) }
+    let inner = bsqlite.Database.open_rw(path) catch { e => fail open_error_at(path, e, true) }
+    inner.set_busy_timeout(std.time.millis(DEFAULT_TIMEOUT_MS))
     Db { inner, rw: true }
 }
 
@@ -153,6 +207,7 @@ priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
         let d = kit.Dict.new()
         for c in 0..names.len() {
             let name = names[c].clone()
+            if d.has(name) { continue }
             let val = if c < row.vals.len() { cell_to_kit(row.vals[c].clone(), name.clone())? } else { kit.Value.Null }
             d.set(name, move val)
         }
@@ -171,24 +226,41 @@ priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     false
 }
 
+/// How long a connected database waits for another writer to finish, as CPython's sqlite3.connect does.
+pub const DEFAULT_TIMEOUT_MS: i64 = 5000
+
+pub fn Db.set_busy_timeout(mut db: Db, ms: i64) {
+    let clamped = std.num.clamp(ms, 0, 2_147_483_647)
+    db.inner.set_busy_timeout(std.time.millis(clamped))
+}
+
 pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     stamp_clock(mut db.inner)
     let toks = lex(sql)
-    let required = param_count(toks)
-    if required != params.len() {
-        fail Error { kind: "ProgrammingError", message: "Incorrect number of bindings supplied. The current statement uses $required, and there are ${params.len()} supplied." }
+    let plan = plan_params(toks.clone())
+    if plan.required != params.len() {
+        fail Error { kind: "ProgrammingError", message: "Incorrect number of bindings supplied. The current statement uses ${plan.required}, and there are ${params.len()} supplied." }
+    }
+    if plan.named_count > 0 {
+        // A sequence of values cannot bind named parameters, as CPython's sqlite3 says.
+        if plan.named is .Some(named) {
+            fail Error { kind: "ProgrammingError", message: "Binding ${named.0} ('${named.1}') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders." }
+        }
     }
     let first = first_word(toks)
     let trigger = first == "CREATE" && has_word(toks, "TRIGGER")
-    if !trigger && has_extra_statement(toks) {
+    if !trigger && !is_only_semicolons(toks) && has_extra_statement(toks) {
         fail Error { kind: "ProgrammingError", message: "You can only execute one statement at a time." }
     }
     let owned = match bind_params(params) {
         .Ok(v) => v,
         .Err(e) => fail e,
     }
-    if toks.is_empty() {
+    if toks.is_empty() || is_only_semicolons(toks) {
         return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
+    }
+    if first == "VACUUM" && db.in_transaction() {
+        fail Error { kind: "OperationalError", message: "cannot VACUUM from within a transaction" }
     }
     let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
     let is_pragma = first == "PRAGMA"

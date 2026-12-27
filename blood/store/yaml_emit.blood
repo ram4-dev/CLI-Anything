@@ -414,6 +414,17 @@ priv fn emit_scalar(mut s: EmitState, v: Value, simple_key: bool) {
     s.indent = saved
 }
 
+priv fn tag_suffix(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Int { .. } | .Big { .. } => "int",
+        .Float { .. } => "float",
+        .Date { .. } | .DateTime { .. } => "timestamp",
+        _ => "str",
+    }
+}
+
 priv fn simple_key_allowed(v: Value) -> bool {
     match v {
         .List { items } => items.is_empty(),
@@ -421,7 +432,8 @@ priv fn simple_key_allowed(v: Value) -> bool {
         _ => {
             let plan = scalar_plan(v)
             let analysis = analyze_scalar(plan.text, true)
-            !analysis.empty && !analysis.multiline && plan.text.char_count() < 128
+            let length = plan.text.char_count() + 2 + tag_suffix(v).len()
+            !analysis.empty && !analysis.multiline && length < 128
         },
     }
 }
