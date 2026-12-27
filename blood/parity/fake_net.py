@@ -71,6 +71,8 @@ class H(http.server.BaseHTTPRequestHandler):
             "/text/json": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "application/json"),
             "/text/json-charset": (json.dumps({"a": "ñ"}, ensure_ascii=True).encode(), "application/json; charset=ISO-8859-1"),
             "/text/plusjson": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "application/vnd.api+json"),
+            "/text/upper": ("ñandú 🗺".encode(), "Text/Plain"),
+            "/text/json-upper": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "Application/JSON"),
         }
         if route in texts:
             b, ct = texts[route]
@@ -93,6 +95,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(302, "", [("Location", "/status/404")])
         if route == "/redirect/setcookie":
             return self.reply(302, "", [("Location", "/echo?after=cookie"), ("Set-Cookie", "hop=1; Path=/")])
+        if route == "/cookie/many":
+            return self.reply(200, "ok", [("Set-Cookie", f"c{i}=1; Path=/") for i in range(60)])
         if route == "/cookie/set":
             return self.reply(200, "ok", [("Set-Cookie", "sid=abc; Path=/"), ("Set-Cookie", "only=1; Path=/only"),
                                            ("Set-Cookie", "secure=1; Path=/; Secure"), ("Set-Cookie", "dead=1; Path=/; Max-Age=0")])
@@ -100,6 +104,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, "ok", [("Set-Cookie", "sid=new; Path=/")])
         if route == "/cookie/clear":
             return self.reply(200, "ok", [("Set-Cookie", "sid=; Path=/; Max-Age=0")])
+        if route == "/stream/breaks":
+            b = "a\x0cb\u2028c\x85d\x1ee\x1cf\x1dg\rh\r\ni\x0bj\n".encode()
+            return self.reply(200, b, [("Content-Type", "text/plain; charset=utf-8")])
         if route == "/stream/lines":
             parts = ["uno\n".encode(), "ñandú\n".encode(), b"\n", b"tres"]
             total = sum(len(p) for p in parts)

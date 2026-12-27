@@ -32,13 +32,13 @@ priv fn strip_chars(s: str) -> str {
 priv fn is_strip_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == 10u8 || b == 13u8 || b == '"' || b == '\'' }
 
 /// requests' get_encoding_from_headers: charset wins, `text` defaults to ISO-8859-1,
-/// `application/json` to UTF-8. Anything else is left empty for the caller to guess.
+/// `application/json` to UTF-8. The media type is matched as written, case-sensitively, as
+/// requests does (`Text/Plain` is not matched); anything else is left empty for the caller to guess.
 pub fn header_encoding(content_type: str) -> str {
     if content_type.is_empty() { return "" }
     if charset_param(content_type) is .Some(c) { return c }
-    let lower: str = std.text.lower(content_type)
-    let semi = lower.find(";") catch { std.NotFound { .. } => lower.len }
-    let mime: str = lower[0..semi].clone()
+    let semi = content_type.find(";") catch { std.NotFound { .. } => content_type.len }
+    let mime: str = content_type[0..semi].clone()
     if mime.contains("text") { return "ISO-8859-1" }
     if mime.contains("application/json") { return "utf-8" }
     ""

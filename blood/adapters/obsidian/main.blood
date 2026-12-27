@@ -33,7 +33,8 @@ fn encode_path(path: str) -> str fails { kit.Fail } {
 fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.key}"), ("Accept", "application/json")]
     if !content_type.is_empty() { headers.push(("Content-Type", content_type.clone())) }
-    let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone() }) catch {
+    // The Python harness gives every command requests' timeout of 30 seconds.
+    let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone(), timeout_ms: 30_000 }) catch {
         net.Error.Connect { detail } => fail kit.runtime_error(if detail.contains("nknownIssuer") {
             "The certificate of ${s.host} is not trusted. Set OBSIDIAN_CA_FILE to the plugin's certificate (${s.host}/obsidian-local-rest-api.crt)."
         } else { "Cannot connect to Obsidian REST API at ${s.host}. Is Obsidian running with the Local REST API plugin enabled?" }),

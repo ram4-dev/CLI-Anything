@@ -53,15 +53,17 @@ From this wrapper:
 
 - Userinfo in a URL becomes Basic auth and is removed from `Reply.url`, so neither `.url` nor an
   error message carries the password. `requests` keeps it in `Response.url`.
-- Only the codecs listed above are supported. Others (multibyte Asian codecs such as Shift-JIS,
-  EUC-JP, GBK or Big5, and `zlib`/`rot13`) decode as UTF-8 with U+FFFD instead of raising
-  `LookupError`. `requests` raises when a charset is unknown; here an unknown charset decodes as
-  UTF-8.
-- With no charset and no JSON/text type (`application/vnd.api+json`, octet-stream), `requests`
-  guesses with charset_normalizer; here it is ASCII, then valid UTF-8, then BOM-marked UTF-16, then
-  ISO-8859-1.
+- Only the single-byte and UTF codecs listed above are supported. Multibyte Asian codecs
+  (Shift-JIS, EUC-JP, GBK, Big5 and so on) and `zlib`/`rot13` decode as UTF-8 with U+FFFD; `requests`
+  raises `LookupError` for them when they are named, and `requests` picks them automatically for
+  those responses when no charset is sent. With no charset and no JSON/text type (for example
+  `application/vnd.api+json`, octet-stream), `requests` guesses with charset_normalizer (or Debian's
+  `chardet`); here it is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1.
 - Cookies follow RFC 6265 rather than Python's `cookielib`: a cookie without `=`, a `Max-Age` that
   is not a number, and `Domain=localhost` are kept or dropped differently (`requests` keeps `c` and
   drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`
-  drops it).
+  drops it). `pkg/http` caps 3000 cookies per domain (raised from its default 50); `requests` has
+  no per-domain limit, so past 3000 cookies on one host the oldest are dropped here.
+- `Host` is sent without a trailing dot (`localhost.`), while `Reply.url` keeps it; `requests`
+  sends and reports `localhost:port`.
 - `Location` with userinfo keeps no credentials; `requests` keeps them in `Response.url` too.

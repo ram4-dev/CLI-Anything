@@ -7,6 +7,8 @@ pub fn normalize_encoding(name: str) -> str {
     let pending: bool = false
     for i in 0..name.len {
         let b: u8 = name.byte(i)
+        // ASCII alnum and dot only, as Python keeps; a non-ASCII byte is punctuation here, so
+        // push_byte never sees a byte >= 128.
         let alnum: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.'
         if alnum {
             if pending && out.len() > 0u64 { out.push("_") }

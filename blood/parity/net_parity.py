@@ -229,6 +229,7 @@ def main():
         # 2. headers
         cases.append(("headers", scenario(H, [
             {"method": "GET", "url": "/echo", "headers": [["X-A", "1"], ["x-miX", "two"]], "show_headers": ["X-A", "missing"]},
+            {"method": "GET", "url": "/echo", "headers": [["X-T", "text/plain"]]},
         ])))
         # 3. json
         cases.append(("json", scenario(H, [
@@ -275,6 +276,7 @@ def main():
             {"method": "GET", "url": "/%7E%41%2f%zz"},
             {"method": "GET", "url": "/echo/a/../b"},
             {"method": "GET", "url": f"http://127.0.0.1:{p_http}"},
+            {"method": "GET", "url": f"http://localhost.:{p_http}/echo"},
         ])))
         # 7. redirects method/body
         cases.append(("redirects", scenario(H, [
@@ -305,6 +307,8 @@ def main():
             {"method": "GET", "url": "/echo"},
             {"method": "GET", "url": "/cookie/clear"},
             {"method": "GET", "url": "/echo"},
+            {"method": "GET", "url": "/cookie/many"},
+            {"method": "GET", "url": "/echo"},
         ], session=True)))
         # 9. cross-origin redirect strips credentials and cookies
         cases.append(("cross-origin redirect", scenario(H, [
@@ -313,11 +317,12 @@ def main():
         ], session=True, session_spec={"auth": {"kind": "basic", "username": "user", "password": "secret"}, "headers": [["X-Sess", "1"]]})))
         # 10. text decoding
         cases.append(("text charset", scenario(H, [
-            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/gzip"]
+            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/text/upper", "/text/json-upper", "/gzip"]
         ])))
         # 11. streams
         cases.append(("stream lines", scenario(H, [
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
+            {"method": "GET", "url": "/stream/breaks", "stream": True, "omit_body": True},
         ])))
         # 12. download to file, with no size limit like requests (a 270 MiB body)
         cases.append(("download", scenario(H, [
@@ -342,6 +347,7 @@ def main():
             {"method": "GET", "url": "/redirect/302", "allow_redirects": False, "raise": True},
             {"method": "GET", "url": f"http://127.0.0.1:{p_http}/status/404", "raise": True},
             {"method": "GET", "url": f"http://localhost:{p_http}/status/404", "raise": True},
+            {"method": "GET", "url": f"http://localhost.:{p_http}/status/404", "raise": True},
         ])))
         # 14. status codes and empty bodies
         cases.append(("statuses", scenario(H, [
