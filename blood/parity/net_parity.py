@@ -3,7 +3,7 @@
   uv run --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/net_parity.py [dist/netcheck]
 The system's dist-packages are left off sys.path so Debian's chardet cannot change requests' guesses.
 Every scenario runs through requests and through dist/netcheck with the same JSON steps."""
-import atexit, base64, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
 # Debian's system Python brings its own chardet, which changes requests' apparent_encoding and so
 # makes this comparison depend on the machine. Keep system dist-packages off this process's path
 # before requests is imported, so it resolves chardet the same way everywhere (charset_normalizer
@@ -130,7 +130,7 @@ def run_python(spec, workdir):
 
 def parse_blood(stdout):
     results = []; pending = []
-    for line in stdout.splitlines():
+    for line in stdout.split(chr(10)):
         if line.startswith("L:"): pending.append(json.loads(line[2:]))
         elif line.strip():
             results.append((json.loads(line), pending)); pending = []
@@ -204,6 +204,65 @@ def run_case(name, spec, bad, total, pyroot, blroot):
         return True
     finally:
         shutil.rmtree(py_dir, ignore_errors=True); shutil.rmtree(bl_dir, ignore_errors=True)
+
+# ── Seeded fuzz of params, data, files, auth and charset against requests ──────────────
+# Values: None, empty, nested lists/dicts, non-ASCII, quotes, signs. Deterministic for a seed
+# (same generator in this file, so no fuzz tool is needed on the Blood side).
+UD = chr(0xF1) + chr(0xE9) + chr(0x20AC) + chr(0x1F5FA)
+ANY = [None, "", 0, -1, 1.5, True, False, "plain", "two words", "a/b?c=d&e", 'quo"te', "'q'", UD, "a\nb", "\x0bvt", "x" * 5]
+def pick(r): return r.choice(ANY)
+def val(r, d=0):
+    k = r.randrange(7 if d < 2 else 4)
+    if k < 4: return pick(r)
+    if k == 4: return [pick(r) for _ in range(r.randrange(1, 4))]
+    if k == 5: return [val(r, d + 1) for _ in range(r.randrange(1, 3))]
+    return {("k" + r.choice("abc")): val(r, d + 1) for _ in range(r.randrange(1, 3))}
+def fuzz_cases(seed, n):
+    r = random.Random(seed)
+    out = []
+    for _ in range(n):
+        kind = r.choice(["params", "data", "files", "auth", "charset"])
+        if kind == "params":
+            params = {r.choice(["a", "b", "kñ", "sp ace", ""]): val(r) for _ in range(r.randrange(1, 4))}
+            out.append({"method": r.choice(["GET", "POST", "PUT", "PATCH"]), "url": "/echo", "params": params})
+        elif kind == "data":
+            data = {r.choice(["a", "b", "kñ", "sp ace", ""]): val(r) for _ in range(r.randrange(1, 4))}
+            # requests sends a chunked empty body when every value is None/[]; pkg/http sends
+            # Content-Length: 0 (documented in net/README.md). Keep one non-empty value here.
+            def empty_val(v):
+                if v is None: return True
+                if isinstance(v, list): return all(x is None for x in v)
+                if isinstance(v, dict): return len(v) == 0
+                return False
+            if all(empty_val(v) for v in data.values()): data["a"] = r.choice(["1", "x y", UD])
+            step = {"method": r.choice(["POST", "PUT", "PATCH"]), "url": "/echo", "data": data}
+            if r.random() < 0.25: step["json"] = {"j": pick(r)}
+            out.append(step)
+        elif kind == "files":
+            data = {r.choice(["a", "b", "kñ", ""]): val(r) for _ in range(r.randrange(0, 3))}
+            files = [{"field": r.choice(["f", "file", 'n"m']), "filename": r.choice(["a.txt", 'a"b.txt', UD + ".bin"]),
+                      "data_b64": base64.b64encode(r.choice([b"1", b"hello", bytes([0, 1, 255])])).decode()}]
+            if r.random() < 0.4: files[0]["content_type"] = "text/plain"
+            out.append({"method": "POST", "url": "/echo", "files": files, "data": data})
+        elif kind == "auth":
+            if r.random() < 0.5:
+                out.append({"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": r.choice(["u", "ñu", "user:name", ""]), "password": r.choice(["p", "p:w", "é", ""])}})
+            else:
+                # ASCII tokens only: pkg/http sends header text as UTF-8, requests as latin-1
+                # (documented in net/README.md).
+                out.append({"method": "GET", "url": "/echo", "auth": {"kind": r.choice(["bearer", "token"]), "token": r.choice(["tok", "tok-1", "tok.1", ""])}})
+        else:
+            cts = ["text/plain", "text/plain; charset=utf-8", "text/plain; charset=ISO-8859-1", "text/plain; charset=windows-1252", "text/plain; charset=bogus",
+                   "text/plain; charset=", "application/json", "application/json; charset=ISO-8859-1", "text/plain; charset=iso-8859-15; charset=utf-8",
+                   "Text/Plain", "application/vnd.api+json", "application/octet-stream", ""]
+            ct = r.choice(cts)
+            body = r.choice([b"", b"plain", ("caf" + UD[:2]).encode("latin-1", "ignore"), UD.encode(), b'a\x85b\xe2\x80\xa8c', b'\xff\xfeh\x00'])
+            # Without text/json and without a charset requests guesses with charset_normalizer,
+            # which is documented as a difference; keep those bodies ASCII so both agree.
+            if "charset" not in ct and "text" not in ct and "application/json" not in ct:
+                body = r.choice([b"", b"plain", b" {\"a\": 1} ".replace(b"\\", b"")])
+            out.append({"method": "GET", "url": "/fuzz", "headers": [["X-Fuzz-CT", ct], ["X-Fuzz-Body", base64.b64encode(body).decode()]]})
+    return out
 
 def main():
     bad = [0]; total = [0]
@@ -465,6 +524,34 @@ def main():
                 print(f"✖ {name}: blood={res} requests={req_what}")
             else:
                 print(f"✔ {name} ({res['error_kind']}; {res.get('detail', '')[:70]}; requests: {req_what or 'n/a'})")
+
+        # Seeded fuzz: params, data, files, auth and charset values against requests, step by step.
+        total[0] += 1
+        seed = int(os.environ.get("NET_FUZZ_SEED", "1")); count = int(os.environ.get("NET_FUZZ_COUNT", "300"))
+        steps = fuzz_cases(seed, count)
+        failed_steps = []
+        chunk = 25
+        py_dir = pathlib.Path(tempfile.mkdtemp(dir=pyroot)); bl_dir = pathlib.Path(tempfile.mkdtemp(dir=blroot))
+        try:
+            for i in range(0, len(steps), chunk):
+                piece = steps[i:i + chunk]
+                spec = {"base": H, "steps": piece}
+                py = norm_results(run_python(spec, py_dir)); bl = norm_results(run_blood(spec, bl_dir))
+                for j, ((ps, pl), (bs, blines)) in enumerate(zip(py, bl)):
+                    if (ps, pl) != (bs, blines):
+                        failed_steps.append((i + j, piece[j], ps, bs))
+                if len(py) != len(bl): failed_steps.append((i, {"note": "length differs"}, len(py), len(bl)))
+        finally:
+            shutil.rmtree(py_dir, ignore_errors=True); shutil.rmtree(bl_dir, ignore_errors=True)
+        if failed_steps:
+            bad[0] += 1
+            print(f"✖ fuzz seed={seed} ({len(failed_steps)}/{len(steps)} steps differ)")
+            for idx, step_in, ps, bs in failed_steps[:12]:
+                print(f"   step {idx}: {json.dumps(step_in, ensure_ascii=False)[:240]}")
+                print(f"      python={json.dumps(ps, ensure_ascii=False)[:300]}")
+                print(f"      blood ={json.dumps(bs, ensure_ascii=False)[:300]}")
+        else:
+            print(f"✔ fuzz seed={seed}: {len(steps)} random params/data/files/auth/charset steps identical to requests")
 
         # Streaming really arrives before the answer ends: first line comes early.
         total[0] += 1

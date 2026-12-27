@@ -37,6 +37,14 @@ class H(http.server.BaseHTTPRequestHandler):
         body = self.read_body()
         path = self.path
         route = path.split("?")[0]
+        if route.startswith("/fuzz"):
+            # The fuzz sends what content-type and body it wants back in headers; both sides send
+            # the same ones, so the request headers stay comparable.
+            import base64 as _b64
+            ct = self.headers.get("X-Fuzz-CT", "")
+            raw = self.headers.get("X-Fuzz-Body", "")
+            data = _b64.b64decode(raw) if raw else b""
+            return self.reply(200, data, [("Content-Type", ct)] if ct else [])
         if route.endswith("/echo"):
             return self.echo(body)
         if route == "/gzip":

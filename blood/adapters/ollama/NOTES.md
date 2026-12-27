@@ -12,6 +12,7 @@ None known.
 
 ## Tried on the real thing
 
-Real server 0.40.19 with `smollm:135m` and `all-minilm:22m`: every command. Streaming now prints
-as the server writes (checked against a local server that delays each chunk), and `pull` draws
-the progress bar.
+Real server 0.40.19 with `smollm:135m` and `all-minilm:22m`: every command. `pull` draws the
+progress bar; streamed output and stream error chunks match the Python harness against
+`parity/fake_ollama.py` (the first-line-early check used a local test script that delays each
+chunk, not this server).

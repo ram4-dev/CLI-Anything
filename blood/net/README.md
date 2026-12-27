@@ -70,3 +70,13 @@ From this wrapper:
 - `Host` is sent without a trailing dot (`localhost.`), while `Reply.url` keeps it; `requests`
   sends and reports `localhost:port`.
 - `Location` with userinfo keeps no credentials; `requests` keeps them in `Response.url` too.
+- Media types without a charset are matched case-sensitively like `requests`: `Text/Plain` is not
+  `text`, so the bytes are guessed (ASCII, valid UTF-8, BOM UTF-16, ISO-8859-1) instead of
+  ISO-8859-1. When no charset, `text` or `application/json` applies and the body is not ASCII,
+  `requests` runs charset_normalizer (or Debian's `chardet`); here it is the documented fallback.
+- `stream_lines(r, on_line)` splits lines on LF, CR and CRLF only, like `iter_lines()` with no
+  arguments, and decodes each line as UTF-8 with replacement, as the harnesses do with the bytes
+  (`minimax`/`novita` `.decode("utf-8")`, `ollama` `json.loads(line)`); a declared non-UTF-8
+  charset is not applied to streamed lines.
+- Cookie order can differ when `Domain=` is used: `cookielib` can send a host-only cookie before a
+  domain cookie, RFC 6265's jar sends the longer-path or earlier-created one first.
