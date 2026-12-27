@@ -206,13 +206,18 @@ pub fn split_url(raw: str) -> (Parts, Option<(str, str)>) fails { Error } {
         if ab[i] == '@' { continue(i + 1u64, Option.Some(i)) }
         continue(i + 1u64, found)
     }
+    // requests' get_auth_from_url: a URL with a user and no password (`http://bob@host/`) gives
+    // ('', '') and is not used as basic auth; a password without a user (`:pw@`) is used.
     let userinfo: Option<(str, str)> = match at_pos {
         .Some(at) => {
             let info: str = authority[0..at].clone()
-            if info.is_empty() { Option.None } else {
+            // requests only uses userinfo as auth when both a user and a password part exist
+            // (`bob@` without the colon gives (None) -> ('','') and no auth; `bob:@` and `:pw@` do).
+            let has_colon: bool = info.contains(":")
+            if !has_colon { Option.None } else {
                 let info_pair = info.split_once(":") catch { std.NotFound { .. } => std.text.Pair { before: info.clone(), after: "".clone() } }
-                let (user_raw, pass_raw): (str, str) = (info_pair.before.clone(), info_pair.after.clone())
-                Option.Some((unquote_value(user_raw), unquote_value(pass_raw)))
+                let (user, pass): (str, str) = (unquote_value(info_pair.before.clone()), unquote_value(info_pair.after.clone()))
+                if user.is_empty() && pass.is_empty() { Option.None } else { Option.Some((user, pass)) }
             }
         },
         .None => Option.None,
