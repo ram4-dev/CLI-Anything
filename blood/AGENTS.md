@@ -92,7 +92,10 @@ Rules that go with it:
 - An `Outcome.Done` that carries `err` prints it on stderr after `out`: use it for warnings and for a second
   failure after the first (`drawio`'s unsaved project).
 - Every line goes through `kit.echo` or `kit.echo_err`, also a progress line and a warning: they drop the
-  terminal codes Click drops when it isn't writing to a terminal.
+  terminal codes Click drops (`click.echo`) when it isn't writing to a terminal. The one exception is what the
+  Python harness writes with `sys.stdout.write` instead of `click.echo` (ollama's streamed answer): that text
+  goes in `Outcome.Done.raw` or through `kit.write_raw`, which keep the codes. Check the Python source of a
+  command before using `raw`.
 
 ## Done means
 1. Every command and option works, with and without `--json`, except the interactive mode.

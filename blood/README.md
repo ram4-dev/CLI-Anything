@@ -97,7 +97,7 @@ expected, `a < b` over mismatched types, `int("x")`, division by zero...) are `k
 rest of `kit/py.blood`: they fail with Python's class and words.
 
 ### Blood notes learned here
-- Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal.
+- Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal. Where Python uses `sys.stdout.write` instead of `click.echo` (ollama's streamed answer), return the text in `Outcome.Done.raw` or call `kit.write_raw`: the codes stay.
 - A `linear` value in an `Option` field can't be overwritten: `std.mem.replace` it and close what comes out.
 - `match` and `is` can't mutate what they look at. Edit nested values with `v.edit("key") { mut x => ... }`, `v.edit_item(i) { mut x => ... }`, or copy with `at`, change and `set` back (position is kept).
 - `Value.at` and `items` return copies; a missing member is `Null`.
