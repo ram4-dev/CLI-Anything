@@ -12,23 +12,24 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
 ```bash
-export BLOOD=/path/to/blood            # 0.0.24, pinned in workspace.blood
-./build.sh                             # dist/cli-anything-NAME
-parity/run.sh NAME [-k TEXT] [-v] [-j N]   # needs uv; browser takes 10 to 20 minutes
+. blood/env.sh          # downloads the pinned compiler once, checks it, and sets its caches
+blood/build.sh NAME     # dist/cli-anything-NAME
+blood/parity/run.sh NAME [-k TEXT] [-v] [-j N]
+blood/verify.sh [NAME...]   # everything a change must pass; without names, what changed since origin/blood
 ```
-The package cache (`BLOOD_PKG_CACHE`) must be outside this checkout.
+Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
 `parity/blender_real.py` renders with real Blender through both versions and compares pixels.
 
 Results of the first six: [PILOT.md](PILOT.md).
 
-Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md).
+Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md) and each `adapters/NAME/NOTES.md`.
 
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
 2. Write `main.blood`: `kit.parse(SPEC, argv)`, the root callback's work, `inv.ready()?`, then `match inv.path`. Order matters: Click runs the root callback before it reads the subcommand.
 3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` can carry a check that the difference is the one meant.
-4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `DIFFERENCES.md`.
+4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `adapters/NAME/NOTES.md`.
 
 ### Blood notes learned here
 - Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal.

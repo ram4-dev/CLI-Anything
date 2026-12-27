@@ -1,0 +1,22 @@
+# drawio
+
+## Different from Python on purpose
+
+| Command | Python | Blood |
+|---|---|---|
+| `--project` with a missing or broken file | traceback, nothing on stdout with `--json` | the harness's own error, also as JSON |
+| `session list` | one damaged record makes it fail | skips that record |
+| `export render` without the app | replaces any `.drawio` with the output's name, even another diagram | refuses without `--overwrite` |
+| `export render`, app file without `#!` that isn't a binary | `Exec format error` | the system hands it to `sh`: it may run, or fail with other words |
+| files in encodings other than UTF-8, UTF-16, ASCII, Latin-1 | opens other single-byte ones | refuses them as unknown |
+| order of words inside `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>` | checked | not checked |
+
+## Defects kept for compatibility
+
+- Compressed pages, which the app often writes, can't be read or edited.
+- Removing a shape that isn't there fails, but still deletes the connectors that name it and saves.
+- `session undo` and `redo` do nothing between commands: the history is only in memory.
+
+## Tried on the real thing
+
+Files only, read and written by both versions. The desktop app was not installed, so no real export.

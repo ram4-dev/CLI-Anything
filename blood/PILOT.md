@@ -16,7 +16,7 @@ Shared code: 2,222 lines in `kit`, 316 in `net` and `mcp`.
 ## What it taught
 - The generated spec is what makes this scale: no parameter, help text or usage error was written by hand.
 - Real applications found what stand-ins could not: Obsidian creates an empty note when asked to open one with `#` in its name.
-- A faithful port keeps defects. `DIFFERENCES.md` lists the ones fixed; the ones kept are below.
+- A faithful port keeps defects. Each `NOTES.md` lists the ones fixed and the ones kept; the most limiting are below.
 
 ## Defects kept, worth fixing next
 - drawio: compressed pages, which the app often writes, can't be read. Removing an unknown shape still deletes its connectors.

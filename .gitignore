@@ -331,7 +331,8 @@ assets/gen_typing_gif.py
 !/matrix_registry.json
 # docs/* is always ignored — working documents stay local and are never committed.
 # (Previously-tracked files under docs/ remain in the index until explicitly removed.)
-/docs/
+/docs/*
+!/docs/issue-workflow.md
 # CLI-Matrix is unshipped/confidential — never track anything under docs/cli-matrix/.
 /docs/cli-matrix/
 

@@ -1,0 +1,44 @@
+name: blood
+on:
+  pull_request:
+    branches: [blood]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [blood]
+  workflow_dispatch:
+    inputs:
+      names: { description: "Adapters to verify, or all", default: "all" }
+permissions: { contents: read }
+concurrency: { group: "blood-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{ name: linux, os: ubuntu-24.04 }, { name: macos, os: macos-15 }]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: astral-sh/setup-uv@v6
+        with: { enable-cache: false }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/cli-anything-blood/toolchain
+            ~/.cache/cli-anything-blood/pkgs
+          key: blood-${{ runner.os }}-${{ hashFiles('blood/env.sh', 'blood/package.lock') }}
+      - name: ffmpeg
+        run: if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -qy ffmpeg; else brew install -q ffmpeg; fi
+      - name: verify
+        env:
+          NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.names || '' }}
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          JOBS: 4
+        run: |
+          if [ "$NAMES" = all ]; then blood/verify.sh $(ls blood/adapters)
+          elif [ -n "$NAMES" ]; then blood/verify.sh $NAMES
+          elif git cat-file -e "$BASE^{commit}" 2>/dev/null; then blood/verify.sh
+          else blood/verify.sh $(ls blood/adapters); fi

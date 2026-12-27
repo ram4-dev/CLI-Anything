@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# verify.sh [NAME...]  everything a change must pass. Without names: the adapters changed since the base branch, or all
+# of them when something shared changed. BASE (default origin/blood) is what it compares with. JOBS runs parity in parallel.
+set -euo pipefail; cd "$(dirname "$0")"; . ./env.sh
+if [ $# -eq 0 ]; then
+  base="$(git merge-base HEAD "${BASE:-origin/blood}")"; changed="$(git diff --name-only "$base" -- . ; git ls-files --others --exclude-standard -- .)"
+  if printf '%s\n' "$changed" | grep -qE '^blood/(kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
+  else set -- $(printf '%s\n' "$changed" | sed -nE 's#^blood/adapters/([^/]+)/.*#\1#p; s#^blood/parity/cases/([^_/][^/]*)\.py#\1#p' | sort -u); fi
+fi
+b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
+echo "== lock";  "$BLOOD" pkg lock; git diff --exit-code --stat -- package.lock || { echo "package.lock is stale: commit it"; exit 1; }
+echo "== check"; b check --all-errors
+echo "== test";  b test
+echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 | tail -3
+fail=0
+for n in "$@"; do
+  [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }
+  echo "== $n"; ./build.sh "$n"
+  cp "adapters/$n/spec.blood" "dist/$n.spec"; tools/spec.sh "$n"
+  cmp -s "adapters/$n/spec.blood" "dist/$n.spec" || { echo "spec.blood was edited or is stale"; cp "dist/$n.spec" "adapters/$n/spec.blood"; fail=1; }
+  [ -f "adapters/$n/NOTES.md" ] || { echo "missing adapters/$n/NOTES.md"; fail=1; }
+  parity/run.sh "$n" -j "${JOBS:-2}" | grep -vE '^✔' || true; [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+done
+[ $fail = 0 ] && echo "ALL GREEN: ${*:-no adapters changed}" || { echo "FAILED"; exit 1; }
