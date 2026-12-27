@@ -101,8 +101,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                 let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(false))]), 600)?
                 return kit.render(r, "Pulled: $name", as_json)
             }
-            std.sys.Stdio.write_out("Pulling $name...
-")?
+            std.sys.Stdio.write_out("Pulling $name...\n")?
             let last = ""
             let stream_error: Option<str> = .None
             let body = kit.dict([("name", kit.text(name)), ("stream", kit.boolean(true))])
@@ -112,8 +111,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                 if c.has("error") { stream_error = .Some(c.at("error").as_text()); return false }
                 let status = c.at("status").as_text()
                 if status != last {
-                    std.sys.Stdio.write_out("  $status
-") ?? { stream_error = .Some("io error"); return false }
+                    std.sys.Stdio.write_out("  $status\n") ?? { stream_error = .Some("io error"); return false }
                     last = status.clone()
                 }
                 let completed: i64 = c.at("completed").as_i64()
@@ -129,14 +127,12 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                     }
                     let pct_text: str = "$pct"
                     while pct_text.len() < 3u64 { pct_text = " $pct_text" }
-                    std.sys.Stdio.write_out("  $bar $pct_text% (${format_size(completed)}/${format_size(total)})") ?? { stream_error = .Some("io error"); return false }
+                    std.sys.Stdio.write_out("\r  $bar $pct_text% (${format_size(completed)}/${format_size(total)})") ?? { stream_error = .Some("io error"); return false }
                 }
                 true
             })?
             if stream_error is .Some(message) { fail kit.runtime_error(message) }
-            std.sys.Stdio.write_out("
-Done: $name
-")?
+            std.sys.Stdio.write_out("\nDone: $name\n")?
             ""
         },
         "model rm" => kit.render(api(host, "DELETE", "/api/delete", kit.dict([("name", kit.text(name))]), 30)?, "Deleted: $name", as_json),
@@ -175,17 +171,22 @@ Done: $name
             let _ = stream_api(host, endpoint, body, 300, { line =>
                 if line.trim().is_empty() { return true }
                 let c = kit.loads(line) catch { kit.BadJson { message } => { stream_error = .Some(message.clone()); return false } }
-                // Python's stream_to_stdout skips an error chunk for generate text; chat raises it.
-                if is_chat && c.has("error") && c.at("message").is_null() { stream_error = .Some(c.at("error").as_text()); return false }
-                let token = if c.has("response") { c.at("response").as_text() } else { c.at("message").at("content").as_text() }
+                // generate text goes through stream_to_stdout, which ignores an error chunk; chat
+                // checks `"error" in chunk` before anything else and raises, even with a message.
+                if is_chat && c.has("error") { stream_error = .Some(c.at("error").as_text()); return false }
+                // generate text reads `response`; chat reads `message.content`, as Python does.
+                let token = if is_chat {
+                    if c.has("message") { c.at("message").at("content").as_text() } else { "" }
+                } else {
+                    if c.has("response") { c.at("response").as_text() } else { c.at("message").at("content").as_text() }
+                }
                 if !token.is_empty() {
                     std.sys.Stdio.write_out(token) ?? { stream_error = .Some("io error"); return false }
                 }
                 true
             })?
             if stream_error is .Some(message) { fail kit.runtime_error(message) }
-            std.sys.Stdio.write_out("
-")?
+            std.sys.Stdio.write_out("\n")?
             ""
         },
         "embed text" => {
