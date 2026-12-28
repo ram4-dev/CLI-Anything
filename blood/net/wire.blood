@@ -1,0 +1,140 @@
+/// Failures, reply headers, cookies and redirect planning for net.
+namespace net
+
+// ── Errors from pkg/http, without URLs or credentials ────────────────────────
+
+priv fn tls_kind_name(kind: http.TlsErrorKind) -> str {
+    match kind {
+        .Disabled => "disabled",
+        .Handshake => "handshake",
+        .BadCert => "bad certificate",
+        .UnknownCa => "unknown CA",
+        .HostnameMismatch => "hostname mismatch",
+        .Expired => "expired certificate",
+        .Protocol => "protocol",
+        .Closed => "closed",
+    }
+}
+
+priv fn tls_error_detail(kind: http.TlsErrorKind, detail: str) -> str {
+    let label: str = tls_kind_name(kind)
+    if kind is .UnknownCa && !detail.contains("UnknownIssuer") { return "tls $label (UnknownIssuer): $detail" }
+    "tls $label: $detail"
+}
+
+priv fn map_client_error(e: http.ClientError) -> Error {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { detail } => Error.Connect { detail: "$detail" },
+            .Dns { host, detail } => Error.Connect { detail: "cannot resolve $host: $detail" },
+            .Tls { kind, detail } => Error.Connect { detail: tls_error_detail(kind, detail) },
+            .Timeout { .. } => Error.Timeout,
+            .BodyRead { .. } => Error.Other { detail: "connection closed before the response ended" },
+            .Transport { detail } => Error.Other { detail: "connection lost: $detail" },
+            .InvalidUrl { .. } => Error.Other { detail: "invalid URL" },
+            .InvalidHeader { .. } => Error.Other { detail: "invalid header" },
+            .Insecure => Error.Other { detail: "http is not allowed" },
+            .PrivateAddress { .. } => Error.Other { detail: "private address is not allowed" },
+            .Downgrade { .. } => Error.Other { detail: "https redirect to http is not allowed" },
+            .BadRedirect { .. } => Error.Other { detail: "invalid redirect" },
+            .TooManyRedirects { max } => Error.Other { detail: "Exceeded $max redirects." },
+            .Cancelled => Error.Other { detail: "cancelled" },
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => Error.Other { detail: "HTTP $status" },
+            .BodyTooLarge { .. } => Error.Other { detail: "response body too large" },
+            .Decode { .. } => Error.Other { detail: "response decoding failed" },
+            .Malformed { detail } => Error.Other { detail: "malformed response: $detail" },
+        },
+    }
+}
+
+// ── Response helpers ─────────────────────────────────────────────────────────
+
+priv fn headers_of(h: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in h.entries() { out.push((e.name.clone(), std.text.from_utf8_lossy(e.value.view_of()))) }
+    out
+}
+
+priv fn content_type_of(h: http.ClientHeaders) -> str { h.get("Content-Type") ?? "" }
+
+priv fn path_of(target: str) -> str {
+    let end: u64 = target.find("?") ?? target.len
+    if end == 0u64 { return "/" }
+    target[0..end].clone()
+}
+
+priv fn store_cookies(mut jar: http.CookieJar, url: str, headers: http.ClientHeaders, now: i64) {
+    let base: str = strip_fragment(url)
+    let (parts, _): (Parts, Option<(str, str)>) = split_url(base) catch { _ => return }
+    let path: str = path_of(parts.path)
+    let is_https: bool = parts.scheme == "https"
+    for sc in headers.get_all("Set-Cookie") {
+        let _ = jar.store_set_cookie(parts.host, path, is_https, sc, now)
+    }
+}
+
+priv fn headers_with_cookies(base_headers: Vec<(str, str)>, jar: http.CookieJar, url: str, now: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base_headers.clone()
+    if has_header(out, "Cookie") { return out }
+    let base: str = strip_fragment(url)
+    let (parts, _): (Parts, Option<(str, str)>) = split_url(base) catch { _ => return out }
+    let path: str = path_of(parts.path)
+    let is_https: bool = parts.scheme == "https"
+    if jar.cookie_header(parts.host, path, is_https, now) is .Some(value) {
+        set_header(mut out, "Cookie", value)
+    }
+    out
+}
+
+// ── Redirects as requests does them ──────────────────────────────────────────
+
+/// requests' should_strip_auth: strip when host, scheme or port changes, except the plain
+/// http-to-https upgrade on the default ports of the same host.
+priv fn should_strip_auth(old: Parts, next: Parts) -> bool {
+    let old_port: u16 = match old.port { .Some(p) => p, .None => if old.scheme == "https" { 443u16 } else { 80u16 } }
+    let next_port: u16 = match next.port { .Some(p) => p, .None => if next.scheme == "https" { 443u16 } else { 80u16 } }
+    if old.host != next.host { return true }
+    if old.scheme == "http" && old_port == 80u16 && next.scheme == "https" && next_port == 443u16 { return false }
+    if old.scheme == next.scheme && old_port == next_port { return false }
+    true
+}
+
+priv enum Step {
+    Stop,
+    Follow { method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, location: str },
+}
+
+priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, hops: u32, allow_redirects: bool, prev_frag: str) -> Step fails { Error } {
+    if !allow_redirects || !http.is_redirect(status) { return Step.Stop }
+    let location: str = match resp_headers.get("Location") {
+        .Some(v) => v,
+        .None => return Step.Stop,
+    }
+    if location.is_empty() { return Step.Stop }
+    if hops >= 30u32 { fail Error.Other { detail: "Exceeded 30 redirects." } }
+    let current_frag: str = fragment_of(url)
+    let resolved: (str, str) = resolve_redirect(url, location, current_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+    let next_url: str = resolved.0
+    let next_method: http.Method = method
+    if status == 303u16 && !(method is http.Method.Head) { next_method = http.Method.Get }
+    if status == 302u16 && !(method is http.Method.Head) { next_method = http.Method.Get }
+    if status == 301u16 && method is http.Method.Post { next_method = http.Method.Get }
+    let next_headers: Vec<(str, str)> = headers.clone()
+    let next_body: Option<Vec<u8>> = body.clone()
+    if status != 307u16 && status != 308u16 {
+        next_body = Option.None
+        remove_header(mut next_headers, "Content-Length")
+        remove_header(mut next_headers, "Content-Type")
+        remove_header(mut next_headers, "Transfer-Encoding")
+    }
+    remove_header(mut next_headers, "Cookie")
+    let (old_parts, _): (Parts, Option<(str, str)>) = parse_normalized(url) catch { _ => fail Error.Other { detail: "invalid URL" } }
+    let (new_parts, _): (Parts, Option<(str, str)>) = parse_normalized(next_url) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+    if should_strip_auth(old_parts, new_parts) {
+        remove_header(mut next_headers, "Authorization")
+        remove_header(mut next_headers, "Proxy-Authorization")
+    }
+    Step.Follow { method: next_method, url: next_url, headers: next_headers, body: next_body, location: location.clone() }
+}

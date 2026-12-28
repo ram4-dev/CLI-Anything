@@ -1,36 +1,228 @@
-/// The small part of `requests` the adapters use: one buffered request, with its three ways to fail.
+/// The part of `requests` the adapters use: requests with query parameters, Json, forms, multipart,
+/// basic and token auth, redirects, a cookie session, text by charset, streaming lines and
+/// downloading to disk. Built over `pkg/http`, whose TLS speaks only version 1.3.
 namespace net
 
-pub struct Reply { status: u16, content_type: str, text: str }
-pub enum Error { Connect { detail: str }, Timeout, Other { detail: str } }
+pub enum Auth {
+    None,
+    Basic { username: str, password: str },
+    Bearer { token: str },
+    Token { token: str },
+}
+
+/// One uploaded file part. `filename` and `field` are escaped in Content-Disposition as urllib3 does.
+pub struct File {
+    field: str,
+    filename: str,
+    content_type: str = "",
+    data: Vec<u8> = [],
+}
+
+pub fn file(field: str, filename: str, move data: Vec<u8>) -> File {
+    File { field: field.clone(), filename: filename.clone(), content_type: "", data }
+}
+
+pub fn file_with_type(field: str, filename: str, content_type: str, move data: Vec<u8>) -> File {
+    File { field: field.clone(), filename: filename.clone(), content_type: content_type.clone(), data }
+}
+
+pub fn file_from_path(field: str, path: str) -> File needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    File { field: field.clone(), filename: basename(path), content_type: "", data }
+}
+
+priv fn basename(path: str) -> str {
+    let p = path.rsplit_once("/") catch { std.NotFound { .. } => return path.clone() }
+    p.after.clone()
+}
+
+pub struct Request {
+    method: str,
+    url: str,
+    headers: Vec<(str, str)> = [],
+    body: Option<str> = .None,
+    /// Per-phase timeout in milliseconds; `0` is no timeout, as in requests.
+    timeout_ms: u64 = 0,
+    /// Query parameters as requests' `params=`: a dict, a list of pairs, or a string.
+    /// A string is percent-encoded as text (latin-1 is not assumed); dicts and lists are encoded
+    /// the way requests urlencodes them with UTF-8.
+    params: kit.Value = .Null,
+    /// `json=` body, encoded with Python's json.dumps defaults.
+    json: kit.Value = .Null,
+    /// Form fields (`data=` as a dict) or, with `files`, multipart text fields.
+    data: kit.Value = .Null,
+    files: Vec<File> = [],
+    auth: Auth = Auth.None,
+    /// Ceiling on the response body in bytes; `0` is no ceiling, as in requests.
+    max_bytes: u64 = 0,
+    allow_redirects: bool = true,
+}
+
+pub struct Reply {
+    status: u16,
+    /// The status phrase from Python's HTTPStatus map; pkg/http does not expose the server's.
+    reason: str = "",
+    content_type: str,
+    text: str,
+    headers: Vec<(str, str)> = [],
+    url: str = "",
+    body: Vec<u8> = [],
+}
+
+pub enum Error {
+    Connect { detail: str },
+    Timeout,
+    Other { detail: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Connect { detail } => "connect: $detail",
+        .Timeout => "timed out",
+        .Other { detail } => detail.clone(),
+    }
+}
 
 pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 400 }
 
-pub struct Request { method: str, url: str, headers: Vec<(str, str)> = [], body: Option<str> = .None, timeout_ms: u64 = 30_000 }
+pub fn Reply.header(r: Reply, name: str) -> Option<str> { get_header(r.headers, name) }
 
-pub fn send(r: Request) -> Reply needs { http.Client } fails { Error } {
-    let method: http.Method = match r.method { "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete, _ => .Head }
-    try {
-        let req = http.ClientRequest.new(method, r.url)
-            .with_header("Accept", "*/*")?
-            .with_timeout(http.ClientTimeout { connect_ms: r.timeout_ms, headers_ms: r.timeout_ms, idle_ms: r.timeout_ms, total_ms: 0 })
-            .with_max_response_bytes(256 * 1024 * 1024)
-        if r.body is .Some(b) { req = (move req).with_text_body(b) }
-        for h in r.headers { req = (move req).with_header(h.0, h.1)? }
-        let resp = http.Client.execute(req)?
-        Reply { status: resp.status, content_type: resp.headers.get("Content-Type") ?? "", text: std.text.from_utf8_lossy(resp.body.view_of()) }
-    } catch {
-        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => fail Error.Other { detail: "invalid header" },
-        e => fail explain(e),
+pub fn Reply.json(r: Reply) -> kit.Value fails { kit.Fail } {
+    kit.loads(r.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+/// A Session keeps default headers, auth and cookies for the commands of one program run.
+pub struct Session {
+    headers: Vec<(str, str)> = [],
+    auth: Auth = Auth.None,
+    jar: http.CookieJar,
+}
+
+/// requests' cookiejar has no small per-domain cap; pkg/http defaults to 50, so raise it to its total.
+pub fn cookie_limits() -> http.CookieJarLimits {
+    http.CookieJarLimits { max_per_domain: http.COOKIE_DEFAULT_MAX_COOKIES }
+}
+
+pub fn Session.new() -> Session needs { std.sys.Random } fails { std.sys.IoError } {
+    Session { headers: [], auth: Auth.None, jar: http.CookieJar.new(cookie_limits())? }
+}
+
+pub fn Session.set_header(mut s: Session, name: str, value: str) {
+    set_header(mut s.headers, name, value)
+}
+
+pub fn Session.with_header(move s: Session, name: str, value: str) -> Session {
+    set_header(mut s.headers, name, value)
+    s
+}
+
+pub fn Session.set_auth(mut s: Session, auth: Auth) {
+    s.auth = auth.clone()
+}
+
+pub fn Session.with_auth(move s: Session, auth: Auth) -> Session {
+    s.auth = auth.clone()
+    s
+}
+
+pub fn Session.send(mut s: Session, r: Request) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    send_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now)?
+}
+
+pub fn Session.download(mut s: Session, r: Request, path: str) -> Reply needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    download_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, path)?
+}
+
+pub fn Session.stream_lines(mut s: Session, r: Request, on_line: str -> bool from { on_line }) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    stream_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, on_line)?
+}
+
+/// One request with no session cookies kept afterwards; redirects inside it still share cookies.
+pub fn send(r: Request) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    send_with(r, [], Auth.None, mut jar, true, now)?
+}
+
+pub fn download(r: Request, path: str) -> Reply needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    download_with(r, [], Auth.None, mut jar, true, now, path)?
+}
+
+pub fn stream_lines(r: Request, on_line: str -> bool from { on_line }) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    stream_with(r, [], Auth.None, mut jar, true, now, on_line)?
+}
+
+// ── Prepared request ─────────────────────────────────────────────────────────
+
+priv struct Prepared {
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<Vec<u8>>,
+    timeout: http.ClientTimeout,
+    max_bytes: u64,
+    allow_redirects: bool,
+}
+
+priv fn choose_auth(r_auth: Auth, session_auth: Auth, url_auth: Option<(str, str)>) -> Auth {
+    match r_auth {
+        Auth.None => match session_auth {
+            Auth.None => match url_auth {
+                .Some((username, password)) => Auth.Basic { username: username.clone(), password: password.clone() },
+                .None => Auth.None,
+            },
+            other => other.clone(),
+        },
+        other => other.clone(),
     }
 }
-priv fn explain(e: http.ClientError) -> Error {
-    match e {
-        .Request { kind: .Connect(d), .. } => Error.Connect { detail: d.clone() },
-        .Request { kind: .Dns { detail, .. }, .. } => Error.Connect { detail: detail.clone() },
-        .Request { kind: .Tls { detail, .. }, .. } => Error.Connect { detail: detail.clone() },
-        .Request { kind: .Transport(d), .. } => Error.Connect { detail: d.clone() },
-        .Request { kind: .Timeout(_), .. } => Error.Timeout,
-        _ => Error.Other { detail: http.ClientError.describe(e) },
+
+priv fn prepare(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth) -> Prepared fails { Error } {
+    let copy: Request = r.clone()
+    let Request { method, url, headers, body, timeout_ms, params, json, data, files, auth, max_bytes, allow_redirects } = move copy
+    let http_method: http.Method = parse_method(method)?
+    let (parts, url_auth): (Parts, Option<(str, str)>) = parse_normalized(url)?
+    let with_query: Parts = match encode_params(params) {
+        .Some(encoded) => combine_query(parts, encoded),
+        .None => parts,
     }
+    let full_url: str = requote_parts(with_query)
+    let out_headers: Vec<(str, str)> = merged_headers(base_headers, headers)
+    let effective: Auth = choose_auth(auth, base_auth, url_auth)
+    if auth_header(effective)? is .Some(value) { set_header(mut out_headers, "Authorization", value) }
+    let (maybe_body, maybe_ct): (Option<Vec<u8>>, Option<str>) = body_of(body, data, json, files)?
+    if maybe_ct is .Some(ct) && !has_header(out_headers, "Content-Type") { set_header(mut out_headers, "Content-Type", ct) }
+    let ms: u64 = timeout_ms
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: 0 }
+    Prepared { method: http_method, url: full_url, headers: out_headers, body: maybe_body, timeout, max_bytes, allow_redirects }
+}
+
+/// pkg/http wants a finite limit; requests has none unless asked. 0 means the largest cap.
+pub fn cap_of(max_bytes: u64) -> u64 {
+    if max_bytes == 0u64 { std.u64.MAX } else { max_bytes }
+}
+
+priv fn make_request(p: Prepared, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>) -> http.ClientRequest fails { Error } {
+    let req: http.ClientRequest = http.ClientRequest.new(method, dial_url(url))
+        .with_timeout(p.timeout)
+        .with_max_response_bytes(cap_of(p.max_bytes))
+    if body is .Some(bytes) {
+        // pkg/http adds a Content-Type to a body when the caller set none: octet-stream for
+        // bytes, text/plain for text. requests adds none for a raw body; the difference is in
+        // README.md. Bytes keep binary bodies intact.
+        req = (move req).with_bytes_body(bytes.clone())
+    }
+    // No body: pkg/http writes Content-Length: 0 for POST/PUT/PATCH only, as requests does.
+    // DELETE and OPTIONS get none here, where requests writes Content-Length: 0.
+    for h in headers {
+        req = (move req).with_header(h.0, h.1) catch { _ => fail Error.Other { detail: "invalid header" } }
+    }
+    req
 }

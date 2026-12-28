@@ -1,0 +1,306 @@
+/// Query strings, forms, multipart and auth, with requests' bytes.
+namespace net
+
+/// Python's quote_plus with safe='': unreserved kept, space to '+', UTF-8 bytes as %XX.
+priv fn encode_form_component(mut out: str, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+}
+
+/// Expands one value as requests' urlencode(doseq=True) after `_encode_params`: a scalar is one
+/// entry, a dict iterates its keys, a list iterates its items, and an item that is itself a list
+/// or dict contributes its items or keys.
+priv fn expand_scalar(v: kit.Value) -> Option<Vec<str>> {
+    match v {
+        .Null => Option.None,
+        .List(items) => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    .Null => continue,
+                    .List(inner) => for x in inner { out.push(kit.show(x)) },
+                    .Dict(d) => for k in d.keys { out.push(k.clone()) },
+                    other => out.push(kit.show(other)),
+                }
+            }
+            Option.Some(out)
+        },
+        .Dict(d) => {
+            let out: Vec<str> = []
+            for k in d.keys { out.push(k.clone()) }
+            Option.Some(out)
+        },
+        other => Option.Some([kit.show(other)]),
+    }
+}
+
+/// Dict/list-of-pairs to (key, value) entries as requests would encode them, keeping order.
+priv fn value_pairs(v: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Dict(d) => {
+            for i in 0..d.keys.len() {
+                let expanded: Option<Vec<str>> = expand_scalar(d.values[i].clone())
+                if expanded is .Some(xs) { for s in xs { out.push((d.keys[i].clone(), s.clone())) } }
+            }
+        },
+        .List(items) => {
+            for item in items {
+                let pair: Vec<kit.Value> = item.items()
+                if pair.len() >= 2u64 {
+                    let key: str = kit.show(pair[0])
+                    let expanded: Option<Vec<str>> = expand_scalar(pair[1].clone())
+                    if expanded is .Some(xs) { for s in xs { out.push((key.clone(), s.clone())) } }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn encode_pairs(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        encode_form_component(mut out, pairs[i].0)
+        out.push("=")
+        encode_form_component(mut out, pairs[i].1)
+    }
+    out
+}
+
+/// The encoded query string `params=` contributes: a string as it is, anything else urlencoded.
+priv fn encode_params(params: kit.Value) -> Option<str> {
+    match params {
+        .Null => Option.None,
+        .Str(s) => if s.is_empty() { Option.None } else { Option.Some(s.clone()) },
+        other => {
+            let encoded: str = encode_pairs(value_pairs(other))
+            if encoded.is_empty() { Option.None } else { Option.Some(encoded) }
+        },
+    }
+}
+
+/// Appends an encoded query onto the parts the way requests' prepare_url does.
+pub fn combine_query(parts: Parts, enc: str) -> Parts {
+    let q: Option<str> = match parts.query {
+        .Some(old) => if old.is_empty() { Option.Some(enc.clone()) } else { Option.Some("$old&$enc") },
+        .None => Option.Some(enc.clone()),
+    }
+    Parts { scheme: parts.scheme.clone(), host: parts.host.clone(), port: parts.port, path: parts.path.clone(), query: q, fragment: parts.fragment.clone() }
+}
+
+priv fn basic_auth_value(user: str, password: str) -> Option<str> {
+    let u: Option<Vec<u8>> = latin1_bytes(user)
+    let pw: Option<Vec<u8>> = latin1_bytes(password)
+    match (u, pw) {
+        (.Some(raw), .Some(u_pass)) => {
+            raw.push_byte(':')
+            raw.push_bytes(u_pass.view_of())
+            Option.Some("Basic ${std.enc.base64_str(raw.view_of(), .Standard)}")
+        },
+        _ => Option.None,
+    }
+}
+
+/// requests encodes basic-auth names and passwords as latin-1 and raises UnicodeEncodeError on
+/// anything wider; net refuses the same credentials with an Error.Other instead of sending UTF-8
+/// bytes (the detail omits the character so credentials never reach an error message).
+priv fn latin1_bytes(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len)
+    for c in s.chars() {
+        if c <= 255u32 { out.push_byte(c.to_u8()) } else { return Option.None }
+    }
+    Option.Some(out)
+}
+
+priv fn auth_header(auth: Auth) -> Option<str> fails { Error } {
+    match auth {
+        Auth.None => Option.None,
+        Auth.Basic { username, password } => match basic_auth_value(username, password) {
+            .Some(v) => Option.Some(v),
+            .None => fail Error.Other { detail: "basic auth username or password is not latin-1" },
+        },
+        Auth.Bearer { token } => Option.Some("Bearer $token"),
+        Auth.Token { token } => Option.Some("Token $token"),
+    }
+}
+
+/// Header helpers: requests keeps one value per name, matching names ASCII case-insensitively.
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return true } }
+    false
+}
+
+priv fn get_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+priv fn set_header(mut headers: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) {
+            headers[i].1 = value.clone()
+            return
+        }
+    }
+    headers.push((name.clone(), value.clone()))
+}
+
+priv fn remove_header(mut headers: Vec<(str, str)>, name: str) {
+    let kept: Vec<(str, str)> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0, name) { kept.push((h.0.clone(), h.1.clone())) }
+    }
+    headers.clear()
+    for h in kept { headers.push(h.clone()) }
+}
+
+priv fn merged_headers(base: Vec<(str, str)>, over: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for h in over { set_header(mut out, h.0, h.1) }
+    out
+}
+
+/// urllib3's multipart header parameter: " becomes %22, CR %0D and LF %0A.
+priv fn escape_disposition(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len)
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == '"' { out.push_str("%22") }
+        else if b == 13u8 { out.push_str("%0D") }
+        else if b == 10u8 { out.push_str("%0A") }
+        else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn multipart_boundary(seed: Vec<u8>) -> str {
+    let digest: [u8; 20] = std.crypto.sha1(seed.view_of())
+    std.enc.hex_str(digest[0..16])
+}
+
+priv fn build_multipart(fields: Vec<(str, str)>, files: Vec<File>) -> (Vec<u8>, str) {
+    let seed: Vec<u8> = []
+    for f in fields { seed.push_str(f.0); seed.push_str(f.1) }
+    for file in files { seed.push_str(file.field); seed.push_str(file.filename); seed.push_bytes(file.data.view_of()) }
+    let boundary: str = multipart_boundary(seed)
+    let body: Vec<u8> = []
+    for f in fields {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"")
+        body.push_str(escape_disposition(f.0))
+        body.push_str("\"\r\n\r\n")
+        body.push_str(f.1)
+        body.push_str("\r\n")
+    }
+    for file in files {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"")
+        body.push_str(escape_disposition(file.field))
+        body.push_str("\"; filename=\"")
+        body.push_str(escape_disposition(file.filename))
+        body.push_str("\"\r\n")
+        if !file.content_type.is_empty() {
+            body.push_str("Content-Type: ")
+            body.push_str(file.content_type)
+            body.push_str("\r\n")
+        }
+        body.push_str("\r\n")
+        body.push_bytes(file.data.view_of())
+        body.push_str("\r\n")
+    }
+    body.push_str("--$boundary--\r\n")
+    (move body, "multipart/form-data; boundary=$boundary")
+}
+
+/// Multipart text fields as requests' _encode_files builds them: a scalar is one field, a dict
+/// iterates its keys, a list iterates its items without flattening nested lists (they become
+/// str(item), like "[1, 2]"), and None is skipped.
+priv fn multipart_fields(data: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match data {
+        .Dict(d) => {
+            for i in 0..d.keys.len() {
+                match d.values[i].clone() {
+                    .Null => (),
+                    .List(items) => for item in items { if !(item is .Null) { out.push((d.keys[i].clone(), kit.show(item))) } },
+                    .Dict(v) => for k in v.keys { out.push((d.keys[i].clone(), k.clone())) },
+                    other => out.push((d.keys[i].clone(), kit.show(other))),
+                }
+            }
+        },
+        .List(items) => {
+            for item in items {
+                let pair: Vec<kit.Value> = item.items()
+                if pair.len() < 2u64 { continue }
+                let key: str = kit.show(pair[0])
+                match pair[1].clone() {
+                    .Null => (),
+                    .List(vs) => for v in vs { if !(v is .Null) { out.push((key.clone(), kit.show(v))) } },
+                    .Dict(v) => for k in v.keys { out.push((key.clone(), k.clone())) },
+                    other => out.push((key.clone(), kit.show(other))),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// The body and the content type requests would produce, or `None` for no body.
+priv fn body_of(body: Option<str>, data: kit.Value, json: kit.Value, files: Vec<File>) -> (Option<Vec<u8>>, Option<str>) fails { Error } {
+    if body is .Some(raw) {
+        let bytes: Vec<u8> = Vec.with_capacity_u8(raw.len)
+        bytes.push_str(raw)
+        return (.Some(move bytes), Option.None)
+    }
+    if !files.is_empty() {
+        if data is .Str(_) { fail Error.Other { detail: "Data must not be a string." } }
+        let fields: Vec<(str, str)> = multipart_fields(data)
+        let (mp_body, ct): (Vec<u8>, str) = build_multipart(fields, files)
+        return (.Some(move mp_body), .Some(ct))
+    }
+    if data.truthy() {
+        if data is .Str(s) {
+            let bytes: Vec<u8> = Vec.with_capacity_u8(s.len)
+            bytes.push_str(s)
+            return (.Some(move bytes), Option.None)
+        }
+        let encoded: str = encode_pairs(value_pairs(data))
+        let bytes: Vec<u8> = Vec.with_capacity_u8(encoded.len)
+        bytes.push_str(encoded)
+        return (.Some(move bytes), .Some("application/x-www-form-urlencoded"))
+    }
+    if !json.is_null() {
+        let encoded: str = kit.dumps(json)
+        let bytes: Vec<u8> = Vec.with_capacity_u8(encoded.len)
+        bytes.push_str(encoded)
+        return (.Some(move bytes), .Some("application/json"))
+    }
+    (.None, Option.None)
+}
+
+priv fn parse_method(name: str) -> http.Method fails { Error } {
+    match std.text.ascii_upper_str(name) {
+        "GET" => .Get,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "HEAD" => .Head,
+        "OPTIONS" => .Options,
+        "TRACE" => .Trace,
+        _ => fail Error.Other { detail: "unsupported HTTP method: $name" },
+    }
+}
