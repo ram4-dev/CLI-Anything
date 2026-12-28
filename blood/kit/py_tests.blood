@@ -329,3 +329,15 @@ test "to_float compares inf and nan words ASCII-only, as CPython" {
     assert f_said(try { to_float(text("infİnity"))? }) == "ValueError: could not convert string to float: 'infİnity'"
     assert f_said(try { to_float(text("-İnf"))? }) == "ValueError: could not convert string to float: '-İnf'"
 }
+
+test "int() takes 4300 digits and refuses 4301 with CPython's message" {
+    let ok_text = text(std.text.repeat("1", 4300))
+    let v = to_int(ok_text)?
+    assert v is .Big(_)
+    let big = text(std.text.repeat("1", 4301))
+    assert v_said(try { to_int(big)? }) == "ValueError: Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+    let zeros = text(std.text.repeat("0", 4301))
+    assert v_said(try { to_int(zeros)? }) == "ValueError: Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+    let signed = text("-${std.text.repeat("1", 4301)}")
+    assert v_said(try { to_int(signed)? }) == "ValueError: Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+}
