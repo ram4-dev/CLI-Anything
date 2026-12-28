@@ -125,7 +125,9 @@ PIPE = ("sh", f'printf %s \'{{"title":"desde stdin"}}\' | "{RUN}" edit update-no
 CASES.append(("stdin is inherited", [fake(stdin=True, stdout="listo\n"), PIPE]))
 CTRL = r"""import os, signal, subprocess, time
 from pathlib import Path
-proc = subprocess.Popen([__RUN__, "inspect", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+proc = subprocess.Popen([__RUN__, "inspect", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 5
 while not Path("started").exists() and time.time() < deadline:
     time.sleep(0.02)
