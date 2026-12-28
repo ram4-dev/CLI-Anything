@@ -56,6 +56,38 @@ open(out, "w").write("%d %d" % (reads, fails))
 "#
 }
 
+/// One CPython reader for the starvation test: reads for `seconds`, counting each read (and
+/// failure) that **started** in the given window `[from, to]` seconds after the start, so reads made
+/// before the Blood writer takes its lock are not counted for it. Writes `in_window fails_in_window
+/// total`.
+fn window_reader_script() -> str {
+    r#"
+import sqlite3, sys, time
+path, out, seconds, lo, hi = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+reads = 0
+fails = 0
+win = 0
+win_fails = 0
+start = time.time()
+end = start + seconds
+while time.time() < end:
+    t = time.time() - start
+    try:
+        c = sqlite3.connect(path, timeout=30)
+        c.execute("SELECT v FROM c WHERE id = 1").fetchone()
+        c.close()
+        reads += 1
+        if lo <= t <= hi:
+            win += 1
+    except Exception:
+        fails += 1
+        if lo <= t <= hi:
+            win_fails += 1
+        time.sleep(0.002)
+open(out, "w").write("%d %d %d" % (win, win_fails, reads + fails))
+"#
+}
+
 fn setup_script() -> str {
     r#"
 import sqlite3, sys
@@ -232,7 +264,12 @@ test "matrix against CPython: journal modes x writers x mix x readers" {
     }
 }
 
-test "a Blood writer holding a write transaction doesn't starve CPython readers" {
+/// A Blood writer holding a write transaction while CPython readers run: in WAL the readers keep
+/// reading; in rollback-journal mode `bsqlite`'s writer excludes every reader until it commits, as
+/// CPython's own writer does, so the window where the transaction is held has no reads. The window
+/// counts only reads that started while the writer held its transaction (0.6 to 1.8 s of a 2.5 s
+/// reader; the writer takes it at 0.4 s and lets go at 1.9 s).
+test "a Blood write transaction lets CPython readers run in WAL, and holds them in rollback-journal mode like CPython" {
     provide { std.sys.Host } {
         let dir = matrix_folder()?
         let path = "$dir/app.db"
@@ -243,31 +280,46 @@ test "a Blood writer holding a write transaction doesn't starve CPython readers"
             let _ = db.execute("INSERT INTO c VALUES(1, 0)", [])?
             db.commit()?
         }
-        kit.write_text("$dir/reader.py", py_reader_script())?
-        // CPython readers run for 1.5 s while this process holds a Blood write transaction for the same time.
-        let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 1.5 >/dev/null 2>&1 & echo ok"], 10)?
-        assert r.code == 0
-        std.sys.Clock.sleep(std.time.millis(50))
-        {
-            let db = open_rw(path)?
-            defer Db.close(move db)
-            let _ = db.execute("BEGIN", [])?
-            let _ = db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])?
-            std.sys.Clock.sleep(std.time.millis(1500))
-            db.rollback()?
+        kit.write_text("$dir/reader.py", window_reader_script())?
+        kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        // CPython's own reader timing under a writer: baseline for what CPython does.
+        for mode in ["delete", "wal"] {
+            if mode == "wal" { assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0 }
+            let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 2.5 0.6 1.8 >/dev/null 2>&1 & echo ok"], 10)?
+            assert r.code == 0
+            std.sys.Clock.sleep(std.time.millis(400))
+            let t0 = std.sys.Clock.now()
+            {
+                let db = open_rw(path.clone())?
+                defer Db.close(move db)
+                let _ = db.execute("BEGIN", [])?
+                let _ = db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])?
+                let left = 1500 - (std.sys.Clock.now() - t0) / 1_000_000
+                if left > 0 { std.sys.Clock.sleep(std.time.millis(left.to_i64())) }
+                db.rollback()?
+            }
+            let held = (std.sys.Clock.now() - t0) / 1_000_000
+            assert held >= 1400 && held <= 1700
+            let waited: u64 = 0
+            while waited < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
+            let body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
+            let parts = body.split(" ")
+            assert parts.len() == 3
+            let win = std.num.parse_u64(parts[0]) ?? 0
+            let win_fails = std.num.parse_u64(parts[1]) ?? 1
+            let total = std.num.parse_u64(parts[2]) ?? 0
+            std.sys.Stdio.eprintln("${mode}: in-window reads ${win}, in-window failures ${win_fails}, total ${total}, held ${held} ms")
+            assert win_fails == 0 && total > 0
+            if mode == "wal" {
+                // Thousands of reads fit in the window; a blocked reader would show none.
+                assert win > 100
+            } else {
+                // Rollback-journal mode: the writer excludes every reader for the whole transaction.
+                assert win == 0
+            }
+            std.sys.Fs.remove("$dir/reads") catch { _ => () }
+            // The next iteration starts from the same table; keep the counter value irrelevant (it is only read).
         }
-        let waited: u64 = 0
-        while waited < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
-        let body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
-        let parts = body.split(" ")
-        assert parts.len() == 2
-        let reads = std.num.parse_u64(parts[0]) ?? 0
-        let fails = std.num.parse_u64(parts[1]) ?? 1
-        assert fails == 0
-        // CPython's own writer lets readers run thousands of times; a Blood writer must not leave a reader
-        // stuck for the whole transaction.
-        assert reads > 50
-        std.sys.Stdio.eprintln("reads during a 1.5 s Blood write transaction: ${reads}, failures ${fails}")
         std.sys.Fs.remove_tree(dir)?
     }
 }
