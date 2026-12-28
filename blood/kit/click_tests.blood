@@ -22,6 +22,25 @@ test "an unknown first word is reported before the root callback runs, an unknow
     }
 }
 
+/// A program that is one command and not a group, taking extra arguments.
+const LEAF_SPEC: str = r#"{"prog":"p","nodes":[{"path":"","group":false,"hidden":false,"help":"","help_text":"Usage: p","usage":"Usage: p","no_args":false,"alone":false,"loose":true,"extra":true,"help_opts":["--help"],"params":[{"name":"x","kind":"option","opts":["--x"],"off":[],"flag":"--x","ty":"String","required":false,"multiple":false,"nargs":1,"is_flag":false,"count":false,"help":"","hint":"'--x'","missing":"Missing option '--x'."}]}]}"#
+
+fn leaf(argv: Vec<str>) -> (str, Vec<str>, str) needs { std.sys.Fs, std.sys.Env } {
+    let inv = parse(LEAF_SPEC, argv) catch { Exit { err, .. } => return ("", [], err.clone()) }
+    (inv.args.at("x").as_text(), inv.rest.clone(), "")
+}
+
+test "a root that is a command parses its options and keeps the extra arguments" {
+    provide { std.sys.Host } {
+        let (x, rest, err) = leaf(["--x", "v", "a", "--y"])
+        assert err.is_empty()
+        assert x == "v"
+        assert rest == ["a", "--y"]
+        let (x2, rest2, err2) = leaf(["a", "b"])
+        assert x2.is_empty() && rest2 == ["a", "b"] && err2.is_empty()
+    }
+}
+
 test "one word with a space is not a command path" {
     provide { std.sys.Host } { assert outcome(["a b"]).0.contains("No such command 'a b'.") }
 }
@@ -53,5 +72,20 @@ test "Click's case-insensitive choices use Python's casefold (ß and ẞ to ss, 
         assert v.is_empty() && err.contains("'İ' is not one of 'i', 'ss', 'σ'.")
         let (v2, err2) = pick(["go", "--x", "ẞ"])
         assert v2 == "ss" && err2.is_empty()
+    }
+}
+
+fn parse_error(spec: str, argv: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Env } {
+    let _ = parse(spec, argv) catch { Exit { code, err, .. } => return (err.clone(), code) }
+    ("", 0)
+}
+
+test "a help option with a value is a usage error, not help" {
+    provide { std.sys.Host } {
+        let (err, code) = parse_error(TINY, ["--help=x"])
+        assert err == "Error: Option '--help' does not take a value.\n"
+        assert code == 2
+        let (err2, code2) = parse_error(TINY, ["--help="])
+        assert err2 == err && code2 == 2
     }
 }

@@ -86,7 +86,7 @@ Rules that go with it:
   are the harness's JSON names for the classes it knows, and each also covers its Python subclasses
   (`JSONDecodeError` under `ValueError`, `FileNotFoundError` under `OSError`; see `kit.python_parent`); `keep_all`
   is for a harness whose `except Exception` gives every class its own name; `unknown`, `error`, `unknown_error` and `traceback` say what an unknown
-  class looks like. `blood/README.md` lists the six harnesses' values.
+  class looks like. `blood/README.md` lists each harness's values.
 - Values read from a file are Python's: use `kit.get`, `kit.member`, `kit.nth`, `kit.size`, `kit.each`,
   `kit.less`, `kit.more`, `kit.equal`, `kit.sorted_by`, `kit.to_int`, `kit.to_float`, `kit.divide`,
   `kit.hashable`, `kit.contains`, `kit.put`, `kit.append` and the rest of `kit/py.blood`. Each fails with

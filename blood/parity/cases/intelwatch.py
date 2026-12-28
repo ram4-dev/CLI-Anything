@@ -1,0 +1,71 @@
+"""Every argument goes to `npx intelwatch`, which here is parity/fake_intelwatch.py, found as `npx` in PATH."""
+import atexit, json, pathlib, shutil, sys, tempfile
+
+BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-intelwatch-", dir="/tmp"))
+atexit.register(shutil.rmtree, BIN)
+FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_intelwatch.py"
+(BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
+(BIN / "npx").chmod(0o755)
+# Two folders with something called npx that can't be run.
+for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("folder", lambda p: p.mkdir())):
+    (BIN / name).mkdir()
+    make(BIN / name / "npx")
+# An empty folder for PATHs where npx must not be found: /usr/bin and /bin can have the machine's own.
+EMPTY = BIN / "empty"
+EMPTY.mkdir()
+PATH = f"{BIN}:/usr/bin:/bin"
+ENV = {"IW_CASE": "ñ 🗺️"}
+
+CASES = [
+    ("help", [["--help"], ["--query", "x", "--help"], ["--json", "--help"], ["--help", "--json"], ["--", "--help"], ["a", "--", "--help"]]),
+    ("help errors", [["--help=x"], ["--help="], ["--help=true"], ["--HELP"], ["-h"]]),
+    ("every argument goes to npx", [
+        [], ["--query", "recognity", "--format", "json"], ["--domain", "recognity.fr", "--format", "json"],
+        ["--json"], ["--json=true"], ["-h"], ["-x"], ["-abc"], ["-abc", "v"], ["--query=recognity"], ["--query", "-x"], ["--query"],
+        ["--"], ["--", "--"], ["a", "--", "b"], ["--", "-", ""], ["-"], ["--version"], ["--describe", "x"],
+        ["ñ 🗺️", "a b", "it's", '"q"', "$HOME", "`x`", "\n", "\t", ""], ["a", "b"], ["--query", "ñ", "--format", "json"],
+    ]),
+    ("streams, env and files", [
+        ["--stderr"], ["--both"], ["--ansi"], ["--big", "1000"], ["--cwd"], ["--env"],
+        ["--write", "out.txt", "hola ñ\nlinea 2"], ["--write", "sub/dir/f.txt", "x"],
+    ]),
+    ("a walk of several steps", [
+        ["--list"], ["--add", "primera"], ["--list"], ["--add", "segunda ñ 🗺️"], ["--add", ""], ["--list"],
+    ]),
+    ("broken notes", [
+        ("write", "notes.json", "{"), ["--list"], ["--add", "x"],
+        ("write", "notes.json", '{"a": 1}'), ["--list"], ["--add", "x"],
+    ]),
+    ("exit codes", [["--exit", str(n)] for n in (0, 1, 2, 42, 125, 126, 127, 128, 200, 255)]
+        + [["--exit", "-1"], ["--exit", "300"], ["--exit", "x"], ["--exit"], ["--exit", "1.5"]]),
+    ("signals", [["--signal", str(s)] for s in (1, 2, 13, 15)]),
+    ("without npx", [
+        ("env", {"PATH": str(EMPTY)}), [], ["--query", "x"], ["--json"], ["--help"], ["--help=x"],
+        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}"}), ["--query", "x"],
+        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}"}), ["--query", "x"], ["--help"],
+        ("env", {"PATH": f"{BIN}/folder"}), ["--query", "x"],
+        ("env", {"PATH": f"{BIN}/denied"}), ["--query", "x"],
+        ("env", {"PATH": ""}), ["--query", "x"],
+    ]),
+    ("--describe", [["--describe"]]),
+]
+
+def only_describe(python, blood):
+    """Python sent `--describe` to npx; Blood answered its own description and didn't run npx."""
+    (plog, pfiles), (blog, bfiles) = python, blood
+    if len(plog) != 1 or len(blog) != 1 or pfiles != bfiles:
+        return False
+    (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = plog[0], blog[0]
+    if pargs != ["--describe"] or bargs != ["--describe"] or pcode != 0 or bcode != 0 or berr != "":
+        return False
+    try:
+        sent = json.loads(pout.splitlines()[0].removeprefix("argv: "))
+        answer = json.loads(bout)
+    except ValueError:
+        return False
+    return sent == ["--describe"] and perr == "" and answer.get("mechanism") == "--describe" \
+        and answer.get("distribution") == "cli-anything-intelwatch" and [c["path"] for c in answer.get("commands", [])] == [""]
+
+ACCEPTED = {
+    "--describe": ("Blood answers --describe with its own description; Python forwards it to npx", only_describe),
+}
