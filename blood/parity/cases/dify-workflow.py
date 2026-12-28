@@ -14,6 +14,16 @@ for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("
     make(BIN / name / "dify-workflow")
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-dify-workflow"
+RUN = BIN / "run-dify"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-dify-workflow'; from cli_anything.dify_workflow.dify_workflow_cli import main; main()" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
 PATH = f"{BIN}:/usr/bin:/bin"
 NO_UPSTREAM = f"{EMPTY}:/usr/bin:/bin"
 FAKE_MODULE = """import json, os, sys
@@ -60,6 +70,7 @@ ARGS = [
     ("inspect", "é\u0301", "日本語"), ("edit", "add-node", "-f", "w.yaml", "--title", "ñ 🗺️ \"q\" 's' $HOME"),
     ("config", "set-prompt", "-f", "w.yaml", "--prompt", ""), ("edit", "add-node", "--", "--help"),
     ("config", "add-variable", "-f", "w.yaml", "--name", "", "--value", "-1.5"),
+    ("inspect", "caf\udce9.yaml", "ñ"),
 ]
 OUTPUTS = [
     ({}, ["inspect", "vacio"]),
@@ -108,13 +119,7 @@ CASES = [
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}:/usr/bin:/bin"}), ["inspect", "lookup"]]),
 ]
 
-def keeps_warnings(python, blood):
-    pl, pf = python; bl, bf = blood
-    expected = ["aviso ñ\n", "solo aviso\n", "warn1\nwarn2\n"]
-    if pf != bf or len(pl) != len(bl) != 3: return False
-    for (pa, pc, po, pe), (ba, bc, bo, be), want in zip(pl, bl, expected):
-        if (pa, pc, po) != (ba, bc, bo) or pe != "" or be != want: return False
-    return True
-CASES.append(("warnings on success", [fake(stdout="ok\n", stderr="aviso ñ\n"), ["inspect", "w1"],
+CASES.append(("stderr on success is dropped", [fake(stdout="ok\n", stderr="aviso ñ\n"), ["inspect", "w1"],
     fake(stderr="solo aviso\n"), ["validate", "w2"], fake(stdout="salida\n", stderr="warn1\nwarn2\n"), ["guide", "--json"]]))
-ACCEPTED = {"warnings on success": ("Python drops what upstream writes on stderr when it succeeds; Blood keeps it", keeps_warnings)}
+PIPE = ("sh", f'printf %s \'{{"title":"desde stdin"}}\' | "{RUN}" edit update-node -f w.yaml --id code1 --data-file /dev/stdin > out.txt 2> err.txt; echo $? > rc.txt')
+CASES.append(("stdin is inherited", [fake(stdin=True, stdout="listo\n"), PIPE]))

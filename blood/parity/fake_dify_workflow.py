@@ -1,13 +1,20 @@
-"""Stands in for the upstream `dify-workflow` CLI: records the arguments it gets in $HOME/wire.log and answers what
-fake.json in the working folder asks for, so parity.py compares what both wrappers forward and print."""
+"""Stands in for the upstream `dify-workflow` CLI: records the arguments and stdin it gets in $HOME/wire.log and answers
+what fake.json in the working folder asks for, so parity.py compares what both wrappers forward and print."""
 import json, os, signal, sys
 from pathlib import Path
 
 FAKE = json.loads(Path("fake.json").read_text()) if Path("fake.json").exists() else {}
 HOME = Path(os.environ["HOME"])
+want_stdin = FAKE.get("stdin", False)
+data = sys.stdin.buffer.read() if want_stdin else b""
 
 with open(HOME / "wire.log", "a", encoding="utf-8") as f:
-    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "stdin_hex": data.hex() if want_stdin else None}, ensure_ascii=True) + "\n")
+
+if want_stdin:
+    sys.stdout.buffer.write(data)
+if FAKE.get("echo_args"):
+    sys.stdout.buffer.write(json.dumps(sys.argv[1:], ensure_ascii=True).encode("ascii") + b"\n")
 
 
 def payload(name):
@@ -16,8 +23,6 @@ def payload(name):
     return FAKE.get(name, "").encode("utf-8")
 
 
-if FAKE.get("stdin"):  # proof that stdin is inherited, as Python's subprocess.run leaves it
-    sys.stdout.buffer.write(sys.stdin.buffer.read())
 sys.stdout.buffer.write(payload("stdout"))
 sys.stdout.buffer.flush()
 sys.stderr.buffer.write(payload("stderr"))

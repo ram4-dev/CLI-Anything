@@ -1,6 +1,6 @@
 /// cli-anything-dify-workflow: forwards commands to the upstream dify-workflow CLI.
 ///
-/// Differs on purpose from the Python wrapper where that one lost warnings: see NOTES.md.
+/// Same behavior as the Python wrapper, including dropping upstream stderr when it succeeds; see NOTES.md.
 namespace dify_workflow
 
 const VERSION: str = "0.1.0"
@@ -44,27 +44,92 @@ fn upstream() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fai
     fail kit.runtime_error(MISSING)
 }
 
-/// Runs the upstream CLI for this command and its forwarded arguments.
-fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail, kit.Exit } {
-    if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
-    let argv = upstream()?
-    for word in inv.path.split(" ") { argv.push(word.clone()) }
-    for a in inv.rest { argv.push(a.clone()) }
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    let out = std.sys.run_bytes(cmd, 0) catch { e => fail kit.os_fail(e) }
-    if out.spawn is .Some(e) { fail kit.os_fail(e) }
-    let stdout = std.text.from_utf8_lossy(out.stdout)
-    let stderr = std.text.from_utf8_lossy(out.stderr)
-    let ok = match out.status { .Code { code } => code == 0, _ => false }
+/// What both run paths do with the upstream result: print stdout, or report the failure.
+fn finish(status: std.sys.Exit, stdout: str, stderr: str) -> kit.Outcome fails { kit.Fail } {
+    let ok = match status { .Code { code } => code == 0, _ => false }
     if !ok {
         let said = kit.strip(if stderr.is_empty() { stdout } else { stderr })
         if said.is_empty() { fail kit.runtime_error("dify-workflow exited with a non-zero status") }
         fail kit.runtime_error(said)
     }
     let printed = rstrip(stdout)
-    // Python drops what upstream writes on stderr when it succeeds; keep it, as warnings.
-    kit.Outcome.Done { out: if printed.is_empty() { "" } else { "$printed\n" }, err: stderr }
+    // Python's `_emit` prints stdout and drops what upstream wrote on stderr when it succeeds.
+    kit.Outcome.Done { out: if printed.is_empty() { "" } else { "$printed\n" } }
+}
+
+/// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`.
+fn run_with_input(argv: Vec<str>) -> kit.Outcome needs { std.sys.Process } fails { kit.Fail } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch { e => fail kit.os_fail(e) }
+    let out = std.sys.IoChild.close(move child) catch { e => fail kit.os_fail(e) }
+    finish(out.status, out.stdout, out.stderr)?
+}
+
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
+}
+
+fn valid_utf8(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+/// The upstream argv with the original OS bytes of every argument; only bare `--` tokens dropped by Click differ.
+fn forward_bytes(base: Vec<str>, logical: Vec<str>) -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in base { out.push(encode(p)) }
+    let raw = std.os.args_bytes()
+    let at: u64 = 0
+    for b in move raw {
+        if at >= logical.len() { break }
+        let d = std.text.from_utf8_lossy(b.view_of())
+        if d == "--" && logical[at] != "--" { continue }
+        if d == logical[at] { out.push(b); at += 1 }
+    }
+    for i in at..logical.len() { out.push(encode(logical[i])) }
+    out
+}
+
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Runs a non-UTF-8 argv through RawCommand: stdout pipe, stderr to a private temp file, stdin inherited.
+fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let cmd = std.sys.RawCommand.new(move argv)
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let err_path = "${std.sys.temp_dir()}/cli-anything-dify-${pid}-${nonce}.err"
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { discard(err_path); fail kit.os_fail(e) } }
+    let stdout = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.ReadPipeChild.read_some(mut child, mut stdout) catch { e => { std.sys.ReadPipeChild.abort(move child); discard(err_path); fail kit.os_fail(e) } }
+        if n == 0 { break }
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { discard(err_path); fail kit.os_fail(e) } }
+    let err_bytes: Vec<u8> = std.sys.Fs.read(err_path) catch { _ => Vec.new() }
+    discard(err_path)
+    finish(status, std.text.from_utf8_lossy(stdout.view_of()), std.text.from_utf8_lossy(err_bytes))?
+}
+
+/// Runs the upstream CLI for this command and its forwarded arguments.
+fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail, kit.Exit } {
+    if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
+    let base = upstream()?
+    let logical: Vec<str> = []
+    for word in inv.path.split(" ") { logical.push(word.clone()) }
+    for a in inv.rest { logical.push(a.clone()) }
+    let raw = std.os.args_bytes()
+    let invalid = false
+    for b in raw { if !valid_utf8(b) { invalid = true } }
+    if invalid {
+        let argv = forward_bytes(base, logical)
+        return run_raw(move argv)?
+    }
+    for w in logical { base.push(w.clone()) }
+    run_with_input(base)?
 }
 
 /// The run inside the common startup: the version, then the command.
