@@ -11,14 +11,22 @@ def txt(n=8, bad=""): return "".join(R.choice([c for c in CH if c not in bad]) f
 # taken at least once or the run fails, so a dead branch can't hide (the text branch was dead for a while).
 COUNTS = {}
 def bump(kind): COUNTS[kind] = COUNTS.get(kind, 0) + 1
+HUGE_INTS = [10**309, -10**309, 10**400, -10**400, 2**1024 - 2**970, -(2**1024 - 2**970), 2**1024 - 2**970 - 1, -(2**1024 - 2**970 - 1), 2**1023, -(2**1023), 2**53 + 1, -(2**53 + 1)]
 def num():
-    k = R.randrange(6)
+    k = R.randrange(7)
     if k == 0: bump("num.small_int"); return R.randrange(-10**6, 10**6)
     if k == 1: bump("num.big_int"); return R.randrange(-10**25, 10**25)
     if k == 2: bump("num.round"); return round(R.uniform(-1000, 1000), R.randrange(5))
     if k == 3: bump("num.uniform"); return R.uniform(-1, 1) * 10.0 ** R.randrange(-20, 25)
     if k == 4: bump("num.float_int"); return float(R.randrange(-1000, 1000))
+    if k == 5: bump("num.huge_int"); return R.choice(HUGE_INTS)
     bump("num.bits"); x = struct.unpack("d", R.randbytes(8))[0]; return x if x == x and abs(x) != float("inf") else 0.5
+def a_float():
+    for _ in range(100):
+        v = num()
+        if isinstance(v, int): v = float(v) if abs(v) < 10**308 else 0.5
+        if v == v and abs(v) != float("inf"): return v
+    return 0.5
 def val(d=3):
     k = R.randrange(8 if d else 5)
     if k < 2: return num()
@@ -76,7 +84,8 @@ def py_q():
     v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
     d = py_value(); b = R.choice([0, 1, 2, -3, 7, -2**63, 2**63, 10**19, 10**20, -10**19, 10**309, 10**400, -10**400, True, False])
     if op == "div_int" and abs(int(b)) >= 2**63: bump("div.big_divisor")
-    x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
+    x = R.choice([0.0, -0.0, 1.0, -1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0, float("inf"), -float("inf"), float("nan")])
+    if op == "div_float" and R.random() < .2: v = R.choice(HUGE_INTS); x = R.choice([0.0, -0.0, 1.0, -1.0])
     # Keys of mixed types, keys equal but of different types (0, False, 0.0: sorted is stable, so their order shows),
     # and lists long enough to reach merging (minrun is 32..64) and galloping.
     pool = [py_value() for _ in range(R.randrange(1, 5))]; bump("keys.mixed")
@@ -115,7 +124,7 @@ for _ in range(N):
     except json.JSONDecodeError as e: want = str(e)
     except (ValueError, RecursionError): continue
     if "\\ud" not in b: Q.append(({"op": "json", "s": b}, want))
-    x, n = R.choice([float(num())] * 30 + [float('nan'), float('inf'), -float('inf')]), R.randrange(7)
+    x, n = (R.choice([float('nan'), float('inf'), -float('inf')]) if R.random() < .05 else a_float()), R.randrange(7)
     if not 1e15 <= abs(x) < float('inf'): Q.append(({"op": "fixed", "x": x, "n": n}, [f"{x:.{n}f}", round(x, n)]))
     s = ET.tostring(el(), encoding="unicode"); Q.append(({"op": "xml", "s": s}, xml_answer(s)))
     i = R.randrange(len(s)); s = s[:i] + s[i + 1:]; Q.append(({"op": "xml", "s": s}, xml_answer(s)))
@@ -126,9 +135,21 @@ for _ in range(N):
     if ("encoding" not in s or "'utf-8'" in s) and s.count("<!DOCTYPE") == s.count("<!DOCTYPE html>"): Q.append(({"op": "fault", "s": s}, fault(s)))
     s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8))) if R.random() < .7 else repr(num()); Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
-REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits",
+# Every sign and zero pair for division, once per run: huge ints and floats, both divisor types.
+INT_DIVISORS = [0, 1, -1, 2, -3, 2**63, -2**63, 10**19, -10**19, 10**400, -10**400, True, False]
+FLOAT_DIVISORS = [0.0, -0.0, 1.0, -1.0, 2.5, 1e-320, 1e308, float("inf"), -float("inf"), float("nan")]
+DIV_VALUES = [0, 1, -1, 10, -10, 2**53 + 1, 10**309, -10**309, 10**400, -10**400, 2**1024 - 2**970, -(2**1024 - 2**970), 2**1024 - 2**970 - 1, True, False,
+              0.0, -0.0, 1.0, -1.0, 1e308, -1e308, float("inf"), -float("inf"), float("nan")]
+for v in DIV_VALUES:
+    for b in INT_DIVISORS:
+        bump("div.edge")
+        Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": b, "x": 1.0, "ks": []}, py_ans(lambda v=v, b=b: v / b)))
+    for x in FLOAT_DIVISORS:
+        bump("div.edge")
+        Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": x, "ks": []}, py_ans(lambda v=v, x=x: v / x)))
+REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits", "num.huge_int",
     "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
-    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor"] + ["op." + op for op in OPS])
+    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge"] + ["op." + op for op in OPS])
 dead = [k for k in REQUIRED if COUNTS.get(k, 0) == 0]
 print("branches: " + ", ".join(f"{k}={COUNTS.get(k, 0)}" for k in REQUIRED))
 if dead: sys.exit("generator branches never taken: " + ", ".join(dead))

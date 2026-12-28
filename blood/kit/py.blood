@@ -643,8 +643,10 @@ pub fn divide(v: Value, by: Value, by_type: str) -> f64 fails { Fail } {
         return x / y
     }
     if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$bname'") }
-    if y == 0.0 { fail zero_division(true) }
+    // CPython converts both sides to float before looking at the zero: a huge int and a zero divisor is an
+    // OverflowError, not a ZeroDivisionError.
     let x = int_to_float(v)?
+    if y == 0.0 { fail zero_division(true) }
     x / y
 }
 
