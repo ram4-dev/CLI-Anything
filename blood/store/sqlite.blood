@@ -22,6 +22,7 @@ pub linear struct Db {
     priv timeout_ms: i64,
     priv path: str,
     priv immutable: bool,
+    priv synthetic_savepoint: Option<str>,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -129,7 +130,7 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, false) }
@@ -181,7 +182,7 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let image = if data.len() == 0 { empty_db_image() } else { data }
     let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
-    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None }
 }
 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
@@ -190,7 +191,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -216,7 +217,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false }
+                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, true) }
@@ -296,7 +297,7 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error }
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "COMMIT")?
     match res {
-        .Ok(_) => (),
+        .Ok(_) => db.synthetic_savepoint = .None,
         .Err(e) => fail map_error(mut db, "COMMIT", [], e, true),
     }
 }
@@ -305,7 +306,7 @@ pub fn Db.rollback(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "ROLLBACK")?
     match res {
-        .Ok(_) => (),
+        .Ok(_) => db.synthetic_savepoint = .None,
         .Err(e) => fail map_error(mut db, "ROLLBACK", [], e, false),
     }
 }
@@ -591,6 +592,39 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     let is_ddl = !is_dml && !is_pragma && !is_query && !is_tx
     let returning = is_dml && has_word(toks, "RETURNING")
     let write = is_dml || is_ddl || (is_pragma && sql.contains("="))
+    if first == "SAVEPOINT" && db.rw && !db.in_transaction() {
+        // An outer SAVEPOINT on a writable connection takes the write lock first, like a plain
+        // BEGIN here: bsqlite arms its deferred snapshot when it opens the savepoint transaction,
+        // so a writer that commits during the wait would leave that snapshot stale. Taking the
+        // lock first waits with the usual jittered retry and starts from a fresh snapshot; the
+        // savepoint name lives inside this transaction and RELEASE of it commits, as in CPython.
+        begin_immediate(mut db)?
+        let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, sql.clone())?
+        match res {
+            .Ok(_) => {
+                db.synthetic_savepoint = savepoint_name(toks.clone())
+                return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
+            },
+            .Err(e) => fail map_error(mut db, sql, params, e, false),
+        }
+    }
+    if first == "RELEASE" && db.synthetic_savepoint is .Some(sp) {
+        if savepoint_name(toks.clone()) is .Some(name) && same_name(name, sp) {
+            let rel: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, sql.clone())?
+            match rel {
+                .Ok(_) => (),
+                .Err(e) => fail map_error(mut db, sql, params, e, false),
+            }
+            let done: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "COMMIT".clone())?
+            match done {
+                .Ok(_) => {
+                    db.synthetic_savepoint = .None
+                    return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
+                },
+                .Err(e) => fail map_error(mut db, sql, params, e, true),
+            }
+        }
+    }
     if first == "BEGIN" && is_plain_begin(toks.clone()) {
         if db.rw {
             begin_immediate(mut db)?
@@ -784,7 +818,12 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
     release_fd(move dir_lock)
     match res {
-        .Ok(_) => Exec { rows: [], changes: -1, last_insert_rowid: db.inner.last_insert_rowid() },
+        .Ok(_) => {
+            if first == "COMMIT" || first == "END" || (first == "ROLLBACK" && !has_word(toks.clone(), "TO")) {
+                db.synthetic_savepoint = .None
+            }
+            Exec { rows: [], changes: -1, last_insert_rowid: db.inner.last_insert_rowid() }
+        },
         .Err(e) => fail map_error(mut db, sql, params, e, write),
     }
 }

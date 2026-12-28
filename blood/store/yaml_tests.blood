@@ -132,6 +132,21 @@ test "float literals and long keys" {
     assert dup
 }
 
+test "alias expansion has a node limit and names it clearly" {
+    let doc = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..8 {
+        doc.push("a${i}: &a${i} [")
+        for j in 0..10 {
+            if j > 0 { doc.push(", ") }
+            doc.push("*a${i - 1}")
+        }
+        doc.push("]\n")
+    }
+    let limited = try { load(doc)?; false } catch { Error { kind, message } => kind == "YAMLError" && message.contains("alias expansion exceeds") }
+    assert limited
+    assert load("a: &x [1, 2]\nb: *x\n")? == map([(s("a"), list([i(1), i(2)])), (s("b"), list([i(1), i(2)]))])
+}
+
 test "integer and float keys compare exactly, like Python's dict" {
     // 2^53 and 2^53+1 are different ints even though both round to the same f64.
     let v = load("9007199254740993: a\n9007199254740992: b\n")?

@@ -246,11 +246,63 @@ def add_yaml_cases():
 # ── SQLite ──────────────────────────────────────────────────────────────────
 
 SQLITE_SCHEMA = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, n REAL, k TEXT CHECK(k != 'x'))"
+SQLITE_EXTRA_SCHEMA = [
+    "CREATE TABLE s(id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)",
+    "CREATE TABLE c(a TEXT, b TEXT, UNIQUE(a,b))",
+    "CREATE TABLE e(id INTEGER PRIMARY KEY, code TEXT UNIQUE DEFAULT 'same')",
+]
 SQLITE_NAMES = ["a", "b", "ñandú 🗺", "", "ç"]
+
+
+def gen_constraint_ops():
+    """Bound-parameter DML on tables with NOT NULL + DEFAULT, several UNIQUEs, composite UNIQUE,
+    a UNIQUE DEFAULT and UPSERTs, so constraint error messages are compared with CPython's."""
+    ops = []
+    for _ in range(R.randint(3, 7)):
+        c = R.random()
+        ids = ["p", "q", "r"]
+        names = [None, "n1", "n2"]
+        emails = ["e1", "e2", "e3", None]
+        users = ["u1", "u2", "u3", None]
+        if c < 0.14:
+            ops.append({"kind": "sql", "sql": "INSERT INTO s(id,name) VALUES(?,?)", "params": [R.choice(ids), R.choice(names)]})
+        elif c < 0.24:
+            ops.append({"kind": "sql", "sql": "INSERT INTO s(id,name,enabled) VALUES(?,?,?)",
+                        "params": [R.choice(ids), R.choice(names), R.choice([None, 0, 1])]})
+        elif c < 0.33:
+            ops.append({"kind": "sql", "sql": "INSERT INTO s(id,name) VALUES(?2,?1)", "params": [R.choice(names), R.choice(ids)]})
+        elif c < 0.42:
+            ops.append({"kind": "sql", "sql": "UPDATE s SET name = ?, enabled = ? WHERE id = ?",
+                        "params": [R.choice(names), R.choice([None, 0, 1]), R.choice(ids)]})
+        elif c < 0.55:
+            ops.append({"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)",
+                        "params": [R.choice(ids), R.choice(emails), R.choice(users)]})
+        elif c < 0.64:
+            ops.append({"kind": "sql", "sql": "UPDATE u SET email = ?, username = ? WHERE id = ?",
+                        "params": [R.choice(emails), R.choice(users), R.choice(ids)]})
+        elif c < 0.72:
+            ops.append({"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = excluded.email",
+                        "params": [R.choice(ids), R.choice(emails), R.choice(users)]})
+        elif c < 0.79:
+            ops.append({"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET username = ?",
+                        "params": [R.choice(ids), R.choice(emails), R.choice(users), R.choice(users)]})
+        elif c < 0.87:
+            ops.append({"kind": "sql", "sql": "INSERT INTO c(a,b) VALUES(?,?)",
+                        "params": [R.choice([None, "x", "y"]), R.choice([None, "x", "y"])]})
+        elif c < 0.93:
+            ops.append({"kind": "sql", "sql": "INSERT INTO e(id) VALUES(?)", "params": [R.randint(1, 3)]})
+        else:
+            ops.append({"kind": "sql", "sql": "INSERT INTO e(id,code) VALUES(?,?)",
+                        "params": [R.randint(1, 3), R.choice([None, "same", "other"])]})
+    return ops
 
 
 def gen_sqlite_ops():
     ops = [{"kind": "sql", "sql": SQLITE_SCHEMA, "params": []}]
+    for stmt in SQLITE_EXTRA_SCHEMA:
+        ops.append({"kind": "sql", "sql": stmt, "params": []})
+    ops.extend(gen_constraint_ops())
     bad = [
         ("SELECT * FROM nope", []),
         ("SELECT nope FROM t", []),

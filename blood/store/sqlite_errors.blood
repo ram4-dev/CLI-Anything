@@ -426,44 +426,6 @@ priv fn extract_check(create_sql: str) -> Option<str> {
     .None
 }
 
-priv fn unique_error(mut db: Db, t: TableCols, assigns: Vec<Assign>) -> Error needs { std.sys.Fs } {
-    let sets = unique_sets(mut db, t)
-    let fallback: Vec<str> = []
-    for set in sets {
-        let values: Vec<bsqlite.OwnedVal> = []
-        let ok = true
-        let has_null = false
-        for col in set {
-            if assigned(assigns, col) is .Some(ev) {
-                if ev is .Null { has_null = true; ok = false; break }
-                if expr_owned(ev) is .Some(ov) { values.push(ov) } else { ok = false; break }
-            } else { ok = false; break }
-        }
-        if ok && !has_null {
-            if fallback.is_empty() { for c in set { fallback.push(c.clone()) } }
-            let qb = "SELECT 1 FROM ${quote_ident(t.name)} WHERE "
-            for i in 0..set.len() {
-                if i > 0 { qb.push(" AND ") }
-                qb.push(quote_ident(set[i]))
-                qb.push(" IS ?")
-            }
-            qb.push(" LIMIT 1")
-            let rows = raw_rows_params(mut db, qb, values)
-            if !rows.is_empty() { return unique_message(t.name, set) }
-        } else if fallback.is_empty() && !has_null {
-            // Remember an all-supplied set even when its values couldn't be evaluated.
-            let all = true
-            let cols: Vec<str> = []
-            for col in set {
-                if assigned(assigns, col) is .Some(_) { cols.push(col.clone()) } else { all = false }
-            }
-            if all { for c in cols { fallback.push(c.clone()) } }
-        }
-    }
-    if !fallback.is_empty() { return unique_message(t.name, fallback) }
-    Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
-}
-
 priv fn unique_message(table: str, cols: Vec<str>) -> Error {
     let msg = "UNIQUE constraint failed: "
     for i in 0..cols.len() {
@@ -473,43 +435,170 @@ priv fn unique_message(table: str, cols: Vec<str>) -> Error {
     Error { kind: "IntegrityError", message: msg }
 }
 
-priv fn not_null_error(t: TableCols, assigns: Vec<Assign>) -> Error {
-    for a in assigns {
-        if a.val is .Null {
-            if column_named(t, a.col) is .Some(i) {
-                if t.not_null[i] { return Error { kind: "IntegrityError", message: "NOT NULL constraint failed: ${t.name}.${t.cols[i]}" } }
+priv fn set_conflicts(mut db: Db, t: TableCols, set: Vec<str>, vals: Vec<ExprVal>) -> bool needs { std.sys.Fs } {
+    let owned: Vec<bsqlite.OwnedVal> = []
+    for ev in vals {
+        match expr_owned(ev) {
+            .Some(ov) => owned.push(ov),
+            .None => return false,
+        }
+    }
+    let qb = "SELECT 1 FROM ${quote_ident(t.name)} WHERE "
+    for i in 0..set.len() {
+        if i > 0 { qb.push(" AND ") }
+        qb.push(quote_ident(set[i]))
+        qb.push(" IS ?")
+    }
+    qb.push(" LIMIT 1")
+    let rows = raw_rows_params(mut db, qb, owned)
+    !rows.is_empty()
+}
+
+priv fn target_conflicts(mut db: Db, t: TableCols, assigns: Vec<Assign>, target: Vec<str>) -> bool needs { std.sys.Fs } {
+    if target.is_empty() { return false }
+    let vals: Vec<ExprVal> = []
+    for col in target.clone() {
+        let ev = match assigned(assigns.clone(), col.clone()) {
+            .Some(v) => v,
+            .None => insert_default(t.clone(), col.clone()),
+        }
+        match ev {
+            .Null => return false,
+            .Other => return false,
+            _ => vals.push(ev),
+        }
+    }
+    set_conflicts(mut db, t, target, vals)
+}
+
+/// Names the violated UNIQUE/PK constraint when it can be known: evaluates the supplied (and, on
+/// INSERT, DEFAULT) values and queries which unique set conflicts. On an UPDATE or UPSERT update
+/// branch only constraints whose columns are set can start conflicting. If a constraint cannot be
+/// evaluated and the answer is not unique, returns the bare text instead of guessing.
+priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>, upsert_set: Vec<Assign>, upsert_target: Vec<str>) -> Error needs { std.sys.Fs } {
+    let sets = unique_sets(mut db, t.clone())
+    let insert_branch = if first == "INSERT" {
+        upsert_set.is_empty() || !target_conflicts(mut db, t.clone(), assigns.clone(), upsert_target.clone())
+    } else {
+        false
+    }
+    let active = if first == "INSERT" && !insert_branch { upsert_set.clone() } else { assigns.clone() }
+    let use_defaults = first == "INSERT" && insert_branch
+    let is_update = first == "UPDATE" || (first == "INSERT" && !insert_branch)
+    let known: Vec<Vec<str>> = []
+    let uncertain: Vec<Vec<str>> = []
+    for set in sets {
+        if is_update {
+            let touched = false
+            for col in set.clone() { if assigned(active.clone(), col.clone()) is .Some(_) { touched = true } }
+            if !touched { continue }
+        }
+        let vals: Vec<ExprVal> = []
+        let all_known = true
+        let has_null = false
+        for col in set.clone() {
+            let ev_opt: Option<ExprVal> = match assigned(active.clone(), col.clone()) {
+                .Some(ev) => .Some(ev),
+                .None => if use_defaults { .Some(insert_default(t.clone(), col.clone())) } else { .None },
+            }
+            match ev_opt {
+                .None => all_known = false,
+                .Some(.Null) => {
+                    has_null = true
+                    all_known = false
+                },
+                .Some(.Other) => all_known = false,
+                .Some(ev) => vals.push(ev),
             }
         }
-    }
-    for i in 0..t.cols.len() {
-        if t.not_null[i] && assigned(assigns, t.cols[i]) is .None {
-            return Error { kind: "IntegrityError", message: "NOT NULL constraint failed: ${t.name}.${t.cols[i]}" }
+        // A UNIQUE constraint with a NULL in it can never conflict (SQLite allows several NULLs).
+        if has_null { continue }
+        if all_known && vals.len() == set.len() {
+            if set_conflicts(mut db, t.clone(), set.clone(), vals) {
+                let dup = false
+                for k in known { if same_set(k.clone(), set.clone()) { dup = true } }
+                if !dup { known.push(set.clone()) }
+            }
+        } else {
+            let dup = false
+            for k in uncertain { if same_set(k.clone(), set.clone()) { dup = true } }
+            if !dup { uncertain.push(set.clone()) }
         }
     }
-    Error { kind: "IntegrityError", message: "NOT NULL constraint failed" }
+    if uncertain.len() > 0 {
+        if known.is_empty() && uncertain.len() == 1 { return unique_message(t.name, uncertain[0].clone()) }
+        return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+    }
+    if !known.is_empty() { return unique_message(t.name, known[0].clone()) }
+    Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+}
+
+/// `Some(error)` when a NOT NULL column can be the failure (named when known, bare when an expression
+/// value is unknown or an earlier ambiguous column exists); `None` when every NOT NULL column is
+/// known to be non-null.
+priv fn not_null_problem(t: TableCols, assigns: Vec<Assign>, use_defaults: bool) -> Option<Error> {
+    let uncertain = false
+    for i in 0..t.cols.len() {
+        if !t.not_null[i] { continue }
+        let ev_opt: Option<ExprVal> = match assigned(assigns.clone(), t.cols[i].clone()) {
+            .Some(ev) => .Some(ev),
+            .None => if use_defaults { .Some(insert_default(t.clone(), t.cols[i].clone())) } else { .None },
+        }
+        match ev_opt {
+            .None => (),
+            .Some(.Null) => {
+                if uncertain { return .Some(Error { kind: "IntegrityError", message: "NOT NULL constraint failed" }) }
+                return .Some(Error { kind: "IntegrityError", message: "NOT NULL constraint failed: ${t.name}.${t.cols[i]}" })
+            },
+            .Some(.Other) => { uncertain = true },
+            .Some(_) => (),
+        }
+    }
+    if uncertain { return .Some(Error { kind: "IntegrityError", message: "NOT NULL constraint failed" }) }
+    .None
 }
 
 priv fn map_constraint(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Error needs { std.sys.Fs } {
-    let first = first_word(toks)
+    let first = first_word(toks.clone())
     if first == "CREATE" { return ddl_exists(toks) }
     let kind = db.inner.last_constraint_kind()
-    let tname: Option<str> = target_table(toks)
+    let tname: Option<str> = target_table(toks.clone())
     if tname is .Some(tn) {
         let tables = load_tables(mut db)
         if find_table(tables, tn) is .Some(ti) {
             let t = tables[ti].clone()
-            let assigns = parse_assignments(toks, params, first, t)
+            let assigns = parse_assignments(toks.clone(), params.clone(), first.clone(), t.clone())
+            let upsert_set = if first == "INSERT" { parse_upsert_set(toks.clone(), params, t.clone(), assigns.clone()) } else { [] }
+            let upsert_target = if first == "INSERT" { upsert_target_cols(toks.clone()) } else { [] }
             match kind {
-                .Some(.NotNull) => return not_null_error(t, assigns),
-                .Some(.Unique) => return unique_error(mut db, t, assigns),
-                .Some(.PrimaryKey) => return unique_error(mut db, t, assigns),
-                .Some(.RowId) => return unique_error(mut db, t, assigns),
+                .Some(.NotNull) => {
+                    if first == "INSERT" {
+                        match not_null_problem(t.clone(), assigns.clone(), true) {
+                            .Some(err) => return err,
+                            .None => (),
+                        }
+                        if !upsert_set.is_empty() {
+                            match not_null_problem(t.clone(), upsert_set.clone(), false) {
+                                .Some(err) => return err,
+                                .None => (),
+                            }
+                        }
+                        return Error { kind: "IntegrityError", message: "NOT NULL constraint failed" }
+                    }
+                    match not_null_problem(t.clone(), assigns.clone(), false) {
+                        .Some(err) => return err,
+                        .None => return Error { kind: "IntegrityError", message: "NOT NULL constraint failed" },
+                    }
+                },
+                .Some(.Unique) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
+                .Some(.PrimaryKey) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
+                .Some(.RowId) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
                 .Some(.ForeignKey) => return Error { kind: "IntegrityError", message: "FOREIGN KEY constraint failed" },
                 .Some(.Check) => {
                     if extract_check(t.create_sql) is .Some(expr) { return Error { kind: "IntegrityError", message: "CHECK constraint failed: $expr" } }
                     return Error { kind: "IntegrityError", message: "CHECK constraint failed" }
                 },
-                .Some(.DataType) => return Error { kind: "OperationalError", message: "datatype mismatch" },
+                .Some(.DataType) => return Error { kind: "IntegrityError", message: "datatype mismatch" },
                 .Some(.Trigger) => return Error { kind: "IntegrityError", message: "constraint failed" },
                 _ => (),
             }
@@ -518,7 +607,7 @@ priv fn map_constraint(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<kit.Val
     match kind {
         .Some(.ForeignKey) => Error { kind: "IntegrityError", message: "FOREIGN KEY constraint failed" },
         .Some(.Check) => Error { kind: "IntegrityError", message: "CHECK constraint failed" },
-        .Some(.DataType) => Error { kind: "OperationalError", message: "datatype mismatch" },
+        .Some(.DataType) => Error { kind: "IntegrityError", message: "datatype mismatch" },
         .Some(.NotNull) => Error { kind: "IntegrityError", message: "NOT NULL constraint failed" },
         .Some(.Unique) => Error { kind: "IntegrityError", message: "UNIQUE constraint failed" },
         .Some(.PrimaryKey) => Error { kind: "IntegrityError", message: "UNIQUE constraint failed" },
@@ -552,7 +641,7 @@ priv fn map_error(mut db: Db, sql: str, params: Vec<kit.Value>, e: bsqlite.Error
             else if first == "ROLLBACK" { Error { kind: "OperationalError", message: "cannot rollback - no transaction is active" } }
             else { Error { kind: "OperationalError", message: "invalid transaction state" } }
         },
-        .Mismatch => Error { kind: "OperationalError", message: "datatype mismatch" },
+        .Mismatch => Error { kind: "IntegrityError", message: "datatype mismatch" },
         .IntegerOverflow => Error { kind: "OperationalError", message: "integer overflow" },
         .ResourceLimit => Error { kind: "OperationalError", message: "query exceeds resource limit" },
         .BrokenPipe => Error { kind: "OperationalError", message: "broken pipe" },

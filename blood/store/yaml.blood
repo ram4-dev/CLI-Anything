@@ -21,6 +21,11 @@ pub struct Error { pub kind: str, pub message: str }
 
 pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
 
+/// Maximum number of nodes `load` builds while expanding aliases. PyYAML shares the anchored objects
+/// instead of expanding them; this layer copies them into a tree, so alias bombs are stopped here
+/// with a clear error instead of growing without bound (like the ZIP limits).
+pub const MAX_EXPANDED_NODES: u64 = 100_000;
+
 @derive(Copy)
 pub struct Dump {
     pub sort_keys: bool = true,
@@ -188,14 +193,18 @@ priv fn hashable(k: Value) -> () fails { Error } {
     }
 }
 
-priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error } {
-    build_key(doc, id, depth, false)?
+priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: u64) -> Value fails { Error } {
+    build_key(doc, id, depth, false, mut budget)?
 }
 
 /// Builds a node. As PyYAML's `flatten_mapping` does, a mapping key tagged `!!value` (a bare `=`) is
 /// re-tagged `!!str` and loaded as the string "="; as a value it still fails.
-priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool) -> Value fails { Error } {
+priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool, mut budget: u64) -> Value fails { Error } {
     if depth > 256 { fail Error { kind: "RecursionError", message: "maximum recursion depth exceeded" } }
+    if budget == 0 {
+        fail Error { kind: "YAMLError", message: "YAML alias expansion exceeds the limit of ${MAX_EXPANDED_NODES} nodes" }
+    }
+    budget -= 1
     let resolved = if doc.kind(id) is .Alias {
         match doc.resolve(id) {
             .Some(r) => r,
@@ -223,7 +232,7 @@ priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool) -> V
             let items: Vec<Value> = []
             let count = doc.child_count(resolved)
             for i in 0..count {
-                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false)?) }
+                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false, mut budget)?) }
             }
             Value.List { items }
         },
@@ -234,9 +243,9 @@ priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool) -> V
             for i in 0..pairs {
                 let .Some(knode) = doc.at(resolved, i * 2) else { continue }
                 let .Some(vnode) = doc.at(resolved, i * 2 + 1) else { continue }
-                let key = build_key(doc, knode, depth + 1, true)?
+                let key = build_key(doc, knode, depth + 1, true, mut budget)?
                 hashable(key)?
-                let value = build_key(doc, vnode, depth + 1, false)?
+                let value = build_key(doc, vnode, depth + 1, false, mut budget)?
                 put_entry(mut entries, key, value)
             }
             Value.Map { entries }
@@ -274,7 +283,8 @@ pub fn load(text: str) -> Value fails { Error } {
     }
     let .Some(root) = doc.root_id() else { return Value.Null }
     check_anchors(doc)?
-    build(doc, root, 0)?
+    let budget = MAX_EXPANDED_NODES
+    build(doc, root, 0, mut budget)?
 }
 
 pub fn Value.to_kit(v: Value) -> kit.Value {

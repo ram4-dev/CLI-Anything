@@ -284,6 +284,134 @@ test "reports sqlite3's usual errors and messages" {
     }
 }
 
+test "UNIQUE and NOT NULL messages name the column with ?, ?N, literals, DEFAULTs, UPDATE and UPSERT, like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("constraint-msgs")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let s_setup: Vec<str> = ["CREATE TABLE s(id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)"]
+        let s_seed: Vec<str> = ["CREATE TABLE s(id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)", "INSERT INTO s(id,name) VALUES('old','ok')"]
+        let t_setup: Vec<str> = ["CREATE TABLE t(a INTEGER NOT NULL, b INTEGER NOT NULL)", "INSERT INTO t VALUES(1,2)"]
+        let d_setup: Vec<str> = ["CREATE TABLE d(a INTEGER NOT NULL DEFAULT 7, b TEXT NOT NULL, c TEXT NOT NULL DEFAULT 'z')", "INSERT INTO d(b) VALUES('seed')"]
+        let u_setup: Vec<str> = [
+            "CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)",
+            "INSERT INTO u(id,email,username) VALUES('1','e1','u1')",
+            "INSERT INTO u(id,email,username) VALUES('2','e2','u2')",
+        ]
+        let c_setup: Vec<str> = ["CREATE TABLE c(a TEXT, b TEXT, UNIQUE(a,b))", "INSERT INTO c(a,b) VALUES('x','y')", "INSERT INTO c(a,b) VALUES('p','q')"]
+        let e_setup: Vec<str> = ["CREATE TABLE e(id INTEGER PRIMARY KEY, code TEXT UNIQUE DEFAULT 'same')", "INSERT INTO e(id) VALUES(1)"]
+        let n_setup: Vec<str> = [
+            "CREATE TABLE n(id TEXT PRIMARY KEY, name TEXT NOT NULL, mail TEXT UNIQUE)",
+            "INSERT INTO n(id,name,mail) VALUES('a','x','a@x')",
+            "INSERT INTO n(id,name,mail) VALUES('b','y','b@x')",
+        ]
+        let p_setup: Vec<str> = ["CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT)"]
+        let p_seed: Vec<str> = ["CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT)", "INSERT INTO p(id,v) VALUES(1,'x')"]
+        let cases: Vec<(str, Vec<str>, str, Vec<kit.Value>)> = [
+            ("nn_bind", s_setup.clone(), "INSERT INTO s(id,name) VALUES(?,?)", [kit.text("p"), kit.Value.Null]),
+            ("nn_named", s_setup.clone(), "INSERT INTO s(id,name) VALUES(?1,?2)", [kit.text("p"), kit.Value.Null]),
+            ("nn_literal", s_setup.clone(), "INSERT INTO s(id,name) VALUES('p',NULL)", []),
+            ("nn_enabled", s_setup.clone(), "INSERT INTO s(id,name,enabled) VALUES(?,?,?)", [kit.text("p"), kit.text("ok"), kit.Value.Null]),
+            ("nn_update_name", s_seed.clone(), "UPDATE s SET name = ? WHERE id = ?", [kit.Value.Null, kit.text("old")]),
+            ("nn_update_enabled", s_seed.clone(), "UPDATE s SET enabled = ? WHERE id = ?", [kit.Value.Null, kit.text("old")]),
+            ("nn_omit_b", t_setup.clone(), "INSERT INTO t(a) VALUES(?)", [kit.int(1)]),
+            ("nn_both_null", t_setup.clone(), "INSERT INTO t VALUES(?,?)", [kit.Value.Null, kit.Value.Null]),
+            ("nn_reversed", t_setup.clone(), "INSERT INTO t(b,a) VALUES(?,?)", [kit.Value.Null, kit.Value.Null]),
+            ("nn_update_both", t_setup.clone(), "UPDATE t SET b = ?, a = ? WHERE rowid = 1", [kit.Value.Null, kit.Value.Null]),
+            ("nn_def_omit_b", d_setup.clone(), "INSERT INTO d(a) VALUES(?)", [kit.int(1)]),
+            ("nn_def_a_null", d_setup.clone(), "INSERT INTO d(a,b) VALUES(?,?)", [kit.Value.Null, kit.text("x")]),
+            ("nn_def_c_null", d_setup.clone(), "INSERT INTO d(b,c) VALUES(?,?)", [kit.text("x"), kit.Value.Null]),
+            ("uq_email", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("3"), kit.text("e1"), kit.text("other")]),
+            ("uq_id", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("1"), kit.text("new"), kit.text("newuser")]),
+            ("uq_username", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("3"), kit.text("new2"), kit.text("u1")]),
+            ("uq_literal_email", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES('4','e1','x')", []),
+            ("uq_update_email", u_setup.clone(), "UPDATE u SET email = ? WHERE id = ?", [kit.text("e1"), kit.text("2")]),
+            ("uq_update_username", u_setup.clone(), "UPDATE u SET username = ? WHERE id = ?", [kit.text("u1"), kit.text("2")]),
+            ("uq_update_both", u_setup.clone(), "UPDATE u SET email = ?, username = ? WHERE id = ?", [kit.text("e1"), kit.text("u1"), kit.text("2")]),
+            ("uq_upsert_email_excluded", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = excluded.email", [kit.text("1"), kit.text("e2"), kit.text("u2b")]),
+            ("uq_upsert_email_bind", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = ?", [kit.text("1"), kit.text("x"), kit.text("x2"), kit.text("e2")]),
+            ("uq_upsert_username_bind", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET username = ?", [kit.text("1"), kit.text("x@x"), kit.text("x"), kit.text("u1")]),
+            ("uq_upsert_insert_conflict", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET username = ?", [kit.text("3"), kit.text("e1"), kit.text("x"), kit.text("z")]),
+            ("uq_upsert_target_ignored", u_setup.clone(), "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET username = ?", [kit.text("1"), kit.text("e2"), kit.text("x"), kit.text("z")]),
+            ("uq2_both", c_setup.clone(), "INSERT INTO c(a,b) VALUES(?,?)", [kit.text("x"), kit.text("y")]),
+            ("uq2_literal", c_setup.clone(), "INSERT INTO c(a,b) VALUES('x','y')", []),
+            ("uq2_update", c_setup.clone(), "UPDATE c SET a = ?, b = ? WHERE rowid = 2", [kit.text("x"), kit.text("y")]),
+            ("uq_default_conflict", e_setup.clone(), "INSERT INTO e(id) VALUES(?)", [kit.int(2)]),
+            ("uq_default_null", e_setup.clone(), "INSERT INTO e(id,code) VALUES(?,?)", [kit.int(2), kit.Value.Null]),
+            ("nn_upsert_update_null", n_setup.clone(), "INSERT INTO n(id,name,mail) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name = ?", [kit.text("a"), kit.text("x"), kit.text("a@x"), kit.Value.Null]),
+            ("nn_upsert_insert_null", n_setup.clone(), "INSERT INTO n(id,name,mail) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name = 'z'", [kit.text("a"), kit.Value.Null, kit.text("b@x")]),
+            ("nn_upsert_omit_name", n_setup.clone(), "INSERT INTO n(id,mail) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name = 'z'", [kit.text("a"), kit.text("b@x")]),
+            ("uq_upsert_update_mail", n_setup.clone(), "INSERT INTO n(id,name,mail) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET mail = ?", [kit.text("a"), kit.text("x"), kit.text("a@x"), kit.text("b@x")]),
+            ("intpk_bind", p_setup.clone(), "INSERT INTO p(id,v) VALUES(?,?)", [kit.text("abc"), kit.text("x")]),
+            ("intpk_literal", p_setup.clone(), "INSERT INTO p(id,v) VALUES('abc','x')", []),
+            ("intpk_update", p_seed.clone(), "UPDATE p SET id = ? WHERE id = 1", [kit.text("abc")]),
+        ]
+        let json_cases: Vec<kit.Value> = []
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            let setup_vals: Vec<kit.Value> = []
+            for j in 0..c.1.len() { setup_vals.push(kit.text(c.1[j].clone())) }
+            let param_vals: Vec<kit.Value> = []
+            for k in 0..c.3.len() { param_vals.push(c.3[k].clone()) }
+            json_cases.push(kit.dict([
+                ("label", kit.text(c.0.clone())),
+                ("setup", kit.list(setup_vals)),
+                ("sql", kit.text(c.2.clone())),
+                ("params", kit.list(param_vals)),
+            ]))
+        }
+        kit.write_text("$dir/cases.json", kit.dumps(kit.list(json_cases)))? 
+        let script = r#"
+import json, sqlite3, sys
+for c in json.load(open(sys.argv[1])):
+    conn = sqlite3.connect(":memory:")
+    try:
+        for s in c["setup"]:
+            conn.execute(s)
+        conn.commit()
+        try:
+            conn.execute(c["sql"], c["params"])
+            conn.commit()
+            print(c["label"] + "|OK")
+        except Exception as e:
+            print(c["label"] + "|" + type(e).__name__ + ": " + str(e))
+    finally:
+        conn.close()
+"#
+        kit.write_text("$dir/check.py", script)?
+        let py_ran = kit.run(["python3", "$dir/check.py", "$dir/cases.json"], 30)?
+        assert py_ran.code == 0
+        let blood_out = ""
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            let db = open_rw(":memory:")?
+            defer Db.close(move db)
+            for j in 0..c.1.len() { let _ = db.execute(c.1[j].clone(), [])? }
+            db.commit()?
+            let r: Result<Exec, Error> = try db.execute(c.2.clone(), c.3.clone())
+            match r {
+                .Ok(_) => {
+                    db.commit()?
+                    blood_out.push("${c.0}|OK\n")
+                },
+                .Err(e) => blood_out.push("${c.0}|${e.kind}: ${e.message}\n"),
+            }
+        }
+        if blood_out != py_ran.stdout {
+            std.sys.Stdio.eprintln("blood:\n${blood_out}\npy:\n${py_ran.stdout}")
+        }
+        assert blood_out == py_ran.stdout
+        // An expression value cannot be evaluated, so the message stays bare instead of guessing.
+        {
+            let db = open_rw(":memory:")?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(a INTEGER NOT NULL, b INTEGER NOT NULL)", [])?
+            let r: Result<Exec, Error> = try db.execute("INSERT INTO t(a,b) VALUES(NULLIF(1,1),2)", [])
+            assert err_is(r, "IntegrityError", "NOT NULL constraint failed")
+        }
+    }
+}
+
 test "named parameters with a sequence fail as ProgrammingError, and duplicate columns keep the first" {
     provide { std.sys.Host } {
         let db = open_rw(":memory:")?
@@ -1151,6 +1279,77 @@ print("ok" if bms < 200 and ims >= 300 else "fail begin %d ms insert %d ms" % (b
         assert rows.len() == 2
         assert kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "900"
         std.sys.Stdio.eprintln("begin waited ${ms} ms for the holder")
+    }
+}
+
+test "SAVEPOINT in WAL waits for another writer and release commits, like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("savepoint-wal")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        setup_table(path.clone(), true)
+        let started = hold_write_lock(dir.clone(), path.clone(), "sp", 0.6)?
+        assert started.code == 0
+        assert wait_for("$dir/locked_sp", 5000)
+        let db = open_rw_with_timeout(path.clone(), 5000)?
+        defer Db.close(move db)
+        let t0 = std.sys.Clock.now()
+        let _ = db.execute("SAVEPOINT s", [])?
+        let _ = db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(7)])?
+        let _ = db.execute("RELEASE s", [])?
+        let ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert ms >= 300
+        assert !db.in_transaction()
+        let rows = db.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "7"
+        assert wait_for("$dir/unlocked_sp", 5000)
+        let check = open(path.clone())?
+        defer Db.close(move check)
+        let rows2 = check.query("SELECT x FROM t", [])?
+        assert rows2.len() == 1
+        // Savepoint stack semantics on a file, compared with CPython running the same script.
+        let seq = r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE t(x INTEGER)")
+c.commit()
+c.execute("SAVEPOINT s")
+c.execute("INSERT INTO t VALUES(?)", (1,))
+c.execute("SAVEPOINT t2")
+c.execute("INSERT INTO t VALUES(?)", (2,))
+c.execute("ROLLBACK TO t2")
+c.execute("RELEASE t2")
+c.execute("RELEASE s")
+c.execute("SAVEPOINT s")
+c.execute("INSERT INTO t VALUES(?)", (3,))
+c.execute("ROLLBACK TO s")
+c.execute("INSERT INTO t VALUES(?)", (4,))
+c.execute("RELEASE s")
+print([r[0] for r in c.execute("SELECT x FROM t ORDER BY x")])
+c.close()
+"#
+        kit.write_text("$dir/seq.py", seq)?
+        let py = kit.run(["python3", "$dir/seq.py", "$dir/pyseq.db"], 20)?
+        assert py.code == 0 && py.stdout.trim() == "[1, 4]"
+        let bdb = open_rw("$dir/blseq.db")?
+        defer Db.close(move bdb)
+        let _ = bdb.execute("CREATE TABLE t(x INTEGER)", [])?
+        bdb.commit()?
+        let _ = bdb.execute("SAVEPOINT s", [])?
+        let _ = bdb.execute("INSERT INTO t VALUES(?)", [kit.int(1)])?
+        let _ = bdb.execute("SAVEPOINT t2", [])?
+        let _ = bdb.execute("INSERT INTO t VALUES(?)", [kit.int(2)])?
+        let _ = bdb.execute("ROLLBACK TO t2", [])?
+        let _ = bdb.execute("RELEASE t2", [])?
+        let _ = bdb.execute("RELEASE s", [])?
+        let _ = bdb.execute("SAVEPOINT s", [])?
+        let _ = bdb.execute("INSERT INTO t VALUES(?)", [kit.int(3)])?
+        let _ = bdb.execute("ROLLBACK TO s", [])?
+        let _ = bdb.execute("INSERT INTO t VALUES(?)", [kit.int(4)])?
+        let _ = bdb.execute("RELEASE s", [])?
+        let rows3 = bdb.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows3.len() == 2 && kit.show(rows3[0].values[0]) == "1" && kit.show(rows3[1].values[0]) == "4"
     }
 }
 
