@@ -25,9 +25,10 @@ checkouts that are gone, the ones unused for more than `BLOOD_DB_TTL_H` hours (2
 while the total passes `BLOOD_DB_MAX_GB` gigabytes (4 by default, decimals allowed). It never removes the store of the
 shell loading it, nor one a running `blood` holds: the process list is read again right before each store goes, and the
 store is renamed to `db/.trash.<pid>.<time>` before the removal, so a build that starts at that moment does not find it;
-a leftover `.trash` of a shell that is gone is removed on the next load. The limits compare wall-clock times, so a clock
-that jumps forward by more than the limit makes fresh stores look old; a `.used` ahead of the clock is ignored.
-`tools/db_gc_test.sh` proves it; `verify.sh` runs it.
+a leftover `.trash` of a shell that is gone is removed on the next load. A date that cannot be read or does not look
+real (before 2001, or ahead of the clock) is not trusted: the store stays, and when in doubt nothing goes. A `db/` that
+is a link is left alone. The limits compare wall-clock times, so a clock that jumps forward by more than the limit makes
+fresh stores look old. `tools/db_gc_test.sh` proves all this; `verify.sh` runs it.
 
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
