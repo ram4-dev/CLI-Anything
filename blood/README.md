@@ -96,7 +96,11 @@ In the Python harness of that example, `--json` is the root flag `use_json`, a `
 The Python exceptions over values that came from a file (a member that isn't a dict, a string where a list was
 expected, `a < b` over mismatched types, `int("x")`, division by zero...) are `kit.get`, `kit.member`, `kit.nth`,
 `kit.size`, `kit.each`, `kit.less`, `kit.more`, `kit.equal`, `kit.to_int`, `kit.to_float`, `kit.divide` and the
-rest of `kit/py.blood`: they fail with Python's class and words.
+rest of `kit/py.blood`: they fail with Python's class and words. `kit.str_repr` (and so every message that quotes a
+value) calls `str.isprintable()` of Python 3.12's Unicode 15.0, from the table in `kit/printable.blood`; a scalar
+the table doesn't know is escaped as unprintable, which is what CPython does for the unassigned code points of
+that version. `kit.pixels`, used only for openscreen coordinates, stops at ±10^15 where `int()` doesn't (see its
+`NOTES.md`).
 
 ### Blood notes learned here
 - Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal. Where Python uses `sys.stdout.write` instead of `click.echo` (ollama's streamed answer), return the text in `Outcome.Done.raw` or call `kit.write_raw`: the codes stay.
