@@ -18,6 +18,12 @@ atexit.register(shutil.rmtree, FAKE_NPX, True)
 (FAKE_NPX / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "parity" / "fake_domshell.py"}" "$@"\n')
 (FAKE_NPX / "npx").chmod(0o755)
 BROWSER_ENV = {"PATH": f"{FAKE_NPX}:/usr/bin:/bin"}
+# dify-workflow forwards to the upstream CLI; a stand-in answers so the wrapper has output to print.
+FAKE_DIFY = pathlib.Path(tempfile.mkdtemp(prefix="io_test-dify-"))
+atexit.register(shutil.rmtree, FAKE_DIFY, True)
+(FAKE_DIFY / "dify-workflow").write_text("#!/bin/sh\necho ok\n")
+(FAKE_DIFY / "dify-workflow").chmod(0o755)
+DIFY_ENV = {"PATH": f"{FAKE_DIFY}:/usr/bin:/bin"}
 CMDS = {
     "ollama": (["session", "status"], ["--json", "session", "status"], ["nope"]),
     "obsidian": (["session", "status"], ["--json", "session", "status"], ["nope"]),
@@ -25,6 +31,7 @@ CMDS = {
     "browser": (["session", "status"], ["--json", "session", "status"], ["nope"]),
     "blender": (["render", "presets"], ["--json", "render", "presets"], ["nope"]),
     "openscreen": (["export", "presets"], ["--json", "export", "presets"], ["nope"]),
+    "dify-workflow": (["inspect", "x"], ["inspect", "x", "--json"], ["nope"]),
 }
 ENV = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "LANG": "en_US.UTF-8"}
 
@@ -89,6 +96,7 @@ for name in names:
     if not pathlib.Path(binary).is_file():
         problems.append(f"✖ {name}: no binary at {binary}"); continue
     if name == "browser": check(name, binary, env_extra=BROWSER_ENV)
+    elif name == "dify-workflow": check(name, binary, env_extra=DIFY_ENV)
     else: check(name, binary)
     if name == "browser":
         # Without npx the harness writes its own error on stderr and hint on stdout before kit.start prints anything.
