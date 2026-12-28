@@ -8,10 +8,8 @@ namespace store.sqlite
 const WRITER_ROUNDS: u64 = 20
 const MATRIX_REPEAT: u64 = 2
 
-fn matrix_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let dir = "/tmp/store-matrix-${kit.uuid_hex()?}"
-    std.sys.Fs.make_dir_all(dir)?
-    dir
+fn matrix_folder() -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("store-matrix")?
 }
 
 /// One CPython writer: `rounds` transactions of `UPDATE c SET v = v + 1 WHERE id = 1`, committed.
@@ -241,7 +239,9 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
 @timeout(ms: 180_000)
 test "matrix against CPython: journal modes x writers x mix x readers" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = matrix_folder()?
+        let tdir = matrix_folder()?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         kit.write_text("$dir/writer.py", py_writer_script())?
         kit.write_text("$dir/reader.py", py_reader_script())?
         kit.write_text("$dir/setup.py", setup_script())?
@@ -262,18 +262,20 @@ test "matrix against CPython: journal modes x writers x mix x readers" {
             }
             std.sys.Stdio.eprintln("repeat ${repeat + 1} of ${MATRIX_REPEAT} done")
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 /// A Blood writer holding a write transaction while CPython readers run: in WAL the readers keep
-/// reading; in rollback-journal mode `bsqlite`'s writer excludes every reader until it commits, as
-/// CPython's own writer does, so the window where the transaction is held has no reads. The window
-/// counts only reads that started while the writer held its transaction (0.6 to 1.8 s of a 2.5 s
-/// reader; the writer takes it at 0.4 s and lets go at 1.9 s).
-test "a Blood write transaction lets CPython readers run in WAL, and holds them in rollback-journal mode like CPython" {
+/// reading; in rollback-journal mode `bsqlite`'s writer excludes every reader until it commits, while
+/// a CPython writer lets CPython readers read during its transaction (run below as a baseline), so
+/// the window where the Blood transaction is held has no reads. The window counts only reads that
+/// started while the writer held its transaction (0.6 to 1.8 s of a 2.5 s reader; the writer takes it
+/// at 0.4 s and lets go at 1.9 s).
+test "a Blood write transaction lets CPython readers run in WAL and holds them in rollback-journal mode; a CPython writer lets them read in both" {
     provide { std.sys.Host } {
-        let dir = matrix_folder()?
+        let tdir = matrix_folder()?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -283,10 +285,35 @@ test "a Blood write transaction lets CPython readers run in WAL, and holds them 
             db.commit()?
         }
         kit.write_text("$dir/reader.py", window_reader_script())?
+        kit.write_text("$dir/py_writer.py", r#"
+import sqlite3, sys, time
+path, ready = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path, isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+c.execute("UPDATE c SET v = v + 1 WHERE id = 1")
+open(ready, "w").close()
+time.sleep(1.5)
+c.execute("COMMIT"); c.close()
+"#)?
         kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
-        // CPython's own reader timing under a writer: baseline for what CPython does.
         for mode in ["delete", "wal"] {
             if mode == "wal" { assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0 }
+            // CPython's own writer, same window: readers keep reading in both journal modes.
+            let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 2.5 0.6 1.8 >/dev/null 2>&1 & echo ok"], 10)?
+            assert r.code == 0
+            std.sys.Clock.sleep(std.time.millis(400))
+            let pr = kit.run(["python3", "$dir/py_writer.py", path.clone(), "$dir/py_ready"], 20)?
+            assert pr.code == 0
+            let waited_py: u64 = 0
+            while waited_py < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited_py += 20 }
+            let py_body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
+            let py_parts = py_body.split(" ")
+            assert py_parts.len() == 3
+            let py_win = std.num.parse_u64(py_parts[0]) ?? 0
+            let py_fails = std.num.parse_u64(py_parts[1]) ?? 1
+            assert py_fails == 0 && py_win > 100
+            std.sys.Fs.remove("$dir/reads") catch { _ => () }
+            std.sys.Fs.remove("$dir/py_ready") catch { _ => () }
             let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 2.5 0.6 1.8 >/dev/null 2>&1 & echo ok"], 10)?
             assert r.code == 0
             std.sys.Clock.sleep(std.time.millis(400))
@@ -322,6 +349,5 @@ test "a Blood write transaction lets CPython readers run in WAL, and holds them 
             std.sys.Fs.remove("$dir/reads") catch { _ => () }
             // The next iteration starts from the same table; keep the counter value irrelevant (it is only read).
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }

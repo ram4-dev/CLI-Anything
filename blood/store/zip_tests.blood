@@ -1,9 +1,7 @@
 namespace store.zip
 
-fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let dir = "/tmp/store-zip-$name-${kit.uuid_hex()?}"
-    std.sys.Fs.make_dir_all(dir)?
-    dir
+fn folder(name: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("store-zip-$name")?
 }
 
 fn zerr_is(r: Result<Archive, Error>, kind: str, message: str) -> bool {
@@ -20,7 +18,9 @@ fn bytes_err_is(r: Result<Vec<u8>, Error>, kind: str, message: str) -> bool {
 
 test "writes and reads in order with STORED and DEFLATED, accents, fixed dates, and CPython interop" {
     provide { std.sys.Host } {
-        let dir = folder("interop")?
+        let tdir = folder("interop")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let out = "$dir/out.kra"
         let a = new()
         a.put_text("mimetype", "application/x-kra", .Stored)?
@@ -79,13 +79,14 @@ print('ok')
         assert b.method("mimetype") == .Some(Method.Stored)
         assert b.method("content.xml") == .Some(Method.Deflated)
         assert std.text.from_utf8_slice(b.bytes("dir/ñandú 🗺.txt")?)? == "hola 🗺"
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "extracts safe entries and rejects paths escaping the folder" {
     provide { std.sys.Host } {
-        let dir = folder("extract")?
+        let tdir = folder("extract")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let good = "$dir/good"
         let a = new()
         a.put_text("mimetype", "application/x-kra", .Stored)?
@@ -134,13 +135,14 @@ print('ok')
         let linked = read(symlink_zip)?
         let refused = try { linked.extract("$dir/out5")?; false } catch { Error { kind, .. } => kind == "ValueError" }
         assert refused
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "extract refuses a link already in the folder that leads outside, and keeps the limits it was read with" {
     provide { std.sys.Host } {
-        let dir = folder("links")?
+        let tdir = folder("links")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let outside = "$dir/outside"
         std.sys.Fs.make_dir_all(outside)?
         let dest = "$dir/dest"
@@ -194,13 +196,14 @@ test "extract refuses a link already in the folder that leads outside, and keeps
         }
         let loose = read_with(zpath, Limits { max_entries: 10, max_archive_bytes: 1024, max_entry_bytes: 1000, max_inflated_bytes: 1000, max_inflate_bytes: 1000 })?
         assert loose.bytes("big.txt")?.len() == 200
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "limits are configurable, and a rewrite keeps entries but drops metadata" {
     provide { std.sys.Host } {
-        let dir = folder("limits")?
+        let tdir = folder("limits")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/a.zip"
         let a = new()
         a.put_text("big.txt", std.text.repeat("x", 200), .Deflated)?
@@ -297,13 +300,14 @@ print('ok')
 "#
         let after = kit.run(["python3", "-c", rewritten_check, "$dir/rich-out.zip"], 20)?
         assert after.code == 0 && after.stdout.trim() == "ok"
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "refuses corrupt archives and reports missing entries" {
     provide { std.sys.Host } {
-        let dir = folder("errors")?
+        let tdir = folder("errors")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let bad = "$dir/bad.zip"
         kit.write_text(bad, "not a zip file at all")?
         let r: Result<Archive, Error> = try read(bad)
@@ -314,6 +318,5 @@ test "refuses corrupt archives and reports missing entries" {
         let dup = new()
         let r: Result<(), Error> = try dup.put_text("", "x", .Stored)
         assert put_err_is(r, "BadZipFile", "File is not a zip file")
-        std.sys.Fs.remove_tree(dir)?
     }
 }

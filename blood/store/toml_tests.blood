@@ -15,7 +15,7 @@ fn cell(d: kit.Dict, key: str) -> kit.Value {
 
 const DOC: str = "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
 
-test "changes a value without losing comments or format, like tomlkit" {
+test "changes a value without losing comments or format" {
     assert set_value(DOC, "title", "'build2'")? == "# top\ntitle = 'build2' # keep\n\n[server]\nhost = \"a\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
     assert set_string(DOC, "server.host", "b c")? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"b c\"   # h\nport = 80\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
     assert set_int(DOC, "server.port", 42)? == "# top\ntitle = 'build' # keep\n\n[server]\nhost = \"a\"   # h\nport = 42\nflags = [1, 2, 3] # arr\ninline = { x = 1, y = 'z' } # in\n"
@@ -46,7 +46,7 @@ test "inserts and deletes paths while keeping the rest of the document" {
     assert removed.starts_with("# header\na = 1 # keep")
     assert removed.contains("[server]")
     assert !removed.contains("b = 2")
-    // A missing path inserts like tomlkit for a root key and inside an existing table; a new table at
+    // A missing path is inserted for a root key and inside an existing table; a new table at
     // the end has no blank separator line, and a path under a table that doesn't exist inserts [u]
     // where tomlkit raises NonExistentKey (README says so).
     assert set_string("a = 1 # keep\n[t]\nb = 2\n", "z", "x")? == "a = 1 # keep\nz = \"x\"\n[t]\nb = 2\n"
@@ -54,7 +54,7 @@ test "inserts and deletes paths while keeping the rest of the document" {
     assert set_string("a = 1\n", "u.z", "x")? == "a = 1\n\n[u]\nz = \"x\"\n"
 }
 
-test "changing a string keeps tomlkit's quote style and matches keys case-sensitively" {
+test "changing a string keeps its quote style and matches keys case-sensitively" {
     let t = "Title = 'x'\ntitle = \"y\"\n"
     assert set_string(t, "title", "z")? == "Title = 'x'\ntitle = \"z\"\n"
     assert set_string(t, "Title", "z")? == "Title = 'z'\ntitle = \"y\"\n"

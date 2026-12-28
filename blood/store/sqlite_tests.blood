@@ -1,9 +1,7 @@
 namespace store.sqlite
 
-fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let dir = "/tmp/store-sqlite-$name-${kit.uuid_hex()?}"
-    std.sys.Fs.make_dir_all(dir)?
-    dir
+fn folder(name: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("store-sqlite-$name")?
 }
 
 fn err_is(r: Result<Exec, Error>, kind: str, message: str) -> bool {
@@ -41,7 +39,9 @@ fn open_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs,
 
 test "opens read-only and read-write, binds parameters, and returns rows as kit dicts" {
     provide { std.sys.Host } {
-        let dir = folder("basic")?
+        let tdir = folder("basic")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -70,7 +70,6 @@ test "opens read-only and read-write, binds parameters, and returns rows as kit 
             let refused: Result<Exec, Error> = try ro.execute("INSERT INTO t(name) VALUES(?)", [kit.text("no")])
             assert err_is(refused, "OperationalError", "attempt to write a readonly database")
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
@@ -88,9 +87,11 @@ fn between(value: str, before: str, after: str) -> bool {
     value.len() == 19 && value >= before && value <= after
 }
 
-test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real clock, like CPython" {
+test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real clock" {
     provide { std.sys.Host } {
-        let dir = folder("clock")?
+        let tdir = folder("clock")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         let before = wall_utc()
         let local_before = wall_local()
@@ -115,13 +116,14 @@ test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real cl
             assert day == before[0..10].clone() || day == after[0..10].clone()
             assert utc.starts_with(day) && day.len() == 10
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "transactions follow sqlite3: implicit on DML, commit, rollback, and close rolls back" {
     provide { std.sys.Host } {
-        let dir = folder("tx")?
+        let tdir = folder("tx")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -154,13 +156,14 @@ test "transactions follow sqlite3: implicit on DML, commit, rollback, and close 
             defer Db.close(move again)
             assert again.query("SELECT a FROM t ORDER BY a", [])?.len() == 2
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "reports sqlite3's usual errors and messages" {
     provide { std.sys.Host } {
-        let dir = folder("errors")?
+        let tdir = folder("errors")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -225,6 +228,18 @@ test "reports sqlite3's usual errors and messages" {
             assert err_is(r, "OperationalError", "custom collation custom is not supported by bsqlite")
             let r: Result<Exec, Error> = try db.execute("SELECT name FROM t WHERE name MATCH 'x'", [])
             assert err_is(r, "OperationalError", "MATCH outside FTS5 is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("UPDATE t SET name = u.name FROM t AS u WHERE u.id = t.id", [])
+            assert err_is(r, "OperationalError", "UPDATE ... FROM is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c", [])
+            assert err_is(r, "OperationalError", "recursive WITH (a CTE that refers to itself without RECURSIVE) is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT * FROM t FULL OUTER JOIN t AS u ON u.id = t.id", [])
+            assert err_is(r, "OperationalError", "FULL JOIN is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("SELECT * FROM t RIGHT OUTER JOIN t AS u ON u.id = t.id", [])
+            assert err_is(r, "OperationalError", "RIGHT JOIN is not supported by bsqlite")
+            let r: Result<Exec, Error> = try db.execute("VALUES(\"dq\")", [])
+            assert err_is(r, "OperationalError", "no such column: dq (double-quoted text is not a string literal in bsqlite)")
+            let rows = db.query("SELECT \"name\" FROM t", [])?
+            assert rows.len() == 1
             // Messages that differ from CPython's, as the README lists them.
             let r: Result<Exec, Error> = try db.execute("ALTER TABLE nope RENAME TO x", [])
             assert err_is(r, "OperationalError", "no such column: nope")
@@ -260,11 +275,10 @@ test "reports sqlite3's usual errors and messages" {
         assert open_error_is("$dir/missing.db", "OperationalError", "unable to open database file")
         kit.write_text("$dir/bad.db", "not a database at all, not even close to one")?
         assert open_error_is("$dir/bad.db", "DatabaseError", "file is not a database")
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
-test "named parameters fail like CPython's sequence bindings, and duplicate columns keep the first" {
+test "named parameters with a sequence fail as ProgrammingError, and duplicate columns keep the first" {
     provide { std.sys.Host } {
         let db = open_rw(":memory:")?
         defer Db.close(move db)
@@ -320,7 +334,9 @@ c.close()
 
 test "waits for another writer: open, open_rw, rollback journal and WAL, and the content is all there" {
     provide { std.sys.Host } {
-        let dir = folder("busy")?
+        let tdir = folder("busy")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -374,13 +390,14 @@ test "waits for another writer: open, open_rw, rollback journal and WAL, and the
         assert kit.show(rows[3].values[0]) == "900"
         assert kit.show(rows[4].values[0]) == "900"
         std.sys.Clock.sleep(std.time.millis(200))
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
 test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fails at once" {
     provide { std.sys.Host } {
-        let dir = folder("busy-timeout")?
+        let tdir = folder("busy-timeout")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -406,7 +423,6 @@ test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fa
         let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
         db.commit()?
         std.sys.Clock.sleep(std.time.millis(150))
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
@@ -436,7 +452,35 @@ fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.
 
 test "two writers creating the same new database at once both succeed, like CPython" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = folder("create-race")?
+        let tdir = folder("create-race")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        // CPython, two connections creating the same missing file at once.
+        let py = r#"
+import sqlite3, sys, threading
+path = sys.argv[1]
+errs = []
+def one(v):
+    try:
+        c = sqlite3.connect(path, timeout=5)
+        c.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)")
+        c.execute("INSERT INTO t(x) VALUES(?)", (v,))
+        c.commit(); c.close()
+    except Exception as e:
+        errs.append(str(e))
+ts = [threading.Thread(target=one, args=(i,)) for i in (1, 2)]
+for t in ts: t.start()
+for t in ts: t.join()
+c = sqlite3.connect(path)
+n = c.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+c.close()
+print("ok" if not errs and n == 2 else "fail %r %d" % (errs, n))
+"#
+        kit.write_text("$dir/py.py", py)?
+        for t in 0..3 {
+            let r = kit.run(["python3", "$dir/py.py", "$dir/py_${t}.db"], 20)?
+            assert r.code == 0 && r.stdout.trim() == "ok"
+        }
         let trials: u64 = 12
         for t in 0..trials {
             let path = "$dir/app_${t}.db"
@@ -464,13 +508,14 @@ test "two writers creating the same new database at once both succeed, like CPyt
             let integ = check.query("PRAGMA integrity_check", [])?
             assert integ.len() == 1 && kit.show(integ[0].values[0]) == "ok"
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
-test "after a failed DML, in_transaction is like CPython's: compile errors leave none, binding and constraint errors keep it" {
+test "after a failed DML, in_transaction follows CPython's: compile errors leave none, binding and constraint errors keep it" {
     provide { std.sys.Host } {
-        let dir = folder("fail-tx")?
+        let tdir = folder("fail-tx")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let cases: Vec<(str, Vec<kit.Value>, bool)> = [
             // compile-time errors: no transaction is left open (CPython):
             ("INSERT INTO t(bad) VALUES(1)", [], false),
@@ -487,6 +532,41 @@ test "after a failed DML, in_transaction is like CPython's: compile errors leave
             ("INSERT INTO t(name, k) VALUES('b', 'x')", [], true),
             ("INSERT INTO t(name) VALUES('dup')", [], true),
         ]
+        // CPython runs the same cases on its own files; the per-case in_transaction flags must match.
+        let py = r#"
+import sqlite3, sys
+cases = [
+    ("INSERT INTO t(bad) VALUES(1)", ()),
+    ("INSERT INTO nope VALUES(1)", ()),
+    ("INSERT INTO", ()),
+    ("UPDATE t SET bad = 1", ()),
+    ("INSERT INTO t(name, n) VALUES('a')", ()),
+    ("INSERT INTO t(name) VALUES(?)", ()),
+    ("INSERT INTO t(name) VALUES(?)", ([1],)),
+    ("INSERT INTO t(name) VALUES(?)", (10**25,)),
+    ("INSERT INTO t(name) VALUES(NULL)", ()),
+    ("INSERT INTO t(name, k) VALUES('b', 'x')", ()),
+    ("INSERT INTO t(name) VALUES('dup')", ()),
+]
+out = []
+for i, (sql, params) in enumerate(cases):
+    c = sqlite3.connect(sys.argv[1] % i)
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, n INTEGER, k TEXT CHECK(k != 'x'))")
+    c.execute("INSERT INTO t(name) VALUES('dup')")
+    c.commit()
+    try:
+        c.execute(sql, params)
+        out.append("ok")
+    except Exception:
+        out.append("1" if c.in_transaction else "0")
+    c.close()
+print("".join(out))
+"#
+        kit.write_text("$dir/py.py", py)?
+        let py_ran = kit.run(["python3", "$dir/py.py", "$dir/py_%d.db"], 20)?
+        assert py_ran.code == 0
+        let py_out = py_ran.stdout.trim().clone()
+        let blood_out = ""
         for i in 0..cases.len() {
             let c = cases[i].clone()
             let db = open_rw("$dir/app_${i}.db")?
@@ -498,16 +578,19 @@ test "after a failed DML, in_transaction is like CPython's: compile errors leave
             let failed = match r { .Ok(_) => false, .Err(_) => true }
             assert failed
             assert db.in_transaction() == c.2
+            blood_out.push(if db.in_transaction() { "1" } else { "0" })
             db.rollback()?
             assert !db.in_transaction()
         }
-        std.sys.Fs.remove_tree(dir)?
+        assert blood_out == py_out
     }
 }
 
 test "several writers at once, Python and Blood, in WAL: every row lands once" {
     provide { std.sys.Host } {
-        let dir = folder("writers")?
+        let tdir = folder("writers")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         {
             let db = open_rw(path)?
@@ -561,65 +644,286 @@ c.close()
             assert !seen.contains(v)
             seen.push(v)
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
-test "explicit begin in WAL waits for the other writer, then fails like CPython, and stays failed until rollback" {
-    provide { std.sys.Host } {
-        let dir = folder("begin-wal")?
-        let path = "$dir/app.db"
-        {
-            let db = open_rw(path)?
-            defer Db.close(move db)
-            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
-            db.commit()?
+fn setup_table(path: str, wal: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
+    match (try open_rw(path)) {
+        .Ok(db) => {
+            match (try db.execute("CREATE TABLE t(x INTEGER)", [])) { .Ok(_) => (), .Err(_) => () }
+            match (try db.commit()) { .Ok(_) => (), .Err(_) => () }
+            Db.close(move db)
+        },
+        .Err(_) => (),
+    }
+    if wal {
+        let prep = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n"
+        match (try kit.run(["python3", "-c", prep.clone(), path.clone()], 10)) { .Ok(_) => (), .Err(_) => () }
+    }
+}
+
+/// One writer of the explicit-begin scripts: open, begin (by method or by `execute("BEGIN")`), pause,
+/// INSERT, commit. Writes "" on success or the error to `out`.
+fn explicit_writer(path: str, out: str, val: i64, pause_ms: i64, use_exec: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            let begun = false
+            if use_exec {
+                match (try db.execute("BEGIN", [])) {
+                    .Ok(_) => begun = true,
+                    .Err(e) => msg = "begin ${e.kind}: ${e.message}",
+                }
+            } else {
+                match (try db.begin()) {
+                    .Ok(_) => begun = true,
+                    .Err(e) => msg = "begin ${e.kind}: ${e.message}",
+                }
+            }
+            if begun {
+                std.sys.Clock.sleep(std.time.millis(pause_ms))
+                match (try db.execute("INSERT INTO t(x) VALUES(${val})", [])) {
+                    .Ok(_) => match (try db.commit()) {
+                        .Ok(_) => (),
+                        .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+                }
+                if db.in_transaction() { match (try db.rollback()) { .Ok(_) => (), .Err(_) => () } }
+            }
+            Db.close(move db)
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
+}
+
+/// One writer of the heavy script: `rounds` explicit `begin; INSERT; commit` transactions.
+fn explicit_rounds(path: str, out: str, who: i64, rounds: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            let i: i64 = 0
+            while i < rounds {
+                match (try db.execute("BEGIN", [])) {
+                    .Ok(_) => {
+                        match (try db.execute("INSERT INTO t(x) VALUES(${who * 1000 + i})", [])) {
+                            .Ok(_) => match (try db.commit()) {
+                                .Ok(_) => (),
+                                .Err(e) => {
+                                    msg = "${msg} commit ${e.message};"
+                                    match (try db.rollback()) { .Ok(_) => (), .Err(_) => () }
+                                },
+                            },
+                            .Err(e) => {
+                                msg = "${msg} insert ${e.message};"
+                                match (try db.rollback()) { .Ok(_) => (), .Err(_) => () }
+                            },
+                        }
+                    },
+                    .Err(e) => msg = "${msg} begin ${e.message};",
+                }
+                i += 1
+            }
+            Db.close(move db)
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
+}
+
+const PY_TWO_BEGIN: str = r#"
+import sqlite3, sys, threading, time
+path, mode = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path)
+if mode == "wal": c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE t(x INTEGER)"); c.commit(); c.close()
+errs = []
+def one(v):
+    try:
+        c = sqlite3.connect(path, timeout=5)
+        c.execute("BEGIN")
+        time.sleep(0.3)
+        c.execute("INSERT INTO t(x) VALUES(?)", (v,))
+        c.commit(); c.close()
+    except Exception as e:
+        errs.append(str(e))
+ts = [threading.Thread(target=one, args=(i,)) for i in (1, 2)]
+for t in ts: t.start()
+for t in ts: t.join()
+c = sqlite3.connect(path)
+rows = [r[0] for r in c.execute("SELECT x FROM t ORDER BY x")]
+c.close()
+print("ok" if not errs and rows == [1, 2] else "fail %r %r" % (errs, rows))
+"#
+
+const PY_MANY_BEGIN: str = r#"
+import sqlite3, sys, threading
+path, mode = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path)
+if mode == "wal": c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE t(x INTEGER)"); c.commit(); c.close()
+errs = []
+def one(w):
+    c = sqlite3.connect(path, timeout=5)
+    for i in range(30):
+        try:
+            c.execute("BEGIN")
+            c.execute("INSERT INTO t(x) VALUES(?)", (w * 1000 + i,))
+            c.execute("COMMIT")
+        except Exception as e:
+            try: c.execute("ROLLBACK")
+            except Exception: pass
+            errs.append(str(e))
+    c.close()
+ts = [threading.Thread(target=one, args=(w,)) for w in (1, 2, 3)]
+for t in ts: t.start()
+for t in ts: t.join()
+c = sqlite3.connect(path)
+n = c.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+c.close()
+print("ok" if not errs and n == 90 else "fail %r %d" % (errs, n))
+"#
+
+test "two writers that begin, pause 300 ms and insert both commit in journal normal and WAL, like CPython" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tdir = folder("begin-two")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        kit.write_text("$dir/py.py", PY_TWO_BEGIN)?
+        for mode in ["delete", "wal"] {
+            let py_ran = kit.run(["python3", "$dir/py.py", "$dir/py_${mode}.db", mode.clone()], 20)?
+            assert py_ran.code == 0 && py_ran.stdout.trim() == "ok"
+            let path = "$dir/bl_${mode}.db"
+            setup_table(path.clone(), mode == "wal")
+            let p0 = path.clone()
+            let p1 = path.clone()
+            let o0 = "$dir/o0_${mode}"
+            let o1 = "$dir/o1_${mode}"
+            let w0 = o0.clone()
+            let w1 = o1.clone()
+            let t0 = std.sys.Clock.now()
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                tasks.push(fork { explicit_writer(p0.clone(), w0.clone(), 1, 300, false); () })
+                tasks.push(fork { explicit_writer(p1.clone(), w1.clone(), 2, 300, true); () })
+                for task in move tasks { let _ = std.tasks.Task.join(task) }
+                ()
+            }
+            let ms = (std.sys.Clock.now() - t0) / 1_000_000
+            let a = std.sys.Fs.read_text(o0) catch { _ => "missing".clone() }
+            let b = std.sys.Fs.read_text(o1) catch { _ => "missing".clone() }
+            assert a.is_empty() && b.is_empty()
+            let check = open(path)?
+            defer Db.close(move check)
+            let rows = check.query("SELECT x FROM t ORDER BY x", [])?
+            assert rows.len() == 2
+            assert kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "2"
+            std.sys.Stdio.eprintln("${mode}: two begin writers ok in ${ms} ms")
         }
-        kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
-        assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0
+    }
+}
+
+test "three writers doing begin; INSERT; commit 30 times each leave all 90 rows in journal normal and WAL, like CPython" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tdir = folder("begin-many")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        kit.write_text("$dir/py.py", PY_MANY_BEGIN)?
+        for mode in ["delete", "wal"] {
+            let py_ran = kit.run(["python3", "$dir/py.py", "$dir/py_${mode}.db", mode.clone()], 60)?
+            assert py_ran.code == 0 && py_ran.stdout.trim() == "ok"
+            let path = "$dir/bl_${mode}.db"
+            setup_table(path.clone(), mode == "wal")
+            let q0 = path.clone()
+            let q1 = path.clone()
+            let q2 = path.clone()
+            let m0 = "$dir/m0_${mode}"
+            let m1 = "$dir/m1_${mode}"
+            let m2 = "$dir/m2_${mode}"
+            let n0 = m0.clone()
+            let n1 = m1.clone()
+            let n2 = m2.clone()
+            let t0 = std.sys.Clock.now()
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                tasks.push(fork { explicit_rounds(q0.clone(), n0.clone(), 1, 30); () })
+                tasks.push(fork { explicit_rounds(q1.clone(), n1.clone(), 2, 30); () })
+                tasks.push(fork { explicit_rounds(q2.clone(), n2.clone(), 3, 30); () })
+                for task in move tasks { let _ = std.tasks.Task.join(task) }
+                ()
+            }
+            let ms = (std.sys.Clock.now() - t0) / 1_000_000
+            let e0 = std.sys.Fs.read_text(m0) catch { _ => "missing".clone() }
+            let e1 = std.sys.Fs.read_text(m1) catch { _ => "missing".clone() }
+            let e2 = std.sys.Fs.read_text(m2) catch { _ => "missing".clone() }
+            assert e0.is_empty() && e1.is_empty() && e2.is_empty()
+            let check = open(path)?
+            defer Db.close(move check)
+            let rows = check.query("SELECT COUNT(*) AS c FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "90"
+            std.sys.Stdio.eprintln("${mode}: three writers x 30 begin transactions ok in ${ms} ms")
+        }
+    }
+}
+
+test "an explicit begin waits at its BEGIN where CPython's waits at its first write" {
+    provide { std.sys.Host } {
+        let tdir = folder("begin-wait")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let holder = r#"
 import sqlite3, sys, time
-path, ready, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+path, ready = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(path, isolation_level=None)
 c.execute("BEGIN IMMEDIATE")
 c.execute("INSERT INTO t(x) VALUES(900)")
 open(ready, "w").close()
-time.sleep(secs)
-c.execute("COMMIT")
-c.close()
+time.sleep(0.6)
+c.execute("COMMIT"); c.close()
 "#
         kit.write_text("$dir/holder.py", holder)?
-        assert kit.run(["/bin/sh", "-c", "python3 \"$dir/holder.py\" \"$path\" \"$dir/locked\" 1.0 >/dev/null 2>&1 & echo ok"], 10)?.code == 0
-        assert wait_for("$dir/locked", 10_000)
+        // CPython: BEGIN returns at once, the INSERT waits out the holder.
+        let measure = r#"
+import os, sqlite3, sys, time
+path, ready = sys.argv[1], sys.argv[2]
+while not os.path.exists(ready): time.sleep(0.005)
+c = sqlite3.connect(path, timeout=5, isolation_level=None)
+t0 = time.time(); c.execute("BEGIN"); bms = int((time.time() - t0) * 1000)
+t0 = time.time(); c.execute("INSERT INTO t(x) VALUES(1)"); ims = int((time.time() - t0) * 1000)
+c.execute("COMMIT"); c.close()
+print("ok" if bms < 200 and ims >= 300 else "fail begin %d ms insert %d ms" % (bms, ims))
+"#
+        kit.write_text("$dir/measure.py", measure)?
+        let py_path = "$dir/py.db"
+        setup_table(py_path.clone(), true)
+        let sh = "python3 \"$dir/holder.py\" \"$py_path\" \"$dir/py_ready\" >/dev/null 2>&1 & echo ok"
+        assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
+        assert wait_for("$dir/py_ready", 10_000)
+        let py_ran = kit.run(["python3", "$dir/measure.py", py_path, "$dir/py_ready"], 20)?
+        assert py_ran.code == 0 && py_ran.stdout.trim() == "ok"
+        // Blood: `begin()` itself waits for the holder, then the transaction writes.
+        let path = "$dir/bl.db"
+        setup_table(path.clone(), true)
+        let sh2 = "python3 \"$dir/holder.py\" \"$path\" \"$dir/bl_ready\" >/dev/null 2>&1 & echo ok"
+        assert kit.run(["/bin/sh", "-c", sh2], 10)?.code == 0
+        assert wait_for("$dir/bl_ready", 10_000)
         let db = open_rw(path)?
         defer Db.close(move db)
-        db.begin()?
         let t0 = std.sys.Clock.now()
-        let first: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(1)", [])
+        db.begin()?
         let ms = (std.sys.Clock.now() - t0) / 1_000_000
-        // It waits out the other writer's hold, then reports the lock like CPython's explicit transaction.
-        assert err_is(first, "OperationalError", "database is locked")
-        assert ms >= 700 && ms <= 2500
-        assert db.in_transaction()
-        // Wait until the holder is surely gone; the lock inside this explicit transaction stays held by
-        // bsqlite until the transaction ends.
-        std.sys.Clock.sleep(std.time.millis(400))
-        let again: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
-        assert err_is(again, "OperationalError", "database is locked")
-        db.rollback()?
-        assert !db.in_transaction()
-        // After the rollback an implicit transaction works and only one row was added.
-        let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
+        assert ms >= 300 && ms <= 3000
+        let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
         db.commit()?
         let rows = db.query("SELECT x FROM t ORDER BY x", [])?
         assert rows.len() == 2
-        assert kit.show(rows[0].values[0]) == "3"
-        assert kit.show(rows[1].values[0]) == "900"
-        std.sys.Fs.remove_tree(dir)?
+        assert kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "900"
+        std.sys.Stdio.eprintln("begin waited ${ms} ms for the holder")
     }
 }
 
-test "VACUUM inside a transaction is refused like CPython" {
+test "VACUUM inside a transaction is refused" {
     provide { std.sys.Host } {
         let db = open_rw(":memory:")?
         defer Db.close(move db)
@@ -641,7 +945,9 @@ fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys
 
 test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, FTS3/FTS4, R*Tree" {
     provide { std.sys.Host } {
-        let dir = folder("unsupported")?
+        let tdir = folder("unsupported")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let make_expr = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE t(a TEXT)'); c.execute('CREATE INDEX ix ON t(lower(a))'); c.commit(); c.close()"
         kit.write_text("$dir/make_expr.py", make_expr)?
         assert kit.run(["python3", "$dir/make_expr.py", "$dir/expr.db"], 20)?.code == 0
@@ -681,7 +987,6 @@ test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, 
             assert open_error_is(p, "DatabaseError", "UTF-16 SQLite databases are not supported by bsqlite")
             assert open_rw_error_is(p, "UTF-16 SQLite databases are not supported by bsqlite")
         }
-        std.sys.Fs.remove_tree(dir)?
     }
 }
 
@@ -716,7 +1021,9 @@ open(exited, "w").close()
 
 test "reads WAL frames of a database another process holds open, respects its lock, and writes cleanly" {
     provide { std.sys.Host } {
-        let dir = folder("wal")?
+        let tdir = folder("wal")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         kit.write_text("$dir/holder.py", wal_holder_script())?
         let line = "python3 -u \"$dir/holder.py\" \"$path\" \"$dir/ready\" \"$dir/lock\" \"$dir/unlock\" \"$dir/locked\" \"$dir/unlocked\" \"$dir/done\" \"$dir/exited\" >/dev/null 2>&1 & echo $!"
@@ -771,6 +1078,5 @@ test "reads WAL frames of a database another process holds open, respects its lo
             waited += 20
         }
         assert !alive(proc_id)
-        std.sys.Fs.remove_tree(dir)?
     }
 }
