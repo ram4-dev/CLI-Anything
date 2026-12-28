@@ -4,10 +4,10 @@
 /// ../../DIFFERENCES.md.
 namespace openscreen
 
-fn say(s: str) needs { std.sys.Stdio } { kit.echo(s) catch { std.sys.IoError { .. } => () } }
+fn say(s: str) needs { std.sys.Stdio, std.sys.Process } { kit.echo(s) catch { std.sys.IoError { kind, .. } => std.sys.Process.exit(kit.write_code(kind)) } }
 
 /// `output(data, message)`: this harness counts the items of nested lists instead of printing them.
-fn show(v: kit.Value, message: str, json: bool) needs { std.sys.Stdio } {
+fn show(v: kit.Value, message: str, json: bool) needs { std.sys.Stdio, std.sys.Process } {
     if json { say("${kit.dumps(v, .{ indent: 2 })}\n"); return }
     let out = if message.is_empty() { "" } else { "$message\n" }
     match v {

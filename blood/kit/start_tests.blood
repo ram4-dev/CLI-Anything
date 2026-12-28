@@ -83,3 +83,85 @@ test "the envelope says unexpected and a traceback when asked" {
     assert error_lines(Naming { json_flag: "j", keep_all: true }, Fail { kind: "ValueError", message: "mal" }, true) == ("{\"error\": \"mal\", \"type\": \"ValueError\"}\n", "")
     assert error_lines(Naming { json_flag: "j", renames: [("RuntimeError", "runtime_error")] }, runtime_error("x"), true) == ("{\"error\": \"x\", \"type\": \"runtime_error\"}\n", "")
 }
+
+/// A Stdio whose stderr writes fail with `kind`; stdout works and stores nothing here.
+priv layer ErrFail(kind: std.sys.IoKind): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } { fail std.sys.io(kind, "<stderr>") }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+fn code_of(kind: std.sys.IoKind, stderr: bool) -> u8 { write_code(kind, stderr) }
+
+test "a failed write to stdout exits 120 on a full disk and 1 on a closed pipe, never 0 or the command's code" {
+    let n = Naming { json_flag: "use_json" }
+    let full = std.sys.IoKind.Other { code: 28 }
+    assert code_of(full, false) == 120 && code_of(.BrokenPipe, false) == 1
+    assert code_of(full, true) == 120 && code_of(.BrokenPipe, true) == 120
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full } {
+        let out_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "hola\n" }) } })
+        assert out_code == 120
+        let raw_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { raw: "x\n" }) } })
+        assert raw_code == 120
+        let c3 = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "x", code: 3 }) } })
+        assert c3 == 120
+        let leave_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Leave { exit: Exit { code: 2, out: "chau\n" } }) } })
+        assert leave_code == 120
+        // stderr is another descriptor and still works: a warning-only Done keeps its code, an error prints and exits 1.
+        let warn = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { err: "aviso\n", code: 4 }) } })
+        assert warn == 4
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 1
+        let echo_kind = try { echo("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .Other { "other" } else { "other-kind" } }
+        assert echo_kind == "other"
+        let raw_kind = try { write_raw("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .Other { "other" } else { "other-kind" } }
+        assert raw_kind == "other"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.BrokenPipe } {
+        let out_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "hola\n" }) } })
+        assert out_code == 1
+        let raw_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { raw: "x\n" }) } })
+        assert raw_code == 1
+        let leave_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Leave { exit: Exit { code: 2, out: "chau\n" } }) } })
+        assert leave_code == 1
+        let echo_kind = try { echo("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert echo_kind == "pipe"
+        let raw_kind = try { write_raw("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert raw_kind == "pipe"
+        // An error with stdout closed writes stderr, which works, and keeps 1.
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 1
+    }
+}
+
+test "a failed write to stderr exits 120, for a full disk and for a closed pipe too" {
+    let n = Naming { json_flag: "use_json" }
+    provide { std.sys.MemFs, std.sys.Env.Test, ErrFail(.Other { code: 28 }) } {
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 120
+        std.sys.Env.Test.push_arg("nope")
+        let usage = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done {}) } })
+        assert usage == 120
+        std.sys.Env.Test.clear_args()
+        // With --json an error is printed on stdout, which works and keeps 1.
+        std.sys.Env.Test.push_arg("--json")
+        let json_err = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert json_err == 1
+        std.sys.Env.Test.clear_args()
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, ErrFail(.BrokenPipe) } {
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 120
+        let echo_kind = try { echo_err("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert echo_kind == "pipe"
+    }
+    // A failed write from an error reported as JSON (stdout) is 120 on a full disk, 1 on a closed pipe.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full } {
+        std.sys.Env.Test.push_arg("--json")
+        let json_full = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert json_full == 120
+        std.sys.Env.Test.clear_args()
+    }
+}

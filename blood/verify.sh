@@ -30,4 +30,8 @@ for n in "$@"; do
   parity/run.sh "$n" -j "${JOBS:-2}" > "dist/$n.log" 2>&1 || { fail=1; echo "parity FAILED: $n"; }
   grep -vE '^✔' "dist/$n.log" || true
 done
+if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
+  echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }
+  cat dist/io.log
+fi
 [ $fail = 0 ] && echo "ALL GREEN: ${*:-no adapters changed}" || { echo "FAILED"; exit 1; }

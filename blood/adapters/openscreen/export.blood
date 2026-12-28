@@ -98,7 +98,7 @@ fn make_temp_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fail
     dir
 }
 
-fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio } { if aloud { say("  [$stage] $message\n") } }
+fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio, std.sys.Process } { if aloud { say("  [$stage] $message\n") } }
 
 /// Renders the project into `output`, telling its steps when `aloud`.
 fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {

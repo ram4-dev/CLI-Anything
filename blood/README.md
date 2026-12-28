@@ -11,7 +11,20 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
 | `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `fuzz_urls.py` the browser's URL check |
 
-`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position.
+`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
+
+A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
+
+| where | Python | Blood |
+|---|---|---|
+| stdout on `/dev/full` (ENOSPC) | 120 | 120 |
+| stderr on `/dev/full` on an error | 120 | 120 |
+| stdout closed pipe (`EPIPE`) | 1 with `click.echo`; obsidian, drawio and openscreen plain print an error and give 120 | 1 |
+| stderr closed pipe on a usage error | 120 | 120 |
+| stderr on `/dev/full` or a closed pipe when nothing is written to it | 0 | 0 |
+| ollama live stream on `/dev/full` / closed pipe | 120 / 1 | 120 / 1 |
+
+(One difference: browser's missing-dependency message on a closed stderr pipe is 1 in Python and 120 here, like any other stderr write.)
 
 ```bash
 . blood/env.sh          # downloads the pinned compiler once, checks it, and sets its caches

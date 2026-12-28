@@ -56,28 +56,41 @@ pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
 /// An exception nobody catches, as Python prints it on stderr.
 pub fn crash_lines(e: Fail) -> (str, str) { ("", "Traceback (most recent call last):\n${python_class(e.kind)}: ${e.message}\n") }
 
-/// Prints a failure the way `naming` says.
-pub fn report(n: Naming, e: Fail, js: bool) needs { std.sys.Stdio } {
+/// Prints a failure the way `naming` says. Returns the exit status: 1, or the write error's code when
+/// printing it failed.
+pub fn report(n: Naming, e: Fail, js: bool) -> u8 needs { std.sys.Stdio } {
     let (out, err) = error_lines(n, e, js)
-    try { echo(out)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }
+    try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+    1
 }
 
-/// `sys.stdout.write(s)`: text as it is, terminal codes included (`click.echo` would drop them).
-pub fn write_raw(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_out(s)? } }
+/// `sys.stdout.write(s)`: text as it is, terminal codes included (`click.echo` would drop them). Writes without
+/// letting a closed pipe kill the process.
+pub fn write_raw(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_out_no_sigpipe(s)? } }
 
-/// Prints an `Outcome.Done`: `out`, `raw`, then `err`, in that order.
-pub fn write_done(o: Outcome) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if o is .Done { try { echo(o.out)?; write_raw(o.raw)?; echo_err(o.err)? } catch { std.sys.IoError { .. } => () } }
+/// Prints an `Outcome` as `main` does: `Done` prints `out`, `raw`, then `err`; `Leave` prints its `Exit`.
+/// Returns its code, or the write error's code when a write fails (`1` for a closed stdout pipe, else `120`).
+pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
+    match o {
+        .Done { out, raw, err, code } => {
+            try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+            try { write_raw(raw)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+            try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+            code
+        },
+        .Leave { exit } => leave(exit),
+    }
 }
 
 /// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
 /// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
+/// A failed write to stdout or stderr never leaves with 0: see `write_code`.
 pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
     let js = inv.root.at(naming.json_flag).truthy()
     match body(inv, js) {
-        .Ok(Outcome.Leave { exit }) => leave(exit),
-        .Ok(Outcome.Done { out, raw, err, code }) => { try { echo(out)?; write_raw(raw)?; echo_err(err)? } catch { std.sys.IoError { .. } => () }; code },
-        .Err(e) => { report(naming, e, js); 1 },
+        .Ok(o) => write_done(o),
+        .Err(e) => report(naming, e, js),
     }
 }
