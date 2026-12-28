@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Compares net with requests, request by request, against parity/fake_net.py.
-  uv run --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/net_parity.py [dist/netcheck]
-The system's dist-packages are left off sys.path so Debian's chardet cannot change requests' guesses.
+  tools/py.sh python parity/net_parity.py [dist/netcheck]
+requests runs on the isolated Python of tools/py.sh (tools/py_iso.py re-runs this script there if a Python that sees
+the system's packages started it), so it resolves charset_normalizer from tools/requirements.txt and not Debian's
+chardet, which would change its guesses.
 Every scenario runs through requests and through dist/netcheck with the same JSON steps."""
 import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, traceback, urllib.request
-# Debian's system Python brings its own chardet, which changes requests' apparent_encoding and so
-# makes this comparison depend on the machine. Keep system dist-packages off this process's path
-# before requests is imported, so it resolves chardet the same way everywhere (charset_normalizer
-# from tools/requirements.txt, as with uv's managed Python).
-sys.path[:] = [p for p in sys.path if "/dist-packages" not in p]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
+from py_iso import ensure; ensure()
 import requests, urllib3
 urllib3.disable_warnings()
 
