@@ -298,6 +298,17 @@ priv fn unsupported_message(toks: Vec<Tok>) -> str {
                             if toks[k].kind == TK_SYM && toks[k].text == "(" { depth += 1 }
                             else if toks[k].kind == TK_SYM && toks[k].text == ")" { depth -= 1; if depth == 0 { break } }
                             else if depth > 1 { return "an index on an expression is not supported by bsqlite" }
+                            // Inside the outermost column list, an operator, a function call, a CASE or a
+                            // COLLATE is an expression: `t(a + b)`, `t(abs(a))`, `t(a COLLATE NOCASE)`.
+                            else if depth == 1 && toks[k].kind == TK_SYM && (toks[k].text == "+" || toks[k].text == "-" || toks[k].text == "*" || toks[k].text == "/" || toks[k].text == "|" || toks[k].text == "%") {
+                                return "an index on an expression is not supported by bsqlite"
+                            }
+                            else if depth == 1 && toks[k].kind == TK_WORD && (toks[k].upper == "CASE" || toks[k].upper == "COLLATE" || toks[k].upper == "CAST" || toks[k].upper == "LIKE" || toks[k].upper == "GLOB") {
+                                return "an index on an expression is not supported by bsqlite"
+                            }
+                            else if depth == 1 && toks[k].kind == TK_WORD && k + 1 < toks.len() && toks[k + 1].kind == TK_SYM && toks[k + 1].text == "(" {
+                                return "an index on an expression is not supported by bsqlite"
+                            }
                             k += 1
                         }
                         break

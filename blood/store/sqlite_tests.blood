@@ -486,6 +486,23 @@ test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, 
         kit.write_text("$dir/make_rtree.py", make_rtree)?
         assert kit.run(["python3", "$dir/make_rtree.py", "$dir/rtree.db"], 20)?.code == 0
         assert open_rw_error_is("$dir/rtree.db", "R*Tree virtual tables are not supported by bsqlite")
+        // An expression index without parentheses (`t(a + b)`), and the same named when creating it.
+        let make_plus = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE t(a INTEGER, b INTEGER)'); c.execute('CREATE INDEX ix ON t(a + b)'); c.commit(); c.close()"
+        kit.write_text("$dir/make_plus.py", make_plus)?
+        assert kit.run(["python3", "$dir/make_plus.py", "$dir/plus.db"], 20)?.code == 0
+        assert open_rw_error_is("$dir/plus.db", "an index on an expression is not supported by bsqlite")
+        {
+            let db = open_rw(":memory:")?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(a INTEGER, b INTEGER)", [])?
+            let r: Result<Exec, Error> = try db.execute("CREATE INDEX ix ON t(a + b)", [])
+            assert err_is(r, "OperationalError", "an index on an expression is not supported by bsqlite")
+        }
+        // A UTF-16 database is named, not called damaged.
+        let body: Vec<u8> = [0x53, 0, 0x51, 0, 0x4c, 0, 0x69, 0, 0x74, 0, 0x65, 0, 0x20, 0, 0x66, 0, 0x6f, 0, 0x72, 0, 0x6d, 0, 0x61, 0, 0x74, 0, 0x20, 0, 0x33, 0, 0, 0]
+        for i in 0..72 { body.push(0) }
+        std.sys.Fs.write("$dir/u16.db", body)?
+        assert open_error_is("$dir/u16.db", "DatabaseError", "UTF-16 SQLite databases are not supported by bsqlite")
         std.sys.Fs.remove_tree(dir)?
     }
 }

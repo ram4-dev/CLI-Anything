@@ -54,7 +54,10 @@ priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs
                         let close_at: Option<u64> = try std.text.find_from(up, ")", at)
                         if close_at is .Some(end) {
                             let inner = up[at + 1..end].clone()
-                            if inner.contains("(") { found = .Some("an index on an expression is not supported by bsqlite"); break }
+                            if inner.contains("(") || inner.contains(" + ") || inner.contains(" - ") || inner.contains(" * ") || inner.contains(" || ") || inner.contains(" / ") || inner.contains("COLLATE") {
+                                found = .Some("an index on an expression is not supported by bsqlite")
+                                break
+                            }
                         }
                     }
                 }
@@ -80,8 +83,22 @@ priv fn open_error(e: bsqlite.Error) -> Error {
     }
 }
 
+/// A UTF-16 SQLite header ("S\0Q\0L\0i\0t\0e\0") looks like garbage to a UTF-8 reader. Say so
+/// instead of calling the file damaged.
+priv fn utf16_message(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return .None }
+    if data.len() < 32 { return .None }
+    let le = data[0] == 'S' && data[1] == 0 && data[2] == 'Q' && data[3] == 0 && data[4] == 'L' && data[5] == 0
+    let be = data[0] == 0 && data[1] == 'S' && data[2] == 0 && data[3] == 'Q' && data[4] == 0 && data[5] == 'L'
+    if le || be { return .Some("UTF-16 SQLite databases are not supported by bsqlite".clone()) }
+    .None
+}
+
 priv fn open_error_at(path: str, e: bsqlite.Error, opening: bool) -> Error needs { std.sys.Fs } {
     if e is .Unsupported { return Error { kind: "DatabaseError", message: describe_unsupported(path, opening) } }
+    if e is .InvalidHeader || e is .Truncated {
+        if utf16_message(path) is .Some(msg) { return Error { kind: "DatabaseError", message: msg } }
+    }
     open_error(e)
 }
 
