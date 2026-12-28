@@ -57,7 +57,16 @@ priv fn headers_of(h: http.ClientHeaders) -> Vec<(str, str)> {
     out
 }
 
-priv fn content_type_of(h: http.ClientHeaders) -> str { h.get("Content-Type") ?? "" }
+/// Repeated Content-Type headers are joined with ", ", as requests' headers are, and the last
+/// charset parameter then decides the text decoding.
+priv fn content_type_of(h: http.ClientHeaders) -> str {
+    let found: Vec<str> = []
+    for e in h.entries() {
+        if std.text.eq_ignore_ascii_case(e.name, "Content-Type") { found.push(std.text.from_utf8_lossy(e.value.view_of())) }
+    }
+    if found.is_empty() { return "" }
+    std.text.join(found, ", ")
+}
 
 priv fn path_of(target: str) -> str {
     let end: u64 = target.find("?") ?? target.len

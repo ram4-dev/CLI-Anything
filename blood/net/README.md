@@ -34,7 +34,9 @@ Python harnesses need it.
   codecs iso-8859-2..16, windows-1250..1258, cp437..874, koi8-r/u, mac-roman; UTF-8/16/32 variants;
   ASCII and Latin-1), and `raise_for_status()` with Python's `HTTPStatus` phrases. Explicit
   `utf-16-le/be` and `utf-32-le/be` keep their byte order and a leading BOM as U+FEFF, as Python's
-  codecs do; only `utf-16` and `utf-32` read and strip the BOM.
+  codecs do; only `utf-16` and `utf-32` read and strip the BOM. Repeated `Content-Type` headers
+  are joined with `", "` for both `Reply.content_type` and text decoding, and the last `charset`
+  parameter wins, as in `requests`' `get_encoding_from_headers`.
 - Repeated response headers are joined with `", "` in `Reply.header()`, as in `requests`' headers,
   and every `Set-Cookie` header is stored in the cookie jar.
 - Errors: `Error.Connect { detail }`, `Error.Timeout` and `Error.Other { detail }`. Details never

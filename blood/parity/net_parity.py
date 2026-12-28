@@ -404,9 +404,10 @@ def main():
             {"method": "GET", "url": "/redirect/cross"},
         ], session=True, session_spec={"auth": {"kind": "basic", "username": "user", "password": "secret"}, "headers": [["X-Sess", "1"]]})))
         # 10. text decoding
-        cases.append(("text charset", scenario(H, [
-            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/utf16le-bom", "/text/utf16be-bom", "/text/utf16le-bebom", "/text/utf16be-lebom", "/text/utf32le-bom", "/text/utf32be-bom", "/text/utf32le-bebom", "/text/utf32be-lebom", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/text/upper", "/text/json-upper", "/text/empty-charset", "/text/empty-charset-json", "/gzip"]
-        ])))
+        text_steps = [{"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/utf16le-bom", "/text/utf16be-bom", "/text/utf16le-bebom", "/text/utf16be-lebom", "/text/utf32le-bom", "/text/utf32be-bom", "/text/utf32le-bebom", "/text/utf32be-lebom", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/text/upper", "/text/json-upper", "/text/empty-charset", "/text/empty-charset-json", "/gzip"]]
+        text_steps.append({"method": "GET", "url": "/text/dup-content-type", "show_headers": ["Content-Type"]})
+        text_steps.append({"method": "GET", "url": "/text/dup-content-type2", "show_headers": ["Content-Type"]})
+        cases.append(("text charset", scenario(H, text_steps)))
         # 11. streams
         cases.append(("stream lines", scenario(H, [
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},

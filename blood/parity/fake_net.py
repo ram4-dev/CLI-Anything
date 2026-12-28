@@ -92,6 +92,12 @@ class H(http.server.BaseHTTPRequestHandler):
             "/text/empty-charset-json": (b"\xf1and\xfa", "application/json; charset="),
             "/text/json-upper": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "Application/JSON"),
         }
+        if route == "/text/dup-content-type":
+            return self.reply(200, b"caf\xe9", [("Content-Type", "text/plain; charset=ISO-8859-1"),
+                                                 ("Content-Type", "text/plain; charset=utf-8")])
+        if route == "/text/dup-content-type2":
+            return self.reply(200, b"caf\xe9", [("Content-Type", "text/plain; charset=utf-8"),
+                                                 ("Content-Type", "text/plain; charset=ISO-8859-1")])
         if route in texts:
             b, ct = texts[route]
             return self.reply(200, b, [("Content-Type", ct)])
