@@ -165,9 +165,14 @@ pub fn without_nulls(v: Value) -> Value {
     Value.Dict { dict: out }
 }
 pub fn trajectory_path(session_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { "${resolve(session_dir)}/trajectory.json" }
-/// The trajectory, or an empty dict.
-pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } {
-    loads(std.sys.Fs.read_text(trajectory_path(session_dir)) ?? "{}") ?? dict([])
+/// The trajectory, or an empty dict when there is none yet. A broken one is an error: the next step would otherwise
+/// replace it.
+pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
+    let path = trajectory_path(session_dir)
+    if !is_file(path) { return dict([]) }
+    let t = read_json(path)?
+    if !(t is .Dict(_)) { fail Fail { kind: "ValueError", message: "trajectory must be a JSON object" } }
+    t
 }
 pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value {
     let steps = t.at("steps").items()
@@ -198,8 +203,8 @@ pub fn history_item(m: Value, s: Step) -> Value {
 /// The session a step belongs to; Null members are left out.
 pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value.Null, project_name: Value = Value.Null, session_name: Value = Value.Null }
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
-pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let t = load_trajectory(session_dir)
+pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
+    let t = load_trajectory(session_dir)?
     let steps = t.at("steps").items()
     let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
     let n = steps.len() + 1
@@ -216,7 +221,7 @@ pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: 
     if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
     t.set("steps", list(move steps))
     let path = trajectory_path(session_dir)
-    write_json_file(path, t)?
+    write_json_file(path, t) catch { e => fail os_fail(e) }
     t.set("_trajectory_path", text(path))
     t.set("latest_step", step)
     t

@@ -1,0 +1,59 @@
+namespace kit
+
+fn bundle_folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/kit-bundle-$name-${uuid_hex()?}"
+    make_dirs(dir)?
+    dir
+}
+fn bundle_discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+fn bundle_manifest() -> Value {
+    dict([
+        ("bundle_id", text("20260101T000000Z_00000000_quick")), ("_bundle_dir", text("/tmp/b")),
+        ("_manifest_path", text("/tmp/b/manifest.json")), ("_summary_path", text("/tmp/b/summary.json")),
+        ("created_at", text("2026-01-01T00:00:00Z")), ("status", text("ok")), ("cached", boolean(false)),
+        ("generator", dict([("command", text("cli-anything-test"))])), ("source", dict([])),
+    ])
+}
+fn bundle_info() -> SessionInfo {
+    SessionInfo { software: "test", recipe: "quick", project_name: text("scene.json"), session_name: text("sesion") }
+}
+fn bundle_step(reason: str) -> Step {
+    Step { reason: text(reason), command: text("cli-anything-test preview capture"), started_at: text("2026-01-01T00:00:00Z"), finished_at: text("2026-01-01T00:00:01Z") }
+}
+
+test "a damaged trajectory is an error and its file is left alone" {
+    provide { std.sys.Host } {
+        let dir = bundle_folder("broken")?
+        defer bundle_discard(dir)
+        let path = "$dir/trajectory.json"
+        write_text(path, "{")?
+        let load_kind = try { let _ = load_trajectory(dir)?; "" } catch { Fail { kind, .. } => kind.clone() }
+        let append_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
+        let kept = read_text(path)?
+        write_text(path, "[]")?
+        let shape_kind = try { let _ = load_trajectory(dir)?; "" } catch { Fail { kind, .. } => kind.clone() }
+        bundle_discard(dir)
+        assert load_kind == "JSONDecodeError"
+        assert append_kind == "JSONDecodeError"
+        assert kept == "{"
+        assert shape_kind == "ValueError"
+    }
+}
+
+test "a trajectory appends steps whether it is missing or valid" {
+    provide { std.sys.Host } {
+        let dir = bundle_folder("valid")?
+        defer bundle_discard(dir)
+        let missing = load_trajectory(dir)?
+        let one = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("start"))?
+        let two = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("push"))?
+        let count = two.at("step_count").as_i64()
+        let current = two.at("current_step_id").as_text()
+        let latest = two.at("latest_step").at("publish_reason").as_text()
+        let exists = is_file("$dir/trajectory.json")
+        bundle_discard(dir)
+        assert !missing.truthy()
+        assert one.at("step_count").as_i64() == 1
+        assert count == 2 && current == "step-0002" && latest == "push" && exists
+    }
+}

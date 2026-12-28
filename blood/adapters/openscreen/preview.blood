@@ -81,9 +81,9 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     }))?
     let file = if path.is_empty() { "untitled" } else { kit.basename(path) }
     let stem = file[0..file.len() - kit.extension(file).len()].clone()
-    let t = io(try kit.append_trajectory(kit.bundle_root("openscreen", recipe, s.path, root),
+    let t = kit.append_trajectory(kit.bundle_root("openscreen", recipe, s.path, root),
         kit.SessionInfo { software: "openscreen", recipe: recipe.clone(), project_path: s.path_value(), project_name: name, session_name: kit.text("$stem-$recipe") },
-        m, kit.Step { reason: kit.text("capture"), command: kit.text(command), stage: kit.text("preview-capture") }))?
+        m, kit.Step { reason: kit.text("capture"), command: kit.text(command), stage: kit.text("preview-capture") })?
     m.set("_trajectory_path", t.at("_trajectory_path"))
     m.set("cached", kit.boolean(false))
     m
