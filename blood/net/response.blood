@@ -1,0 +1,212 @@
+/// Reading replies the way requests does: charset, and raise_for_status.
+namespace net
+
+/// The content-type's charset parameter: the last one, stripped of quotes, as requests reads it.
+priv fn charset_param(content_type: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    let first = true
+    for part in content_type.split(";") {
+        if first { first = false; continue }
+        let trimmed: str = strip_chars(part)
+        if trimmed.is_empty() { continue }
+        let pair = trimmed.split_once("=") catch { std.NotFound { .. } => continue }
+        let key: str = strip_chars(pair.before)
+        if std.text.eq_ignore_ascii_case(key, "charset") {
+            // An empty charset= is kept: requests returns it as '', and .text then decodes
+            // as UTF-8 with replacement (LookupError falls back to str(content)).
+            found = Option.Some(strip_chars(pair.after))
+        }
+    }
+    found
+}
+
+/// Python's str.strip('"\' '): spaces, tabs, CR, LF, quotes.
+priv fn strip_chars(s: str) -> str {
+    let bs: [u8] = s
+    let from: u64 = 0
+    let to: u64 = bs.len
+    while from < to && is_strip_byte(bs[from]) { from += 1u64 }
+    while to > from && is_strip_byte(bs[to - 1u64]) { to -= 1u64 }
+    s[from..to].clone()
+}
+
+priv fn is_strip_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == 10u8 || b == 13u8 || b == '"' || b == '\'' }
+
+/// requests' get_encoding_from_headers: charset wins, `text` defaults to ISO-8859-1,
+/// `application/json` to UTF-8. The media type is matched as written, case-sensitively, as
+/// requests does (`Text/Plain` is not matched); anything else is left empty for the caller to guess.
+pub fn header_encoding(content_type: str) -> str {
+    if content_type.is_empty() { return "" }
+    if charset_param(content_type) is .Some(c) { return c.clone() }
+    let semi = content_type.find(";") catch { std.NotFound { .. } => content_type.len }
+    let mime: str = content_type[0..semi].clone()
+    if mime.contains("text") { return "ISO-8859-1" }
+    if mime.contains("application/json") { return "utf-8" }
+    ""
+}
+
+/// Python's utf-16/utf-32 decoders with errors=replace: a BOM chooses byte order; without one
+/// the host order (little-endian here) is used.
+priv fn decode_utf_family(bytes: [u8], unit: u64, be_forced: Option<bool>, _require_bom: bool) -> str {
+    let start: u64 = 0
+    let big: bool = match be_forced { .Some(v) => v, .None => false }
+    let size: u64 = unit / 8u64
+    if bytes.len >= size {
+        if unit == 16u64 {
+            if bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 { start = 2; big = false }
+            else if bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 { start = 2; big = true }
+        } else {
+            if bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 && bytes[2] == 0x00u8 && bytes[3] == 0x00u8 { start = 4; big = false }
+            else if bytes[0] == 0x00u8 && bytes[1] == 0x00u8 && bytes[2] == 0xFEu8 && bytes[3] == 0xFFu8 { start = 4; big = true }
+        }
+    }
+    let out: str = std.text.with_capacity(bytes.len)
+    if unit == 16u64 {
+        let units: Vec<u16> = []
+        let i: u64 = start
+        while i + 1u64 < bytes.len {
+            let u: u16 = if big { (bytes[i].to_u16() << 8u16) | bytes[i + 1u64].to_u16() } else { bytes[i].to_u16() | (bytes[i + 1u64].to_u16() << 8u16) }
+            units.push_linear(u)
+            i += 2u64
+        }
+        if i < bytes.len { units.push_linear(0xFFFDu16) }
+        return std.utf16.utf16_to_utf8_lossy(units.view_of())
+    }
+    let i: u64 = start
+    while i + 3u64 < bytes.len {
+        let cp: u32 = if big {
+            (bytes[i].to_u32() << 24u32) | (bytes[i + 1u64].to_u32() << 16u32) | (bytes[i + 2u64].to_u32() << 8u32) | bytes[i + 3u64].to_u32()
+        } else {
+            bytes[i].to_u32() | (bytes[i + 1u64].to_u32() << 8u32) | (bytes[i + 2u64].to_u32() << 16u32) | (bytes[i + 3u64].to_u32() << 24u32)
+        }
+        if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { std.text.push_scalar(mut out, 0xFFFDu32) }
+        else { std.text.push_scalar(mut out, cp) }
+        i += 4u64
+    }
+    if i < bytes.len { std.text.push_scalar(mut out, 0xFFFDu32) }
+    out
+}
+
+/// Decodes bytes with a charset name the way Python does with errors=replace. Unknown names
+/// decode as UTF-8, like requests' own fallback (`str(content, errors=replace)`).
+pub fn decode_with(bytes: [u8], encoding: str) -> str {
+    let canon: str = codec_name(encoding)
+    match canon {
+        "utf_8" => std.text.from_utf8_lossy(bytes),
+        "utf_8_sig" => {
+            if bytes.len >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+                std.text.from_utf8_lossy(bytes[3..bytes.len])
+            } else { std.text.from_utf8_lossy(bytes) }
+        },
+        "ascii" => {
+            let out: str = std.text.with_capacity(bytes.len)
+            for i in 0..bytes.len {
+                let b: u8 = bytes[i]
+                std.text.push_scalar(mut out, if b < 128u8 { b.to_u32() } else { 0xFFFDu32 })
+            }
+            out
+        },
+        "latin_1" => {
+            let out: str = std.text.with_capacity(bytes.len)
+            for i in 0..bytes.len { std.text.push_scalar(mut out, bytes[i].to_u32()) }
+            out
+        },
+        "utf_16" => decode_utf_family(bytes, 16u64, Option.None, true),
+        "utf_16_le" => decode_utf_family(bytes, 16u64, Option.Some(false), false),
+        "utf_16_be" => decode_utf_family(bytes, 16u64, Option.Some(true), false),
+        "utf_32" => decode_utf_family(bytes, 32u64, Option.None, true),
+        "utf_32_le" => decode_utf_family(bytes, 32u64, Option.Some(false), false),
+        "utf_32_be" => decode_utf_family(bytes, 32u64, Option.Some(true), false),
+        "" => std.text.from_utf8_lossy(bytes),
+        other => match codec_table(other) {
+            .Some(table) => decode_table(bytes, table),
+            .None => std.text.from_utf8_lossy(bytes),
+        },
+    }
+}
+
+/// The encoding requests picks for a response, or "" when it has none and would guess.
+pub fn response_encoding(content_type: str) -> str {
+    header_encoding(content_type)
+}
+
+/// Decodes a response body the way requests' `r.text` does: by the header charset when there is
+/// one; otherwise guessed — ASCII is ASCII, valid UTF-8 is UTF-8, valid UTF-16 with a BOM is
+/// UTF-16, and anything else is ISO-8859-1.
+pub fn decode_text(bytes: [u8], content_type: str) -> str {
+    if charset_param(content_type) is .Some(c) { return decode_with(bytes, c) }
+    let enc: str = header_encoding(content_type)
+    if !enc.is_empty() { return decode_with(bytes, enc) }
+    decode_guess(bytes)
+}
+
+/// What requests' apparent_encoding gives for the common responses: plain ASCII, valid UTF-8,
+/// BOM-marked UTF-16, or the single-byte fallback.
+pub fn decode_guess(bytes: [u8]) -> str {
+    if bytes.len == 0u64 { return "" }
+    if bytes.len >= 2u64 && ((bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8) || (bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8)) {
+        return decode_utf_family(bytes, 16u64, Option.None, true)
+    }
+    let valid_utf8: bool = try { let _ = std.text.from_utf8_slice(bytes)?; true } catch { std.Malformed { .. } => false }
+    if valid_utf8 { return std.text.from_utf8_lossy(bytes) }
+    decode_with(bytes, "latin_1")
+}
+
+/// Python's HTTPStatus phrases for 4xx and 5xx (3.12), including the historical ones.
+pub fn status_phrase(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request-URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Requested Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a Teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}
+
+pub fn Reply.raise_for_status(r: Reply) fails { kit.Fail } {
+    if r.status >= 400u16 && r.status < 500u16 {
+        let reason: str = r.reason
+        fail kit.Fail { kind: "HTTPError", message: "${r.status} Client Error: $reason for url: ${r.url}" }
+    }
+    if r.status >= 500u16 && r.status < 600u16 {
+        let reason: str = r.reason
+        fail kit.Fail { kind: "HTTPError", message: "${r.status} Server Error: $reason for url: ${r.url}" }
+    }
+    ()
+}

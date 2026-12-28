@@ -1,0 +1,82 @@
+# net
+
+The HTTP client the adapters share, built over `pkg/http`. It follows `requests` 2.32 where the
+Python harnesses need it.
+
+- `Request`: `method`, `url`, `headers`, `params` (a dict, a list of pairs, or a string), `json`,
+  `data` (form fields), `files` (multipart), `body`, `auth` (`Basic`, `Bearer`, `Token` or an
+  `Authorization` header), `timeout_ms` (`0`, the default, is no timeout as in requests),
+  `allow_redirects`, `max_bytes` (`0`, the default, is no limit as in requests). `params`, `json`
+  and `data` take `kit.Value`.
+- `net.send(r)` buffers a reply (`Reply.status`, `headers`, `content_type`, `text`, `body`, `url`,
+  `ok()`, `header()`, `json()`, `raise_for_status()`). `text` is decoded by the response charset;
+  without one, ASCII is ASCII, valid UTF-8 is UTF-8, BOM-marked UTF-16 is UTF-16, and the rest is
+  ISO-8859-1.
+- `net.stream_lines(r, on_line)` calls `on_line` with each line as it arrives (no line ending)
+  without buffering the whole answer. Non-2xx answers are buffered for the error message.
+- `net.download(r, path)` streams a successful body to a file and never keeps it in memory, with no
+  size limit. Bytes go to `<path>.part` and are renamed onto `path` when the body ends, so a cut or
+  timeout leaves no half file (requests leaves the partial file).
+- `net.Session.new()` keeps headers, default auth and cookies across the requests of one command;
+  `Session.send`, `.stream_lines` and `.download` take the same `Request`.
+
+## What matches requests
+
+- Query strings, JSON bodies, form bodies, `json` losing to `data` when both are given, multipart
+  with WHATWG escaping of `"`, CR and LF in `name` and `filename`, empty `data={}` sending nothing.
+- Basic, bearer and token auth, including userinfo in the URL (removed from the URL that is sent
+  and from `Reply.url`).
+- Redirects: at most 30, `303` and `302` rewrite every non-HEAD method to GET, `301` rewrites POST
+  to GET, `307`/`308` keep method and body, `Authorization` and `Proxy-Authorization` are dropped on
+  a change of host, scheme or port, cookies follow the jar.
+- Session cookies (RFC 6265), decoded text by charset with Python's codec aliases (the single-byte
+  codecs iso-8859-2..16, windows-1250..1258, cp437..874, koi8-r/u, mac-roman; UTF-8/16/32 variants;
+  ASCII and Latin-1), and `raise_for_status()` with Python's `HTTPStatus` phrases.
+- Errors: `Error.Connect { detail }`, `Error.Timeout` and `Error.Other { detail }`. Details never
+  carry the URL's userinfo, auth headers or cookie values. A host that only speaks TLS 1.2 fails
+  here because Blood's TLS is 1.3 only and unaudited.
+
+## Known differences
+
+From `pkg/http`:
+
+- Header text is serialized as UTF-8, where `requests` sends latin-1; ASCII headers match.
+- A raw `body` (or `data` string) with no `Content-Type` gets `pkg/http`'s default
+  (`application/octet-stream` for bytes); `requests` sends no Content-Type.
+- `DELETE` and `OPTIONS` without a body send no `Content-Length`; `requests` sends `Content-Length: 0`.
+- `data={"a": None}` sends `Content-Length: 0`; `requests` sends a chunked, empty body.
+- `pkg/http` does not expose the reason phrase the server sent, so `Reply.reason` and
+  `raise_for_status()` use Python's `HTTPStatus` table: a server's custom phrase (or a non-standard
+  code such as 599) reads differently from `requests`.
+
+From this wrapper:
+
+- Userinfo in a URL becomes Basic auth and is removed from `Reply.url`, so neither `.url` nor an
+  error message carries the password. `requests` keeps it in `Response.url`.
+- Basic auth credentials are encoded as latin-1; anything wider fails the request with
+  `Error.Other` (`basic auth username or password is not latin-1`), where `requests` raises
+  `UnicodeEncodeError`. The error never repeats the credential.
+- Only the single-byte and UTF codecs listed above are supported. Multibyte Asian codecs
+  (Shift-JIS, EUC-JP, GBK, Big5 and so on) and `zlib`/`rot13` decode as UTF-8 with U+FFFD; `requests`
+  raises `LookupError` for them when they are named, and `requests` picks them automatically for
+  those responses when no charset is sent. With no charset and no JSON/text type (for example
+  `application/vnd.api+json`, octet-stream), `requests` guesses with charset_normalizer (or Debian's
+  `chardet`); here it is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1.
+- Cookies follow RFC 6265 rather than Python's `cookielib`: a cookie without `=`, a `Max-Age` that
+  is not a number, and `Domain=localhost` are kept or dropped differently (`requests` keeps `c` and
+  drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`
+  drops it). `pkg/http` caps 3000 cookies per domain (raised from its default 50); `requests` has
+  no per-domain limit, so past 3000 cookies on one host the oldest are dropped here.
+- `Host` is sent without a trailing dot (`localhost.`), while `Reply.url` keeps it; `requests`
+  sends and reports `localhost:port`.
+- `Location` with userinfo keeps no credentials; `requests` keeps them in `Response.url` too.
+- Media types without a charset are matched case-sensitively like `requests`: `Text/Plain` is not
+  `text`, so the bytes are guessed (ASCII, valid UTF-8, BOM UTF-16, ISO-8859-1) instead of
+  ISO-8859-1. When no charset, `text` or `application/json` applies and the body is not ASCII,
+  `requests` runs charset_normalizer (or Debian's `chardet`); here it is the documented fallback.
+- `stream_lines(r, on_line)` splits lines on LF, CR and CRLF only, like `iter_lines()` with no
+  arguments, and decodes each line as UTF-8 with replacement, as the harnesses do with the bytes
+  (`minimax`/`novita` `.decode("utf-8")`, `ollama` `json.loads(line)`); a declared non-UTF-8
+  charset is not applied to streamed lines.
+- Cookie order can differ when `Domain=` is used: `cookielib` can send a host-only cookie before a
+  domain cookie, RFC 6265's jar sends the longer-path or earlier-created one first.
