@@ -37,6 +37,12 @@ fn open_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs,
     false
 }
 
+fn immutable_error_is(path: str, kind: str, message: str) -> bool needs { std.sys.Fs } {
+    let db = open_immutable(path) catch { e => return e.kind == kind && e.message == message }
+    Db.close(move db)
+    false
+}
+
 test "opens read-only and read-write, binds parameters, and returns rows as kit dicts" {
     provide { std.sys.Host } {
         let tdir = folder("basic")?
@@ -423,6 +429,85 @@ test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fa
         let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
         db.commit()?
         std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+fn spawn_exclusive_holder(dir: str, path: str, ready: str, release: str, done: str) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let script = r#"
+import os, sqlite3, sys, time
+path, ready, release, done = sys.argv[1:5]
+c = sqlite3.connect(path, isolation_level=None, timeout=5)
+c.execute("PRAGMA locking_mode=EXCLUSIVE")
+c.execute("BEGIN EXCLUSIVE")
+c.execute("INSERT INTO t(x) VALUES(2)")
+open(ready, "w").close()
+deadline = time.time() + 10
+while not os.path.exists(release) and time.time() < deadline:
+    time.sleep(0.01)
+c.execute("COMMIT")
+c.close()
+open(done, "w").close()
+"#
+    let w = try kit.write_text("$dir/exclusive_holder.py", script)
+    match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
+    let line = "setsid python3 \"$dir/exclusive_holder.py\" \"$path\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
+    let ran = try kit.run(["/bin/sh", "-c", line], 10)
+    match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
+}
+
+test "open_immutable reads a locked database like CPython's mode=ro&immutable=1" {
+    provide { std.sys.Host } {
+        let tdir = folder("immutable")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        let make = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=DELETE')\nc.execute('CREATE TABLE t(x INTEGER)')\nc.execute('INSERT INTO t VALUES(1)')\nc.commit(); c.close()\n"
+        kit.write_text("$dir/make.py", make)?
+        assert kit.run(["python3", "$dir/make.py", path.clone()], 20)?.code == 0
+        let ready = "$dir/ready"
+        let release = "$dir/release"
+        let done = "$dir/done"
+        let started = spawn_exclusive_holder(dir.clone(), path.clone(), ready.clone(), release.clone(), done.clone())?
+        assert started.code == 0
+        assert wait_for(ready.clone(), 5000)
+        // CPython's immutable URI reads the committed row while the exclusive process holds its lock.
+        let pyread = "import sqlite3, sys\nc = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro&immutable=1', uri=True)\nprint(c.execute('SELECT x FROM t ORDER BY x').fetchall(), c.execute('PRAGMA journal_mode').fetchone()[0])\nc.close()\n"
+        kit.write_text("$dir/read.py", pyread)?
+        let py = kit.run(["python3", "$dir/read.py", path.clone()], 10)?
+        assert py.code == 0 && py.stdout.trim() == "[(1,)] delete"
+        // Blood's open_immutable reads the same snapshot, without waiting for the lock, and refuses writes.
+        let db = open_immutable(path.clone())?
+        defer Db.close(move db)
+        assert db.is_readonly()
+        let rows = db.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+        let jm = db.query("PRAGMA journal_mode", [])?
+        assert jm.len() == 1 && kit.show(jm[0].values[0]) == "delete"
+        let jw = db.execute("PRAGMA journal_mode = WAL", [])?
+        assert jw.rows.len() == 1 && kit.show(jw.rows[0].values[0]) == "delete"
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(3)", [])
+        assert err_is(r, "OperationalError", "attempt to write a readonly database")
+        let rows2 = db.query("SELECT COUNT(*) AS c FROM t", [])?
+        assert rows2.len() == 1 && kit.show(rows2[0].values[0]) == "1"
+        // Release the holder: it commits row 2; a normal open sees both rows.
+        kit.write_text(release.clone(), "go")?
+        assert wait_for(done, 5000)
+        let check = open(path.clone())?
+        defer Db.close(move check)
+        let rows3 = check.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows3.len() == 2 && kit.show(rows3[0].values[0]) == "1" && kit.show(rows3[1].values[0]) == "2"
+        // An empty file and the error cases match CPython's immutable URI errors.
+        kit.write_text("$dir/empty.db", "")?
+        let empty = open_immutable("$dir/empty.db")?
+        defer Db.close(move empty)
+        let master = empty.query("SELECT name FROM sqlite_master", [])?
+        assert master.is_empty()
+        let r2: Result<Exec, Error> = try empty.execute("CREATE TABLE t(x)", [])
+        assert err_is(r2, "OperationalError", "attempt to write a readonly database")
+        assert immutable_error_is("$dir/nope.db", "OperationalError", "unable to open database file")
+        assert immutable_error_is("$dir", "OperationalError", "disk I/O error")
+        kit.write_text("$dir/bad.db", "not a database")?
+        assert immutable_error_is("$dir/bad.db", "DatabaseError", "file is not a database")
     }
 }
 

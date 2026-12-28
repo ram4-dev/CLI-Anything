@@ -21,6 +21,7 @@ pub linear struct Db {
     priv rw: bool,
     priv timeout_ms: i64,
     priv path: str,
+    priv immutable: bool,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -128,7 +129,7 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone() }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, false) }
@@ -143,13 +144,53 @@ pub fn open(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error }
     open_with_timeout(path, DEFAULT_TIMEOUT_MS)?
 }
 
+/// A 4096-byte, one-page SQLite database with an empty schema, for an empty file opened immutable.
+priv fn empty_db_image() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..4096 { b.push(0u8) }
+    let magic: [u8; 16] = [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0]
+    for i in 0..16 { b[i] = magic[i] }
+    b[16] = 0x10u8
+    b[17] = 0x00u8
+    b[18] = 1u8
+    b[19] = 1u8
+    b[21] = 64u8
+    b[22] = 32u8
+    b[23] = 32u8
+    b[27] = 1u8
+    b[31] = 1u8
+    b[47] = 4u8
+    b[59] = 1u8
+    b[95] = 1u8
+    b[96] = 0x00u8
+    b[97] = 0x2eu8
+    b[98] = 0x74u8
+    b[99] = 0xa8u8
+    b[100] = 13u8
+    b[105] = 0x10u8
+    b
+}
+
+/// Opens a database read-only from a snapshot of its main file, like CPython's
+/// `sqlite3.connect("file:PATH?mode=ro&immutable=1", uri=True)`: it takes no locks (reads work
+/// while another process holds `PRAGMA locking_mode=EXCLUSIVE` or an exclusive transaction),
+/// ignores any `-wal` or `-journal` sidecar, and a write fails with `attempt to write a readonly
+/// database`. An empty file opens as an empty database, as SQLite does.
+pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "disk I/O error" } }
+    let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
+    let image = if data.len() == 0 { empty_db_image() } else { data }
+    let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true }
+}
+
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
 pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let timeout = clamp_timeout(timeout_ms)
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone() }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -175,7 +216,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone() }
+                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, true) }
@@ -517,6 +558,15 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
         fail Error { kind: "OperationalError", message: "cannot VACUUM from within a transaction" }
     }
     let is_pragma = first == "PRAGMA"
+    if is_pragma && db.immutable && std.text.upper(sql).contains("JOURNAL_MODE") {
+        // CPython's mode=ro&immutable=1 connection is never in WAL mode and reports `delete` for
+        // `PRAGMA journal_mode` (a write request returns that same row and changes nothing).
+        let row = kit.Dict.new()
+        row.set("journal_mode", kit.text("delete"))
+        let rows: Vec<kit.Dict> = []
+        rows.push(row)
+        return Exec { rows, changes: -1, last_insert_rowid: db.last_insert_rowid() }
+    }
     let is_query = first == "SELECT" || first == "VALUES" || (first == "WITH" && !is_dml)
     let is_tx = first == "BEGIN" || first == "COMMIT" || first == "END" || first == "ROLLBACK" || first == "SAVEPOINT" || first == "RELEASE"
     let is_ddl = !is_dml && !is_pragma && !is_query && !is_tx

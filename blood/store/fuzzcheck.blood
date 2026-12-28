@@ -161,6 +161,11 @@ fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, s
             defer store.sqlite.Db.close(move db)
             return run_sqlite(mut db, ops)
         }
+        if mode == "immutable" {
+            let db = store.sqlite.open_immutable(path) catch { e => return jerr(e.kind, e.message) }
+            defer store.sqlite.Db.close(move db)
+            return run_sqlite(mut db, ops)
+        }
         let db = store.sqlite.open_rw(path) catch { e => return jerr(e.kind, e.message) }
         defer store.sqlite.Db.close(move db)
         return run_sqlite(mut db, ops)
