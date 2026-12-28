@@ -152,10 +152,23 @@ test "extract refuses a link already in the folder that leads outside, and keeps
         let refused = try { a.extract(dest)?; "" } catch { Error { kind, message } => kind.clone() }
         assert refused == "ValueError"
         assert !kit.exists("$outside/pwned.txt")
-        // A link that stays inside the folder is refused too (never written through a link).
+        // A link that stays inside the folder is refused too (never written through a link), both as
+        // a folder on the way of an entry and as the entry itself.
         let dest2 = "$dir/dest2"
-        std.sys.Fs.make_dir_all(dest2)?
-        std.sys.Fs.symlink(outside, "$dir/target_inside")?
+        std.sys.Fs.make_dir_all("$dest2/real")?
+        std.sys.Fs.symlink("real", "$dest2/rel_link")?
+        std.sys.Fs.write("$dest2/real/f.txt", std.bytes.of_str("orig"))?
+        std.sys.Fs.symlink("real/f.txt", "$dest2/flink")?
+        let inside_wrong = new()
+        inside_wrong.put_text("rel_link/x.txt", "evil", .Stored)?
+        let refused = try { inside_wrong.extract(dest2)?; "" } catch { Error { kind, message } => kind.clone() }
+        assert refused == "ValueError"
+        assert !kit.exists("$dest2/real/x.txt")
+        let file_link = new()
+        file_link.put_text("flink", "evil", .Stored)?
+        let refused = try { file_link.extract(dest2)?; "" } catch { Error { kind, .. } => kind.clone() }
+        assert refused == "ValueError"
+        assert std.text.from_utf8_slice(std.sys.Fs.read("$dest2/real/f.txt")?)? == "orig"
         // No link entries and no escapes: plain extraction works.
         let b = new()
         b.put_text("ok/file.txt", "fine", .Stored)?
@@ -217,6 +230,73 @@ test "limits are configurable, and a rewrite keeps entries but drops metadata" {
         rewritten.write("$dir/b.zip")?
         let check = read("$dir/b.zip")?
         assert check.names() == ["small.txt"]
+
+        // A real rewrite: read an archive made by CPython with a data descriptor, entry and archive
+        // comments, an extra field, ZIP64, a Unix mode and a date, write it back unchanged, and check
+        // what survives: entries, methods, payloads, `version_made_by` and `external_attrs` stay; the
+        // comments, extras and timestamps go.
+        let rich = r#"
+import io, struct, sys, zipfile
+class Unseekable(io.RawIOBase):
+    def __init__(self, f): self.f = f
+    def writable(self): return True
+    def write(self, b): return self.f.write(b)
+    def seekable(self): return False
+p = sys.argv[1]
+with open(p, 'wb') as raw:
+    z = zipfile.ZipFile(Unseekable(raw), 'w', zipfile.ZIP_DEFLATED)
+    zi = zipfile.ZipInfo('dir/file.txt', date_time=(2024, 5, 6, 7, 8, 10))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.comment = b'entry comment'
+    zi.extra = struct.pack('<HH', 0x5455, 5) + b'\x03\x01\x02\x03\x04'
+    zi.create_system = 3
+    zi.create_version = 20
+    zi.external_attr = 0o100755 << 16
+    z.writestr(zi, b'hello world' * 10)
+    with z.open('big64.txt', 'w', force_zip64=True) as f:
+        f.write(b'zip64 payload ' * 4)
+    z.comment = b'archive comment'
+    z.close()
+"#
+        kit.write_text("$dir/make_rich.py", rich)?
+        assert kit.run(["python3", "$dir/make_rich.py", "$dir/rich.zip"], 20)?.code == 0
+        let src_check = r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.comment == b'archive comment'
+    a, b = z.infolist()
+    assert a.flag_bits & 0x8 and a.comment == b'entry comment' and a.extra
+    assert a.create_system == 3 and a.create_version == 20
+    assert a.external_attr == 0o100755 << 16 and a.date_time == (2024, 5, 6, 7, 8, 10)
+    assert z.read(a.filename) == b'hello world' * 10
+    assert z.read(b.filename) == b'zip64 payload ' * 4
+print('ok')
+"#
+        let made = kit.run(["python3", "-c", src_check, "$dir/rich.zip"], 20)?
+        assert made.code == 0 && made.stdout.trim() == "ok"
+        let rich_a = read("$dir/rich.zip")?
+        assert rich_a.names() == ["dir/file.txt", "big64.txt"]
+        assert std.text.from_utf8_slice(rich_a.bytes("dir/file.txt")?)? == std.text.repeat("hello world", 10)
+        assert std.text.from_utf8_slice(rich_a.bytes("big64.txt")?)? == std.text.repeat("zip64 payload ", 4)
+        rich_a.write("$dir/rich-out.zip")?
+        let rewritten_check = r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.testzip() is None
+    assert z.comment == b''
+    a, b = z.infolist()
+    assert z.namelist() == ['dir/file.txt', 'big64.txt']
+    assert a.compress_type == b.compress_type == 8
+    assert a.comment == b'' and a.extra == b'' and b.comment == b'' and b.extra == b''
+    assert a.flag_bits == 0x800 and b.flag_bits == 0x800
+    assert a.date_time == (1980, 1, 1, 0, 0, 0) and b.date_time == (1980, 1, 1, 0, 0, 0)
+    assert a.create_system == 3 and a.create_version == 20 and a.external_attr == 0o100755 << 16
+    assert z.read(a.filename) == b'hello world' * 10
+    assert z.read(b.filename) == b'zip64 payload ' * 4
+print('ok')
+"#
+        let after = kit.run(["python3", "-c", rewritten_check, "$dir/rich-out.zip"], 20)?
+        assert after.code == 0 && after.stdout.trim() == "ok"
         std.sys.Fs.remove_tree(dir)?
     }
 }

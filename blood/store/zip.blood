@@ -249,6 +249,21 @@ priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Which of `name`'s components come before a link already in `dir`: the first one that is a link.
+priv fn has_link_on_way(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            let part = name[0..i].clone()
+            if !part.is_empty() && is_link(join_path(dir, part)) { return true }
+        }
+        i += 1
+    }
+    if !name.ends_with("/") && !name.ends_with("\\") && is_link(join_path(dir, name)) { return true }
+    false
+}
+
 pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let names: Vec<str> = []
     let attrs: Vec<u32> = []
@@ -271,7 +286,7 @@ pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.E
         if !is_inside(root, real) {
             fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
         }
-        if is_link(target) {
+        if has_link_on_way(dir, name) || is_link(target) {
             fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]} (a link already exists there)" }
         }
         if name.ends_with("/") {
