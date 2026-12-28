@@ -14,6 +14,8 @@ echo "== test";  b test
 echo "== python"; tools/py_test.sh
 echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log
+echo "== sort"; tools/py.sh python tools/check_sort.py dist/kitcheck > dist/sort.log 2>&1 || { tail -40 dist/sort.log; echo "sort FAILED"; exit 1; }
+tail -1 dist/sort.log
 echo "== net"
 "$BLOOD" --db "$BLOOD_DB_DIR" build net.main -o dist/netcheck
 fail=0
