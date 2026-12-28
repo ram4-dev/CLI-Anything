@@ -574,16 +574,17 @@ fn int_to_float(v: Value) -> f64 fails { Fail } {
     if int_digits(v).starts_with("-") { -x } else { x }
 }
 
-/// The true quotient of two whole numbers, rounded once to the nearest float as CPython does.
-fn ratio_to_f64(a: Value, b: i64) -> f64 fails { Fail } {
-    if b == -9223372036854775808 { fail Fail { kind: "OverflowError", message: "int too large to convert to float" } }
+/// The true quotient of two whole numbers, either as large as it comes, rounded once to the nearest float as
+/// CPython does: the exponent is the bit lengths' difference and the 53-bit mantissa is one exact BigInt division,
+/// also for subnormal results (the quotient times 2^1074).
+fn ratio_to_f64(a: Value, b: Value) -> f64 fails { Fail } {
     let na = int_digits(a).starts_with("-")
-    let nb = b < 0
+    let nb = int_digits(b).starts_with("-")
     let neg = na != nb
     let zero = std.f64.from_bits(if neg { 1u64 << 63 } else { 0u64 })
     let aa = big_abs(a)
     if std.bigint.BigInt.is_zero(aa) { return zero }
-    let ab = std.bigint.BigInt.from_i64(if b < 0 { -b } else { b })
+    let ab = big_abs(b)
     let one = std.bigint.BigInt.one()
     // 2^e <= a/b < 2^(e+1)
     let e = std.bigint.BigInt.bit_len(aa).to_i64() - std.bigint.BigInt.bit_len(ab).to_i64()
@@ -624,20 +625,30 @@ fn round_half_even(q: std.bigint.BigInt, r: std.bigint.BigInt, d: std.bigint.Big
     q
 }
 
-/// `v / by`, where `by` is an `int` or a `float` in the source.
-pub fn divide(v: Value, by: f64, by_type: str) -> f64 fails { Fail } {
-    if v is .Float(x) {
-        if by == 0.0 { fail zero_division(true) }
-        return x / by
-    }
-    if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$by_type'") }
+/// `v / by`, where `by` is the divisor written in the source: an `int` of any size when `by_type` is "int"
+/// (`Value.Int` or `Value.Big`), or a `float` (`Value.Float`) when it is "float".
+pub fn divide(v: Value, by: Value, by_type: str) -> f64 fails { Fail } {
+    let bname = type_name(by)
     if by_type == "int" {
-        if by == 0.0 { fail zero_division(false) }
-        return ratio_to_f64(v, by.to_i64())?
+        if !is_int(by) { fail type_error("unsupported divisor type '$bname'") }
+        if v is .Float(x) {
+            let y = int_to_float(by)?
+            if y == 0.0 { fail zero_division(true) }
+            return x / y
+        }
+        if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$bname'") }
+        if int_digits(by) == "0" { fail zero_division(false) }
+        return ratio_to_f64(v, by)?
     }
+    let y = by.as_f64()
+    if v is .Float(x) {
+        if y == 0.0 { fail zero_division(true) }
+        return x / y
+    }
+    if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$bname'") }
+    if y == 0.0 { fail zero_division(true) }
     let x = int_to_float(v)?
-    if by == 0.0 { fail zero_division(true) }
-    x / by
+    x / y
 }
 
 /// `int(v)` of a number or a text, as Python: 4300 digits at most, and the same message for each refusal.

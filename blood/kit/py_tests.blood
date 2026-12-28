@@ -74,20 +74,20 @@ test "int and float of text refuse with Python's words" {
 }
 
 test "division names the sides, and overflow says which division it was" {
-    assert f_said(try { divide(int(1), 2.0, "int")? }) == "ok:0.5"
-    assert f_said(try { divide(int(1), 0.0, "int")? }) == "ZeroDivisionError: division by zero"
-    assert f_said(try { divide(int(1), 0.0, "float")? }) == "ZeroDivisionError: float division by zero"
-    assert f_said(try { divide(float(1.0), 0.0, "int")? }) == "ZeroDivisionError: float division by zero"
-    assert f_said(try { divide(text("a"), 1.0, "int")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'int'"
-    assert f_said(try { divide(text("a"), 1.0, "float")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'float'"
+    assert f_said(try { divide(int(1), int(2), "int")? }) == "ok:0.5"
+    assert f_said(try { divide(int(1), int(0), "int")? }) == "ZeroDivisionError: division by zero"
+    assert f_said(try { divide(int(1), float(0.0), "float")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(float(1.0), int(0), "int")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(text("a"), int(1), "int")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'int'"
+    assert f_said(try { divide(text("a"), float(1.0), "float")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'float'"
     // The largest int a float holds is 2^1024 - 2^970; one past it overflows.
     let too_big = "1${std.text.repeat("0", 309)}"
-    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
-    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, 1.0, "float")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, int(1), "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(Value.Big { digits: too_big.clone() }, float(1.0), "float")? }) == "OverflowError: int too large to convert to float"
     // 2^53 + 1 over 2 is rounded once, like Python's: 4503599627370496.0.
-    assert f_said(try { divide(Value.Big { digits: "9007199254740993" }, 2.0, "int")? }) == "ok:4503599627370496.0"
-    assert f_said(try { divide(int(0), -5.0, "int")? }) == "ok:-0.0"
-    assert f_said(try { divide(float(0.0), -5.0, "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(Value.Big { digits: "9007199254740993" }, int(2), "int")? }) == "ok:4503599627370496.0"
+    assert f_said(try { divide(int(0), int(-5), "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(float(0.0), int(-5), "int")? }) == "ok:-0.0"
 }
 
 test "sorted_by compares like CPython's timsort: mixed keys name the same pair" {
@@ -231,15 +231,15 @@ test "division of huge ints by int, by float, and int-to-float in Python's range
     // 2^1024 - 2^970 is the largest int a float holds; one past it overflows.
     let lim = Value.Big { digits: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792" }
     let past = Value.Big { digits: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497793" }
-    assert f_said(try { divide(lim.clone(), 2.0, "int")? }) == "ok:8.98846567431158e+307"
-    assert f_said(try { divide(past.clone(), 2.0, "int")? }) == "ok:8.98846567431158e+307"
-    assert f_said(try { divide(lim.clone(), 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
-    assert f_said(try { divide(past.clone(), 2.0, "float")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(lim.clone(), int(2), "int")? }) == "ok:8.98846567431158e+307"
+    assert f_said(try { divide(past.clone(), int(2), "int")? }) == "ok:8.98846567431158e+307"
+    assert f_said(try { divide(lim.clone(), int(1), "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(past.clone(), float(2.0), "float")? }) == "OverflowError: int too large to convert to float"
     // A quotient smaller than the int itself is still exact, rounded once.
-    assert f_said(try { divide(past.clone(), 1000.0, "int")? }) == "ok:1.797693134862316e+305"
-    assert f_said(try { divide(past.clone(), 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(past.clone(), int(1000), "int")? }) == "ok:1.797693134862316e+305"
+    assert f_said(try { divide(past.clone(), int(1), "int")? }) == "OverflowError: integer division result too large for a float"
     // An int divisor at the smallest i64: -b alone would overflow, so Python converts it first and refuses.
-    assert f_said(try { divide(int(0), -1.0, "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(int(0), int(-1), "int")? }) == "ok:-0.0"
 }
 
 test "small helpers: contains, put_item, each of a string, or_value, is_true, first and last chars, nth of a dict" {
@@ -256,4 +256,24 @@ test "small helpers: contains, put_item, each of a string, or_value, is_true, fi
     assert first_chars("ñabc", 2) == "ña" && first_chars("ñ", 5) == "ñ"
     assert last_chars("abñ🗺", 2) == "ñ🗺" && last_chars("ñ", 0) == ""
     assert v_said(try { nth(dict([("a", int(1))]), 0)? }) == "KeyError: 0"
+}
+
+test "division by ints of any size, from -2^63 to 10^400, as Python gives them" {
+    let huge = Value.Big { digits: "1${std.text.repeat("0", 309)}" }
+    let huger = Value.Big { digits: "1${std.text.repeat("0", 400)}" }
+    let lim64 = Value.Big { digits: "-9223372036854775808" }
+    let p63 = Value.Big { digits: "9223372036854775808" }
+    let e19 = Value.Big { digits: "10000000000000000000" }
+    assert f_said(try { divide(int(1), lim64.clone(), "int")? }) == "ok:-1.0842021724855044e-19"
+    assert f_said(try { divide(int(1), p63.clone(), "int")? }) == "ok:1.0842021724855044e-19"
+    assert f_said(try { divide(int(10), e19.clone(), "int")? }) == "ok:1e-18"
+    assert f_said(try { divide(int(1), huge.clone(), "int")? }) == "ok:1e-309"
+    assert f_said(try { divide(int(-1), huger.clone(), "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(huger.clone(), int(1), "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(huger.clone(), huger.clone(), "int")? }) == "ok:1.0"
+    assert f_said(try { divide(float(1.0), huger.clone(), "int")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(float(1.0), lim64.clone(), "int")? }) == "ok:-1.0842021724855044e-19"
+    assert f_said(try { divide(float(0.0), int(-1), "int")? }) == "ok:-0.0"
+    assert f_said(try { divide(boolean(true), lim64.clone(), "int")? }) == "ok:-1.0842021724855044e-19"
+    assert f_said(try { divide(boolean(false), int(0), "int")? }) == "ZeroDivisionError: division by zero"
 }

@@ -53,7 +53,7 @@ fn focus(v: kit.Value) -> f64 fails { kit.Fail } {
 }
 fn even(n: i64) -> i64 { n - std.i64.rem_floor(n, 2) }
 /// `r["startMs"] / 1000`, or endMs.
-fn seconds(r: kit.Value, key: str) -> f64 fails { kit.Fail } { kit.divide(kit.member(r, key)?, 1000.0, "int")? }
+fn seconds(r: kit.Value, key: str) -> f64 fails { kit.Fail } { kit.divide(kit.member(r, key)?, kit.int(1000), "int")? }
 /// The first region that contains `t`, its end excluded.
 fn region_at(regions: Vec<kit.Value>, t: f64) -> kit.Value fails { kit.Fail } {
     for r in regions { if seconds(r, "startMs")? <= t && t < seconds(r, "endMs")? { return r.clone() } }
@@ -123,7 +123,7 @@ fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs,
 
     kit.hashable(aspect)?
     let (canvas_width, canvas_height) = canvas_size(aspect)
-    let scale = 1.0 - kit.divide(padding, 100.0, "float")? * 0.4
+    let scale = 1.0 - kit.divide(padding, kit.float(100.0), "float")? * 0.4
     let width = kit.pixels(canvas_width.to_f64() * scale)?
     let height = kit.pixels(canvas_height.to_f64() * scale)?
     let crop_x = crop_side(crop, "x", source_width)?

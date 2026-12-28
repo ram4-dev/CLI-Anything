@@ -74,7 +74,9 @@ OPS = ["get", "member", "nth", "size", "each", "less", "more", "equal", "contain
 def py_q():
     op = R.choice(OPS); bump("op." + op)
     v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
-    d = py_value(); b = R.choice([0, 1, 2, -3, 7]); x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
+    d = py_value(); b = R.choice([0, 1, 2, -3, 7, -2**63, 2**63, 10**19, 10**20, -10**19, 10**309, 10**400, -10**400, True, False])
+    if op == "div_int" and abs(int(b)) >= 2**63: bump("div.big_divisor")
+    x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
     # Keys of mixed types, keys equal but of different types (0, False, 0.0: sorted is stable, so their order shows),
     # and lists long enough to reach merging (minrun is 32..64) and galloping.
     pool = [py_value() for _ in range(R.randrange(1, 5))]; bump("keys.mixed")
@@ -82,7 +84,7 @@ def py_q():
     if roll < .25: pool = [R.randrange(3), float(R.randrange(3)) + 0.5, "a", None, R.randrange(3)]; bump("keys.mixed_types")
     elif roll < .5: pool = R.choice([[0, False, 0.0], [1, True, 1.0], [0, False, 0.0, 1, True, 1.0], [0, -0.0, 0.0, False, 0]]); bump("keys.equal_distinguishable")
     ks = [R.choice(pool) for _ in range(R.choice([0, 1, 2, 3, 4, 5, 8, 20, 70, 200]))]
-    q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": float(b), "x": x, "ks": ks}
+    q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": b, "x": x, "ks": ks}
     if op == "get": want = py_ans(lambda: getattr(v, "get")(k, d))
     elif op == "member": want = py_ans(lambda: v[k])
     elif op == "nth": want = py_ans(lambda: v[i])
@@ -126,7 +128,7 @@ for _ in range(N):
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
 REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits",
     "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
-    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable"] + ["op." + op for op in OPS])
+    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor"] + ["op." + op for op in OPS])
 dead = [k for k in REQUIRED if COUNTS.get(k, 0) == 0]
 print("branches: " + ", ".join(f"{k}={COUNTS.get(k, 0)}" for k in REQUIRED))
 if dead: sys.exit("generator branches never taken: " + ", ".join(dead))
