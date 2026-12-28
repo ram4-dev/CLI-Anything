@@ -3,7 +3,7 @@
   uv run --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/net_parity.py [dist/netcheck]
 The system's dist-packages are left off sys.path so Debian's chardet cannot change requests' guesses.
 Every scenario runs through requests and through dist/netcheck with the same JSON steps."""
-import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, traceback, urllib.request
 # Debian's system Python brings its own chardet, which changes requests' apparent_encoding and so
 # makes this comparison depend on the machine. Keep system dist-packages off this process's path
 # before requests is imported, so it resolves chardet the same way everywhere (charset_normalizer
@@ -41,11 +41,6 @@ def spec_summary(status, headers, url, text, body, show, omit_body):
            "headers": [[n, headers.get(n, "") or ""] for n in show]}
     if not omit_body: out["body_b64"] = base64.b64encode(body).decode()
     return out
-
-def has_auth(step, spec):
-    if step.get("auth"): return True
-    if re.match(r"https?://[^/?#]*@", step["url"]): return True
-    return bool(spec.get("session") and (spec.get("session_spec") or {}).get("auth"))
 
 def apply_auth_headers(headers, auth, session):
     if not auth: return None
@@ -102,7 +97,10 @@ def run_python(spec, workdir):
             if spec.get("session"): resp = sess.request(method, url, **kw)
             else: resp = requests.request(method, url, **kw)
         except Exception as e:
-            out.append(({"python_error": type(e).__name__, "message": str(e)[:400], "auth": has_auth(step, spec)}, [])); continue
+            # requests encodes Basic credentials in _basic_auth_str; only that UnicodeEncodeError
+            # is translated to net's message. A header or bearer token that fails to encode is not.
+            from_basic = any(frame.name == "_basic_auth_str" for frame in traceback.extract_tb(e.__traceback__))
+            out.append(({"python_error": type(e).__name__, "message": str(e)[:400], "basic_auth_latin1": from_basic}, [])); continue
         try:
             if step.get("raise"):
                 try:
@@ -150,11 +148,11 @@ def run_blood(spec, workdir):
 def norm_summary(s):
     s = json.loads(json.dumps(s))
     if "python_error" in s:
-        # requests raises; net reports it as an error. A non-latin-1 basic-auth credential is a
-        # UnicodeEncodeError in requests (message names the character); net refuses it without
-        # echoing the character, so compare the reason, not the character. Only that auth error
-        # is translated; every other error keeps requests' own message.
-        if s.get("python_error") == "UnicodeEncodeError" and s.get("auth"):
+        # requests raises; net reports it as an error. A non-latin-1 Basic credential raises
+        # UnicodeEncodeError inside requests' _basic_auth_str (message names the character); net
+        # refuses it without echoing the character, so compare the reason, not the character.
+        # Only that Basic-auth error is translated; every other error keeps requests' own message.
+        if s.get("python_error") == "UnicodeEncodeError" and s.get("basic_auth_latin1"):
             return {"error_kind": "other", "detail": "basic auth username or password is not latin-1"}
         return {"error_kind": "other", "detail": s.get("message", "")}
     if isinstance(s.get("url"), str):
@@ -496,16 +494,36 @@ def main():
         else:
             bad[0] += 1
             print(f"✖ the stand-in server did not see the credentials: {seen[:300]}")
-        # Only requests' authentication UnicodeEncodeError is translated to net's message; a
-        # UnicodeEncodeError from anywhere else keeps its own message.
+        # Only requests' Basic-auth UnicodeEncodeError (raised by _basic_auth_str) is translated
+        # to net's fixed message; an error from a header or a bearer token keeps requests' own
+        # message. Real requests calls, not hand-made summaries.
         total[0] += 1
-        auth_norm = norm_summary({"python_error": "UnicodeEncodeError", "message": "'latin-1' codec", "auth": True})
-        other_norm = norm_summary({"python_error": "UnicodeEncodeError", "message": "'ascii' codec", "auth": False})
-        if auth_norm == {"error_kind": "other", "detail": "basic auth username or password is not latin-1"} and other_norm == {"error_kind": "other", "detail": "'ascii' codec"}:
-            print("✔ only the auth UnicodeEncodeError is translated to net's message")
-        else:
+        checks = [
+            ("basic auth ascii + non-latin-1 header",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "u", "password": "p"}, "headers": [["X-A", "\u20ac"]]}],
+             False, None),
+            ("bearer token with non-latin-1",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "t\u20ac"}}],
+             False, None),
+            ("basic auth non-latin-1 password",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "u", "password": "\u20ac"}}],
+             True, "basic auth username or password is not latin-1"),
+        ]
+        probe_bad = []
+        for label, steps, want_basic, want_detail in checks:
+            raw = run_python({"base": H, "steps": steps}, str(blroot))[0][0]
+            norm = norm_summary(raw)
+            if raw.get("python_error") != "UnicodeEncodeError" or bool(raw.get("basic_auth_latin1")) != want_basic:
+                probe_bad.append(f"{label}: raw={raw}")
+            elif want_detail is not None and norm.get("detail") != want_detail:
+                probe_bad.append(f"{label}: norm={norm}")
+            elif want_detail is None and (norm.get("detail") == "basic auth username or password is not latin-1" or "latin-1" not in norm.get("detail", "")):
+                probe_bad.append(f"{label}: wrongly translated norm={norm}")
+        if probe_bad:
             bad[0] += 1
-            print(f"✖ UnicodeEncodeError translation: auth={auth_norm} other={other_norm}")
+            print("✖ only the Basic-auth UnicodeEncodeError is translated: " + "; ".join(probe_bad))
+        else:
+            print("✔ only the Basic-auth UnicodeEncodeError is translated to net's message")
         for name, spec, want_kind, secret in secret_tests:
             total[0] += 1
             try:
