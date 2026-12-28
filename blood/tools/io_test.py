@@ -5,13 +5,19 @@ Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC:
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
 plus a usage error on stderr. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run.
 The ollama checks start parity/fake_ollama.py and also stream its live output."""
-import os, pathlib, shutil, subprocess, sys, tempfile
+import atexit, os, pathlib, shutil, subprocess, sys, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 FULL = pathlib.Path("/dev/full")
+# Browser asks `npx @apireno/domshell --version`; parity/cases/browser.py's fake npx answers without npm or the net.
+FAKE_NPX = pathlib.Path(tempfile.mkdtemp(prefix="io_test-npx-"))
+atexit.register(shutil.rmtree, FAKE_NPX, True)
+(FAKE_NPX / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{ROOT / "parity" / "fake_domshell.py"}" "$@"\n')
+(FAKE_NPX / "npx").chmod(0o755)
+BROWSER_ENV = {"PATH": f"{FAKE_NPX}:/usr/bin:/bin"}
 CMDS = {
     "ollama": (["session", "status"], ["--json", "session", "status"], ["nope"]),
     "obsidian": (["session", "status"], ["--json", "session", "status"], ["nope"]),
@@ -47,28 +53,28 @@ def expect(name, what, got, want, text=""):
     checks += 1
     if got != want: problems.append(f"✖ {name} {what}: exit {got}, expected {want}{(' (' + text.strip()[:120] + ')') if text else ''}")
 
-def check(adapter, binary, extra=None):
+def check(adapter, binary, extra=None, env_extra=None):
     os.makedirs_dummy = None
     box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-"))
     try:
         plain, js, bad = CMDS[adapter]
         if extra: plain, js = extra[0], extra[1]
         for what, args in (("plain", plain), ("--json", js)):
-            rc, out = run_in(binary, args, str(box))
+            rc, out = run_in(binary, args, str(box), env_extra=env_extra)
             expect(adapter, f"{what} normal", rc, 0, out)
             checks_bad = out is None
             if rc == 0 and not out.strip(): problems.append(f"✖ {adapter} {what} normal: wrote nothing")
             if FULL.exists():
-                rc, out = run_in(binary, args, str(box), out="full")
+                rc, out = run_in(binary, args, str(box), out="full", env_extra=env_extra)
                 expect(adapter, f"{what} stdout /dev/full", rc, 120, out)
-            rc, out = run_in(binary, args, str(box), out="closed")
+            rc, out = run_in(binary, args, str(box), out="closed", env_extra=env_extra)
             expect(adapter, f"{what} stdout closed pipe", rc, 1, out)
         # A usage error writes stderr (unless the adapter has no such command).
         if bad:
             if FULL.exists():
-                rc, out = run_in(binary, bad, str(box), err="full")
+                rc, out = run_in(binary, bad, str(box), err="full", env_extra=env_extra)
                 expect(adapter, "error stderr /dev/full", rc, 120, out)
-            rc, out = run_in(binary, bad, str(box), err="closed")
+            rc, out = run_in(binary, bad, str(box), err="closed", env_extra=env_extra)
             expect(adapter, "error stderr closed pipe", rc, 120, out)
     finally:
         shutil.rmtree(box, ignore_errors=True)
@@ -82,7 +88,8 @@ for name in names:
     binary = str(DIST / f"cli-anything-{name}")
     if not pathlib.Path(binary).is_file():
         problems.append(f"✖ {name}: no binary at {binary}"); continue
-    check(name, binary)
+    if name == "browser": check(name, binary, env_extra=BROWSER_ENV)
+    else: check(name, binary)
     if name == "browser":
         # Without npx the harness writes its own error on stderr and hint on stdout before kit.start prints anything.
         box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-browser-"))
