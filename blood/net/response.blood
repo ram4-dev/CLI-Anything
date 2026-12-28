@@ -51,7 +51,9 @@ priv fn decode_utf_family(bytes: [u8], unit: u64, be_forced: Option<bool>, _requ
     let start: u64 = 0
     let big: bool = match be_forced { .Some(v) => v, .None => false }
     let size: u64 = unit / 8u64
-    if bytes.len >= size {
+    // Python's explicit utf-16-le/be and utf-32-le/be decoders use that byte order and keep a
+    // leading BOM as U+FEFF; only the generic utf-16/utf-32 codecs read and strip one.
+    if be_forced is .None && bytes.len >= size {
         if unit == 16u64 {
             if bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 { start = 2; big = false }
             else if bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 { start = 2; big = true }
