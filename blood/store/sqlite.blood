@@ -160,6 +160,17 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if !parent.is_empty() && !kit.is_dir(parent) {
         fail Error { kind: "OperationalError", message: "unable to open database file" }
     }
+    // A database file that does not exist yet is created here first with O_CREAT|O_EXCL: two
+    // processes that create the same file at once race inside `bsqlite`'s own create path (one
+    // sees it half-written and gets `database is locked` or `disk I/O error`). With the empty
+    // file already in place `bsqlite` initialises it under its lock, so the second process waits
+    // like CPython's. Errors are left for `open_rw` to report as before.
+    if !kit.exists(path) {
+        match (try std.sys.Fs.open(path, .CreateNew)) {
+            .Ok(fd) => std.sys.close_quiet(move fd),
+            .Err(_) => (),
+        }
+    }
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
         let attempt = try bsqlite.Database.open_rw(path)
@@ -314,27 +325,67 @@ pub fn Db.set_busy_timeout(mut db: Db, ms: i64) {
     db.inner.set_busy_timeout(std.time.millis(clamped))
 }
 
+/// Whether an engine error happens while the statement is being compiled (before it could change
+/// anything), like CPython's prepare stage: a failed implicit transaction then leaves no transaction
+/// open, as CPython's does not start one. Constraint, datatype and overflow errors happen while the
+/// statement runs and keep the transaction open, also as in CPython.
+priv fn compile_stage_error(e: bsqlite.Error) -> bool {
+    if e is .Sql { return true }
+    if e is .NotFound { return true }
+    if e is .Ambiguous { return true }
+    false
+}
+
+/// Begins an implicit transaction for a statement that fails while binding its parameters: CPython
+/// issues its implicit `BEGIN` before binding, so `in_transaction` is true after a binding error.
+priv fn begin_implicit_error(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    db.inner.set_busy_timeout(std.time.millis(0))
+    defer db.inner.set_busy_timeout(std.time.millis(db.timeout_ms))
+    let deadline = std.sys.Clock.now() + db.timeout_ms.to_u64() * 1_000_000
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+        match began {
+            .Ok(_) => return,
+            .Err(e) => {
+                if e is .Busy && std.sys.Clock.now() < deadline {
+                    retry_sleep(tries, deadline)
+                    continue
+                }
+                fail map_error(mut db, "BEGIN", [], e, false)
+            },
+        }
+    }
+}
+
 pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     stamp_clock(mut db.inner)
     let toks = lex(sql)
+    let first = first_word(toks)
+    let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
     let plan = plan_params(toks.clone())
     if plan.required != params.len() {
+        if is_dml && !db.in_transaction() { begin_implicit_error(mut db) catch { _ => () } }
         fail Error { kind: "ProgrammingError", message: "Incorrect number of bindings supplied. The current statement uses ${plan.required}, and there are ${params.len()} supplied." }
     }
     if plan.named_count > 0 {
         // A sequence of values cannot bind named parameters, as CPython's sqlite3 says.
         if plan.named is .Some(named) {
+            if is_dml && !db.in_transaction() { begin_implicit_error(mut db) catch { _ => () } }
             fail Error { kind: "ProgrammingError", message: "Binding ${named.0} ('${named.1}') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders." }
         }
     }
-    let first = first_word(toks)
     let trigger = first == "CREATE" && has_word(toks, "TRIGGER")
     if !trigger && !is_only_semicolons(toks) && has_extra_statement(toks) {
         fail Error { kind: "ProgrammingError", message: "You can only execute one statement at a time." }
     }
     let owned = match bind_params(params) {
         .Ok(v) => v,
-        .Err(e) => fail e,
+        .Err(e) => {
+            if is_dml && !db.in_transaction() { begin_implicit_error(mut db) catch { _ => () } }
+            fail e
+        },
     }
     if toks.is_empty() || is_only_semicolons(toks) {
         return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
@@ -342,7 +393,6 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     if first == "VACUUM" && db.in_transaction() {
         fail Error { kind: "OperationalError", message: "cannot VACUUM from within a transaction" }
     }
-    let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
     let is_pragma = first == "PRAGMA"
     let is_query = first == "SELECT" || first == "VALUES" || (first == "WITH" && !is_dml)
     let is_tx = first == "BEGIN" || first == "COMMIT" || first == "END" || first == "ROLLBACK" || first == "SAVEPOINT" || first == "RELEASE"
@@ -388,6 +438,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                             }
                             fail Error { kind: "OperationalError", message: "database is locked" }
                         }
+                        if compile_stage_error(e) { let _ = try db.inner.exec("ROLLBACK") }
                         fail map_error(mut db, sql, params, e, write)
                     },
                 }
@@ -404,6 +455,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                         }
                         fail Error { kind: "OperationalError", message: "database is locked" }
                     }
+                    if compile_stage_error(e) { let _ = try db.inner.exec("ROLLBACK") }
                     fail map_error(mut db, sql, params, e, write)
                 },
             }

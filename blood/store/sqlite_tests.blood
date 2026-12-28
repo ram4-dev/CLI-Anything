@@ -410,6 +410,101 @@ test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fa
     }
 }
 
+fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            match (try db.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)", [])) {
+                .Ok(_) => (),
+                .Err(e) => msg = "${e.kind}: ${e.message}",
+            }
+            if msg.is_empty() {
+                match (try db.execute("INSERT INTO t(x) VALUES(${val})", [])) {
+                    .Ok(_) => match (try db.commit()) {
+                        .Ok(_) => (),
+                        .Err(e) => msg = "${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "${e.kind}: ${e.message}",
+                }
+            }
+            Db.close(move db)
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
+}
+
+test "two writers creating the same new database at once both succeed, like CPython" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = folder("create-race")?
+        let trials: u64 = 12
+        for t in 0..trials {
+            let path = "$dir/app_${t}.db"
+            let o0 = "$dir/a_${t}"
+            let o1 = "$dir/b_${t}"
+            let p0 = path.clone()
+            let p1 = path.clone()
+            let w0 = o0.clone()
+            let w1 = o1.clone()
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                tasks.push(fork { create_once(p0.clone(), w0.clone(), 1); () })
+                tasks.push(fork { create_once(p1.clone(), w1.clone(), 2); () })
+                for task in move tasks { let _ = std.tasks.Task.join(task) }
+                ()
+            }
+            let a = std.sys.Fs.read_text(o0) catch { _ => "missing".clone() }
+            let b = std.sys.Fs.read_text(o1) catch { _ => "missing".clone() }
+            assert a.is_empty() && b.is_empty()
+            let check = open_rw(path)?
+            defer Db.close(move check)
+            let rows = check.query("SELECT x FROM t ORDER BY x", [])?
+            assert rows.len() == 2
+            assert kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "2"
+            let integ = check.query("PRAGMA integrity_check", [])?
+            assert integ.len() == 1 && kit.show(integ[0].values[0]) == "ok"
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "after a failed DML, in_transaction is like CPython's: compile errors leave none, binding and constraint errors keep it" {
+    provide { std.sys.Host } {
+        let dir = folder("fail-tx")?
+        let cases: Vec<(str, Vec<kit.Value>, bool)> = [
+            // compile-time errors: no transaction is left open (CPython):
+            ("INSERT INTO t(bad) VALUES(1)", [], false),
+            ("INSERT INTO nope VALUES(1)", [], false),
+            ("INSERT INTO", [], false),
+            ("UPDATE t SET bad = 1", [], false),
+            ("INSERT INTO t(name, n) VALUES('a')", [], false),
+            // binding errors (CPython begins the implicit transaction before binding):
+            ("INSERT INTO t(name) VALUES(?)", [], true),
+            ("INSERT INTO t(name) VALUES(?)", [kit.list([kit.int(1)])], true),
+            ("INSERT INTO t(name) VALUES(?)", [kit.Value.Big { digits: "999999999999999999999999" }], true),
+            // step-time errors (constraint):
+            ("INSERT INTO t(name) VALUES(NULL)", [], true),
+            ("INSERT INTO t(name, k) VALUES('b', 'x')", [], true),
+            ("INSERT INTO t(name) VALUES('dup')", [], true),
+        ]
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            let db = open_rw("$dir/app_${i}.db")?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, n INTEGER, k TEXT CHECK(k != 'x'))", [])?
+            let _ = db.execute("INSERT INTO t(name) VALUES('dup')", [])?
+            db.commit()?
+            let r: Result<Exec, Error> = try db.execute(c.0.clone(), c.1.clone())
+            let failed = match r { .Ok(_) => false, .Err(_) => true }
+            assert failed
+            assert db.in_transaction() == c.2
+            db.rollback()?
+            assert !db.in_transaction()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "several writers at once, Python and Blood, in WAL: every row lands once" {
     provide { std.sys.Host } {
         let dir = folder("writers")?
