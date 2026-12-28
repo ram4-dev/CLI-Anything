@@ -221,7 +221,7 @@ priv struct Sorter { keys: Vec<Value>, order: Vec<u64>, min_gallop: i64 = 7 }
 priv struct Pending { base: i64, len: i64, power: i64 = 0 }
 
 /// `keys[order[i]] < keys[order[j]]`
-fn Sorter.lt(s: Sorter, i: i64, j: i64) -> bool fails { Fail } { less(s.keys[s.order[i.to_u64()]].clone(), s.keys[s.order[j.to_u64()]].clone())? }
+fn Sorter.lt(s: Sorter, i: i64, j: i64) -> bool fails { Fail } { less(s.keys[s.order[i.to_u64()]], s.keys[s.order[j.to_u64()]])? }
 /// `a < b` for a key and a key of `order`.
 fn key_lt(k: Value, other: Value) -> bool fails { Fail } { less(k, other)? }
 
@@ -315,13 +315,12 @@ fn count_run(s: Sorter, lo: i64, hi: i64) -> (i64, bool) fails { Fail } {
 fn binarysort(mut s: Sorter, lo: i64, hi: i64, start: i64) -> () fails { Fail } {
     let at = if lo == start { start + 1 } else { start }
     while at < hi {
-        let pivot = s.order[at.to_u64()].clone()
-        let pivot_key = s.keys[pivot].clone()
+        let pivot = s.order[at.to_u64()]
         let l = lo
         let r = at
         loop {
             let p = l + ((r - l) >> 1)
-            if key_lt(pivot_key.clone(), s.keys[s.order[p.to_u64()]].clone())? { r = p } else { l = p + 1 }
+            if key_lt(s.keys[pivot], s.keys[s.order[p.to_u64()]])? { r = p } else { l = p + 1 }
             if l >= r { break }
         }
         let q = at
@@ -332,16 +331,15 @@ fn binarysort(mut s: Sorter, lo: i64, hi: i64, start: i64) -> () fails { Fail } 
 }
 
 /// `gallop_left`: where `key` belongs in the sorted `at[base..base + n]` (positions in `order`), to the left of
-/// equal keys. The comparisons are CPython's, in its order: `x = keys[at[i]]`.
-fn gallop_left(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
-    let keys = s.keys.clone()
+/// equal keys. The comparisons are CPython's, in its order: `x = keys[at[i]]`. `keys` and `at` are views: no copies.
+fn gallop_left(keys: [Value], at: [u64], key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
     let lastofs: i64 = 0
     let ofs: i64 = 1
-    if key_lt(keys[at[(base + hint).to_u64()]].clone(), key.clone())? {
+    if key_lt(keys[at[(base + hint).to_u64()]], key)? {
         // a[hint] < key: gallop right while a[hint + ofs] < key
         let maxofs = n - hint
         while ofs < maxofs {
-            if key_lt(keys[at[(base + hint + ofs).to_u64()]].clone(), key.clone())? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
+            if key_lt(keys[at[(base + hint + ofs).to_u64()]], key)? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
         }
         if ofs > maxofs { ofs = maxofs }
         lastofs += hint
@@ -350,7 +348,7 @@ fn gallop_left(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i64
         // key <= a[hint]: gallop left while a[hint - ofs] >= key
         let maxofs = hint + 1
         while ofs < maxofs {
-            if key_lt(keys[at[(base + hint - ofs).to_u64()]].clone(), key.clone())? { break }
+            if key_lt(keys[at[(base + hint - ofs).to_u64()]], key)? { break }
             lastofs = ofs
             ofs = (ofs << 1) + 1
         }
@@ -362,21 +360,20 @@ fn gallop_left(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i64
     lastofs += 1
     while lastofs < ofs {
         let m = lastofs + ((ofs - lastofs) >> 1)
-        if key_lt(keys[at[(base + m).to_u64()]].clone(), key.clone())? { lastofs = m + 1 } else { ofs = m }
+        if key_lt(keys[at[(base + m).to_u64()]], key)? { lastofs = m + 1 } else { ofs = m }
     }
     ofs
 }
 
 /// `gallop_right`: the same, to the right of equal keys.
-fn gallop_right(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
-    let keys = s.keys.clone()
+fn gallop_right(keys: [Value], at: [u64], key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
     let lastofs: i64 = 0
     let ofs: i64 = 1
-    if key_lt(key.clone(), keys[at[(base + hint).to_u64()]].clone())? {
+    if key_lt(key, keys[at[(base + hint).to_u64()]])? {
         // key < a[hint]: gallop left while key < a[hint - ofs]
         let maxofs = hint + 1
         while ofs < maxofs {
-            if key_lt(key.clone(), keys[at[(base + hint - ofs).to_u64()]].clone())? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
+            if key_lt(key, keys[at[(base + hint - ofs).to_u64()]])? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
         }
         if ofs > maxofs { ofs = maxofs }
         let k = lastofs
@@ -386,7 +383,7 @@ fn gallop_right(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i6
         // a[hint] <= key: gallop right while a[hint + ofs] <= key
         let maxofs = n - hint
         while ofs < maxofs {
-            if key_lt(key.clone(), keys[at[(base + hint + ofs).to_u64()]].clone())? { break }
+            if key_lt(key, keys[at[(base + hint + ofs).to_u64()]])? { break }
             lastofs = ofs
             ofs = (ofs << 1) + 1
         }
@@ -397,7 +394,7 @@ fn gallop_right(s: Sorter, at: Vec<u64>, key: Value, base: i64, n: i64, hint: i6
     lastofs += 1
     while lastofs < ofs {
         let m = lastofs + ((ofs - lastofs) >> 1)
-        if key_lt(key.clone(), keys[at[(base + m).to_u64()]].clone())? { ofs = m } else { lastofs = m + 1 }
+        if key_lt(key, keys[at[(base + m).to_u64()]])? { ofs = m } else { lastofs = m + 1 }
     }
     ofs
 }
@@ -411,11 +408,11 @@ fn merge_at(mut s: Sorter, mut pending: Vec<Pending>, i: u64) -> () fails { Fail
     pending[i].len = na + nb
     if pending.len() >= 3 && i == pending.len() - 3 { pending[i + 1] = pending[i + 2].clone() }
     let _ = pending.pop() ?? Pending { base: 0, len: 0 }
-    let k = gallop_right(s, s.order.clone(), s.keys[s.order[base2.to_u64()]].clone(), base1, na, 0)?
+    let k = gallop_right(s.keys.view_of(), s.order.view_of(), s.keys[s.order[base2.to_u64()]], base1, na, 0)?
     base1 += k
     na -= k
     if na == 0 { return }
-    let keep = gallop_left(s, s.order.clone(), s.keys[s.order[(base1 + na - 1).to_u64()]].clone(), base2, nb, nb - 1)?
+    let keep = gallop_left(s.keys.view_of(), s.order.view_of(), s.keys[s.order[(base1 + na - 1).to_u64()]], base2, nb, nb - 1)?
     if keep <= 0 { return }
     if na <= keep { merge_lo(mut s, base1, na, base2, keep)? } else { merge_hi(mut s, base1, na, base2, keep)? }
 }
@@ -436,7 +433,7 @@ fn merge_lo(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
         let acount: i64 = 0
         let bcount: i64 = 0
         loop {
-            if key_lt(s.keys[s.order[jp.to_u64()]].clone(), s.keys[tmp[ip.to_u64()]].clone())? {
+            if key_lt(s.keys[s.order[jp.to_u64()]], s.keys[tmp[ip.to_u64()]])? {
                 s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1; bcount += 1; acount = 0
                 if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
                 if bcount >= min_gallop { break }
@@ -450,7 +447,7 @@ fn merge_lo(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
         loop {
             if min_gallop > 1 { min_gallop -= 1 }
             s.min_gallop = min_gallop
-            let k = gallop_right(s, tmp.clone(), s.keys[s.order[jp.to_u64()]].clone(), ip, na, 0)?
+            let k = gallop_right(s.keys.view_of(), tmp.view_of(), s.keys[s.order[jp.to_u64()]], ip, na, 0)?
             acount = k
             if k > 0 {
                 for t in 0..k { s.order[(dest + t).to_u64()] = tmp[(ip + t).to_u64()].clone() }
@@ -460,7 +457,7 @@ fn merge_lo(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
             }
             s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1
             if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
-            let b = gallop_left(s, s.order.clone(), s.keys[tmp[ip.to_u64()]].clone(), jp, nb, 0)?
+            let b = gallop_left(s.keys.view_of(), s.order.view_of(), s.keys[tmp[ip.to_u64()]], jp, nb, 0)?
             bcount = b
             if b > 0 {
                 for t in 0..b { s.order[(dest + t).to_u64()] = s.order[(jp + t).to_u64()].clone() }
@@ -495,7 +492,7 @@ fn merge_hi(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
         let acount: i64 = 0
         let bcount: i64 = 0
         loop {
-            if key_lt(s.keys[tmp[jp.to_u64()]].clone(), s.keys[s.order[ip.to_u64()]].clone())? {
+            if key_lt(s.keys[tmp[jp.to_u64()]], s.keys[s.order[ip.to_u64()]])? {
                 s.order[dest.to_u64()] = s.order[ip.to_u64()].clone(); dest -= 1; ip -= 1; na -= 1; acount += 1; bcount = 0
                 if na == 0 { down_tmp(mut s, dest, tmp, jp, nb); return }
                 if acount >= min_gallop { break }
@@ -509,7 +506,7 @@ fn merge_hi(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
         loop {
             if min_gallop > 1 { min_gallop -= 1 }
             s.min_gallop = min_gallop
-            let k = na - gallop_right(s, s.order.clone(), s.keys[tmp[jp.to_u64()]].clone(), base1, na, na - 1)?
+            let k = na - gallop_right(s.keys.view_of(), s.order.view_of(), s.keys[tmp[jp.to_u64()]], base1, na, na - 1)?
             acount = k
             if k > 0 {
                 // memmove: dest is ahead of ip, so from the top down.
@@ -520,7 +517,7 @@ fn merge_hi(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
             }
             s.order[dest.to_u64()] = tmp[jp.to_u64()].clone(); dest -= 1; jp -= 1; nb -= 1
             if nb == 1 { copy_a(mut s, base1, na, tmp, jp); return }
-            let k2 = nb - gallop_left(s, tmp.clone(), s.keys[s.order[ip.to_u64()]].clone(), 0, nb, nb - 1)?
+            let k2 = nb - gallop_left(s.keys.view_of(), tmp.view_of(), s.keys[s.order[ip.to_u64()]], 0, nb, nb - 1)?
             bcount = k2
             if k2 > 0 {
                 for t in 0..k2 { s.order[(dest - k2 + 1 + t).to_u64()] = tmp[(jp - k2 + 1 + t).to_u64()].clone() }
