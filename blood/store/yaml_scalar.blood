@@ -520,7 +520,7 @@ priv fn apply_tag(suffix: str, text: str) -> Value fails { Error } {
         fail fail_scalar("ValueError", "invalid YAML boolean: '$text'")
     }
     if suffix == "merge" { fail fail_scalar("UnsupportedError", "YAML merge keys (<<) are not supported") }
-    if suffix == "value" { return Value.Str { value: text.clone() } }
+    if suffix == "value" { fail fail_scalar("ConstructorError", "could not determine a constructor for the tag 'tag:yaml.org,2002:value'") }
     if suffix == "int" {
         if yaml_int(text) is .Some(v) { return v }
         fail fail_scalar("ValueError", "invalid literal for int() with base 10: '$text'")
