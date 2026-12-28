@@ -81,7 +81,8 @@ def py_value():
 OPS = ["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append"]
 def py_q():
     op = R.choice(OPS); bump("op." + op)
-    v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
+    v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.choice([-5, -4, -3, -2, -1, 0, 1, 2, 3, 4])
+    if op == "nth": bump("nth.negative" if i < 0 else "nth.nonnegative")
     d = py_value(); b = R.choice([0, 1, 2, -3, 7, -2**63, 2**63, 10**19, 10**20, -10**19, 10**309, 10**400, -10**400, True, False])
     if op == "div_int" and abs(int(b)) >= 2**63: bump("div.big_divisor")
     x = R.choice([0.0, -0.0, 1.0, -1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0, float("inf"), -float("inf"), float("nan")])
@@ -149,7 +150,7 @@ for v in DIV_VALUES:
         Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": x, "ks": []}, py_ans(lambda v=v, x=x: v / x)))
 REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits", "num.huge_int",
     "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
-    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge"] + ["op." + op for op in OPS])
+    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge", "nth.negative", "nth.nonnegative"] + ["op." + op for op in OPS])
 dead = [k for k in REQUIRED if COUNTS.get(k, 0) == 0]
 print("branches: " + ", ".join(f"{k}={COUNTS.get(k, 0)}" for k in REQUIRED))
 if dead: sys.exit("generator branches never taken: " + ", ".join(dead))

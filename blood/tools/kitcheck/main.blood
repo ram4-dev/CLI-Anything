@@ -12,7 +12,7 @@ fn py(q: kit.Value) -> kit.Value {
     let k = q.at("k").as_text()
     if op == "get" { return try { ok(kit.get(v, k, q.at("d"))?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "member" { return try { ok(kit.member(v, k)?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
-    if op == "nth" { return try { ok(kit.nth(v, q.at("i").as_i64().to_u64())?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "nth" { return try { ok(kit.nth(v, q.at("i").as_i64())?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "size" { return try { kit.list([kit.text("ok"), kit.text("${kit.size(v)?}")]) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "each" { return try { ok(kit.list(kit.each(v)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "less" { return try { ok(kit.boolean(kit.less(v, w)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }

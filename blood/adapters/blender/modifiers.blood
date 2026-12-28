@@ -105,7 +105,7 @@ fn add_modifier(mut p: kit.Value, kind: str, object: kit.Value, name: str, param
 fn modified_object(p: kit.Value, object: kit.Value) -> (kit.Value, kit.Value, u64) fails { kit.Fail } {
     let objects = kit.get(p, "objects", kit.list([]))?
     let o = position(object, kit.size(objects)?, "Object", false)?
-    let obj = kit.nth(objects, o)?
+    let obj = kit.nth(objects, o.to_i64())?
     let mods = kit.get(obj, "modifiers", kit.list([]))?
     (move obj, move mods, o)
 }
@@ -121,7 +121,7 @@ fn remove_modifier(mut p: kit.Value, index: kit.Value, object: kit.Value) -> kit
 fn set_modifier(mut p: kit.Value, index: kit.Value, param: str, value: kit.Value, object: kit.Value) fails { kit.Fail } {
     let (obj, mods, o) = modified_object(p, object)?
     let i = position(index, kit.size(mods)?, "Modifier", false)?
-    let m = kit.nth(mods, i)?
+    let m = kit.nth(mods, i.to_i64())?
     let kind = kit.show(kit.member(m, "type")?)
     let spec = kit.member(kit.lit(MODIFIERS), kind)?.at("params")
     if !spec.has(param) { fail kit.value_error("Unknown parameter '$param' for modifier '$kind'. Valid: ${keys_repr(spec)}") }

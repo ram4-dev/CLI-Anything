@@ -51,11 +51,20 @@ pub fn member(v: Value, key: str) -> Value fails { Fail } {
         _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
     }
 }
-/// `v[i]` for a whole number `i` that is not negative.
-pub fn nth(v: Value, i: u64) -> Value fails { Fail } {
+/// `v[i]` for a whole number `i`: a negative `i` counts from the end, as in Python (`v[-1]`).
+pub fn nth(v: Value, i: i64) -> Value fails { Fail } {
     match v {
-        .List(items) => if i < items.len() { items[i].clone() } else { fail index_error("list index out of range") },
-        .Str(_) => { let all = each(v)?; if i < all.len() { all[i].clone() } else { fail index_error("string index out of range") } },
+        .List(items) => {
+            let len = items.len().to_i64()
+            let at = if i < 0 { len + i } else { i }
+            if at >= 0 && at < len { items[at.to_u64()].clone() } else { fail index_error("list index out of range") }
+        },
+        .Str(_) => {
+            let all = each(v)?
+            let len = all.len().to_i64()
+            let at = if i < 0 { len + i } else { i }
+            if at >= 0 && at < len { all[at.to_u64()].clone() } else { fail index_error("string index out of range") }
+        },
         .Dict(_) => fail Fail { kind: "KeyError", message: "$i" },
         _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
     }

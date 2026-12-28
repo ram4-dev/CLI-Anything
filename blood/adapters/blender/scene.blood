@@ -180,7 +180,7 @@ fn position(index: kit.Value, count: u64, what: str, limits: bool = true) -> u64
 /// The item of the list `key` that `index` names.
 fn pick(p: kit.Value, key: str, index: kit.Value, what: str) -> kit.Value fails { kit.Fail } {
     let items = kit.get(p, key, kit.list([]))?
-    kit.nth(items, position(index, kit.size(items)?, what)?)?
+    kit.nth(items, position(index, kit.size(items)?, what)?.to_i64())?
 }
 /// Adds to the list `key`, which may not exist yet.
 fn add_item(mut p: kit.Value, key: str, item: kit.Value) fails { kit.Fail } {

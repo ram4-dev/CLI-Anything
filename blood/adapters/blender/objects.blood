@@ -42,7 +42,7 @@ fn add_object(mut p: kit.Value, kind: str, inv: kit.Invocation, place: kit.Value
         if target.is_none() { fail kit.value_error("Collection not found: $wanted") }
     } else if collections.truthy() { target = .Some(0) }
     if target is .Some(i) {
-        let c = kit.nth(collections, i)?
+        let c = kit.nth(collections, i.to_i64())?
         kit.append(mut c, "objects", move id)?
         kit.put_item(mut p, "collections", i, c)
     }
@@ -68,7 +68,7 @@ fn remove_object(mut p: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fa
     let objects = kit.get(p, "objects", kit.list([]))?
     if !objects.truthy() { fail kit.value_error("No objects to remove") }
     let i = position(index, kit.size(objects)?, "Object")?
-    let gone = kit.nth(objects, i)?
+    let gone = kit.nth(objects, i.to_i64())?
     if !(objects is .List(_)) { fail kit.no_attribute(objects, "pop") }
     let _ = objects.remove_item(i)
     p.set("objects", move objects)
@@ -109,7 +109,7 @@ fn transform_object(mut p: kit.Value, index: kit.Value, by: kit.Value) -> kit.Va
         let sign = if step.0 == "scale" { "*" } else { "+" }
         let sum: Vec<kit.Value> = []
         for i in 0..3 {
-            let was = kit.nth(kit.member(obj, step.1)?, i)?
+            let was = kit.nth(kit.member(obj, step.1)?, i.to_i64())?
             if !kit.is_number(was) { fail arithmetic_error(was, sign) }
             sum.push(kit.float(if sign == "*" { was.as_f64() * delta.item(i).as_f64() } else { was.as_f64() + delta.item(i).as_f64() }))
         }
@@ -139,7 +139,7 @@ fn set_object(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) f
                 let count = kit.size(objects)?
                 let at = position(n, count, "Parent", false)?
                 if at == index.as_i64().to_u64() { fail kit.value_error("Object cannot be its own parent") }
-                parent = kit.member(kit.nth(objects, at)?, "id")?
+                parent = kit.member(kit.nth(objects, at.to_i64())?, "id")?
             }
             kit.put(mut obj, "parent", move parent)?
         },
@@ -195,8 +195,8 @@ fn assign_material(mut p: kit.Value, material: kit.Value, object: kit.Value) -> 
     let objects = kit.get(p, "objects", kit.list([]))?
     let m = position(material, kit.size(materials)?, "Material")?
     let o = position(object, kit.size(objects)?, "Object")?
-    let mat = kit.nth(materials, m)?
-    let obj = kit.nth(objects, o)?
+    let mat = kit.nth(materials, m.to_i64())?
+    let obj = kit.nth(objects, o.to_i64())?
     kit.put(mut obj, "material", kit.member(mat, "id")?)?
     kit.put_item(mut p, "objects", o, obj)
     kit.dict([("material", kit.member(mat, "name")?), ("material_id", mat.at("id")), ("object", kit.member(obj, "name")?), ("object_id", kit.member(obj, "id")?)])

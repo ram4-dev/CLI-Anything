@@ -18,7 +18,7 @@ fn num_of(v: kit.Value, key: str, default: str) -> str fails { kit.Fail } { num(
 /// "(a, b, c)" of the first `n` components, each inside `wrap(..)` if given, with `last` appended.
 fn tuple(v: kit.Value, n: u64 = 3, wrap: str = "", last: str = "") -> str fails { kit.Fail } {
     let parts: Vec<str> = []
-    for i in 0..n { let x = num(kit.nth(v, i)?); parts.push(if wrap.is_empty() { x } else { "$wrap($x)" }) }
+    for i in 0..n { let x = num(kit.nth(v, i.to_i64())?); parts.push(if wrap.is_empty() { x } else { "$wrap($x)" }) }
     "(${std.text.join(parts, ", ")}$last)"
 }
 fn radians(v: kit.Value) -> str fails { kit.Fail } { tuple(v, 3, "math.radians")? }

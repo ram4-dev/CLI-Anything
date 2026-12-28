@@ -286,3 +286,16 @@ test "division by ints of any size, from -2^63 to 10^400, as Python gives them" 
     assert f_said(try { divide(int(0), float(0.0), "float")? }) == "ZeroDivisionError: float division by zero"
 }
 
+test "nth counts negative indexes from the end, as Python's v[-1] does" {
+    let xs: Vec<Value> = [int(10), int(20), int(30)]
+    assert v_said(try { nth(list(xs.clone()), -1)? }) == "ok:30"
+    assert v_said(try { nth(list(xs.clone()), -3)? }) == "ok:10"
+    assert v_said(try { nth(list(xs.clone()), 0)? }) == "ok:10"
+    assert v_said(try { nth(list(xs.clone()), -4)? }) == "IndexError: list index out of range"
+    assert v_said(try { nth(list(xs.clone()), 3)? }) == "IndexError: list index out of range"
+    assert v_said(try { nth(text("año🗺"), -1)? }) == "ok:🗺"
+    assert v_said(try { nth(text("año🗺"), -4)? }) == "ok:a"
+    assert v_said(try { nth(text("año🗺"), -5)? }) == "IndexError: string index out of range"
+    assert v_said(try { nth(dict([("a", int(1))]), -1)? }) == "KeyError: -1"
+    assert v_said(try { nth(int(1), -1)? }) == "TypeError: 'int' object is not subscriptable"
+}
