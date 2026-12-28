@@ -116,6 +116,38 @@ fn run_pm2(argv: Vec<str>, capture_json: bool, timeout: u64) -> Answer needs { s
     Answer { success, returncode: code, stdout, stderr, data }
 }
 
+/// `pm2_action(action, name)`: a lifecycle command on one process; whatever pm2 wrote is raw text.
+fn pm2_action(action: str, name: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    run_pm2([action.clone(), name.clone()], false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_start(script, name)`: `--name` only when a name was given (an empty one is still a name in Python).
+fn pm2_start(script: str, name: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = ["start", script.clone()]
+    if name is .Some(n) { if !n.is_empty() { argv.push("--name"); argv.push(n.clone()) } }
+    run_pm2(argv, false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_logs(name, lines)`: no trailing `--nostream` answers once and returns.
+fn pm2_logs(name: str, lines: i64) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    run_pm2(["logs", name.clone(), "--lines", "$lines", "--nostream"], false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_flush(name)`: with no name it flushes every process.
+fn pm2_flush(name: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = ["flush"]
+    if name is .Some(n) { argv.push(n.clone()) }
+    run_pm2(argv, false, TIMEOUT_SECONDS)?
+}
+
+fn pm2_save() -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } { run_pm2(["save"], false, TIMEOUT_SECONDS)? }
+fn pm2_startup() -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } { run_pm2(["startup"], false, TIMEOUT_SECONDS)? }
+/// `pm2_version`: `pm2 --version` trimmed, or "unknown" when it fails.
+fn pm2_version() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let r = run_pm2(["--version"], false, TIMEOUT_SECONDS)?
+    if r.success { kit.strip(r.stdout) } else { "unknown".clone() }
+}
+
 /// `json.loads(stdout)`, and when that fails the first array or object inside it, as the backend falls back to.
 fn extract_json(stdout: str) -> kit.Value {
     let whole: Option<kit.Value> = try kit.loads(stdout)
@@ -150,4 +182,15 @@ fn spawn_fail(kind: std.sys.IoKind, pm2: str) -> kit.Fail {
 }
 fn os_text(code: i32) -> str {
     if code == 8 { "Exec format error" } else { std.sys.IoKind.message(.Other { code }) }
+}
+
+/// `pm2_describe(name)`: the first process whose name or pm_id matches, by text; None when there is none.
+fn pm2_describe(name: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    for p in pm2_jlist()?.items() {
+        let named = kit.get(p, "name", .Null)?
+        if kit.equal(named, kit.text(name.clone())) { return p.clone() }
+        let id = kit.get(p, "pm_id", .Null)?
+        if kit.show(id) == name { return p.clone() }
+    }
+    .Null
 }

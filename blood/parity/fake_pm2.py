@@ -49,8 +49,52 @@ if mode == "logs":
     lines = 20
     if "--lines" in args:
         lines = int(args[args.index("--lines") + 1])
-    print("".join(f"{name} log line {i} ñ\n" for i in range(max(0, lines))))
+    if name == "nologs":
+        sys.exit(0)
+    if name == "badlogs":
+        fail("[PM2][ERROR] no such process")
+    print("".join(f"{name} log line {i} ñ\n" for i in range(max(0, lines))), end="")
     sys.exit(0)
-if mode in ("start", "restart", "stop", "delete", "flush", "save", "startup"):
-    fail(f"[PM2][ERROR] {mode} is not answered by the stand-in yet")
+if mode == "flush":
+    target = args[1] if len(args) > 1 else "all"
+    print(f"[PM2] Flushed logs for {target}")
+    sys.exit(0)
+if mode == "save":
+    Path(os.environ.get("FAKE_PM2_SAVED", "dump.pm2")).write_text(state_text(), encoding="utf8")
+    print("[PM2] Successfully saved dump to " + os.environ.get("FAKE_PM2_SAVED", "dump.pm2"))
+    sys.exit(0)
+if mode == "startup":
+    print("#!/bin/sh\n# pm2 startup for " + os.environ.get("USER", "user"))
+    sys.exit(0)
+if mode in ("start", "restart", "stop", "delete"):
+    name = args[1] if len(args) > 1 else ""
+    if name == "missing" or name.startswith("bad"):
+        fail(f"[PM2][ERROR] Process or Namespace {name} not found")
+    data = json.loads(state_text())
+    if mode == "start":
+        extra = args[3:] if len(args) > 3 else []
+        given = extra[1] if len(extra) > 1 and extra[0] == "--name" else Path(name).stem
+        data = [p for p in data if p.get("name") != given]
+        data.append({"name": given, "pm_id": (max([p.get("pm_id", 0) for p in data] or [-1]) + 1), "monit": {"cpu": 0, "memory": 1024},
+                     "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 0, "pm_exec_path": name}})
+        save(data)
+        print(f"[PM2] Started {given}")
+        sys.exit(0)
+    found = [p for p in data if p.get("name") == name or str(p.get("pm_id")) == name]
+    if not found:
+        fail(f"[PM2][ERROR] Process or Namespace {name} not found")
+    if mode == "restart":
+        for p in found:
+            p["pm2_env"]["status"] = "online"
+            p["pm2_env"]["restart_time"] = p["pm2_env"].get("restart_time", 0) + 1
+        print(f"[PM2] Restarted {name}")
+    if mode == "stop":
+        for p in found:
+            p["pm2_env"]["status"] = "stopped"
+        print(f"[PM2] Stopped {name}")
+    if mode == "delete":
+        data = [p for p in data if p not in found]
+        print(f"[PM2] Deleted {name}")
+    save(data)
+    sys.exit(0)
 fail(f"fake pm2: unknown command {mode!r}")

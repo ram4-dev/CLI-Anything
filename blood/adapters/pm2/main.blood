@@ -158,7 +158,8 @@ fn naming() -> kit.Naming {
     kit.Naming { json_flag: "as_json", traceback: true }
 }
 
-/// The run inside the common startup: the command, then what to print.
+/// The run inside the common startup: the command, then what to print. `kit.Exit` leaves with a code: the
+/// "not found" line of `process describe` goes out on stderr and exits 1, as its `sys.exit(1)` does.
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let out = run(inv, js) catch {
@@ -168,7 +169,64 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     .Ok(kit.Outcome.Done { out })
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+/// `processes.describe_process` for the text output: the fields the harness prints, in its order.
+fn describe_text(info: kit.Value, now_ms: i64) -> kit.Value fails { kit.Fail } {
+    let env = kit.get(info, "pm2_env", kit.dict([]))?
+    let monit = kit.get(info, "monit", kit.dict([]))?
+    kit.dict([
+        ("Name", kit.get(info, "name", kit.text("unknown"))?),
+        ("ID", kit.text(kit.show(kit.get(info, "pm_id", kit.text("?"))?))),
+        ("Status", kit.get(env, "status", kit.text("unknown"))?),
+        ("Script", kit.get(env, "pm_exec_path", kit.text("N/A"))?),
+        ("CWD", kit.get(env, "pm_cwd", kit.text("N/A"))?),
+        ("Interpreter", kit.get(env, "exec_interpreter", kit.text("N/A"))?),
+        ("CPU", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+        ("Memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+        ("Restarts", kit.text(kit.show(kit.get(env, "restart_time", kit.int(0))?))),
+        ("Uptime", kit.text(format_uptime(kit.get(env, "pm_uptime", kit.int(0))?, now_ms)?)),
+        ("PID", kit.text(kit.show(kit.get(info, "pid", kit.text("N/A"))?))),
+        ("Exec Mode", kit.get(env, "exec_mode", kit.text("N/A"))?),
+        ("Node Version", kit.get(env, "node_version", kit.text("N/A"))?),
+    ])
+}
+
+/// `processes.get_metrics(as_json=True)`: one dict per process, with the human memory too.
+fn metrics_json(procs: kit.Value) -> kit.Value fails { kit.Fail } {
+    let rows: Vec<kit.Value> = []
+    for p in procs.items() {
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        let memory = kit.get(monit, "memory", kit.int(0))?
+        rows.push(kit.dict([
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("pm_id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.get(monit, "cpu", kit.int(0))?),
+            ("memory", memory.clone()),
+            ("memory_human", kit.text(format_bytes(memory)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+/// `processes.get_metrics` for the text output: the same rows as the list, without restarts and uptime.
+fn metrics_text(procs: kit.Value) -> kit.Value fails { kit.Fail } {
+    let rows: Vec<kit.Value> = []
+    for p in procs.items() {
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        rows.push(kit.dict([
+            ("id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+            ("memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     match inv.path {
         "process list" => {
@@ -176,8 +234,162 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
             let data = if js { procs.clone() } else { list_processes_text(procs, now_ms)? }
             output(data, js)?
         },
+        "process describe" => {
+            let name = inv.text("name")
+            let info = pm2_describe(name.clone())?
+            if info.is_null() { fail kit.Exit { code: 1, err: "Process '$name' not found.\n" } }
+            let data = if js { info.clone() } else { describe_text(info, now_ms)? }
+            output(data, js)?
+        },
+        "process metrics" => {
+            let procs = pm2_jlist()?
+            let data = if js { metrics_json(procs)? } else if procs.items().is_empty() { kit.text("No PM2 processes running.") } else { metrics_text(procs)? }
+            output(data, js)?
+        },
+        "lifecycle restart" => { let r = pm2_action("restart", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "restart", kit.text(name), js), js)? },
+        "lifecycle stop" => { let r = pm2_action("stop", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "stop", kit.text(name), js), js)? },
+        "lifecycle delete" => { let r = pm2_action("delete", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "delete", kit.text(name), js), js)? },
+        "logs view" => {
+            let name = inv.text("name")
+            let lines = inv.int("lines")
+            let r = pm2_logs(name.clone(), lines)?
+            let data = view_answer(r, name, lines, js)
+            output(data, js)?
+        },
+        "logs flush" => {
+            // An empty name is no name, as Python's `if name:` reads it.
+            let text = inv.text("name")
+            let name: Option<str> = if text.is_empty() { .None } else { .Some(text) }
+            let r = pm2_flush(name.clone())?
+            output(flush_answer(r, name, js), js)?
+        },
+        "system save" => { let r = pm2_save()?; output(save_answer(r, js), js)? },
+        "system startup" => { let r = pm2_startup()?; output(startup_answer(r, js), js)? },
+        "system version" => { let v = pm2_version()?; output(if js { kit.dict([("version", kit.text(v))]) } else { kit.text(v) }, js)? },
+        "lifecycle start" => {
+            let script = inv.text("script")
+            let given: Option<str> = inv.opt_text("name")
+            let r = pm2_start(script.clone(), given.clone())?
+            output(start_answer(r, script, given, js), js)?
+        },
         _ => fail kit.no_repl(inv.prog),
     }
+}
+
+/// `logs.view_logs`: the trimmed stdout, or stderr when stdout is empty; `(no log output)` when both are.
+fn view_answer(r: Answer, name: str, lines: i64, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("process", kit.text(name)),
+            ("lines_requested", kit.int(lines)),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    if r.success {
+        let text = kit.strip(r.stdout)
+        let shown = if text.is_empty() { kit.strip(r.stderr) } else { text }
+        return kit.dict([
+            ("success", kit.boolean(true)),
+            ("message", kit.text("Logs for '$name' (last $lines lines)")),
+            ("content", kit.text(if shown.is_empty() { "(no log output)".clone() } else { shown })),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(false)),
+        ("message", kit.text("Failed to get logs for '$name': ${kit.strip(r.stderr)}")),
+        ("content", kit.text("")),
+    ])
+}
+
+/// `logs.flush_logs`: `--json` calls the target "all" when no name was given.
+fn flush_answer(r: Answer, name: Option<str>, js: bool) -> kit.Value {
+    let target = match name { .Some(n) => "'$n'".clone(), .None => "all processes".clone() }
+    if js {
+        return kit.dict([
+            ("action", kit.text("flush")),
+            ("process", kit.text(match name { .Some(n) => n.clone(), .None => "all".clone() })),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Flushed logs for $target" } else { "Failed to flush logs for $target: ${kit.strip(r.stderr)}" })),
+    ])
+}
+
+fn save_answer(r: Answer, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text("save")),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "PM2 process list saved".clone() } else { "Failed to save: ${kit.strip(r.stderr)}" })),
+    ])
+}
+
+/// `system.startup`: the message is fixed when it works, and the trimmed output is always the instructions.
+fn startup_answer(r: Answer, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text("startup")),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    let out = kit.strip(r.stdout)
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Startup script generated".clone() } else { "Startup command output:\n$out" })),
+        ("instructions", kit.text(out)),
+    ])
+}
+
+/// `lifecycle.restart_process` / `stop_process` / `delete_process`: the raw result in JSON, a [OK]/[ERROR] line
+/// otherwise.
+fn action_answer(r: Answer, action: str, name: kit.Value, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text(action)),
+            ("process", name.clone()),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    let verb = if action == "restart" { "Restarted" } else if action == "stop" { "Stopped" } else { "Deleted" }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "$verb '${kit.show(name.clone())}'" } else { "Failed to $action '${kit.show(name.clone())}': ${kit.strip(r.stderr.clone())}" })),
+    ])
+}
+
+/// `lifecycle.start_process`: the display name is `--name` or the script.
+fn start_answer(r: Answer, script: str, name: Option<str>, js: bool) -> kit.Value {
+    let shown = match name { .Some(n) => if n.is_empty() { script.clone() } else { n.clone() }, .None => script.clone() }
+    if js {
+        return kit.dict([
+            ("action", kit.text("start")),
+            ("script", kit.text(script)),
+            ("name", match name { .Some(n) => kit.text(n.clone()), .None => .Null }),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Started '$shown'" } else { "Failed to start '$shown': ${kit.strip(r.stderr.clone())}" })),
+    ])
 }
 
 pub fn main() -> u8 {
