@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+# db_gc DB_DIR OWN_STORE   trims the compiler stores under DB_DIR and leaves it at THAT. Run by blood/env.sh in a
+# process of its own, with no shell option, variable or function of the caller reaching it. Always ends in 0.
+#
+# It runs at most once an hour per cache (a stamp in the cache folder), under a lock so two loads never trim at once.
+# Then it removes: stores of checkouts that are gone, stores unused for more than BLOOD_DB_TTL_H hours (24 by
+# default), the oldest stores left while the total passes BLOOD_DB_MAX_GB gigabytes (4 by default; decimals allowed),
+# and .trash leftovers of a run that was cut short. It never touches OWN_STORE, a store a live process names with
+# --db, a store whose newest date is not believable, or anything inside a DB_DIR that is a link.
+#
+# Just before each removal it reads the process list again, and the store's date and checkout again; a store used in
+# the meantime stays. A store to remove is renamed to .trash.<pid>.<time> and the renamed folder is removed, so a
+# build starting at that moment does not find half a store.
+unset CDPATH GLOBIGNORE
+set +e +C +f
+shopt -u failglob nullglob dotglob nocaseglob extglob 2>/dev/null || :
+IFS=$' \t\n'
+PATH="${PATH:-/usr/bin:/bin}"
+LC_ALL=C
+export PATH LC_ALL
+set -u
+
+LOCK_OWNER=""
+STAMP=""
+REPLY=""
+LAST_USE=""
+REMOVED=0
+PROC_MODE=""
+tmp=""
+lock_acquired=0
+lock=""
+stamp=""
+cache=""
+db=""
+own=""
+ownname=""
+now=""
+statkind=""
+ttl_limit=0
+
+valid_ts() { # VALUE NOW -> REPLY=VALUE when it looks like a real date, empty otherwise
+  local t="$1" lim
+  REPLY=""
+  case "$t" in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#t}" -le 12 ] || return 0
+  lim=$(( $2 + 3600 ))
+  [ "$t" -ge 1000000000 ] || return 0
+  [ "$t" -le "$lim" ] || return 0
+  REPLY="$t"
+}
+
+parse_digits() { # STRING -> 0..999999; fails unless it is a whole number
+  local s="$1" v
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  v="$s"
+  while :; do
+    case "$v" in 0*) v="${v#0}" ;; *) break ;; esac
+  done
+  if [ -z "$v" ]; then printf '0'; return 0; fi
+  if [ "${#v}" -gt 6 ]; then v=999999; fi
+  printf '%s' "$v"
+}
+
+parse_gb() { # GIGABYTES -> whole kilobytes; fails unless it is a plain number, decimals allowed
+  local g="$1" out
+  case "$g" in ''|*[!0-9.]*|*.*.*|.*|*.) return 1 ;; esac
+  case "$g" in *[0-9]*) ;; *) return 1 ;; esac
+  [ "${#g}" -le 12 ] || return 1
+  out="$(awk -v g="$g" 'BEGIN { printf "%.0f", g * 1048576 }' 2>/dev/null || :)"
+  case "$out" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$out"
+}
+
+read_stamp() {
+  STAMP=""
+  [ -f "$stamp" ] || return 0
+  IFS= read -r STAMP < "$stamp" 2>/dev/null || :
+  case "$STAMP" in ''|*[!0-9]*) STAMP="" ;; esac
+  if [ -n "$STAMP" ] && [ "${#STAMP}" -gt 12 ]; then STAMP=""; fi
+}
+
+stamp_fresh() {
+  [ -n "$STAMP" ] && [ "$STAMP" -le "$now" ] && [ $(( now - STAMP )) -lt 3600 ]
+}
+
+write_stamp() {
+  local ts f
+  ts="$(date +%s 2>/dev/null || :)"
+  case "$ts" in ''|*[!0-9]*) ts="$now" ;; esac
+  f="$(mktemp "$cache/.db_gc.stamp.XXXXXX" 2>/dev/null || :)"
+  [ -n "$f" ] || return 0
+  if printf '%s\n' "$ts" >| "$f" 2>/dev/null; then
+    mv -f "$f" "$stamp" 2>/dev/null || rm -f "$f" 2>/dev/null
+  else
+    rm -f "$f" 2>/dev/null
+  fi
+}
+
+lock_owner() {
+  LOCK_OWNER=""
+  [ -f "$lock/pid" ] || return 0
+  IFS= read -r LOCK_OWNER < "$lock/pid" 2>/dev/null || :
+  case "$LOCK_OWNER" in ''|*[!0-9]*) LOCK_OWNER="" ;; esac
+  if [ -n "$LOCK_OWNER" ] && [ "${#LOCK_OWNER}" -gt 12 ]; then LOCK_OWNER=""; fi
+}
+
+lock_old() { # A lock with no owner is stale after a minute.
+  local m=""
+  case "$statkind" in
+    c) m="$(stat -c %Y "$lock" 2>/dev/null || :)";;
+    f) m="$(stat -f %m "$lock" 2>/dev/null || :)";;
+    *) return 1;;
+  esac
+  case "$m" in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( now - m )) -gt 60 ]
+}
+
+acquire_lock() {
+  local stale
+  mkdir -p "$cache" 2>/dev/null || :
+  if mkdir "$lock" 2>/dev/null; then
+    printf '%s\n' "$$" >| "$lock/pid" 2>/dev/null || :
+    lock_acquired=1
+    return 0
+  fi
+  lock_owner
+  if [ -n "$LOCK_OWNER" ] && kill -0 "$LOCK_OWNER" 2>/dev/null; then return 1; fi
+  if [ -n "$LOCK_OWNER" ] || lock_old; then
+    stale="$cache/.db_gc.lock.stale.$$"
+    rm -rf "$stale" 2>/dev/null
+    if mv "$lock" "$stale" 2>/dev/null; then
+      rm -rf "$stale" 2>/dev/null
+      if mkdir "$lock" 2>/dev/null; then
+        printf '%s\n' "$$" >| "$lock/pid" 2>/dev/null || :
+        lock_acquired=1
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+cleanup() {
+  if [ -n "$tmp" ]; then rm -rf "$tmp" 2>/dev/null || :; fi
+  if [ "$lock_acquired" = 1 ]; then
+    rm -rf "$lock" 2>/dev/null || :
+    lock_acquired=0
+  fi
+}
+
+fresh_state() { # STORE NOW -> LAST_USE: the newest believable date inside it or empty; REPLY=1 when its checkout is gone
+  local st="$1" n2="$2" t p u out
+  u=""
+  if [ -f "$st/.used" ]; then IFS= read -r u < "$st/.used" 2>/dev/null || :; fi
+  valid_ts "$u" "$n2"
+  LAST_USE="$REPLY"
+  find "$st" -maxdepth 1 -print0 2>/dev/null > "$tmp/fresh" || :
+  while IFS= read -r -d '' p; do
+    [ -n "$p" ] || continue
+    case "$statkind" in
+      c) out="$(stat -c %Y "$p" 2>/dev/null || :)";;
+      f) out="$(stat -f %m "$p" 2>/dev/null || :)";;
+      *) out="";;
+    esac
+    for t in $out; do
+      valid_ts "$t" "$n2"
+      if [ -n "$REPLY" ] && { [ -z "$LAST_USE" ] || [ "$REPLY" -gt "$LAST_USE" ]; }; then LAST_USE="$REPLY"; fi
+    done
+  done < "$tmp/fresh"
+  p=""
+  if [ -f "$st/.checkout" ]; then IFS= read -r p < "$st/.checkout" 2>/dev/null || :; fi
+  if [ -n "$p" ] && [ ! -e "$p" ]; then REPLY=1; else REPLY=0; fi
+}
+
+value_is_store() { # PID VALUE STORE_REAL STORE_BASE -> 0 when VALUE names that store, however it is written
+  local pid="$1" v="$2" real="$3" base="$4" cwd d
+  v="${v#\"}"; v="${v%\"}"
+  [ -n "$v" ] || return 1
+  case "$v" in
+    /*)
+      d="$(cd -P "$v" 2>/dev/null && pwd -P || :)"
+      [ "$d" = "$real" ] && return 0
+      return 1
+      ;;
+    *)
+      if [ -n "$pid" ] && [ -r "/proc/$pid/cwd" ]; then
+        cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || :)"
+        if [ -n "$cwd" ]; then
+          d="$(cd -P "$cwd/$v" 2>/dev/null && pwd -P || :)"
+          if [ -n "$d" ]; then
+            [ "$d" = "$real" ] && return 0
+            return 1
+          fi
+        fi
+      fi
+      # A relative path we cannot resolve: keep the store when the value ends in its name.
+      [ "${v##*/}" = "$base" ] && return 0
+      return 1
+      ;;
+  esac
+}
+
+proc_mode() {
+  # BLOOD_DB_GC_PROC=proc|ps|none forces one way of reading the process list; the test uses it to try the fallbacks.
+  case "${BLOOD_DB_GC_PROC:-}" in
+    proc|ps|none) PROC_MODE="$BLOOD_DB_GC_PROC"; return 0 ;;
+  esac
+  if [ -r /proc/self/cmdline ]; then PROC_MODE=proc; return 0; fi
+  if command -v ps >/dev/null 2>&1 && ps -A -ww -o pid=,args= >/dev/null 2>&1; then
+    PROC_MODE=ps
+    return 0
+  fi
+  PROC_MODE=none
+  return 0
+}
+
+in_use() { # STORE -> 0 when a live process holds it, or when we cannot tell (doubt keeps)
+  local p="$1" real base c pid a prev v rest after val cand line
+  real="$(cd -P "$p" 2>/dev/null && pwd -P || :)"
+  [ -n "$real" ] || real="$p"
+  base="${real##*/}"
+  if [ "$PROC_MODE" = proc ]; then
+    for c in /proc/[0-9]*/cmdline; do
+      [ -r "$c" ] || continue
+      pid="${c#/proc/}"
+      pid="${pid%/cmdline}"
+      [ "$pid" = "$$" ] && continue
+      prev=0
+      while IFS= read -r -d '' a; do
+        if [ "$prev" = 1 ]; then
+          prev=0
+          if value_is_store "$pid" "$a" "$real" "$base"; then return 0; fi
+        fi
+        if [ "$a" = "--db" ]; then prev=1; continue; fi
+        case "$a" in
+          --db=*) v="${a#--db=}"; if value_is_store "$pid" "$v" "$real" "$base"; then return 0; fi ;;
+        esac
+      done < "$c"
+    done
+    return 1
+  fi
+  if [ "$PROC_MODE" = ps ]; then
+    ps -A -ww -o pid=,args= 2>/dev/null > "$tmp/ps" || :
+    if [ ! -s "$tmp/ps" ]; then return 0; fi
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      pid="${line%%[[:space:]]*}"
+      case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+      if [ -n "$pid" ]; then
+        [ "$pid" = "$$" ] && continue
+        rest="${line#"$pid"}"
+      else
+        rest="$line"
+      fi
+      while :; do
+        case "$rest" in *--db*) ;; *) break ;; esac
+        after="${rest#*--db}"
+        rest="$after"
+        case "$after" in
+          =*) val="${after#=}" ;;
+          [[:space:]]*) val="${after#?}" ;;
+          *) continue ;;
+        esac
+        while :; do
+          case "$val" in [[:space:]]*) val="${val#?}" ;; *) break ;; esac
+        done
+        cand="$val"
+        while :; do
+          if [ -n "$cand" ] && value_is_store "" "$cand" "$real" "$base"; then return 0; fi
+          case "$cand" in
+            *[[:space:]]*) cand="${cand%[[:space:]]*}" ;;
+            *) break ;;
+          esac
+        done
+      done
+    done < "$tmp/ps"
+    return 1
+  fi
+  return 0
+}
+
+drop_one() { # NAME STATE PLANNED_USED -> removes the store if it is still safe; REMOVED=1 when it is gone
+  local n="$1" state="$2" planned="$3" p now2 used2 gone2 age2 cand i
+  REMOVED=0
+  case "$n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$n" = "$ownname" ] && return 0
+  p="$db/$n"
+  if [ ! -e "$p" ]; then REMOVED=1; return 0; fi
+  if [ -L "$p" ] || [ ! -d "$p" ]; then return 0; fi
+  now2="$(date +%s 2>/dev/null || :)"
+  case "$now2" in ''|*[!0-9]*) now2="$now" ;; esac
+  fresh_state "$p" "$now2"; used2="$LAST_USE"; gone2="$REPLY"
+  [ -n "$used2" ] || return 0
+  [ "$used2" = "$planned" ] || return 0
+  [ "$used2" -lt "$now2" ] || return 0
+  age2=$(( now2 - used2 )); [ "$age2" -lt 0 ] && age2=0
+  if [ "$state" = drop ]; then
+    if [ "$gone2" != 1 ] && [ "$age2" -le "$ttl_limit" ]; then return 0; fi
+  elif [ "$state" != keep ]; then
+    return 0
+  fi
+  if in_use "$p"; then return 0; fi
+  if [ ! -e "$p" ]; then REMOVED=1; return 0; fi
+  # Look at the date, the checkout and the processes once more, right before the store is renamed out of the way.
+  now2="$(date +%s 2>/dev/null || :)"
+  case "$now2" in ''|*[!0-9]*) now2="$now" ;; esac
+  fresh_state "$p" "$now2"; used2="$LAST_USE"; gone2="$REPLY"
+  [ -n "$used2" ] || return 0
+  [ "$used2" = "$planned" ] || return 0
+  [ "$used2" -lt "$now2" ] || return 0
+  age2=$(( now2 - used2 )); [ "$age2" -lt 0 ] && age2=0
+  if [ "$state" = drop ]; then
+    if [ "$gone2" != 1 ] && [ "$age2" -le "$ttl_limit" ]; then return 0; fi
+  fi
+  if in_use "$p"; then return 0; fi
+  i=0
+  while :; do
+    cand="$db/.trash.$$.$now2"
+    [ "$i" -gt 0 ] && cand="$cand.$i"
+    [ -e "$cand" ] || break
+    i=$(( i + 1 ))
+    [ "$i" -lt 100 ] || return 0
+  done
+  if mv "$p" "$cand" 2>/dev/null; then
+    REMOVED=1
+    rm -rf "$cand" 2>/dev/null || :
+  else
+    if [ ! -e "$p" ]; then REMOVED=1; else REMOVED=0; fi
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+db="${1:-}"
+own="${2:-}"
+[ -n "$db" ] || exit 0
+while [ "$db" != "/" ] && [ "${db%/}" != "$db" ]; do db="${db%/}"; done
+while [ "$own" != "/" ] && [ "${own%/}" != "$own" ]; do own="${own%/}"; done
+now="$(date +%s 2>/dev/null || :)"
+case "$now" in ''|*[!0-9]*) exit 0 ;; esac
+# A db/ that is a link is not ours to touch, not even its leftovers or its target's leftovers.
+[ -d "$db" ] && [ ! -L "$db" ] || exit 0
+cache="${db%/*}"
+[ -n "$cache" ] || cache="/"
+ownname="${own##*/}"
+stamp="$cache/.db_gc.stamp"
+lock="$cache/.db_gc.lock"
+
+# The common load: a trim already happened this hour. One file read, nothing else.
+read_stamp
+if stamp_fresh; then exit 0; fi
+
+if stat -c %Y . >/dev/null 2>&1; then statkind=c
+elif stat -f %m . >/dev/null 2>&1; then statkind=f
+else statkind=""
+fi
+
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+
+acquire_lock || exit 0
+read_stamp
+if stamp_fresh; then exit 0; fi
+# Leftovers of runs that were cut short; the lock is ours, so no other run owns them.
+rm -rf "$cache"/.db_gc.lock.stale.* 2>/dev/null || :
+tmp="$(mktemp -d "$cache/.db_gc.XXXXXX" 2>/dev/null || :)"
+if [ -z "$tmp" ] || [ ! -d "$tmp" ]; then exit 0; fi
+
+ttl="$(parse_digits "${BLOOD_DB_TTL_H:-24}" 2>/dev/null || :)"
+case "$ttl" in ''|*[!0-9]*) ttl=24 ;; esac
+maxkb="$(parse_gb "${BLOOD_DB_MAX_GB:-4}" 2>/dev/null || :)"
+case "$maxkb" in ''|*[!0-9]*) maxkb=$(( 4 * 1048576 )) ;; esac
+ttl_limit=$(( ttl * 3600 ))
+
+# Leftovers of a trim that was cut short: a store renamed out of the way by a run that is no longer alive.
+( cd "$db" && find . -mindepth 1 -maxdepth 1 -type d -name '.trash.*' -print ) > "$tmp/trash" 2>/dev/null || :
+while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  d="${d#./}"; d="$db/$d"
+  n="${d##*/}"; p="${n#.trash.}"; p="${p%%.*}"
+  case "$p" in ''|*[!0-9]*) continue ;; esac
+  while :; do case "$p" in 0*) p="${p#0}" ;; *) break ;; esac; done
+  [ -n "$p" ] && [ "${#p}" -le 12 ] || continue
+  kill -0 "$p" 2>/dev/null && continue
+  [ -L "$d" ] && continue
+  rm -rf "$d" 2>/dev/null || :
+done < "$tmp/trash"
+
+if [ -z "$statkind" ]; then
+  echo "blood: cannot read file dates (stat); keeping the compiler stores" >&2
+  write_stamp
+  exit 0
+fi
+
+# The stores in db/: direct folders with a numeric name that are not links.
+( cd "$db" && find . -mindepth 1 -maxdepth 1 -type d -print ) > "$tmp/dirs" 2>/dev/null || :
+: > "$tmp/stores"
+while IFS= read -r d; do
+  n="${d#./}"
+  [ -n "$n" ] || continue
+  case "$n" in *[!0-9]*) continue ;; esac
+  [ -d "$db/$n" ] && [ ! -L "$db/$n" ] || continue
+  printf '%s\n' "$db/$n" >> "$tmp/stores"
+done < "$tmp/dirs"
+if [ ! -s "$tmp/stores" ]; then write_stamp; exit 0; fi
+
+# Weigh them all with one du.
+args=()
+while IFS= read -r p; do [ -n "$p" ] && args+=("$p"); done < "$tmp/stores"
+if [ "${#args[@]}" -gt 0 ]; then du -sk "${args[@]}" > "$tmp/du" 2>/dev/null || :; fi
+
+# Read every date of every store and its direct entries with one find and one stat.
+( cd "$db" && find . -mindepth 1 -maxdepth 2 -print0 ) > "$tmp/dirs2" 2>/dev/null || :
+: > "$tmp/statraw"
+if [ -s "$tmp/dirs2" ]; then
+  if [ "$statkind" = c ]; then
+    ( cd "$db" && xargs -0 stat -c '%Y %n' < "$tmp/dirs2" ) > "$tmp/statraw" 2>/dev/null || :
+  else
+    ( cd "$db" && xargs -0 stat -f '%m %N' < "$tmp/dirs2" ) > "$tmp/statraw" 2>/dev/null || :
+  fi
+fi
+awk '{
+  p=$0; sub(/^[0-9]+ /, "", p); sub(/^\.\//, "", p);
+  i=index(p, "/"); if (i > 0) n=substr(p, 1, i - 1); else n=p;
+  if (n ~ /^[0-9]+$/ && $1 ~ /^[0-9]+$/) { t=$1+0; if (!(n in mx) || t > mx[n]+0) mx[n]=t }
+} END { for (n in mx) printf "%s\t%s\n", n, mx[n] }' "$tmp/statraw" > "$tmp/mtime"
+
+: > "$tmp/pairs"
+if [ -s "$tmp/du" ]; then
+  awk -F '\t' '{ n=split($2, a, "/"); if (n > 0) printf "%s\t%s\n", a[n], $1 }' "$tmp/du" > "$tmp/pairs"
+fi
+awk -F '\t' -v mf="$tmp/mtime" '
+  FILENAME == mf { mx[$1]=$2; next }
+  { n=$1; kb=$2+0; m=(n in mx) ? mx[n] : 0; printf "%s\t%s\t%s\n", n, kb, m }
+' "$tmp/mtime" "$tmp/pairs" > "$tmp/base"
+
+: > "$tmp/recs"
+total=0; drop_count=0; drop_kb=0
+while IFS=$'\t' read -r n kb mt; do
+  case "$n" in ''|*[!0-9]*) continue ;; esac
+  case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+  total=$(( total + kb ))
+  u=""
+  if [ -f "$db/$n/.used" ]; then IFS= read -r u < "$db/$n/.used" 2>/dev/null || :; fi
+  valid_ts "$u" "$now"; used="$REPLY"
+  valid_ts "$mt" "$now"
+  if [ -n "$REPLY" ] && { [ -z "$used" ] || [ "$REPLY" -gt "$used" ]; }; then used="$REPLY"; fi
+  gone=0
+  p=""
+  if [ -f "$db/$n/.checkout" ]; then IFS= read -r p < "$db/$n/.checkout" 2>/dev/null || :; fi
+  if [ -n "$p" ] && [ ! -e "$p" ]; then gone=1; fi
+  state=keep; age=0; ufield=0
+  if [ "$n" = "$ownname" ]; then state=own; fi
+  if [ -z "$used" ]; then
+    if [ "$state" = keep ]; then state=hold; fi
+  else
+    age=$(( now - used )); [ "$age" -lt 0 ] && age=0
+    ufield="$used"
+    if [ "$state" = keep ]; then
+      if [ "$gone" = 1 ] || [ "$age" -gt "$ttl_limit" ]; then state=drop; fi
+    fi
+  fi
+  if [ "$state" = drop ]; then drop_count=$(( drop_count + 1 )); drop_kb=$(( drop_kb + kb )); fi
+  printf '%s %s %s %s %s %s\n' "$age" "$kb" "$state" "$n" "$ufield" "$gone" >> "$tmp/recs"
+done < "$tmp/base"
+
+projected=$(( total - drop_kb ))
+if [ "$drop_count" -eq 0 ] && [ "$projected" -le "$maxkb" ]; then write_stamp; exit 0; fi
+
+proc_mode
+if [ "$PROC_MODE" = none ]; then
+  echo "blood: cannot read the process list (no ps, no /proc); keeping the compiler stores" >&2
+  write_stamp
+  exit 0
+fi
+
+sort -rn -k1,1 "$tmp/recs" > "$tmp/sorted" 2>/dev/null || :
+sorted="$tmp/sorted"
+[ -s "$sorted" ] || sorted="$tmp/recs"
+
+rem=$total
+if [ "$drop_count" -gt 0 ]; then
+  while read -r age kb state n ufield gone; do
+    [ "$state" = drop ] || continue
+    drop_one "$n" "$state" "$ufield"
+    if [ "$REMOVED" = 1 ]; then rem=$(( rem - kb )); fi
+  done < "$sorted"
+fi
+if [ "$rem" -gt "$maxkb" ]; then
+  while read -r age kb state n ufield gone; do
+    [ "$rem" -gt "$maxkb" ] || break
+    [ "$state" = keep ] || continue
+    drop_one "$n" "$state" "$ufield"
+    if [ "$REMOVED" = 1 ]; then rem=$(( rem - kb )); fi
+  done < "$sorted"
+fi
+
+write_stamp
+exit 0

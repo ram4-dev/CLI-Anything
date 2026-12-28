@@ -37,13 +37,18 @@ exit 0
 ' > "$co/bin/uv"; printf '#!/bin/sh
 exit 0
 ' > "$co/bin/ffmpeg"; chmod +x "$co/bin/uv" "$co/bin/ffmpeg"
-  cp "$here/env.sh" "$co/blood/env.sh"
+  cp "$here/env.sh" "$co/blood/env.sh"; mkdir -p "$co/blood/tools"; cp "$here/tools/db_gc" "$co/blood/tools/db_gc"
   printf '#!/bin/sh\n[ -z "${FAKE_BLOOD_SLEEP:-}" ] || sleep "$FAKE_BLOOD_SLEEP"\necho "fake blood $*"\n' > "$t/blood"
   chmod +x "$t/blood"
   printf '%s' "$co"
 }
-# load CO SHELL [VAR=VALUE...]: sources CO's env.sh the way a user does, with a cache of its own; prints the store
-load() { local co="$1" sh="$2"; shift 2; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ); }
+# load CO SHELL [VAR=VALUE...]: sources CO's env.sh the way a user does, with a cache of its own; prints the store.
+# Unless KEEP_STAMP=1, it clears the hourly stamp first so the trim runs on this load, as it would an hour later.
+load() {
+  local co="$1" sh="$2"; shift 2
+  [ "${KEEP_STAMP:-0}" = 1 ] || rm -f "$co/cache/cli-anything-blood/.db_gc.stamp"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' )
+}
 dbdir() { printf '%s/cache/cli-anything-blood/db' "$1"; }
 # store CO NAME KB AGE_SECONDS [GONE]: a store named NAME with KB of data, last used AGE_SECONDS ago; GONE=1 names a
 # checkout that does not exist. The folder, the files in it and .used are all put back in time.
@@ -200,11 +205,13 @@ for sh in "${shells[@]}"; do
   done
   # A cache reached with a trailing slash, or through a link, is the same cache and still trims.
   co1="$(mk_co "five-slash-$sh")"; d_slash="$(store "$co1" 71 8 $(( 48 * 3600 )) 0)"
+  rm -f "$co1/cache/cli-anything-blood/.db_gc.stamp"
   own1="$( ( cd "$co1" && env XDG_CACHE_HOME="$co1/cache/" PATH="$co1/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own1" in *"//"*) bad "$sh: XDG_CACHE_HOME with a trailing slash left a // in the store path: $own1" ;; *) ok "$sh: a trailing slash in XDG_CACHE_HOME gives a clean store path" ;; esac
   exists "$d_slash" && bad "$sh: a trailing slash kept an old store" || ok "$sh: a trailing slash still trims"
   co3="$(mk_co "five-link-$sh")"; d_l="$(store "$co3" 72 8 $(( 48 * 3600 )) 0)"
   ln -s "$co3/cache" "$box/cache-link-$sh"
+  rm -f "$co3/cache/cli-anything-blood/.db_gc.stamp"
   own3="$( ( cd "$co3" && env XDG_CACHE_HOME="$box/cache-link-$sh" PATH="$co3/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own3" in *"cache-link"*) bad "$sh: a cache reached through a link left the link in the store path: $own3" ;; *) ok "$sh: a cache reached through a link gives a store under the real path" ;; esac
   exists "$d_l" && bad "$sh: a linked cache kept an old store" || ok "$sh: a linked cache still trims"
@@ -213,9 +220,10 @@ for sh in "${shells[@]}"; do
   printf '%s\n' "$co2/no-such" > "$db2/80/.checkout"; printf '%s\n' "$co2/no-such" > "$db2/81/.checkout"
   dd if=/dev/zero of="$db2/81/big.bin" bs=1024 count=64 2>/dev/null
   age "$db2/80" 60; age "$db2/81" 60
+  rm -f "$co2/cache/cli-anything-blood/.db_gc.stamp"
   own2="$( ( cd "$co2" && env XDG_CACHE_HOME="$co2/cache" PATH="$co2/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own2" in *"two words"*) ok "$sh: a checkout under a path with spaces loads and writes its store" ;; *) bad "$sh: a path with spaces gave '$own2'" ;; esac
-  exists "$db2/80" || exists "$db2/81" && bad "$sh: kept an old store of a checkout with spaces in its path" || ok "$sh: dropped old stores of a checkout with spaces in its path"
+  if exists "$db2/80" || exists "$db2/81"; then bad "$sh: kept an old store of a checkout with spaces in its path"; else ok "$sh: dropped old stores of a checkout with spaces in its path"; fi
   exists "$box/target/precious" && [ -L "$db/99" ] && ok "$sh: a link in db/ is not followed and its target stays" || bad "$sh: a link in db/ took its target or went itself"
   exists "$db/12345" && exists "$db/not-a-number/inside" && [ -d "$db/12a" ] && [ -d "$db/-1" ] \
     && ok "$sh: a file and non-numeric names in db/ stay" || bad "$sh: removed something that is not a numeric folder"
