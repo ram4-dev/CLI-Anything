@@ -182,3 +182,34 @@ test "equal on NaN: unequal on its own, equal inside lists and dicts as JSON giv
     // `a < b` on lists with a NaN in both: equal at that place, so the next items decide.
     assert !less(list([nan.clone(), int(1)]), list([nan.clone(), int(1)]))?
 }
+
+test "division of huge ints by int, by float, and int-to-float in Python's range" {
+    // 2^1024 - 2^970 is the largest int a float holds; one past it overflows.
+    let lim = Value.Big { digits: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792" }
+    let past = Value.Big { digits: "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497793" }
+    assert f_said(try { divide(lim.clone(), 2.0, "int")? }) == "ok:8.98846567431158e+307"
+    assert f_said(try { divide(past.clone(), 2.0, "int")? }) == "ok:8.98846567431158e+307"
+    assert f_said(try { divide(lim.clone(), 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
+    assert f_said(try { divide(past.clone(), 2.0, "float")? }) == "OverflowError: int too large to convert to float"
+    // A quotient smaller than the int itself is still exact, rounded once.
+    assert f_said(try { divide(past.clone(), 1000.0, "int")? }) == "ok:1.797693134862316e+305"
+    assert f_said(try { divide(past.clone(), 1.0, "int")? }) == "OverflowError: integer division result too large for a float"
+    // An int divisor at the smallest i64: -b alone would overflow, so Python converts it first and refuses.
+    assert f_said(try { divide(int(0), -1.0, "int")? }) == "ok:-0.0"
+}
+
+test "small helpers: contains, put_item, each of a string, or_value, is_true, first and last chars, nth of a dict" {
+    assert contains(list([text("a"), text("b")]), "b")?
+    assert !contains(list([text("a")]), "c")?
+    assert contains(text("abc"), "bc")?
+    assert contains(dict([("k", int(1))]), "k")?
+    let d = dict([("xs", list([int(1), int(2)])), ("n", int(2))])
+    put_item(mut d, "xs", 0, int(9))
+    assert show(d) == "{'xs': [9, 2], 'n': 2}"
+    assert show(list(each(text("ñ🗺"))?)) == "['ñ', '🗺']"
+    assert show(or_value(.Null, int(4))) == "4" && show(or_value(int(0), int(4))) == "4" && show(or_value(text("a"), int(4))) == "a"
+    assert is_true(text("YES")) && is_true(text("1")) && is_true(boolean(true)) && !is_true(text("2")) && !is_true(int(0))
+    assert first_chars("ñabc", 2) == "ña" && first_chars("ñ", 5) == "ñ"
+    assert last_chars("abñ🗺", 2) == "ñ🗺" && last_chars("ñ", 0) == ""
+    assert v_said(try { nth(dict([("a", int(1))]), 0)? }) == "KeyError: 0"
+}

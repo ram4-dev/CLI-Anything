@@ -34,8 +34,6 @@ pub fn size(v: Value) -> u64 fails { Fail } {
 }
 /// What `d.get(key)` says of a key that can't be one: `hash(v)` in Python, which takes every type of a value.
 pub fn hashable(v: Value) fails { Fail } { if v is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(v)}'") } }
-/// The text `hash` of this kit's Python layer gives a value: the type and whether it can be a key.
-pub fn hashable_word(v: Value) -> str { if v is .List(_) | .Dict(_) { "err" } else { "hashable" } }
 
 // ── Indexing ─────────────────────────────────────────────────────────────────
 
@@ -578,6 +576,7 @@ fn int_to_float(v: Value) -> f64 fails { Fail } {
 
 /// The true quotient of two whole numbers, rounded once to the nearest float as CPython does.
 fn ratio_to_f64(a: Value, b: i64) -> f64 fails { Fail } {
+    if b == -9223372036854775808 { fail Fail { kind: "OverflowError", message: "int too large to convert to float" } }
     let na = int_digits(a).starts_with("-")
     let nb = b < 0
     let neg = na != nb

@@ -11,6 +11,8 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
 | `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
+`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; a NaN and infinities are in the mix, `equal` compares as CPython's `json` decoder leaves them (one NaN object), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`).
+
 ```bash
 . blood/env.sh          # downloads the pinned compiler once, checks it, and sets its caches
 blood/build.sh NAME     # dist/cli-anything-NAME

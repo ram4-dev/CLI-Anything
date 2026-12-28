@@ -118,6 +118,8 @@ def shared_bundle():
 BAD = [["--project", f, "project", "info"] for f in ("nada", "vacio", "lista", ".")]
 CASES += [
     ("zoom list with mixed startMs", [file(zoomRegions=[region("a", 2, 10), region("b", -1, 10), region("c", 1.5, 10), region("d", None, 10)]), *on("zoom", "list")]),
+    # Click reads numbers like Python's `int`/`float`: decimal digits of any script (the maths fonts repeat 0-9 five times), and no control spaces.
+    ("numbers in other scripts and control spaces", [step for n in ("\u0661\u0662", "\U0001d7ce", "\U0001d7e2", "\U0001d7f6", "\U0001d7ce\U0001d7d8", "\uff11\uff12", "\x0b5", "\u20285", "\x1c5", "5\x1f") for step in both("zoom", "add", "--start", n, "--end", "5") + both("media", "thumbnail", "nada", "x", "-t", n)]),
     ("the project of --project can't be opened", [("write", "vacio", ""), ("write", "lista", "[]")] + BAD + [["--json", *a] for a in BAD] + [["--project", "nada", "zoom", "nope"]]),
     ("-s saves every change", [MEDIA, file(trimRegions=[region("t", 1, 2)], annotationRegions=[region("a", 1, 2)]), S + ["trim", "remove", "t"], S + ["annotation", "remove", "a"], S + ["project", "set-video", "v.mp4"], P + ["project", "info"]]),
 ]

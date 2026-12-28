@@ -23,7 +23,7 @@ fn py(q: kit.Value) -> kit.Value {
     if op == "append" { let vv = v.clone(); let val = q.at("d"); return try { kit.append(mut vv, k, val.clone())?; ok(vv) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "pixels" { let px = q.at("x").as_f64(); return try { ok(kit.float(kit.pixels(px)?.to_f64())) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "contains" { return try { ok(kit.boolean(kit.contains(v, k)?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
-    if op == "hash" { return try { kit.hashable(v)?; ok(kit.text("hashable")) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
+    if op == "hash" { return try { kit.hashable(v)?; ok_word() } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "div_int" { return try { ok(kit.float(kit.divide(v, q.at("b").as_f64(), "int")?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "div_float" { return try { ok(kit.float(kit.divide(v, q.at("x").as_f64(), "float")?)) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
     if op == "int" { return try { ok(kit.to_int(v)?) } catch { kit.Fail { kind, message } => bad(kit.Fail { kind, message }) } }
@@ -67,3 +67,5 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.En
         0
     } catch { std.sys.IoError { .. } => 1 }
 }
+
+fn ok_word() -> kit.Value { kit.list([kit.text("ok"), kit.text("hashable")]) }

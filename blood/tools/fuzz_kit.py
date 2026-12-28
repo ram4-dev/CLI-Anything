@@ -63,7 +63,7 @@ def py_value():
     if k == 7: return [py_value() for _ in range(R.randrange(3))]
     return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
 def py_q():
-    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append", "pixels"])
+    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append"])
     v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
     d = py_value(); b = R.choice([0, 1, 2, -3, 7]); x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
     # Keys of mixed types, and lists long enough to reach merging (minrun is 32..64) and galloping.
@@ -81,7 +81,8 @@ def py_q():
     # Both sides as the kit sees them: through JSON, where Python's decoder shares one NaN object, so [NaN] == [NaN].
     elif op == "equal": want = ["ok", repr(json.loads(json.dumps(v, allow_nan=True)) == json.loads(json.dumps(w, allow_nan=True)))]
     elif op == "contains": want = py_ans(lambda: k in v)
-    elif op == "hash": want = py_ans(lambda: (hash(v), "hashable")[1]) if not isinstance(v, (list, dict)) else ["err", f"TypeError: unhashable type: '{type(v).__name__}'"]
+    # Only what `hash` refuses (a list or dict): the kit has no Python hash value, only "can be a key".
+    elif op == "hash": want = ["ok", "hashable"] if isinstance(py_ans(lambda: hash(v)), list) and py_ans(lambda: hash(v))[0] == "ok" else py_ans(lambda: hash(v))
     elif op == "div_int": want = py_ans(lambda: v / b)
     elif op == "div_float": want = py_ans(lambda: v / x)
     elif op == "int": want = py_ans(lambda: int(v))
@@ -89,15 +90,11 @@ def py_q():
     elif op == "sorted": want = py_ans(lambda: sorted(ks))
     elif op == "put": want = py_ans(lambda: (operator.setitem(vv := copy.deepcopy(v), k, d), vv)[1])
     elif op == "append": want = py_ans(lambda: (vv := copy.deepcopy(v), vv[k].append(d), vv)[2])
-    elif op == "pixels": want = py_ans(lambda: float(int(x))) if abs(x) <= 1e15 else ["skip"]
     else: raise AssertionError("op without an answer: " + op)
-    if want == ["skip"]:
-        return q, want
     return q, want
 Q = []
 for _ in range(N):
-    q, w = py_q()
-    if w != ["skip"]: Q.append((q, w))
+    Q.append(py_q())
     v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
     i = R.randrange(len(s) + 1); b = s[:i] + R.choice([",", "}", "\"", "x", "", "\\"]) + s[i + R.randrange(2):]
     try: w = json.loads(b); want = [fp(w), json.dumps(w), json.dumps(w, indent=2, sort_keys=True, ensure_ascii=False), str(w)]

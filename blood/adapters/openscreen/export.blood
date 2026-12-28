@@ -31,7 +31,8 @@ fn is_video(v: kit.Value) -> bool needs { std.sys.Fs } fails { kit.Fail } {
     v is .Str(s) && kit.is_file(s)
 }
 
-/// `int(crop[side] * pixels)`. A text times a number repeats it, and that is what Python then reads as a number.
+/// `int(crop[side] * pixels)`: Python's `int`, and `kit.pixels` only where the product is a float. A text times a
+/// number repeats it, and that is what Python then reads as a number.
 fn crop_side(crop: kit.Value, side: str, size: f64) -> i64 fails { kit.Fail } {
     let v = kit.member(crop, side)?
     match v {

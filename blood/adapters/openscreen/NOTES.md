@@ -8,6 +8,7 @@
 | `trim remove`, `annotation remove`, `project set-video` with `-s` | say it's done and don't save | save |
 | `export render`, `preview capture` that fail | leave their temporary clips behind | remove them |
 | rendering a region with negative or infinite speed | never ends and takes all the memory | refuses the speed |
+| a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
 
 ## Defects kept for compatibility
 
