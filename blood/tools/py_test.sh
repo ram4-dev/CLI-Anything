@@ -7,7 +7,9 @@
 #   - with uv forced to the system's Python, none of its dist-packages folders reach sys.path;
 #   - nothing beside the interpreter (sys.base_prefix) reaches sys.path either;
 #   - a script that calls py_iso.ensure() re-runs itself isolated when started by a Python that sees those packages, and
-#     does not loop when it is already isolated.
+#     does not loop when it is already isolated;
+#   - --with FILE adds a requirements file besides tools/requirements.txt, the way a tool with its own dependencies
+#     (store/fuzz_store.py and its requirements.txt) needs to be run, without giving up the isolation.
 # The plain `uv run` that tools/py.sh replaced fails every one of these checks.
 set -euo pipefail; cd "$(dirname "$0")/.."; root="$PWD"
 box="$(mktemp -d /tmp/py-test.XXXXXX)"; trap 'rm -rf "$box"' EXIT
@@ -50,5 +52,15 @@ leaky_out="$(cd "$box"; VIRTUAL_ENV="$box/leaky" PATH="$box/leaky/bin:$PATH" "$b
 [ "$leaky_out" = "ran 1 clean" ] && ok "py_iso.ensure() moves a leaky Python to the isolated one" || bad "py_iso.ensure() did not isolate a leaky Python: $leaky_out"
 iso_out="$(cd "$box"; "$root/tools/py.sh" python "$box/probe.py" 2>&1 | tail -1 || true)"
 [ "$iso_out" = "ran 1 clean" ] && ok "py_iso.ensure() does nothing when already isolated" || bad "py_iso.ensure() under tools/py.sh: $iso_out"
+
+# --with FILE adds a requirements file besides tools/requirements.txt; nothing else comes along.
+printf 'pyyaml==6.0.5\n' > "$box/extra.txt"
+"$root/tools/py.sh" python -c 'import yaml' >/dev/null 2>&1 && bad "a package outside the pinned requirements is importable" || ok "only the pinned packages are importable by default"
+"$root/tools/py.sh" --with "$box/extra.txt" python -c 'import yaml, click, requests' >/dev/null 2>&1 \
+  && ok "--with FILE adds its requirements on top of the pinned ones" || bad "--with FILE did not add its requirements"
+(cd "$box"; VIRTUAL_ENV="$box/leaky" PATH="$box/leaky/bin:$PATH" "$root/tools/py.sh" --with extra.txt python -c 'import yaml' >/dev/null 2>&1) \
+  && ok "--with FILE takes a path relative to the caller's folder" || bad "--with FILE did not take a relative path"
+"$root/tools/py.sh" --with "$box/extra.txt" python -c 'import cli_anything_shadow' >/dev/null 2>&1 \
+  && bad "--with FILE let a system package in" || ok "--with FILE keeps the isolation"
 
 [ $fail = 0 ] && echo "✔ the comparison Python sees only the standard library and the pinned packages" || exit 1

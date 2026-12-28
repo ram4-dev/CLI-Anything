@@ -19,7 +19,15 @@ blood/verify.sh [NAME...]   # everything a change must pass; without names, what
 ```
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
-The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt` (plus adapter or tool requirements passed with `--with FILE`, as `parity/run.sh` does with `adapters/NAME/requirements.txt`). Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it. Usage: `tools/py.sh [--with FILE]... [--pythonpath DIR] python SCRIPT ARGS...`; each `--with FILE` adds a requirements file besides `tools/requirements.txt`, for a fuzzer or tool that pins its own dependencies: `tools/py.sh --with PATH/requirements.txt python PATH/fuzz_<thing>.py`.
+The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
+
+```bash
+tools/py.sh python parity/net_parity.py dist/netcheck              # Python 3.12 + tools/requirements.txt only
+tools/py.sh --with PATH/requirements.txt python PATH/fuzz_thing.py  # also the packages of that requirements file
+tools/py.sh --pythonpath "../NAME/agent-harness" python tools/gen_spec.py ...  # only what needs to import a harness
+```
+
+`--with FILE` can be repeated (a tool with its own `requirements.txt`, like `tools/spec.sh` does for an adapter's) and takes a path relative to the folder you run `py.sh` from. `--pythonpath DIR` sets `PYTHONPATH` to `DIR` and is the only way to add a folder besides `--with`; any `PYTHONPATH` inherited from the shell is dropped. `py_iso.ensure(*with_files, pythonpath=None)` takes the same extra requirements files so a script started by hand re-runs itself with them.
 
 `parity/blender_real.py` renders with real Blender through both versions and compares pixels.
 
