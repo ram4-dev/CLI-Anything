@@ -1,0 +1,86 @@
+/// cli-anything-dify-workflow: forwards commands to the upstream dify-workflow CLI.
+///
+/// Differs on purpose from the Python wrapper where that one lost warnings: see NOTES.md.
+namespace dify_workflow
+
+const VERSION: str = "0.1.0"
+const MISSING: str = "dify-workflow command not found. Install the upstream project first with:\n  python -m pip install \"dify-ai-workflow-tools @ git+https://github.com/Akabane71/dify-workflow-cli.git@main\"\nIf you later publish to PyPI, a normal pip install is also fine."
+
+/// Python's `str.rstrip()` for the whitespace `str.strip()` takes off.
+fn is_space(c: std.text.Char) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn rstrip(s: str) -> str {
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let width = std.text.from_scalar(c).len()
+        if !is_space(c) { to = at + width }
+        at += width
+    }
+    if to == 0 { "" } else { s[0..to].clone() }
+}
+
+/// `importlib.util.find_spec("dify_workflow") is not None` in some Python on PATH.
+fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let py = kit.which("python3") ?? kit.which("python") ?? ""
+    if py.is_empty() { return .None }
+    let cmd = std.sys.command(py)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)")
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return .None }
+    if out.spawn is .Some(_) { return .None }
+    match out.status {
+        .Code { code } => if code == 0 { .Some(py) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `require_dify_workflow_command`: the upstream program, or Python with its module.
+fn upstream() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    if kit.which("dify-workflow") is .Some(path) { return [path] }
+    if python_with_module() is .Some(py) { return [py, "-m", "dify_workflow.cli"] }
+    fail kit.runtime_error(MISSING)
+}
+
+/// Runs the upstream CLI for this command and its forwarded arguments.
+fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail, kit.Exit } {
+    if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
+    let argv = upstream()?
+    for word in inv.path.split(" ") { argv.push(word.clone()) }
+    for a in inv.rest { argv.push(a.clone()) }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let out = std.sys.run_bytes(cmd, 0) catch { e => fail kit.os_fail(e) }
+    if out.spawn is .Some(e) { fail kit.os_fail(e) }
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let stderr = std.text.from_utf8_lossy(out.stderr)
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let said = kit.strip(if stderr.is_empty() { stdout } else { stderr })
+        if said.is_empty() { fail kit.runtime_error("dify-workflow exited with a non-zero status") }
+        fail kit.runtime_error(said)
+    }
+    let printed = rstrip(stdout)
+    // Python drops what upstream writes on stderr when it succeeds; keep it, as warnings.
+    kit.Outcome.Done { out: if printed.is_empty() { "" } else { "$printed\n" }, err: stderr }
+}
+
+/// The run inside the common startup: the version, then the command.
+fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-dify-workflow, version $VERSION\n" }) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(run(inv)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, kit.Naming { json_flag: "", renames: [("RuntimeError", "runtime_error")], traceback: true }, { (inv: kit.Invocation, _js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv) })
+    }
+}

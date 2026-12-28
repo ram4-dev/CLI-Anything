@@ -1,0 +1,8 @@
+Package {
+    name: "dify-workflow"
+    version: "0.1.0"
+    entry: "dify_workflow.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
