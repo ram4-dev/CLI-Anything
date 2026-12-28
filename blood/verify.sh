@@ -17,7 +17,7 @@ tail -1 dist/fuzz.log
 echo "== net"
 "$BLOOD" --db "$BLOOD_DB_DIR" build net.main -o dist/netcheck
 fail=0
-uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/net_parity.py dist/netcheck > dist/net.log 2>&1 || { cat dist/net.log; fail=1; }
+tools/py.sh python parity/net_parity.py dist/netcheck > dist/net.log 2>&1 || { cat dist/net.log; fail=1; }
 grep -vE '^✔' dist/net.log || true
 for n in "$@"; do
   [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }
