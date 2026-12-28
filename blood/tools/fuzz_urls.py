@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Compares the browser harness's validate_url with its Blood port on random URLs made of the pieces that matter.
-  "$BLOOD" build urlcheck.main -o dist/urlcheck && python3.12 tools/fuzz_urls.py [COUNT] [SEED]
+  "$BLOOD" build urlcheck.main -o dist/urlcheck && tools/py.sh python tools/fuzz_urls.py [COUNT] [SEED]
 Python must be the version parity/run.sh uses: urllib's rules change between patch releases."""
 import importlib, json, os, pathlib, random, subprocess, sys, unicodedata
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from py_iso import ensure; ensure()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT.parent / "browser/agent-harness")); sys.dont_write_bytecode = True

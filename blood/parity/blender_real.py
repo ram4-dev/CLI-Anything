@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Renders the same small scene with real Blender through the Python harness and the Blood port, and compares pixels;
 then checks that each one finds the preview bundles the other made. Needs `blender` on PATH:
-  uv run -q --no-project --python 3.12 --with-requirements tools/requirements.txt python parity/blender_real.py"""
+  tools/py.sh python parity/blender_real.py"""
 import json, os, pathlib, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'tools')); from py_iso import ensure; ensure()
 ROOT = pathlib.Path(__file__).resolve().parent.parent; BLENDER = shutil.which("blender") or sys.exit("no blender on PATH")
 box = pathlib.Path(tempfile.mkdtemp(prefix="blender-real-", dir="/tmp")).resolve(); (box / "home").mkdir()
 env = {"PATH": f"{pathlib.Path(BLENDER).parent}:/usr/bin:/bin", "HOME": str(box / "home"), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONPATH": str(ROOT.parent / "blender/agent-harness"), "PYTHONDONTWRITEBYTECODE": "1"}
