@@ -132,6 +132,8 @@ fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Proce
     let cmd = std.sys.RawCommand.new(move argv)
     let (pid, nonce) = std.sys.Fs.temp_seed("")
     let err_path = "${std.sys.temp_dir()}/cli-anything-dify-${pid}-${nonce}.err"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(err_path), .CreateNew, 0o600) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    std.sys.Fs.close_quiet(move made)
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
     let stdout = std.bytes.Bytes.new()
