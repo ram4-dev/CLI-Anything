@@ -129,3 +129,52 @@ test "str_repr escapes what Python repres as escapes" {
     // Unassigned or private scalars above U+FFFF (U+10FFFD, a tag in U+E0000) and unassigned ones below (U+D7FF) escape
     // in Python; the table of all scalars is not here, so only the tags and private-use blocks are copied.
 }
+
+test "sorted_by sorts like CPython on runs, reversals and 64..2000 keys, and keeps every element" {
+    // Every element once, in order: distinct values, long runs, reversed runs, sawtooth, duplicates.
+    let shapes: Vec<Vec<i64>> = [
+        i64_lit(move [5, 3, 1]), i64_lit(move [1, 2, 3, 4, 5]), i64_lit(move [5, 4, 3, 2, 1]),
+        i64_join(move i64_step(0, 92, 2), i64_step(1, 36, 2)), i64_join(move i64_range(100, 133), i64_range(0, 31)),
+        i64_range(0, 64), i64_rev(0, 65), i64_mod(10, 200), i64_perm(500), i64_step(0, 400, 3),
+    ]
+    for shape in shapes {
+        let keys: Vec<Value> = shape.map({ x => int(x) })
+        let items: Vec<Value> = []
+        for i in 0..shape.len() { items.push(int(i.to_i64())) }
+        let got = sorted_by(items.clone(), keys.clone())?
+        assert got.len() == shape.len()
+        let seen: Vec<bool> = []
+        for _ in 0..shape.len() { seen.push(false) }
+        for item in got {
+            let at = item.as_i64().to_u64()
+            assert at < seen.len() && !seen[at]
+            seen[at] = true
+        }
+        for i in 0..got.len() - 1 { assert !less(keys[got[i + 1].as_i64().to_u64()], keys[got[i].as_i64().to_u64()])? }
+    }
+    // 2000 distinct keys, shuffled by a fixed step, come out in order and whole.
+    let big: Vec<Value> = []
+    let big_items: Vec<Value> = []
+    for i in 0..2000 { big.push(int(((i * 7919) % 2000).to_i64())); big_items.push(int(i.to_i64())) }
+    let sorted_big = sorted_by(big_items, big.clone())?
+    assert sorted_big.len() == 2000
+    for i in 0..2000 { assert equal(big[sorted_big[i].as_i64().to_u64()], int(i.to_i64())) }
+}
+
+fn i64_lit(move xs: Vec<i64>) -> Vec<i64> { xs }
+fn i64_join(move a: Vec<i64>, b: Vec<i64>) -> Vec<i64> { let out = a; for x in b { out.push(x) }; out }
+fn i64_range(from: i64, to: i64) -> Vec<i64> { let out: Vec<i64> = []; for i in from..to { out.push(i) }; out }
+fn i64_step(from: i64, to: i64, step: i64) -> Vec<i64> { let out: Vec<i64> = []; let i = from; while i < to + step - 1 { out.push(i); i += step }; out }
+fn i64_rev(from: i64, to: i64) -> Vec<i64> { let out: Vec<i64> = []; let i = to - 1; while i >= from { out.push(i); i -= 1 }; out }
+fn i64_mod(m: i64, n: i64) -> Vec<i64> { let out: Vec<i64> = []; for i in 0..n { out.push(i % m) }; out }
+fn i64_perm(n: i64) -> Vec<i64> { let out: Vec<i64> = []; for i in 0..n { out.push((i * 37) % n) }; out }
+
+test "equal on NaN: unequal on its own, equal inside lists and dicts as JSON gives them" {
+    let nan = float(0.0 / 0.0)
+    assert !equal(nan.clone(), nan.clone())
+    assert equal(list([nan.clone()]), list([nan.clone()]))
+    assert equal(dict([("a", nan.clone())]), dict([("a", nan.clone())]))
+    assert !equal(list([nan.clone()]), list([float(1.0)]))
+    // `a < b` on lists with a NaN in both: equal at that place, so the next items decide.
+    assert !less(list([nan.clone(), int(1)]), list([nan.clone(), int(1)]))?
+}

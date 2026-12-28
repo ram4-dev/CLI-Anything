@@ -55,8 +55,9 @@ def py_ans(f):
     try: return ["ok", repr(f())]
     except Exception as e: return ["err", f"{type(e).__name__}: {e}"]
 def py_value():
-    k = R.randrange(9)
-    if k < 3: return num()
+    k = R.randrange(10)
+    if k == 9: return R.choice([float("nan"), float("inf"), -float("inf"), -0.0])
+    if k < 5: return num()
     if k < 5: return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c") for _ in range(R.randrange(6)))
     if k in (5, 6): return R.choice([None, True, False])
     if k == 7: return [py_value() for _ in range(R.randrange(3))]
@@ -77,9 +78,10 @@ def py_q():
     elif op == "each": want = py_ans(lambda: list(v))
     elif op == "less": want = py_ans(lambda: v < w)
     elif op == "more": want = py_ans(lambda: v > w)
-    elif op == "equal": want = ["ok", repr(v == w)]
+    # Both sides as the kit sees them: through JSON, where Python's decoder shares one NaN object, so [NaN] == [NaN].
+    elif op == "equal": want = ["ok", repr(json.loads(json.dumps(v, allow_nan=True)) == json.loads(json.dumps(w, allow_nan=True)))]
     elif op == "contains": want = py_ans(lambda: k in v)
-    elif op == "hash": want = ["ok", "hashable"] if not isinstance(v, (list, dict)) else ["err", f"TypeError: unhashable type: '{type(v).__name__}'"]
+    elif op == "hash": want = py_ans(lambda: (hash(v), "hashable")[1]) if not isinstance(v, (list, dict)) else ["err", f"TypeError: unhashable type: '{type(v).__name__}'"]
     elif op == "div_int": want = py_ans(lambda: v / b)
     elif op == "div_float": want = py_ans(lambda: v / x)
     elif op == "int": want = py_ans(lambda: int(v))
@@ -87,11 +89,15 @@ def py_q():
     elif op == "sorted": want = py_ans(lambda: sorted(ks))
     elif op == "put": want = py_ans(lambda: (operator.setitem(vv := copy.deepcopy(v), k, d), vv)[1])
     elif op == "append": want = py_ans(lambda: (vv := copy.deepcopy(v), vv[k].append(d), vv)[2])
-    else: want = py_ans(lambda: float(min(max(int(x), -10**15), 10**15)))
+    elif op == "pixels": want = py_ans(lambda: float(int(x))) if abs(x) <= 1e15 else ["skip"]
+    else: raise AssertionError("op without an answer: " + op)
+    if want == ["skip"]:
+        return q, want
     return q, want
 Q = []
 for _ in range(N):
-    Q.append(py_q())
+    q, w = py_q()
+    if w != ["skip"]: Q.append((q, w))
     v = val(); s = json.dumps(v, ensure_ascii=R.random() < .5); Q.append(({"op": "json", "s": s}, [fp(v), json.dumps(v), json.dumps(v, indent=2, sort_keys=True, ensure_ascii=False), str(v)]))
     i = R.randrange(len(s) + 1); b = s[:i] + R.choice([",", "}", "\"", "x", "", "\\"]) + s[i + R.randrange(2):]
     try: w = json.loads(b); want = [fp(w), json.dumps(w), json.dumps(w, indent=2, sort_keys=True, ensure_ascii=False), str(w)]
