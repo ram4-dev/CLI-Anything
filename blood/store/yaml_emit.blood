@@ -489,14 +489,22 @@ priv fn val_as_f64(v: Value) -> f64 {
 priv fn numeric_cmp(a: Value, b: Value) -> Ordering {
     let a_float = a is .Float { .. }
     let b_float = b is .Float { .. }
-    if a_float || b_float {
-        let x = match a { .Big { digits } => std.num.parse_f64(digits) ?? 0.0, _ => val_as_f64(a) }
-        let y = match b { .Big { digits } => std.num.parse_f64(digits) ?? 0.0, _ => val_as_f64(b) }
+    if !a_float && !b_float { return signed_dec_cmp(int_key_text(a), int_key_text(b)) }
+    if a_float && b_float {
+        let x = match a { .Float { value } => value, _ => 0.0 }
+        let y = match b { .Float { value } => value, _ => 0.0 }
         if x < y { return Ordering.Less }
         if x > y { return Ordering.Greater }
         return Ordering.Equal
     }
-    signed_dec_cmp(int_key_text(a), int_key_text(b))
+    if a_float {
+        let .Float { value: f } = a else { return Ordering.Equal }
+        if integer_bigint(b) is .Some(n) { return bigint_float_cmp(n, f) }
+        return Ordering.Equal
+    }
+    let .Float { value: f } = b else { return Ordering.Equal }
+    if integer_bigint(a) is .Some(n) { return bigint_float_cmp(n, f) }
+    Ordering.Equal
 }
 
 /// Compares two keys the way Python's sorted() does; `.None` when they are not comparable (TypeError).

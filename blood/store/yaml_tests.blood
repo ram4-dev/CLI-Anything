@@ -128,6 +128,27 @@ test "float literals and long keys" {
     assert dup
 }
 
+test "integer and float keys compare exactly, like Python's dict" {
+    // 2^53 and 2^53+1 are different ints even though both round to the same f64.
+    let v = load("9007199254740993: a\n9007199254740992: b\n")?
+    assert v == map([(i(9007199254740993), s("a")), (i(9007199254740992), s("b"))])
+    let v = load("9007199254740993: a\n9007199254740992.0: b\n")?
+    assert v == map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))])
+    let v = load("9007199254740992.0: a\n9007199254740993: b\n")?
+    assert v == map([(f(9007199254740992.0), s("a")), (i(9007199254740993), s("b"))])
+    // Python equality: -0.0 == 0, True == 1 == 1.0 (first key position, last value).
+    assert load("-0.0: a\n0: b\n")? == map([(f(-0.0), s("b"))])
+    assert load("1: a\n1.0: b\ntrue: c\n")? == map([(i(1), s("c"))])
+    // Big ints compare exactly with floats: 10**20 == 1.0e+20, 10**25 != 1.0e+25.
+    assert load("100000000000000000000: a\n1.0e+20: b\n")? == map([(Value.Big { digits: "100000000000000000000" }, s("b"))])
+    let v = load("100000000000000000000: a\n1.0e+25: b\n")?
+    assert v == map([(Value.Big { digits: "100000000000000000000" }, s("a")), (f(1.0e25), s("b"))])
+    // Sorting for dump compares ints with floats exactly too (float 2^53 before int 2^53+1).
+    assert dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))? == "9007199254740992.0: b\n9007199254740993: a\n"
+    let back = load(dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))?)?
+    assert back == map([(f(9007199254740992.0), s("b")), (i(9007199254740993), s("a"))])
+}
+
 test "converts to and from kit values" {
     let v = load("a: 1\nb: ['x', null]\nc: 2024-01-02\n")?
     let k = Value.to_kit(v)

@@ -88,11 +88,21 @@ def ystr():
     return "".join(R.choice("abcñ 🗺\n\t'\"\\:#-") for _ in range(R.randrange(0, 10)))
 
 
+YAML_INTS = [0, 1, -1, 42, -10**6, 2**63 - 1, -(2**63), 2**63, -(2**63) - 1, 10**25, -10**25,
+             2**53 - 1, 2**53, 2**53 + 1, 2**53 + 2, -(2**53), -(2**53) - 1, -(2**53) + 1]
+
+
 def yfloat():
     return R.choice([
-        0.0, -0.0, 1.0, -5.5, 3.14159, 1e20, 1e-7, -2.5e-8, 123456.789,
+        0.0, -0.0, 1.0, -1.0, 3.0, -5.5, 3.14159, 1e20, -1e20, 1e25, -1e25, 1e-7, -2.5e-8, 123456.789,
+        float(2**53), float(2**53 + 2), float(-(2**53)), float(2**53 - 2), float(2**63), float(-(2**63)),
+        float(2**64), -float(2**64), float(2**53 + 4), 9007199254740992.0,
         float("inf"), float("-inf"), float("nan"),
     ])
+
+
+def yint():
+    return R.choice(YAML_INTS)
 
 
 def yval(depth=3):
@@ -105,7 +115,7 @@ def yval(depth=3):
     if k == "bool":
         return R.choice([True, False])
     if k == "int":
-        return R.choice([0, 1, -1, 42, -10**6, 2**63 - 1, -(2**63), 10**25, -10**25])
+        return yint()
     if k == "float":
         return yfloat()
     if k == "str":
@@ -142,7 +152,7 @@ def ykey():
     if k == "str":
         return ystr()
     if k == "int":
-        return R.choice([0, 1, -1, 42, 10**25])
+        return yint()
     if k == "float":
         return yfloat()
     if k == "bool":
@@ -201,6 +211,9 @@ def add_yaml_cases():
         "a: \"tab\\there\"\n", "a: [1, {b: 2, c: [3]}]\n", "a: 🗺\n",
         "- - '" + chr(0x2028) + "  |'\n", "k: ['" + chr(0x2028) + "  |']\n",
         "? '" + chr(0x2028) + "  |'\n: 1\n", "k:\n  - '" + chr(0x2028) + "  |'\n",
+        "9007199254740993: a\n9007199254740992: b\n", "9007199254740993: a\n9007199254740992.0: b\n",
+        "-0.0: a\n0: b\n", "1: a\n1.0: b\ntrue: c\n",
+        "100000000000000000000: a\n1.0e+20: b\n", "100000000000000000000: a\n1.0e+25: b\n",
         "=: 1\n", "? =\n: 2\n", "x:\n  =: 1\n", "- {= : 1}\n", "!!value y: 1\n",
         "a: &x 1\nb: *x\n",
     ]

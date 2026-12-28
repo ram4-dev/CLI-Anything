@@ -41,13 +41,22 @@ priv fn check_collection_tag(tag: Option<str>, want: str) -> () fails { Error } 
     }
 }
 
-priv fn numeric_key(v: Value) -> Option<f64> {
+/// What Python's `==` sees for a `bool` or `int`: an exact i64.
+priv fn int_key(v: Value) -> Option<i64> {
     match v {
-        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
-        .Int { value } => .Some(value.to_f64()),
-        .Float { value } => .Some(value),
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        .Int { value } => .Some(value),
         _ => .None,
     }
+}
+
+/// The i64 a float equals exactly: finite, no fraction, inside i64. Python's `int == float` is exact,
+/// so 9007199254740993 does not equal 9007199254740992.0 (they only look equal in f64).
+priv fn float_exact_i64(f: f64) -> Option<i64> {
+    if !std.f64.is_finite(f) { return .None }
+    if std.f64.trunc(f) != f { return .None }
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { return .None }
+    .Some(std.f64.to_i64(f))
 }
 
 priv fn key_equal(a: Value, b: Value) -> bool {
@@ -56,15 +65,95 @@ priv fn key_equal(a: Value, b: Value) -> bool {
         (.Str { value: x }, .Str { value: y }) => x == y,
         (.Date { text: x }, .Date { text: y }) => x == y,
         (.DateTime { text: x }, .DateTime { text: y }) => x == y,
-        (.Bool { .. }, .Bool { .. }) => numeric_key(a) == numeric_key(b),
-        (.Int { .. }, .Int { .. }) => numeric_key(a) == numeric_key(b),
-        (.Float { .. }, .Float { .. }) => numeric_key(a) == numeric_key(b),
         (.Big { digits: x }, .Big { digits: y }) => x == y,
+        (.Float { value: x }, .Float { value: y }) => return x == y,
         _ => {
-            if numeric_key(a) is .Some(x) && numeric_key(b) is .Some(y) { return x == y }
+            // int/bool against int/bool: exact integers.
+            match (int_key(a), int_key(b)) {
+                (.Some(x), .Some(y)) => return x == y,
+                _ => (),
+            }
+            // int/bool against float: equal only when the float is that exact integer.
+            match (int_key(a), b) {
+                (.Some(x), .Float { value: f }) => return float_exact_i64(f) is .Some(z) && x == z,
+                _ => (),
+            }
+            match (a, int_key(b)) {
+                (.Float { value: f }, .Some(y)) => return float_exact_i64(f) is .Some(z) && y == z,
+                _ => (),
+            }
+            // Big against Float: Python compares the float exactly with the big integer.
+            match (a, b) {
+                (.Big { digits }, .Float { value: f }) => {
+                    if std.f64.is_nan(f) { return false }
+                    let n = std.bigint.BigInt.parse(digits) catch { _ => return false }
+                    return bigint_float_cmp(n, f) == Ordering.Equal
+                },
+                (.Float { value: f }, .Big { digits: d }) => {
+                    if std.f64.is_nan(f) { return false }
+                    let n = std.bigint.BigInt.parse(d.clone()) catch { _ => return false }
+                    return bigint_float_cmp(n, f) == Ordering.Equal
+                },
+                _ => (),
+            }
             false
         },
     }
+}
+
+/// Compares an exact i64 with a float the way Python does: exactly, not through f64. NaN compares
+/// Equal here (neither less nor greater), as the caller only needs a sort order.
+priv fn cmp_int_float(n: i64, f: f64) -> Ordering {
+    if std.f64.is_nan(f) { return Ordering.Equal }
+    if f > 0.0 && std.f64.is_infinite(f) { return Ordering.Less }
+    if f < 0.0 && std.f64.is_infinite(f) { return Ordering.Greater }
+    let t = std.f64.trunc(f)
+    if t >= 9223372036854775808.0 { return Ordering.Less }
+    if t < -9223372036854775808.0 { return Ordering.Greater }
+    let ti: i64 = std.f64.to_i64(t)
+    if n < ti { return Ordering.Less }
+    if n > ti { return Ordering.Greater }
+    if f > t { return Ordering.Less }
+    if f < t { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn bigint_cmp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Ordering {
+    let d = std.bigint.BigInt.sub(a.clone(), b.clone())
+    if std.bigint.BigInt.is_zero(d) { return Ordering.Equal }
+    if std.bigint.BigInt.is_neg(d) { return Ordering.Less }
+    Ordering.Greater
+}
+
+/// The exact big integer a Bool, Int or Big holds; None for Float and other kinds.
+priv fn integer_bigint(v: Value) -> Option<std.bigint.BigInt> {
+    match v {
+        .Bool { value } => .Some(std.bigint.BigInt.from_i64(if value { 1 } else { 0 })),
+        .Int { value } => .Some(std.bigint.BigInt.from_i64(value)),
+        .Big { digits } => .Some(std.bigint.BigInt.parse(digits) catch { _ => return .None }),
+        _ => .None,
+    }
+}
+
+/// Compares a Big (outside i64) with a float exactly the way Python does. NaN compares Equal here.
+priv fn bigint_float_cmp(n: std.bigint.BigInt, f: f64) -> Ordering {
+    if std.f64.is_nan(f) { return Ordering.Equal }
+    if std.f64.is_infinite(f) { return if f > 0.0 { Ordering.Less } else { Ordering.Greater } }
+    // A Big is outside i64: its magnitude is at least 2^63.
+    if f > -9223372036854775808.0 && f < 9223372036854775808.0 {
+        if std.bigint.BigInt.is_neg(n) { return Ordering.Less }
+        return Ordering.Greater
+    }
+    // |f| >= 2^63: a finite float is an integer; write it as m * 2^e (m positive magnitude).
+    let bits: u64 = f.to_bits()
+    let neg = (bits >> 63u32) != 0u64
+    let exp_raw: u64 = (bits >> 52u32) & 0x7ffu64
+    let frac: u64 = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_raw == 0u64 { frac } else { frac | 4503599627370496u64 }
+    let e: u64 = if exp_raw < 1075u64 { return if neg { Ordering.Less } else { Ordering.Greater } } else { exp_raw - 1075u64 }
+    let shifted = std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e)
+    let target = if neg { std.bigint.BigInt.neg(shifted) } else { shifted }
+    bigint_cmp(n, target)
 }
 
 priv fn put_entry(mut entries: Vec<(Value, Value)>, key: Value, value: Value) {
