@@ -115,6 +115,9 @@ test "floats and long keys follow PyYAML" {
     assert load("a: [ 1, 2 ]")? == map([(s("a"), list([i(1), i(2)]))])
     let err = try { load("a: [\n 1\n]")?; false } catch { Error { kind, .. } => kind == "YAMLError" }
     assert err
+    // A bare `=` is PyYAML's `value` tag, which its SafeLoader has no constructor for.
+    let eq = try { load("a: =")?; false } catch { Error { kind, message } => kind == "ConstructorError" && message.contains("value") }
+    assert eq
 }
 
 test "converts to and from kit values" {
