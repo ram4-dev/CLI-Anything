@@ -123,3 +123,41 @@ CASES.append(("stderr on success is dropped", [fake(stdout="ok\n", stderr="aviso
     fake(stderr="solo aviso\n"), ["validate", "w2"], fake(stdout="salida\n", stderr="warn1\nwarn2\n"), ["guide", "--json"]]))
 PIPE = ("sh", f'printf %s \'{{"title":"desde stdin"}}\' | "{RUN}" edit update-node -f w.yaml --id code1 --data-file /dev/stdin > out.txt 2> err.txt; echo $? > rc.txt')
 CASES.append(("stdin is inherited", [fake(stdin=True, stdout="listo\n"), PIPE]))
+CTRL = r"""import os, signal, subprocess, time
+from pathlib import Path
+proc = subprocess.Popen([__RUN__, "inspect", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+deadline = time.time() + 5
+while not Path("started").exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path("started").read_text())
+os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+alive = True
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        alive = False
+for name in ("started",):
+    try:
+        Path(name).unlink()
+    except FileNotFoundError:
+        pass
+Path("result.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive_child={alive}\n")
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("ctrl-c aborts and kills upstream", [("write", "ctrl.py", CTRL),
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl.py")]))

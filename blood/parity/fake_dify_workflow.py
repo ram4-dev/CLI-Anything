@@ -5,6 +5,8 @@ from pathlib import Path
 
 FAKE = json.loads(Path("fake.json").read_text()) if Path("fake.json").exists() else {}
 HOME = Path(os.environ["HOME"])
+if FAKE.get("ignore_sigint"):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 want_stdin = FAKE.get("stdin", False)
 data = sys.stdin.buffer.read() if want_stdin else b""
 
@@ -27,6 +29,11 @@ sys.stdout.buffer.write(payload("stdout"))
 sys.stdout.buffer.flush()
 sys.stderr.buffer.write(payload("stderr"))
 sys.stderr.buffer.flush()
+if "marker" in FAKE:
+    Path(FAKE["marker"]).write_text(str(os.getpid()))
+if "sleep" in FAKE:
+    import time
+    time.sleep(float(FAKE["sleep"]))
 if "signal" in FAKE:
     os.kill(os.getpid(), int(FAKE["signal"]))
 sys.exit(int(FAKE.get("code", 0)))

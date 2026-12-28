@@ -57,13 +57,38 @@ fn finish(status: std.sys.Exit, stdout: str, stderr: str) -> kit.Outcome fails {
     kit.Outcome.Done { out: if printed.is_empty() { "" } else { "$printed\n" } }
 }
 
-/// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`.
-fn run_with_input(argv: Vec<str>) -> kit.Outcome needs { std.sys.Process } fails { kit.Fail } {
+fn aborted() -> kit.Outcome { kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+    got is .Some(.Int)
+}
+
+/// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`, plus Ctrl-C.
+fn run_with_input(argv: Vec<str>) -> kit.Outcome needs { std.sys.Process, std.sys.Signals } fails { kit.Fail } {
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false }
-    let child = std.sys.spawn_io(cmd, opts) catch { e => fail kit.os_fail(e) }
-    let out = std.sys.IoChild.close(move child) catch { e => fail kit.os_fail(e) }
+    let child = std.sys.spawn_io(cmd, opts) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let stopped = false
+    while true {
+        if interrupted(watch) { stopped = true; break }
+        let exited = std.sys.IoChild.wait_within(mut child, 50_000_000) catch { e => { std.sys.IoChild.abort(move child); close_watch(move watch); fail kit.os_fail(e) } }
+        if interrupted(watch) { stopped = true; break }
+        if exited is .Some(_) { break }
+    }
+    if stopped {
+        std.sys.IoChild.abort(move child)
+        close_watch(move watch)
+        return aborted()
+    }
+    let out = std.sys.IoChild.close(move child) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    close_watch(move watch)
     finish(out.status, out.stdout, out.stderr)?
 }
 
@@ -97,25 +122,43 @@ fn forward_bytes(base: Vec<str>, logical: Vec<str>) -> Vec<std.bytes.Bytes> need
 fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
 
 /// Runs a non-UTF-8 argv through RawCommand: stdout pipe, stderr to a private temp file, stdin inherited.
-fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals } fails { kit.Fail } {
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
     let cmd = std.sys.RawCommand.new(move argv)
     let (pid, nonce) = std.sys.Fs.temp_seed("")
     let err_path = "${std.sys.temp_dir()}/cli-anything-dify-${pid}-${nonce}.err"
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
-    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { discard(err_path); fail kit.os_fail(e) } }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
     let stdout = std.bytes.Bytes.new()
-    while true {
-        let n = std.sys.ReadPipeChild.read_some(mut child, mut stdout) catch { e => { std.sys.ReadPipeChild.abort(move child); discard(err_path); fail kit.os_fail(e) } }
-        if n == 0 { break }
+    let done = false
+    let stopped = false
+    while !done && !stopped {
+        if interrupted(watch) { stopped = true; break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut stdout, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); close_watch(move watch); discard(err_path); fail kit.os_fail(e) }
+        if timed { continue }
+        if n == 0 { done = true }
     }
-    let status = std.sys.ReadPipeChild.close(move child) catch { e => { discard(err_path); fail kit.os_fail(e) } }
+    if stopped {
+        std.sys.ReadPipeChild.abort(move child)
+        close_watch(move watch)
+        discard(err_path)
+        return aborted()
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
     let err_bytes: Vec<u8> = std.sys.Fs.read(err_path) catch { _ => Vec.new() }
     discard(err_path)
+    close_watch(move watch)
     finish(status, std.text.from_utf8_lossy(stdout.view_of()), std.text.from_utf8_lossy(err_bytes))?
 }
 
 /// Runs the upstream CLI for this command and its forwarded arguments.
-fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals } fails { kit.Fail, kit.Exit } {
     if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
     let base = upstream()?
     let logical: Vec<str> = []
@@ -133,7 +176,7 @@ fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.
 }
 
 /// The run inside the common startup: the version, then the command.
-fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
     if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-dify-workflow, version $VERSION\n" }) }
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     try {
