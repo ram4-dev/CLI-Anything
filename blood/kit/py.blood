@@ -460,7 +460,7 @@ fn merge_lo(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fai
             }
             s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1
             if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
-            let b = gallop_right(s, s.order.clone(), s.keys[tmp[ip.to_u64()]].clone(), jp, nb, 0)?
+            let b = gallop_left(s, s.order.clone(), s.keys[tmp[ip.to_u64()]].clone(), jp, nb, 0)?
             bcount = b
             if b > 0 {
                 for t in 0..b { s.order[(dest + t).to_u64()] = s.order[(jp + t).to_u64()].clone() }

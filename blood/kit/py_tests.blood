@@ -134,7 +134,7 @@ test "str_repr escapes exactly what Python's repr escapes, in every plane" {
     for c in cases { assert str_repr(c.0) == c.1 }
 }
 
-test "sorted_by sorts like CPython on runs, reversals and 64..2000 keys, and keeps every element" {
+test "sorted_by keeps every element and orders keys on runs, reversals and 64..2000 keys" {
     // Every element once, in order: distinct values, long runs, reversed runs, sawtooth, duplicates.
     let shapes: Vec<Vec<i64>> = [
         i64_lit(move [5, 3, 1]), i64_lit(move [1, 2, 3, 4, 5]), i64_lit(move [5, 4, 3, 2, 1]),
@@ -172,6 +172,50 @@ fn i64_step(from: i64, to: i64, step: i64) -> Vec<i64> { let out: Vec<i64> = [];
 fn i64_rev(from: i64, to: i64) -> Vec<i64> { let out: Vec<i64> = []; let i = to - 1; while i >= from { out.push(i); i -= 1 }; out }
 fn i64_mod(m: i64, n: i64) -> Vec<i64> { let out: Vec<i64> = []; for i in 0..n { out.push(i % m) }; out }
 fn i64_perm(n: i64) -> Vec<i64> { let out: Vec<i64> = []; for i in 0..n { out.push((i * 37) % n) }; out }
+
+
+/// The message `sorted_by` fails with on `keys` (items are their indices).
+fn sort_error(keys: Vec<Value>) -> str {
+    let items: Vec<Value> = []
+    for i in 0..keys.len() { items.push(int(i.to_i64())) }
+    try { let _ = sorted_by(items, keys)?; "" } catch { Fail { message, .. } => message.clone() }
+}
+
+test "sorted_by orders equal keys like CPython: from the earlier run first, across ints, floats and bools" {
+    // Two sorted runs of 32 and 96 keys, ints then floats with the same values: merge_lo gallops over equal keys,
+    // and CPython keeps first-run elements before equal ones from the second run.
+    let keys: Vec<Value> = []
+    for _ in 0..8 { keys.push(int(1)) }
+    for _ in 0..10 { keys.push(int(2)) }
+    for _ in 0..14 { keys.push(int(3)) }
+    keys.push(float(0.0))
+    for _ in 0..10 { keys.push(float(1.0)) }
+    for _ in 0..40 { keys.push(float(2.0)) }
+    for _ in 0..45 { keys.push(float(3.0)) }
+    let items: Vec<Value> = []
+    for i in 0..keys.len() { items.push(int(i.to_i64())) }
+    let got = sorted_by(items, keys)?
+    let want: Vec<i64> = [32, 0, 1, 2, 3, 4, 5, 6, 7, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127]
+    assert got.len() == 128
+    for i in 0..128 { assert got[i].as_i64() == want[i] }
+    // 0, False and 0.0 compare equal in Python and sorted is stable: the order they came in stays.
+    let names: Vec<Value> = [text("a"), text("b"), text("c"), text("d")]
+    assert show(list(sorted_by(names.clone(), [int(0), float(0.0), boolean(false), int(0)])?)) == "['a', 'b', 'c', 'd']"
+    assert show(list(sorted_by(names, [boolean(true), float(1.0), int(1), float(1.0)])?)) == "['a', 'b', 'c', 'd']"
+    // The pair a TypeError names depends on the comparison order; these are CPython 3.12's words.
+    let with_none: Vec<Value> = []
+    for i in 0..65 { with_none.push(int(i.to_i64())) }
+    with_none[0] = .Null
+    assert sort_error(with_none) == "'<' not supported between instances of 'int' and 'NoneType'"
+    let with_none2: Vec<Value> = []
+    for i in 0..65 { with_none2.push(int(i.to_i64())) }
+    with_none2[40] = .Null
+    assert sort_error(with_none2) == "'<' not supported between instances of 'NoneType' and 'int'"
+    let with_text: Vec<Value> = []
+    for i in 0..70 { with_text.push(int((i % 5).to_i64())) }
+    with_text[50] = text("x")
+    assert sort_error(with_text) == "'<' not supported between instances of 'str' and 'int'"
+}
 
 test "equal on NaN: unequal on its own, equal inside lists and dicts as JSON gives them" {
     let nan = float(0.0 / 0.0)
