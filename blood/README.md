@@ -5,10 +5,10 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | Folder | What |
 |---|---|
 | `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
-| `net/` | One buffered HTTP request, over `pkg/http` |
+| `net/` | HTTP as the Python harnesses use it: query parameters, headers, JSON, forms, multipart, auth, redirects, cookies, charset text, streaming lines and downloads, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
-| `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files |
+| `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
 | `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
 ```bash
@@ -19,7 +19,7 @@ blood/verify.sh [NAME...]   # everything a change must pass; without names, what
 ```
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
-The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt` (plus an adapter's `requirements.txt`). Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
+The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt` (plus adapter or tool requirements passed with `--with FILE`, as `parity/run.sh` does with `adapters/NAME/requirements.txt`). Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it. Usage: `tools/py.sh [--with FILE]... [--pythonpath DIR] python SCRIPT ARGS...`; each `--with FILE` adds a requirements file besides `tools/requirements.txt`, for a fuzzer or tool that pins its own dependencies: `tools/py.sh --with PATH/requirements.txt python PATH/fuzz_<thing>.py`.
 
 `parity/blender_real.py` renders with real Blender through both versions and compares pixels.
 

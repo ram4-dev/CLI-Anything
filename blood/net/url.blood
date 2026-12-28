@@ -1,0 +1,425 @@
+/// URLs as requests prepares them: parse, percent-encode, remove dot segments, resolve redirects.
+namespace net
+
+pub struct Parts {
+    scheme: str,
+    host: str,
+    port: Option<u16>,
+    path: str,
+    query: Option<str>,
+    fragment: str,
+}
+
+// Allowed byte sets from urllib3's URL preparation (RFC 3986).
+priv fn unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn sub_delim(b: u8) -> bool {
+    b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+}
+
+priv fn path_allowed(b: u8) -> bool {
+    unreserved(b) || sub_delim(b) || b == ':' || b == '@' || b == '/'
+}
+
+priv fn query_allowed(b: u8) -> bool {
+    path_allowed(b) || b == '?'
+}
+
+priv fn userinfo_allowed(b: u8) -> bool {
+    unreserved(b) || sub_delim(b) || b == ':'
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    b - 'A' + 10u8
+}
+
+priv fn is_alnum_ascii(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// urllib3's `_encode_invalid_chars`: encode bytes the component doesn't allow, keeping valid %XX.
+priv fn encode_component(s: str, allowed: u8 -> bool) -> str {
+    let bs: [u8] = s
+    let pct_total: u64 = 0
+    let pct_valid: u64 = 0
+    let i: u64 = 0
+    while i < bs.len {
+        if bs[i] == '%' {
+            pct_total += 1
+            if i + 2u64 < bs.len && is_hex(bs[i + 1u64]) && is_hex(bs[i + 2u64]) { pct_valid += 1 }
+        }
+        i += 1u64
+    }
+    let keep_pct: bool = pct_total == pct_valid
+    let out: str = std.text.with_capacity(s.len)
+    let at: u64 = 0
+    while at < bs.len {
+        let b: u8 = bs[at]
+        if b == '%' && at + 2u64 < bs.len && is_hex(bs[at + 1u64]) && is_hex(bs[at + 2u64]) {
+            if !keep_pct { out.push("%25") } else { out.push_byte('%') }
+            out.push_byte(std.text.ascii_upper(bs[at + 1u64]))
+            out.push_byte(std.text.ascii_upper(bs[at + 2u64]))
+            at += 3u64
+            continue
+        }
+        if b < 128u8 && allowed(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+        at += 1u64
+    }
+    out
+}
+
+/// Python's quote(s, safe=...): bytes outside the set become %XX uppercase.
+priv fn quote_bytes(s: str, keep_percent: bool) -> str {
+    let bs: [u8] = s
+    let out: str = std.text.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        let safe: bool = unreserved(b) || b == '/' || b == '!' || b == '#' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+            || b == '*' || b == '+' || b == ',' || b == ':' || b == ';' || b == '=' || b == '?' || b == '@' || b == '[' || b == ']'
+            || (keep_percent && b == '%')
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+/// requests' unquote_unreserved; None when there is an invalid percent escape.
+/// Non-ASCII bytes pass through as raw UTF-8 bytes (the result is read back as UTF-8).
+priv fn unquote_unreserved(s: str) -> Option<str> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity_u8(bs.len)
+    let i: u64 = 0
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b == '%' {
+            if i + 2u64 < bs.len && is_alnum_ascii(bs[i + 1u64]) && is_alnum_ascii(bs[i + 2u64]) {
+                if is_hex(bs[i + 1u64]) && is_hex(bs[i + 2u64]) {
+                    let value: u8 = (hex_val(bs[i + 1u64]) << 4u8) | hex_val(bs[i + 2u64])
+                    if unreserved(value) {
+                        out.push_byte(value)
+                    } else {
+                        out.push_byte('%')
+                        out.push_byte(bs[i + 1u64])
+                        out.push_byte(bs[i + 2u64])
+                    }
+                    i += 3u64
+                    continue
+                }
+                return Option.None
+            }
+            out.push_byte('%')
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    Option.Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// requests' requote_uri: decode unreserved escapes, then quote everything not allowed.
+pub fn requote_uri(uri: str) -> str {
+    match unquote_unreserved(uri) {
+        .Some(decoded) => quote_bytes(decoded, true),
+        .None => quote_bytes(uri, false),
+    }
+}
+
+priv fn remove_dot_segments(path: str) -> str {
+    if !path.contains("/.") && !path.starts_with(".") { return path.clone() }
+    let segments: Vec<str> = path.split("/")
+    let out: Vec<str> = []
+    for seg in segments {
+        if seg == "." { continue }
+        if seg != ".." {
+            out.push(seg.clone())
+        } else if !out.is_empty() {
+            let _ = out.pop() ?? ""
+        }
+    }
+    if path.starts_with("/") && (out.is_empty() || !out[0].is_empty()) { out.insert(0u64, "") ?? () }
+    if path.ends_with("/.") || path.ends_with("/..") { out.push("") }
+    std.text.join(out, "/")
+}
+
+priv fn leading_trim(s: str) -> str {
+    let bs: [u8] = s
+    let at: u64 = 0
+    while at < bs.len && (bs[at] == 32u8 || (bs[at] >= 9u8 && bs[at] <= 13u8)) { at += 1u64 }
+    s[at..s.len].clone()
+}
+
+pub fn strip_fragment(url: str) -> str {
+    let pos = url.find("#") catch { std.NotFound { .. } => return url.clone() }
+    url[0..pos].clone()
+}
+
+pub fn fragment_of(url: str) -> str {
+    let pos = url.find("#") catch { std.NotFound { .. } => return "" }
+    url[pos + 1u64..url.len].clone()
+}
+
+/// Splits `scheme://[user[:pass]@]host[:port]/path?query#fragment` into its pieces and the
+/// percent-decoded userinfo, without any encoding yet.
+pub fn split_url(raw: str) -> (Parts, Option<(str, str)>) fails { Error } {
+    let s: str = leading_trim(raw).clone()
+    let bytes: [u8] = s
+    // Scheme: letters/digits/+-. before ':'.
+    let colon = s.find(":") catch { std.NotFound { .. } => fail Error.Other { detail: "invalid URL" } }
+    for i in 0..colon {
+        let b: u8 = bytes[i]
+        let ok: bool = if i == 0u64 { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') } else { is_alnum_ascii(b) || b == '+' || b == '-' || b == '.' }
+        if !ok { fail Error.Other { detail: "invalid URL" } }
+    }
+    let scheme: str = std.text.ascii_lower_str(s[0..colon].clone())
+    if scheme != "http" && scheme != "https" { fail Error.Other { detail: "invalid URL: only http and https" } }
+    if colon + 2u64 >= s.len || bytes[colon + 1u64] != '/' || bytes[colon + 2u64] != '/' { fail Error.Other { detail: "invalid URL" } }
+    let rest: str = s[colon + 3u64..s.len].clone()
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority: str = rest[0..auth_end].clone()
+    let tail: str = rest[auth_end..rb.len].clone()
+    if authority.is_empty() { fail Error.Other { detail: "invalid URL: no host" } }
+    let ab: [u8] = authority
+    let at_pos: Option<u64> = loop (i: u64 = 0u64, found: Option<u64> = Option.None) {
+        if i >= ab.len { break found }
+        if ab[i] == '@' { continue(i + 1u64, Option.Some(i)) }
+        continue(i + 1u64, found)
+    }
+    // requests' get_auth_from_url: a URL with a user and no password (`http://bob@host/`) gives
+    // ('', '') and is not used as basic auth; a password without a user (`:pw@`) is used.
+    let userinfo: Option<(str, str)> = match at_pos {
+        .Some(at) => {
+            let info: str = authority[0..at].clone()
+            // requests only uses userinfo as auth when both a user and a password part exist
+            // (`bob@` without the colon gives (None) -> ('','') and no auth; `bob:@` and `:pw@` do).
+            let has_colon: bool = info.contains(":")
+            if !has_colon { Option.None } else {
+                let info_pair = info.split_once(":") catch { std.NotFound { .. } => std.text.Pair { before: info.clone(), after: "".clone() } }
+                let (user, pass): (str, str) = (unquote_value(info_pair.before.clone()), unquote_value(info_pair.after.clone()))
+                if user.is_empty() && pass.is_empty() { Option.None } else { Option.Some((user, pass)) }
+            }
+        },
+        .None => Option.None,
+    }
+    let hostport_start: u64 = match at_pos { .Some(at) => at + 1u64, .None => 0u64 }
+    let hostport: str = authority[hostport_start..ab.len].clone()
+    if hostport.is_empty() { fail Error.Other { detail: "invalid URL: no host" } }
+    let hp: [u8] = hostport
+    let (host_raw, port_text): (str, Option<str>) = if hp[0] == '[' {
+        let close = hostport.find("]") catch { std.NotFound { .. } => fail Error.Other { detail: "invalid URL" } }
+        let inside: str = hostport[0..close + 1u64].clone()
+        let after: str = hostport[close + 1u64..hostport.len].clone()
+        if after.is_empty() { (inside, Option.None) } else if after.starts_with(":") {
+            (inside, Option.Some(after[1u64..after.len].clone()))
+        } else { fail Error.Other { detail: "invalid URL" } }
+    } else {
+        let cpos: u64 = hostport.find(":") catch { std.NotFound { .. } => return finish_split(scheme, hostport, Option.None, tail, userinfo)? }
+        (hostport[0..cpos].clone(), Option.Some(hostport[cpos + 1u64..hostport.len].clone()))
+    }
+    finish_split(scheme, host_raw, port_text, tail, userinfo)?
+}
+
+priv fn finish_split(scheme: str, host_raw: str, port_text: Option<str>, tail: str, userinfo: Option<(str, str)>) -> (Parts, Option<(str, str)>) fails { Error } {
+    for i in 0..host_raw.len {
+        let b: u8 = host_raw.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '/' || b == '?' || b == '#' || b == '\\' || b == '@' || b == '|' {
+            fail Error.Other { detail: "invalid URL: invalid character in host" }
+        }
+    }
+    let is_v6: bool = host_raw.starts_with("[")
+    let host: str = if is_v6 {
+        std.text.ascii_lower_str(host_raw)
+    } else if host_raw.is_ascii() {
+        std.text.ascii_lower_str(host_raw)
+    } else {
+        let encoded: str = std.url.domain_to_ascii(host_raw) catch { _ => fail Error.Other { detail: "invalid URL: invalid host name" } }
+        std.text.ascii_lower_str(encoded)
+    }
+    if host.is_empty() { fail Error.Other { detail: "invalid URL: no host" } }
+    let port: Option<u16> = match port_text {
+        .None => Option.None,
+        .Some(text) => if text.is_empty() { Option.None } else {
+            let n: u64 = 0u64
+            for i in 0..text.len {
+                let b: u8 = text.byte(i)
+                if !(b >= '0' && b <= '9') { fail Error.Other { detail: "invalid URL: bad port" } }
+                n = n * 10u64 + (b - '0').to_u64()
+                if n > 65535u64 { fail Error.Other { detail: "invalid URL: bad port" } }
+            }
+            Option.Some(n.to_u16())
+        },
+    }
+    // Split fragment and query off the tail.
+    let frag_part = tail.split_once("#") catch { std.NotFound { .. } => std.text.Pair { before: tail.clone(), after: "".clone() } }
+    let (before_frag, fragment): (str, str) = (frag_part.before.clone(), frag_part.after.clone())
+    let query_pos: Option<u64> = try { Option.Some(before_frag.find("?")?) } catch { std.NotFound { .. } => Option.None }
+    let path_part: str = match query_pos {
+        .Some(at) => before_frag[0..at].clone(),
+        .None => before_frag.clone(),
+    }
+    let query: Option<str> = match query_pos {
+        .Some(at) => Option.Some(before_frag[at + 1u64..before_frag.len].clone()),
+        .None => Option.None,
+    }
+    let path: str = if path_part.is_empty() { "/".clone() } else { path_part.clone() }
+    (Parts { scheme: scheme.clone(), host, port, path, query, fragment }, userinfo.clone())
+}
+
+priv fn unquote_value(s: str) -> str {
+    let bytes: [u8] = s
+    let raw: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        if bytes[i] == '%' && i + 2u64 < bytes.len && is_hex(bytes[i + 1u64]) && is_hex(bytes[i + 2u64]) {
+            raw.push_byte((hex_val(bytes[i + 1u64]) << 4u8) | hex_val(bytes[i + 2u64]))
+            i += 3u64
+            continue
+        }
+        raw.push_byte(bytes[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Builds the URL requests would have in `PreparedRequest.url` from parts (no userinfo).
+pub fn url_from_parts(p: Parts) -> str {
+    let raw: str = std.text.with_capacity(p.host.len + p.path.len + 32u64)
+    raw.push(p.scheme)
+    raw.push("://")
+    raw.push(p.host)
+    match p.port {
+        .Some(n) => { raw.push(":"); std.text.push_u64(mut raw, n.to_u64()) },
+        .None => (),
+    }
+    raw.push(remove_dot_segments(p.path))
+    match p.query {
+        .Some(q) => if !q.is_empty() { raw.push("?"); raw.push(q) },
+        .None => (),
+    }
+    if !p.fragment.is_empty() { raw.push("#"); raw.push(p.fragment) }
+    raw
+}
+
+/// Encodes the parts the way urllib3 does (before requote_uri).
+pub fn encoded_parts(p: Parts) -> Parts {
+    let path: str = encode_component(remove_dot_segments(p.path), path_allowed)
+    let query: Option<str> = match p.query { .Some(q) => Option.Some(encode_component(q, query_allowed)), .None => Option.None }
+    let fragment: str = encode_component(p.fragment, query_allowed)
+    Parts { scheme: p.scheme.clone(), host: p.host.clone(), port: p.port, path, query, fragment }
+}
+
+/// Parses a URL and returns the requests-normalized form (still without params/appended data).
+/// Also returns its pieces so callers can append a query string before the final requote.
+pub fn parse_normalized(raw: str) -> (Parts, Option<(str, str)>) fails { Error } {
+    let (parts, auth): (Parts, Option<(str, str)>) = split_url(raw)?
+    (encoded_parts(parts), auth)
+}
+
+pub fn requote_parts(p: Parts) -> str {
+    requote_uri(url_from_parts(p))
+}
+
+/// The origin `scheme://host[:port]` of a URL, keeping an explicit port as written.
+pub fn origin_of(p: Parts) -> str {
+    let out: str = "${p.scheme}://${p.host}"
+    match p.port {
+        .Some(n) => { out.push(":"); std.text.push_u64(mut out, n.to_u64()) },
+        .None => (),
+    }
+    out
+}
+
+/// RFC 3986 relative resolution, then the same normalization requests gives a redirect target.
+/// `prev_frag` is the fragment carried when the Location has none; returns (url, new prev_frag).
+pub fn resolve_redirect(base_url: str, location: str, prev_frag: str) -> (str, str) fails { Error } {
+    let loc_pair = location.split_once("#") catch { std.NotFound { .. } => std.text.Pair { before: location.clone(), after: "".clone() } }
+    let (loc_no_frag, loc_frag): (str, str) = (loc_pair.before.clone(), loc_pair.after.clone())
+    let next_prev: str = if !loc_frag.is_empty() { loc_frag.clone() } else { prev_frag.clone() }
+    let loc: str = leading_trim(loc_no_frag)
+    // Does the location start with a scheme?
+    let has_scheme: bool = has_uri_scheme(loc)
+    let combined: str = if has_scheme {
+        loc.clone()
+    } else {
+        let (base, _): (Parts, Option<(str, str)>) = split_url(base_url)?
+        let origin: str = origin_of(base)
+        let base_path: str = encode_component(base.path, path_allowed)
+        let q: str = match base.query { .Some(qt) => "?$qt", .None => "" }
+        let out: str = origin.clone()
+        if loc.starts_with("//") {
+            out.push("${base.scheme}:$loc")
+            // This branch is already absolute; skip origin.
+            return resolve_absolute("${base.scheme}:$loc", next_prev)?
+        } else if loc.is_empty() {
+            out.push(base_path)
+            out.push(q)
+            out
+        } else if loc.starts_with("/") {
+            out.push(loc)
+            out
+        } else if loc.starts_with("?") {
+            out.push(base_path)
+            out.push(loc)
+            out
+        } else {
+            let slash = base_path.rfind("/") catch { std.NotFound { .. } => return fail Error.Other { detail: "invalid redirect" } }
+            out.push(base_path[0..slash + 1u64])
+            out.push(loc)
+            out
+        }
+    };
+    resolve_absolute(combined, next_prev)?
+}
+
+priv fn resolve_absolute(combined: str, next_prev: str) -> (str, str) fails { Error } {
+    // A Location with userinfo keeps no credentials here: the URL sent carries none.
+    let (stripped, _): (Parts, Option<(str, str)>) = split_url(combined)?
+    let encoded: Parts = encoded_parts(stripped)
+    let with_frag: Parts = Parts { scheme: encoded.scheme, host: encoded.host, port: encoded.port, path: encoded.path, query: encoded.query, fragment: encode_component(next_prev, query_allowed) }
+    let final: str = requote_uri(url_from_parts(with_frag))
+    (final, next_prev.clone())
+}
+
+priv fn has_uri_scheme(s: str) -> bool {
+    let colon = s.find(":") catch { std.NotFound { .. } => return false }
+    if colon == 0u64 { return false }
+    for i in 0..colon {
+        let b: u8 = s.byte(i)
+        let ok: bool = if i == 0u64 { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') } else { is_alnum_ascii(b) || b == '+' || b == '-' || b == '.' }
+        if !ok { return false }
+    }
+    // A colon after a slash or query belongs to the path.
+    let slash = s.find("/") ?? s.len
+    let question = s.find("?") ?? s.len
+    colon < slash && colon < question
+}
+
+/// The URL to dial: requests sends `Host` without a trailing dot (the URL keeps it in `.url`).
+pub fn dial_url(url: str) -> str {
+    let (parts, _): (Parts, Option<(str, str)>) = parse_normalized(url) catch { _ => return url.clone() }
+    if parts.host.len <= 1u64 || !parts.host.ends_with(".") { return url.clone() }
+    let bare: str = parts.host[0..parts.host.len - 1u64].clone()
+    let fixed: Parts = Parts { scheme: parts.scheme.clone(), host: bare, port: parts.port, path: parts.path.clone(), query: parts.query.clone(), fragment: parts.fragment.clone() }
+    url_from_parts(fixed)
+}
