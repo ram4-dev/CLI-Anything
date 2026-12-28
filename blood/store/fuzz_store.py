@@ -278,7 +278,7 @@ def gen_sqlite_ops():
             q = R.choice(bad)
             ops.append({"kind": "sql", "sql": q[0], "params": q[1]})
         elif c < 0.94:
-            ops.append({"kind": R.choice(["commit", "rollback"])})
+            ops.append({"kind": R.choice(["commit", "rollback", "begin"])})
         else:
             ops.append({"kind": "sql", "sql": R.choice([
                 "INSERT INTO t(name) VALUES(NULL)",
@@ -290,9 +290,41 @@ def gen_sqlite_ops():
     return ops
 
 
-def run_py_sqlite(path, ops):
+def gen_sqlite_ro_ops():
+    """Ops for a database opened read-only: reads work, valid writes fail as readonly."""
+    ops = [{"kind": "sql", "sql": "SELECT id, name FROM t ORDER BY id", "params": []}]
+    for _ in range(R.randint(3, 9)):
+        c = R.random()
+        if c < 0.35:
+            q = R.choice([
+                ("SELECT id, name, n, k FROM t ORDER BY id", []),
+                ("SELECT name FROM t WHERE id = ?", [R.randint(1, 5)]),
+                ("SELECT COUNT(*) AS c FROM t", []),
+                ("SELECT name AS label, n FROM t WHERE name = ?", [R.choice(SQLITE_NAMES)]),
+            ])
+            ops.append({"kind": "sql", "sql": q[0], "params": q[1]})
+        elif c < 0.55:
+            ops.append({"kind": "sql", "sql": "INSERT INTO t(name, n, k) VALUES(?, ?, ?)",
+                        "params": [R.choice(SQLITE_NAMES), R.choice([None, 0, 1.5]), R.choice([None, "ok"])]})
+        elif c < 0.68:
+            ops.append({"kind": "sql", "sql": "UPDATE t SET n = ? WHERE id = ?", "params": [1.5, R.randint(1, 4)]})
+        elif c < 0.76:
+            ops.append({"kind": "sql", "sql": "DELETE FROM t WHERE id = ?", "params": [R.randint(1, 5)]})
+        elif c < 0.84:
+            ops.append({"kind": "sql", "sql": R.choice(["CREATE INDEX ix ON t(name)", "DROP TABLE t", "PRAGMA user_version = 7"]), "params": []})
+        elif c < 0.92:
+            ops.append({"kind": R.choice(["commit", "rollback"]), "sql": "", "params": []})
+        else:
+            ops.append({"kind": "begin"})
+    return ops
+
+
+def run_py_sqlite(path, ops, ro=False):
     # CPython's statement cache reuses a failed cached statement's error; disable it.
-    conn = sqlite3.connect(path, cached_statements=0)
+    if ro:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, cached_statements=0)
+    else:
+        conn = sqlite3.connect(path, cached_statements=0)
     conn.row_factory = sqlite3.Row
     out = []
     for op in ops:
@@ -385,6 +417,33 @@ def add_sqlite_cases():
             return None
 
         add({"op": "sqlite", "path": blood_path, "mode": "rw", "ops": ops}, check)
+
+        # Every third case also replays read-only ops against the finished database opened read-only.
+        if idx % 3 == 0:
+            ro_ops = gen_sqlite_ro_ops()
+            ro_expected = run_py_sqlite(exp_path, ro_ops, ro=True)
+            def check_ro(got, expected=ro_expected, idx=idx, ops=ro_ops, exp_path=exp_path, blood_path=blood_path):
+                if "error" in got:
+                    return f"sqlite_ro {idx}: open error {got['error']}"
+                res = got.get("results")
+                if not isinstance(res, list) or len(res) != len(expected):
+                    return f"sqlite_ro {idx}: result count {len(res) if isinstance(res, list) else res} != {len(expected)}"
+                for i, ((exp, _), g) in enumerate(zip(expected, res)):
+                    if "error" in exp:
+                        if g.get("error") != exp["error"]:
+                            return f"sqlite_ro {idx} op {i} {ops[i]}: py={exp['error']!r} blood={g!r}"[:1500]
+                    elif "ok" in exp:
+                        if g.get("ok") is not True:
+                            return f"sqlite_ro {idx} op {i} {ops[i]}: expected ok, got {g!r}"
+                    else:
+                        if "error" in g:
+                            return f"sqlite_ro {idx} op {i} {ops[i]}: unexpected blood error {g['error']}"[:1500]
+                        if g.get("rows") != exp["rows"]:
+                            return f"sqlite_ro {idx} op {i} {ops[i]}: rows py={exp['rows']!r} blood={g.get('rows')!r}"[:1500]
+                        if g.get("changes") != exp["changes"]:
+                            return f"sqlite_ro {idx} op {i} {ops[i]}: changes py={exp['changes']} blood={g.get('changes')}"
+                return None
+            add({"op": "sqlite", "path": blood_path, "mode": "ro", "ops": ro_ops}, check_ro)
 
     # multi-statement error leaves CPython's connection with a stale error for later ops, so it gets its own case
     multi_ops = [
@@ -563,6 +622,43 @@ def add_toml_cases():
                 return f"toml_parse {idx}: py={expected!r} blood={got!r}"[:1800]
             return None
         add({"op": "toml_parse", "text": text}, check_parse)
+
+    # Insertions: set a missing path in documents where tomlkit's insertion layout is the same as
+    # ours (a missing path under a missing table is not compared: tomlkit raises NonExistentKey
+    # there and this layer inserts the table; README says so).
+    insert_cases = [
+        ("a = 1\n", ["z", "another"]),
+        ("# top\n\n[server]\nhost = 'a'\n", ["server.port", "server.z"]),
+        ("[t]\na = 1\n", ["z", "t.z"]),
+        ("[t]\na = 1\n\n[s]\nb = 2\n", ["t.z", "z"]),
+        ("a.b = 1\n", ["a.c"]),
+    ]
+    for idx in range(min(N, 25)):
+        text, paths = R.choice(insert_cases)
+        path = R.choice(paths)
+        mode = R.choice(["string", "int", "float", "bool"])
+        if mode == "string":
+            val = R.choice(TOML_STRINGS)
+        elif mode == "int":
+            val = R.randint(-50, 1000)
+        elif mode == "float":
+            val = R.choice([0.5, -2.25, 3.125])
+        else:
+            val = R.choice([True, False])
+        doc = tomlkit.parse(text)
+        segs = path.split(".")
+        cur = doc
+        for s in segs[:-1]:
+            cur = cur[s]
+        cur[segs[-1]] = val
+        expected_text = tomlkit.dumps(doc)
+        def check_ins(got, expected=expected_text, idx=idx, text=text, path=path, mode=mode, val=val):
+            if "error" in got:
+                return f"toml_insert {idx} {path} {mode}={val!r}: error {got['error']} on {text!r}"
+            if got.get("text") != expected:
+                return f"toml_insert {idx} {path} {mode}={val!r}: py={expected!r} blood={got.get('text')!r}"[:1800]
+            return None
+        add({"op": "toml_set", "text": text, "path": path, "mode": mode, "value": val}, check_ins)
 
     bad = "a = \n"
     try:
