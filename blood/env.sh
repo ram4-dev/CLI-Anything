@@ -57,8 +57,12 @@ _blood_env() {
   # variable or function of this shell reaches it, it sees no BASH_ENV or exported function, and nothing it does
   # can make this load fail. Only the two limits pass, and an empty string there means the default.
   c="$(command -v bash 2>/dev/null || :)"
-  case "$c" in /*) command env -i PATH="${PATH:-/usr/bin:/bin}" BLOOD_DB_TTL_H="${BLOOD_DB_TTL_H:-}" BLOOD_DB_MAX_GB="${BLOOD_DB_MAX_GB:-}" \
-    "$c" "$here/tools/db_gc" "$cache/db" "$BLOOD_DB_DIR" >/dev/null || : ;; esac
+  case "$c" in
+    /*) if [ -f "$here/tools/db_gc" ]; then
+      command env -i PATH="${PATH:-/usr/bin:/bin}" BLOOD_DB_TTL_H="${BLOOD_DB_TTL_H:-}" BLOOD_DB_MAX_GB="${BLOOD_DB_MAX_GB:-}" \
+        "$c" "$here/tools/db_gc" "$cache/db" "$BLOOD_DB_DIR" >/dev/null || :
+    fi ;;
+  esac
 }
 if _blood_env; then _blood_env_ok=1; else _blood_env_ok=0; fi
 unset -f _blood_env _blood_env_get 2>/dev/null || :

@@ -9,7 +9,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
-| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
+| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check; `db_gc` trims the compiler stores (see below) |
 
 ```bash
 . blood/env.sh          # downloads the pinned compiler once, checks it, sets its caches and trims the old ones
@@ -20,15 +20,21 @@ blood/verify.sh [NAME...]   # everything a change must pass; without names, what
 Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`. A store remembers the checkout
 it belongs to (`.checkout`) and when it was last used (`.used`), and how recently it was used is the newest of `.used`,
 the store folder and its direct entries, so a store a build is writing to is never taken for old, even when it comes
-from before this change or its shell loaded `env.sh` days ago. Sourcing `blood/env.sh` removes the stores of
-checkouts that are gone, the ones unused for more than `BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones
-while the total passes `BLOOD_DB_MAX_GB` gigabytes (4 by default, decimals allowed). It never removes the store of the
-shell loading it, nor one a running `blood` holds: the process list is read again right before each store goes, and the
-store is renamed to `db/.trash.<pid>.<time>` before the removal, so a build that starts at that moment does not find it;
-a leftover `.trash` of a shell that is gone is removed on the next load. A date that cannot be read or does not look
-real (before 2001, or ahead of the clock) is not trusted: the store stays, and when in doubt nothing goes. A `db/` that
-is a link is left alone. The limits compare wall-clock times, so a clock that jumps forward by more than the limit makes
-fresh stores look old. `tools/db_gc_test.sh` proves all this; `verify.sh` runs it.
+from before this change or its shell loaded `env.sh` days ago. Sourcing `blood/env.sh` records both for its own store
+and starts `tools/db_gc`, a bash program of its own with an empty environment (only `BLOOD_DB_TTL_H` and
+`BLOOD_DB_MAX_GB` pass), so no option, variable or function of the calling shell reaches it. `db_gc` runs at most once
+an hour per cache (a `.db_gc.stamp` in the cache folder), under a `.db_gc.lock`, so the loads in between only record
+their store and return. When it runs it removes the stores of checkouts that are gone, the ones unused for more than
+`BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones while the total passes `BLOOD_DB_MAX_GB` gigabytes (4 by
+default, decimals allowed). It never removes the store of the shell loading it, nor one a running `blood` holds:
+before each store goes it reads the process list again (a `blood --db` with an absolute or relative path, a link or
+`//`), and the store's date and checkout again, so a store just used stays; then the store is renamed to
+`db/.trash.<pid>.<time>` and removed, so a build that starts at that moment does not find it, and a leftover `.trash`
+of a run that is gone is removed on the next trim. A date that cannot be read or does not look real (before 2001,
+ahead of the clock, or longer than 12 digits) is not trusted: the store stays, and when in doubt nothing goes. A `db/`
+that is a link is left alone. Without `ps` and `/proc` (a very small container) it removes nothing and says so on
+stderr. The limits compare wall-clock times, so a clock that jumps forward by more than the limit makes fresh stores
+look old. `tools/db_gc_test.sh` proves all this in bash and zsh; `verify.sh` runs it.
 
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 

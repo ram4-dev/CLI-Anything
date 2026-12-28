@@ -149,31 +149,47 @@ cleanup() {
 }
 
 fresh_state() { # STORE NOW -> LAST_USE: the newest believable date inside it or empty; REPLY=1 when its checkout is gone
-  local st="$1" n2="$2" t p u out
+  local st="$1" n2="$2" t p u
   u=""
   if [ -f "$st/.used" ]; then IFS= read -r u < "$st/.used" 2>/dev/null || :; fi
   valid_ts "$u" "$n2"
   LAST_USE="$REPLY"
   find "$st" -maxdepth 1 -print0 2>/dev/null > "$tmp/fresh" || :
-  while IFS= read -r -d '' p; do
-    [ -n "$p" ] || continue
-    case "$statkind" in
-      c) out="$(stat -c %Y "$p" 2>/dev/null || :)";;
-      f) out="$(stat -f %m "$p" 2>/dev/null || :)";;
-      *) out="";;
-    esac
-    for t in $out; do
-      valid_ts "$t" "$n2"
-      if [ -n "$REPLY" ] && { [ -z "$LAST_USE" ] || [ "$REPLY" -gt "$LAST_USE" ]; }; then LAST_USE="$REPLY"; fi
-    done
-  done < "$tmp/fresh"
+  : > "$tmp/freshmt"
+  if [ -s "$tmp/fresh" ]; then
+    if [ "$statkind" = c ]; then
+      xargs -0 stat -c '%Y' < "$tmp/fresh" > "$tmp/freshmt" 2>/dev/null || :
+    else
+      xargs -0 stat -f '%m' < "$tmp/fresh" > "$tmp/freshmt" 2>/dev/null || :
+    fi
+  fi
+  while IFS= read -r t; do
+    valid_ts "$t" "$n2"
+    if [ -n "$REPLY" ] && { [ -z "$LAST_USE" ] || [ "$REPLY" -gt "$LAST_USE" ]; }; then LAST_USE="$REPLY"; fi
+  done < "$tmp/freshmt"
   p=""
   if [ -f "$st/.checkout" ]; then IFS= read -r p < "$st/.checkout" 2>/dev/null || :; fi
   if [ -n "$p" ] && [ ! -e "$p" ]; then REPLY=1; else REPLY=0; fi
 }
 
+normpath() { # PATH -> REPLY without //, /./ or /../
+  local p="$1" seg out=""
+  local IFS=/
+  set -f
+  for seg in $p; do
+    case "$seg" in
+      ''|.) ;;
+      ..) out="${out%/*}" ;;
+      *) out="$out/$seg" ;;
+    esac
+  done
+  set +f
+  [ -n "$out" ] || out="/"
+  REPLY="$out"
+}
+
 value_is_store() { # PID VALUE STORE_REAL STORE_BASE -> 0 when VALUE names that store, however it is written
-  local pid="$1" v="$2" real="$3" base="$4" cwd d
+  local pid="$1" v="$2" real="$3" base="$4" cwd cwdd d
   v="${v#\"}"; v="${v%\"}"
   [ -n "$v" ] || return 1
   case "$v" in
@@ -186,14 +202,20 @@ value_is_store() { # PID VALUE STORE_REAL STORE_BASE -> 0 when VALUE names that 
       if [ -n "$pid" ] && [ -r "/proc/$pid/cwd" ]; then
         cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || :)"
         if [ -n "$cwd" ]; then
-          d="$(cd -P "$cwd/$v" 2>/dev/null && pwd -P || :)"
+          cwdd="$cwd"
+          case "$cwdd" in *" (deleted)") cwdd="${cwdd% (deleted)}" ;; esac
+          d="$(cd -P "$cwdd/$v" 2>/dev/null && pwd -P || :)"
           if [ -n "$d" ]; then
             [ "$d" = "$real" ] && return 0
             return 1
           fi
+          # Its folder is gone (or cannot be entered): compare the path lexically instead.
+          normpath "$cwdd/$v"
+          [ "$REPLY" = "$real" ] && return 0
+          return 1
         fi
       fi
-      # A relative path we cannot resolve: keep the store when the value ends in its name.
+      # No working folder to resolve a relative value against (a process list without pids): doubt keeps.
       [ "${v##*/}" = "$base" ] && return 0
       return 1
       ;;
@@ -206,7 +228,7 @@ proc_mode() {
     proc|ps|none) PROC_MODE="$BLOOD_DB_GC_PROC"; return 0 ;;
   esac
   if [ -r /proc/self/cmdline ]; then PROC_MODE=proc; return 0; fi
-  if command -v ps >/dev/null 2>&1 && ps -A -ww -o pid=,args= >/dev/null 2>&1; then
+  if command -v ps >/dev/null 2>&1 && ps -A -ww -o pid= -o args= >/dev/null 2>&1; then
     PROC_MODE=ps
     return 0
   fi
@@ -240,9 +262,10 @@ in_use() { # STORE -> 0 when a live process holds it, or when we cannot tell (do
     return 1
   fi
   if [ "$PROC_MODE" = ps ]; then
-    ps -A -ww -o pid=,args= 2>/dev/null > "$tmp/ps" || :
+    ps -A -ww -o pid= -o args= 2>/dev/null > "$tmp/ps" || :
     if [ ! -s "$tmp/ps" ]; then return 0; fi
     while IFS= read -r line; do
+      line="${line#"${line%%[![:space:]]*}"}"
       [ -n "$line" ] || continue
       pid="${line%%[[:space:]]*}"
       case "$pid" in ''|*[!0-9]*) pid="" ;; esac
@@ -266,7 +289,7 @@ in_use() { # STORE -> 0 when a live process holds it, or when we cannot tell (do
         done
         cand="$val"
         while :; do
-          if [ -n "$cand" ] && value_is_store "" "$cand" "$real" "$base"; then return 0; fi
+          if [ -n "$cand" ] && value_is_store "$pid" "$cand" "$real" "$base"; then return 0; fi
           case "$cand" in
             *[[:space:]]*) cand="${cand%[[:space:]]*}" ;;
             *) break ;;
@@ -287,21 +310,11 @@ drop_one() { # NAME STATE PLANNED_USED -> removes the store if it is still safe;
   p="$db/$n"
   if [ ! -e "$p" ]; then REMOVED=1; return 0; fi
   if [ -L "$p" ] || [ ! -d "$p" ]; then return 0; fi
-  now2="$(date +%s 2>/dev/null || :)"
-  case "$now2" in ''|*[!0-9]*) now2="$now" ;; esac
-  fresh_state "$p" "$now2"; used2="$LAST_USE"; gone2="$REPLY"
-  [ -n "$used2" ] || return 0
-  [ "$used2" = "$planned" ] || return 0
-  [ "$used2" -lt "$now2" ] || return 0
-  age2=$(( now2 - used2 )); [ "$age2" -lt 0 ] && age2=0
-  if [ "$state" = drop ]; then
-    if [ "$gone2" != 1 ] && [ "$age2" -le "$ttl_limit" ]; then return 0; fi
-  elif [ "$state" != keep ]; then
-    return 0
-  fi
+  if [ "$state" != drop ] && [ "$state" != keep ]; then return 0; fi
+  # Look at the processes right before the store is renamed out of the way, and at its date and checkout right
+  # after them: a build that started in between, or a load that just refreshed the store, keeps it.
   if in_use "$p"; then return 0; fi
   if [ ! -e "$p" ]; then REMOVED=1; return 0; fi
-  # Look at the date, the checkout and the processes once more, right before the store is renamed out of the way.
   now2="$(date +%s 2>/dev/null || :)"
   case "$now2" in ''|*[!0-9]*) now2="$now" ;; esac
   fresh_state "$p" "$now2"; used2="$LAST_USE"; gone2="$REPLY"
@@ -312,7 +325,6 @@ drop_one() { # NAME STATE PLANNED_USED -> removes the store if it is still safe;
   if [ "$state" = drop ]; then
     if [ "$gone2" != 1 ] && [ "$age2" -le "$ttl_limit" ]; then return 0; fi
   fi
-  if in_use "$p"; then return 0; fi
   i=0
   while :; do
     cand="$db/.trash.$$.$now2"

@@ -1,21 +1,31 @@
 #!/usr/bin/env bash
-# db_gc_test.sh   proves the cache trim of blood/env.sh, on a folder of its own and never on the machine's cache.
+# db_gc_test.sh   proves the cache trim of blood/env.sh and tools/db_gc, on a folder of its own and never on the
+# machine's cache.
 #   - a store remembers its checkout (.checkout) and when it was last used (.used); how recently it was used is the
 #     newest of .used, the folder and its direct entries, so a store being written is never taken for old;
-#   - loading env.sh removes stores of checkouts that are gone, ones unused for longer than allowed, and the oldest
-#     ones while the total passes the size allowed; both limits come from the environment;
+#   - loading env.sh records its own store and calls tools/db_gc, a process of its own with no option, variable or
+#     function of the caller reaching it; the trim runs at most once an hour (stamp) and only one at a time (lock);
+#   - the trim removes stores of checkouts that are gone, ones unused for longer than allowed, and the oldest ones
+#     while the total passes the size allowed; both limits come from the environment;
 #   - it never removes the store it belongs to, nor one a compiler is using, nor anything that is not a directory of
 #     db/ with a numeric name; a bad limit, a path with spaces, a link or a cache reached in a funny way leave the
 #     rest alone;
-#   - stores without those files (the old ones) are dropped by the newest date inside them;
-#   - it works in bash and zsh, costs under 0.2 s when there is nothing to remove, and leaves the shell as it found it.
-# The stand-in compiler is a script named blood in a fake toolchain: it shows up in ps with --db DIR, as the real
-# one does, so the test can tell a store in use from one at rest without running a real compile.
+#   - stores without those files (the old ones) are dropped by the newest date inside them; a date we cannot
+#     believe keeps the store; the date and the processes are read again right before each removal, and a store is
+#     renamed to .trash.<pid>.<time> before it is removed;
+#   - it works in bash and zsh, also with set -e, set -u, noclobber, failglob, nullglob and IFS changed, keeps the
+#     load fast with 20 stores, and leaves the shell as it found it;
+#   - a real compiler is covered by the stand-in `blood` script in a fake toolchain (it shows up in the process
+#     list with --db DIR, as the real one does); a real compile is run alongside separately.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd -P)"   # blood/
 box="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/db-gc-test.XXXXXX")" && pwd -P)"
 kids=()
-cleanup() { for p in ${kids[@]+"${kids[@]}"}; do kill "$p" 2>/dev/null || true; done; rm -rf "$box"; }
+cleanup() {
+  for p in ${kids[@]+"${kids[@]}"}; do kill "$p" 2>/dev/null || true; done
+  if [ -f "$box/du-blood.pid" ]; then kill "$(cat "$box/du-blood.pid")" 2>/dev/null || true; fi
+  rm -rf "$box"
+}
 trap cleanup EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
 shells=(); for s in bash zsh; do command -v "$s" >/dev/null && shells+=("$s"); done
@@ -50,6 +60,7 @@ load() {
   ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' )
 }
 dbdir() { printf '%s/cache/cli-anything-blood/db' "$1"; }
+cachedir() { printf '%s/cache/cli-anything-blood' "$1"; }
 # store CO NAME KB AGE_SECONDS [GONE]: a store named NAME with KB of data, last used AGE_SECONDS ago; GONE=1 names a
 # checkout that does not exist. The folder, the files in it and .used are all put back in time.
 store() {
@@ -258,7 +269,7 @@ EOF
 want="buy milk|s|1|2|c|3|4|l|nm|5|u|6|7|pp|dd|8|9|10|so|r|st|tfff|pfff|oo|on|dbx|h|ca|to|ho|su|uv|us|co|mm|o|t2"
 cat > "$box/leftover.sh" <<'EOF'
 . "$1" >/dev/null 2>&1
-if [ -n "$ZSH_VERSION" ]; then print -l ${(k)functions}; else declare -F | sed 's/^declare -f //; s/^ *//'; fi | grep "_blood_env" | grep -v '^_blood_env_gc$' | grep -v '^_blood_env_drop$' | grep -v '^_blood_env_in_use$'
+if [ -n "$ZSH_VERSION" ]; then print -l ${(k)functions}; else declare -F | sed 's/^declare -f //; s/^ *//'; fi | grep "_blood_env" || true
 EOF
 cat > "$box/newvars.sh" <<'EOF'
 set > "$2"
@@ -312,21 +323,41 @@ for sh in "${shells[@]}"; do
   exists "$d_junk" && ok "$sh: a store whose .used is garbage is kept" || bad "$sh: removed a store whose .used is garbage"
 done
 
-# --- 8. Cost: under 0.2 s when there is nothing to remove, in both shells.
+# --- 8. Cost and the hourly mark: with 20 stores a load is fast, and the trim runs at most once an hour.
 now_ms() { date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1000*1000))' ; }
 for sh in "${shells[@]}"; do
-  co="$(mk_co "nine-$sh")"; own="$(load "$co" "$sh")"
-  printf '%s\n' "$(cd "$co/blood" && pwd -P)" > "$own/.checkout"; printf '%s\n' "$(date +%s)" > "$own/.used"
-  worst=0
+  co="$(mk_co "twenty-$sh")"; own="$(load "$co" "$sh")"
+  db="$(dbdir "$co")"; cd_cache="$(cachedir "$co")"
+  i=1
+  while [ $i -le 20 ]; do
+    d="$db/$((1000 + i))"; mkdir -p "$d"
+    printf '%s\n' "$(cd "$co/blood" && pwd -P)" > "$d/.checkout"
+    printf '%s\n' "$(date +%s)" > "$d/.used"
+    dd if=/dev/zero of="$d/data.bin" bs=1024 count=8 2>/dev/null
+    j=1; while [ $j -le 20 ]; do : > "$d/f$j"; j=$(( j + 1 )); done
+    i=$(( i + 1 ))
+  done
+  times=""; worst=0
   for i in 1 2 3 4 5; do
     t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
-    ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -gt "$worst" ] && worst=$ms
+    ms=$(( (t1 - t0) / 1000000 )); times="$times $ms"; [ "$ms" -gt "$worst" ] && worst=$ms
   done
-  [ "$worst" -lt 200 ] && ok "$sh: nothing to remove took ${worst} ms at worst (under 200)" || bad "$sh: a load took ${worst} ms with nothing to remove"
-  d_drop="$(store "$co" 92 8 $(( 48 * 3600 )) 0)"
-  t0="$(now_ms)"; load "$co" "$sh" BLOOD_DB_TTL_H=24 >/dev/null; t1="$(now_ms)"; ms=$(( (t1 - t0) / 1000000 ))
-  exists "$d_drop" && bad "$sh: kept a store it should drop" || ok "$sh: one store to drop took ${ms} ms"
-  [ -z "$(ls -A "$(dbdir "$co")" | grep -E '^\.trash\.' || true)" ] && ok "$sh: leaves no .trash behind" || bad "$sh: left a .trash folder behind"
+  med="$(printf '%s\n' $times | sort -n | sed -n 3p)"
+  [ "$med" -lt 200 ] && ok "$sh: with 20 stores, a load inside the hour took ${med} ms (middle of 5; worst ${worst} ms, under 200 when the machine is quiet)" || bad "$sh: a load with 20 stores took ${med} ms (middle of 5)"
+  rm -f "$cd_cache/.db_gc.stamp"
+  t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
+  due_ms=$(( (t1 - t0) / 1000000 ))
+  [ "$due_ms" -lt 1000 ] && ok "$sh: the hourly load with 20 stores and nothing to remove took ${due_ms} ms (reported; only once an hour)" || bad "$sh: the hourly load with 20 stores took ${due_ms} ms"
+  # At most once an hour: an old store added right after is not seen until the stamp is old.
+  d_hour="$(store "$co" 1101 8 $(( 48 * 3600 )) 0)"
+  load "$co" "$sh" >/dev/null
+  exists "$d_hour" && bad "$sh: a load within the hour trimmed again" || ok "$sh: a load within the hour did not trim again"
+  d_stamp="$(store "$co" 1102 8 $(( 48 * 3600 )) 0)"
+  printf '%s\n' "$(( $(date +%s) - 3601 ))" > "$cd_cache/.db_gc.stamp"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' >/dev/null 2>&1 )
+  exists "$d_stamp" && bad "$sh: an expired stamp did not trim" || ok "$sh: an expired stamp trimmed again"
+  [ -z "$(ls -A "$db" | grep -E '^\.trash\.' || true)" ] && ok "$sh: leaves no .trash behind" || bad "$sh: left a .trash folder behind"
+  [ ! -e "$cd_cache/.db_gc.lock" ] && [ -z "$(ls -A "$cd_cache" | grep -E '^\.db_gc\..*\.XXXX' || true)" ] && ok "$sh: leaves no lock or temp folder in the cache" || bad "$sh: left a lock or temp folder in the cache"
   consts "$own" && ok "$sh: leaves no temp file in its own store" || bad "$sh: left a temp file in its own store"
 done
 
@@ -343,6 +374,181 @@ rm -rf "$db/.trash.$$.1700000000"
 mkdir -p "$db/.trash.notpid.123"
 load "$co" bash BLOOD_DB_TTL_H=24 >/dev/null
 exists "$db/.trash.notpid.123" && ok "a .trash with a non-numeric owner stays" || bad "removed a .trash whose owner name is not a number"
+
+# --- 12. The caller's options, variables and exported functions never reach the trim, and loading env.sh leaves the
+# shell alive under every one of them.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "twelve-$sh")"; own="$(load "$co" "$sh")"; db="$(dbdir "$co")"
+  if [ "$sh" = bash ]; then
+    setopt_colon='set -euo pipefail; set -C; shopt -s failglob; shopt -s nullglob; IFS=:'
+    setopt_empty='set -euo pipefail; set -C; shopt -s failglob; shopt -s nullglob; IFS='
+    setopt_ifs='set -euo pipefail; IFS=:'
+  else
+    setopt_colon='set -e; set -u; setopt no_clobber; setopt null_glob; setopt nomatch; IFS=:'
+    setopt_empty='set -e; set -u; setopt no_clobber; setopt null_glob; IFS='
+    setopt_ifs='set -e; set -u; IFS=:'
+  fi
+  n=0
+  for opts in "$setopt_colon" "$setopt_empty" "$setopt_ifs"; do
+    n=$(( n + 1 ))
+    d="$(store "$co" "$(( 500 + n ))" 8 $(( 48 * 3600 )) 0)"
+    rm -f "$(cachedir "$co")/.db_gc.stamp"
+    out="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c "$opts; . ./blood/env.sh; printf ok" 2>"$box/opts.err" )" || out="FAILED"
+    if [ "$out" = ok ] && [ ! -s "$box/opts.err" ] && ! exists "$d"; then
+      ok "$sh: env.sh trims and returns 0 with options: $opts"
+    else
+      bad "$sh: env.sh under options failed: $opts (out=$out, err=$(head -1 "$box/opts.err" 2>/dev/null))"
+    fi
+    out="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c 'IFS=:; . ./blood/env.sh; printf "%s" "$IFS"' 2>/dev/null || true )"
+    [ "$out" = ":" ] && ok "$sh: env.sh leaves the caller's IFS alone" || bad "$sh: env.sh changed IFS to '$out'"
+  done
+  if [ "$sh" = bash ]; then
+    d="$(store "$co" 521 8 $(( 48 * 3600 )) 0)"
+    rm -f "$(cachedir "$co")/.db_gc.stamp"
+    out="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true bash -c 'stat() { echo 0; }; find() { echo broken; }; du() { echo broken; }; export -f stat find du; . ./blood/env.sh; printf ok' 2>"$box/opts.err" )" || out="FAILED"
+    if [ "$out" = ok ] && [ ! -s "$box/opts.err" ] && ! exists "$d"; then
+      ok "bash: exported functions named like tools do not reach the trim and it still removes"
+    else
+      bad "bash: exported functions reached the trim (out=$out, err=$(head -1 "$box/opts.err" 2>/dev/null))"
+    fi
+  fi
+done
+
+# --- 13. The stamp and the lock: a dead or corrupt stamp is ignored (no arithmetic error), a live lock stops the trim,
+# and a lock whose owner is gone is taken over once.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "thirteen-$sh")"; own="$(load "$co" "$sh")"; ca="$(cachedir "$co")"
+  printf '99999999999999999999\n' > "$ca/.db_gc.stamp"
+  d="$(store "$co" 601 8 $(( 48 * 3600 )) 0)"
+  out="$( load "$co" "$sh" BLOOD_DB_TTL_H=24 2>"$box/stamp.err" )" || out="FAILED"
+  if [ ! -s "$box/stamp.err" ] && ! exists "$d"; then ok "$sh: a 20-digit stamp is ignored without an arithmetic error"; else bad "$sh: a huge stamp broke the trim ($(head -1 "$box/stamp.err" 2>/dev/null))"; fi
+  printf 'garbage\n' > "$ca/.db_gc.stamp"
+  d="$(store "$co" 602 8 $(( 48 * 3600 )) 0)"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' >/dev/null 2>&1 )
+  exists "$d" && bad "$sh: a garbage stamp saved the store" || ok "$sh: a garbage stamp counts as stale and trims"
+  # A live lock: the trim does not run and the store stays.
+  d="$(store "$co" 603 8 $(( 48 * 3600 )) 0)"
+  rm -f "$ca/.db_gc.stamp"; mkdir -p "$ca/.db_gc.lock"; printf '%s\n' "$$" > "$ca/.db_gc.lock/pid"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' >/dev/null 2>&1 )
+  exists "$d" && [ -d "$ca/.db_gc.lock" ] && ok "$sh: a lock held by a live process stops the trim" || bad "$sh: a live lock did not stop the trim"
+  # The owner is gone: the stale lock is taken over and the trim runs.
+  sh -c 'exit 0' & dead_pid=$!; wait "$dead_pid" 2>/dev/null || true
+  printf '%s\n' "$dead_pid" > "$ca/.db_gc.lock/pid"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' >/dev/null 2>&1 )
+  exists "$d" && bad "$sh: a stale lock blocked the trim" || ok "$sh: a stale lock is taken over and the trim runs"
+  [ ! -e "$ca/.db_gc.lock" ] && ok "$sh: the lock is released after a trim" || bad "$sh: the lock was left behind"
+done
+
+# --- 14. Two loads at once with a size limit: the lock makes one trim, and it does not drop more than needed.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "fourteen-$sh")"; db="$(dbdir "$co")"; mkdir -p "$db"
+  own="$(load "$co" "$sh")"
+  dd if=/dev/zero of="$own/data.bin" bs=1024 count=600 2>/dev/null; printf '%s\n' "$(date +%s)" > "$own/.used"
+  d1="$(store "$co" 10 600 50 0)"; d2="$(store "$co" 20 600 40 0)"; d3="$(store "$co" 30 600 30 0)"
+  d4="$(store "$co" 40 600 20 0)"; d5="$(store "$co" 50 600 10 0)"
+  onekb="$(kbsize "$d4")"; ownkb="$(kbsize "$own")"
+  want_kb=$(( ownkb + 2 * onekb + onekb / 2 ))
+  gb="$(awk -v k="$want_kb" 'BEGIN { printf "%.6f", k / 1048576 }')"
+  rm -f "$(cachedir "$co")/.db_gc.stamp"
+  pids=()
+  a="$( ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true BLOOD_DB_TTL_H=100 BLOOD_DB_MAX_GB="$gb" "$sh" -c '. ./blood/env.sh >/dev/null' ) 2>&1 )" & pids+=($!)
+  b="$( ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true BLOOD_DB_TTL_H=100 BLOOD_DB_MAX_GB="$gb" "$sh" -c '. ./blood/env.sh >/dev/null' ) 2>&1 )" & pids+=($!)
+  worst=0; for p in "${pids[@]}"; do wait "$p" || worst=1; done
+  [ "$worst" = 0 ] && ok "$sh: two loads at once both succeed" || bad "$sh: a load failed when two ran at once"
+  exists "$own" && ok "$sh: two loads at once keep their own store" || bad "$sh: two loads at once lost their own store"
+  ! exists "$d1" && ! exists "$d2" && ! exists "$d3" && exists "$d4" && exists "$d5" \
+    && ok "$sh: two loads at once drop the oldest and nothing newer that fits" || bad "$sh: two loads at once dropped the wrong stores"
+  [ ! -e "$(cachedir "$co")/.db_gc.lock" ] && ok "$sh: two loads at once leave no lock behind" || bad "$sh: two loads at once left the lock behind"
+done
+
+# --- 15. The date is read again right before each removal: a store used while the previous one is being removed stays.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "fifteen-$sh")"; own="$(load "$co" "$sh")"; db="$(dbdir "$co")"
+  cat > "$co/bin/rm" <<EOF
+#!/bin/sh
+for a in "\$@"; do case "\$a" in *".trash."*) : > "$box/rm-started"; sleep 2 ;; esac; done
+exec /bin/rm "\$@"
+EOF
+  chmod +x "$co/bin/rm"
+  d_first="$(store "$co" 71 8 $(( 60 * 3600 )) 0)"
+  d_used="$(store "$co" 72 8 $(( 48 * 3600 )) 0)"
+  rm -f "$box/rm-started" "$(cachedir "$co")/.db_gc.stamp"
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true BLOOD_DB_TTL_H=24 "$sh" -c '. ./blood/env.sh >/dev/null' ) &
+  gp=$!; kids+=("$gp")
+  n=0; while [ ! -e "$box/rm-started" ] && [ $n -lt 100 ]; do sleep 0.1; n=$(( n + 1 )); done
+  printf '%s\n' "$(date +%s)" > "$d_used/.used"; touch "$d_used"
+  wait "$gp" 2>/dev/null || true
+  ! exists "$d_first" && ok "$sh: the old store being removed goes first" || bad "$sh: the first old store was not removed"
+  exists "$d_used" && ok "$sh: a store whose date was just refreshed during a removal stays" || bad "$sh: removed a store whose date was refreshed just before its turn"
+  rm -f "$co/bin/rm"
+done
+
+# --- 16. Process-list edges: a relative --db, a cache path that contains --db, and a compiler that starts while the
+# trim is working.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "sixteen--db-$sh")"; own="$(load "$co" "$sh")"; db="$(dbdir "$co")"
+  d_free="$(store "$co" 80 8 $(( 48 * 3600 )) 0)"
+  d_rel="$(store "$co" 81 8 $(( 48 * 3600 )) 0)"
+  ( cd "$db" && FAKE_BLOOD_SLEEP=60 "$co/cache/cli-anything-blood/toolchain/0.0.24/blood" --db 81 build >/dev/null 2>&1 ) &
+  relp=$!; kids+=("$relp")
+  sleep 0.4
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_rel" && ok "$sh: a compiler started with a relative --db keeps its store" || bad "$sh: a relative --db in the process list did not keep the store"
+  ! exists "$d_free" && ok "$sh: a cache whose path has --db still trims other old stores" || bad "$sh: a cache path containing --db blocked the trim"
+  kill "$relp" 2>/dev/null || true; wait "$relp" 2>/dev/null || true
+  d_abs="$(store "$co" 82 8 $(( 48 * 3600 )) 0)"
+  FAKE_BLOOD_SLEEP=60 "$co/cache/cli-anything-blood/toolchain/0.0.24/blood" --db "$d_abs" build >/dev/null 2>&1 &
+  absp=$!; kids+=("$absp")
+  sleep 0.4
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_abs" && ok "$sh: a compiler whose --db names a cache path containing --db is seen" || bad "$sh: a cache path containing --db hid the running compiler"
+  # The ps fallback (used on macOS) reads the same --db lines.
+  d_ps="$(store "$co" 84 8 $(( 48 * 3600 )) 0)"
+  rm -f "$(cachedir "$co")/.db_gc.stamp"
+  ( cd "$co" && env -i PATH="$co/bin:$PATH" LC_ALL=C BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 BLOOD_DB_GC_PROC=ps "$BASH" "$co/blood/tools/db_gc" "$(dbdir "$co")" "$own" >/dev/null 2>&1 )
+  exists "$d_abs" && ok "$sh: the ps reader keeps the store of a running compiler named with --db" || bad "$sh: the ps reader removed the store of a running compiler"
+  ! exists "$d_ps" && ok "$sh: the ps reader drops an old store nobody holds" || bad "$sh: the ps reader kept an old store nobody holds"
+  kill "$absp" 2>/dev/null || true; wait "$absp" 2>/dev/null || true
+  # A compiler that starts while the trim weighs the stores is seen right before the removal.
+  d_late="$(store "$co" 83 8 $(( 48 * 3600 )) 0)"
+  cat > "$co/bin/du" <<EOF
+#!/bin/sh
+/bin/du "\$@"
+if [ ! -e "$box/du-started" ]; then : > "$box/du-started"; ( FAKE_BLOOD_SLEEP=60 "$co/cache/cli-anything-blood/toolchain/0.0.24/blood" --db "$d_late" build >/dev/null 2>&1 & echo \$! > "$box/du-blood.pid" ) ; fi
+EOF
+  chmod +x "$co/bin/du"
+  rm -f "$box/du-started" "$box/du-blood.pid"
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_late" && ok "$sh: a compiler that starts during the trim keeps its store" || bad "$sh: removed the store of a compiler that started during the trim"
+  if [ -f "$box/du-blood.pid" ]; then kill "$(cat "$box/du-blood.pid")" 2>/dev/null || true; fi
+  rm -f "$co/bin/du"
+done
+
+# --- 17. A .used with more than 19 digits prints no error in either shell (untrusted: the folder date is used, or the
+# store is held when there is no other date).
+for sh in "${shells[@]}"; do
+  co="$(mk_co "seventeen-$sh")"; own="$(load "$co" "$sh")"
+  d_old="$(store "$co" 91 8 $(( 48 * 3600 )) 0)"
+  printf '99999999999999999999\n' > "$d_old/.used"
+  touch -t "$(ago $(( 48 * 3600 )))" "$d_old/.used" "$d_old"
+  d_hold="$(store "$co" 92 8 0 0)"; rm -f "$d_hold/.used" "$d_hold/.checkout"
+  printf '99999999999999999999\n' > "$d_hold/.used"
+  touch -t 197001020000 "$d_hold" "$d_hold"/* "$d_hold"/.[!.]* 2>/dev/null || true
+  rm -f "$(cachedir "$co")/.db_gc.stamp"
+  out="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' 2>"$box/big.err" )" || out="FAILED"
+  [ -z "$out" ] && [ ! -s "$box/big.err" ] && ok "$sh: a 20-digit .used prints nothing" || bad "$sh: a 20-digit .used printed: $(head -1 "$box/big.err" 2>/dev/null)"
+  ! exists "$d_old" && exists "$d_hold" && ok "$sh: a 20-digit .used is not a date: old by folder goes, no other date holds" || bad "$sh: a 20-digit .used was handled wrong"
+done
+
+# --- 18. Without ps and without /proc the trim removes nothing and says so.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "eighteen-$sh")"; own="$(load "$co" "$sh")"; db="$(dbdir "$co")"
+  d="$(store "$co" 95 8 $(( 48 * 3600 )) 0)"
+  rm -f "$(cachedir "$co")/.db_gc.stamp"
+  ( cd "$co" && env -i PATH="$co/bin:$PATH" LC_ALL=C BLOOD_DB_TTL_H=24 BLOOD_DB_MAX_GB=4 BLOOD_DB_GC_PROC=none "$BASH" "$co/blood/tools/db_gc" "$db" "$own" 2>"$box/nops.err" ) || true
+  exists "$d" && ok "$sh: without ps or /proc no store is removed" || bad "$sh: removed a store without a process list"
+  [ -s "$box/nops.err" ] && ok "$sh: without ps or /proc the trim says so" || bad "$sh: without ps or /proc the trim said nothing"
+done
 
 if [ ${#shells[@]} -eq 2 ]; then with="bash and zsh"; else with="${shells[*]} only"; fi
 [ $fail = 0 ] && echo "✔ the cache trim keeps the space bounded, never cuts a build and works in $with" || exit 1
