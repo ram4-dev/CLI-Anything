@@ -4,7 +4,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from py_iso impo
 from xml.etree import ElementTree as ET
 from defusedxml.ElementTree import fromstring as defused
 ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1); N = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
-CH = "ab ñ🗺\n\t\r\"'\\/<>&;é\x01\x7f\u2028=-0"
+CH = "ab ñ🗺İ\n\t\r\"'\\/<>&;é\x01\x7f\u2028=-0"
 def fp(v): return "sha256:" + hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 def txt(n=8, bad=""): return "".join(R.choice([c for c in CH if c not in bad]) for _ in range(R.randrange(n)))
 # Which branch of the generator each value came from, and which op each py request asked for; every one must be
@@ -81,13 +81,25 @@ def py_div(v, by, by_type):
 def py_ans(f):
     try: return ["ok", repr(f())]
     except Exception as e: return ["err", f"{type(e).__name__}: {e}"]
+FLOAT_WORDS = ["inf", "Inf", "INF", "+inf", "-Inf", "infinity", "Infinity", "INFINITY", "-infinity", "+Infinity", "nan", "NaN", "NAN", "-NaN",
+               "İnf", "İnfinity", "infİnity", "-İnf", "+İnfinity", "İNFİNİTY", "İ", "Kinf", "  İnf  ", "inf\u00a0", "ınf"]
+def float_word():
+    w = list(R.choice(["inf", "infinity", "nan"]))
+    for i in range(len(w)):
+        if R.random() < .35: w[i] = w[i].upper()
+    if R.random() < .5: w.insert(R.randrange(len(w) + 1), "İ")
+    t = "".join(w)
+    if R.random() < .3: t = R.choice(["-", "+", " ", ""]) + t
+    if R.random() < .2: t += R.choice([" ", "\u00a0", "İ"])
+    return t
 def py_value():
-    k = R.randrange(13)
-    if k == 12: bump("value.special_float"); return R.choice([float("nan"), float("inf"), -float("inf"), -0.0])
+    k = R.randrange(14)
+    if k == 13: bump("value.special_float"); return R.choice([float("nan"), float("inf"), -float("inf"), -0.0])
     if k < 5: return num()
     if k < 8:
+        if R.random() < .25: bump("value.float_text"); return float_word()
         bump("value.text")
-        return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c𝟘") for _ in range(R.randrange(6)))
+        return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c𝟘İ") for _ in range(R.randrange(6)))
     if k < 10:
         v = R.choice([None, True, False]); bump("value.none" if v is None else "value.bool"); return v
     if k == 10: bump("value.list"); return [py_value() for _ in range(R.randrange(3))]
@@ -148,7 +160,12 @@ for _ in range(N):
     Q.append(({"op": "decode", "b": list(b)}, decoded(bytes(b))))
     s = broken()
     if ("encoding" not in s or "'utf-8'" in s) and s.count("<!DOCTYPE") == s.count("<!DOCTYPE html>"): Q.append(({"op": "fault", "s": s}, fault(s)))
-    s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8))) if R.random() < .7 else repr(num()); Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
+    roll = R.random()
+    s = ""
+    if roll < .45: s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8)))
+    elif roll < .65: s = repr(num())
+    else: s = float_word()
+    Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
 # Every sign and zero pair for division, once per run: huge ints and floats, both divisor types.
 INT_DIVISORS = [0, 1, -1, 2, -3, 2**63, -2**63, 10**19, -10**19, 10**400, -10**400, True, False]
@@ -174,9 +191,15 @@ for v in DIV_VALUES:
         bump("div.edge")
         Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": o, "x": 1.0, "ks": []}, py_ans(lambda v=v, o=o: py_div(v, o, "int"))))
         Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": o, "ks": []}, py_ans(lambda v=v, o=o: py_div(v, o, "float"))))
+# Float words with İ and ASCII case variants, every run: float(), parse_float and int() of them.
+for w in FLOAT_WORDS:
+    bump("float.words")
+    Q.append(({"op": "number", "s": w}, [attempt(int, w), attempt(float, w)]))
+    Q.append(({"op": "py", "do": "float", "v": w, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": 1.0, "ks": []}, py_ans(lambda w=w: float(w))))
+    Q.append(({"op": "py", "do": "int", "v": w, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": 1.0, "ks": []}, py_ans(lambda w=w: int(w))))
 REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits", "num.huge_int",
-    "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
-    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge", "nth.negative", "nth.nonnegative"] + ["op." + op for op in OPS])
+    "value.special_float", "value.text", "value.float_text", "value.none", "value.bool", "value.list", "value.dict",
+    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge", "nth.negative", "nth.nonnegative", "float.words"] + ["op." + op for op in OPS])
 dead = [k for k in REQUIRED if COUNTS.get(k, 0) == 0]
 print("branches: " + ", ".join(f"{k}={COUNTS.get(k, 0)}" for k in REQUIRED))
 if dead: sys.exit("generator branches never taken: " + ", ".join(dead))

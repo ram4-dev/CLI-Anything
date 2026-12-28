@@ -176,7 +176,7 @@ priv fn scan_instruction(s: str, mut at: u64, token: u64) -> bool fails { Fault 
     if first { fail invalid(at) }
     let target = s[from..at].clone()
     let declaration = target == "xml"
-    if !declaration && std.text.lower(target) == "xml" { fail invalid(at) }
+    if !declaration && ascii_lower(target) == "xml" { fail invalid(at) }
     let b = s.byte(at)
     if !is_space(b) && b != '?' { fail invalid(at) }
     if b == '?' {
@@ -334,7 +334,7 @@ priv fn check_declaration(s: str, token: u64, end: u64) fails { Fault } {
             step = 1
         } else if step == 1 && name == "encoding" {
             if name_char(s, value_at, true) == 0 { fail bad_declaration(value_at) }
-            let low = std.text.lower(value)
+            let low = ascii_lower(value)
             if low.starts_with("utf-16") && !s.starts_with("\u{feff}") { fail Fault { what: "encoding specified in XML declaration is incorrect", at: value_at } }
             step = 2
         } else {
@@ -587,7 +587,7 @@ priv fn decode_xml(bytes: Vec<u8>) -> str fails { BadXml } {
         // The mark says the declaration may name UTF-16.
         return "\u{feff}$out"
     }
-    let encoding = std.text.lower(declared_encoding(bytes))
+    let encoding = ascii_lower(declared_encoding(bytes))
     let latin = encoding == "iso-8859-1" || encoding == "latin-1" || encoding == "latin1"
     if !latin && encoding != "utf-8" && encoding != "us-ascii" && !encoding.starts_with("utf-16") { fail BadXml { message: "unknown encoding: ${declared_encoding(bytes)}" } }
     if latin || encoding == "us-ascii" {

@@ -252,7 +252,7 @@ test "small helpers: contains, put_item, each of a string, or_value, is_true, fi
     assert show(d) == "{'xs': [9, 2], 'n': 2}"
     assert show(list(each(text("ñ🗺"))?)) == "['ñ', '🗺']"
     assert show(or_value(.Null, int(4))) == "4" && show(or_value(int(0), int(4))) == "4" && show(or_value(text("a"), int(4))) == "a"
-    assert is_true(text("YES")) && is_true(text("1")) && is_true(boolean(true)) && !is_true(text("2")) && !is_true(int(0))
+    assert is_true(text("YES")) && is_true(text("1")) && is_true(boolean(true)) && !is_true(text("2")) && !is_true(int(0)) && !is_true(text("İ")) && !is_true(text("İyes"))
     assert first_chars("ñabc", 2) == "ña" && first_chars("ñ", 5) == "ñ"
     assert last_chars("abñ🗺", 2) == "ñ🗺" && last_chars("ñ", 0) == ""
     assert v_said(try { nth(dict([("a", int(1))]), 0)? }) == "KeyError: 0"
@@ -316,4 +316,16 @@ test "divide with a divisor of another type or a float-written huge int gives Py
     assert f_said(try { divide(int(10), int(0), "int")? }) == "ZeroDivisionError: division by zero"
     assert f_said(try { divide(boolean(true), float(2.5), "int")? }) == "ok:0.4"
     assert f_said(try { divide(int(5), boolean(false), "float")? }) == "ZeroDivisionError: float division by zero"
+}
+
+test "to_float compares inf and nan words ASCII-only, as CPython" {
+    assert f_said(try { to_float(text("inf"))? }) == "ok:inf"
+    assert f_said(try { to_float(text("InF"))? }) == "ok:inf"
+    assert f_said(try { to_float(text("Infinity"))? }) == "ok:inf"
+    assert f_said(try { to_float(text("-INFINITY"))? }) == "ok:-inf"
+    assert f_said(try { to_float(text("NaN"))? }) == "ok:nan"
+    assert f_said(try { to_float(text("İnf"))? }) == "ValueError: could not convert string to float: 'İnf'"
+    assert f_said(try { to_float(text("İnfinity"))? }) == "ValueError: could not convert string to float: 'İnfinity'"
+    assert f_said(try { to_float(text("infİnity"))? }) == "ValueError: could not convert string to float: 'infİnity'"
+    assert f_said(try { to_float(text("-İnf"))? }) == "ValueError: could not convert string to float: '-İnf'"
 }
