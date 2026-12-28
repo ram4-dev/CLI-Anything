@@ -305,7 +305,7 @@ priv fn value_of(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, t
     if p.envvar is .Some(name) {
         if std.sys.Env.var(name) is .Some(v) {
             if !v.is_empty() {
-                if p.is_flag { return boolean(is_yes(std.text.lower(v))) }
+                if p.is_flag { return boolean(is_yes(lower(v.trim()))) }
                 if !p.multiple { return convert(spec, node, p, v)? }
                 let items: Vec<Value> = []
                 for w in std.text.split_whitespace(v) { items.push(convert(spec, node, p, w)?) }
@@ -337,13 +337,13 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
         return float(v)
     }
     if p.ty == "Bool" {
-        let low = std.text.lower(s.trim())
+        let low = lower(s.trim())
         if is_yes(low) { return boolean(true) }
         if low.is_empty() || low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return boolean(false) }
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid boolean. Recognized values: '', '0', '1', 'f', 'false', 'n', 'no', 'off', 'on', 't', 'true', 'y', 'yes'")
     }
     if p.ty == "Choice" {
-        for c in p.choices { if c == s || (!p.case_sensitive && std.text.lower(c) == std.text.lower(s)) { return text(c) } }
+        for c in p.choices { if c == s || (!p.case_sensitive && casefold(c) == casefold(s)) { return text(c) } }
         let all = std.text.join(p.choices.map({ c => str_repr(c) }), ", ")
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
     }

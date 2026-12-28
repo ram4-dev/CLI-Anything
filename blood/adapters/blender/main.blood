@@ -53,13 +53,13 @@ fn run(inv: kit.Invocation, mut s: Session) -> Answer
             let o = add_object(mut s.project, kind, inv, place, params)?
             said("Added $kind: ${kit.show(o.at("name"))}", move o)
         },
-        "object remove" => { s.change()?; let o = remove_object(mut s.project, index)?; said("Removed object $shown: ${kit.show(get(o, "name", kit.text(""))?)}", move o) },
+        "object remove" => { s.change()?; let o = remove_object(mut s.project, index)?; said("Removed object $shown: ${kit.show(kit.get(o, "name", kit.text(""))?)}", move o) },
         "object duplicate" => { s.change()?; said("Duplicated object $shown", duplicate_object(mut s.project, index)?) },
         "object transform" => {
             let by = vectors(inv, ["translate", "rotate", "scale"])?
             s.change()?
             let o = transform_object(mut s.project, index, by)?
-            said("Transformed object $shown: ${kit.show(need(o, "name")?)}", move o)
+            said("Transformed object $shown: ${kit.show(kit.member(o, "name")?)}", move o)
         },
         "object set" => {
             let v = if is_vector(prop) { vector(value)? } else { kit.text(value) }
@@ -177,7 +177,7 @@ fn run(inv: kit.Invocation, mut s: Session) -> Answer
         "render script" => { s.loaded()?; Answer.Raw { text: "${script(s.project, inv.text("output_path"), inv.args.at("frame"), inv.flag("animation"))?}\n" } },
 
         "session status" => said("", kit.dict([("has_project", kit.boolean(!s.project.is_null())), ("project_path", kit.opt_text(s.path)), ("modified", kit.boolean(s.modified)), ("undo_count", kit.int(0)), ("redo_count", kit.int(0)),
-            ("scene_name", if s.project.truthy() { get(s.project, "name", kit.text("untitled"))? } else { .Null })])),
+            ("scene_name", if s.project.truthy() { kit.get(s.project, "name", kit.text("untitled"))? } else { .Null })])),
         // History lives in memory: a process that runs one command never has any.
         "session undo" => fail kit.runtime_error("Nothing to undo."),
         "session redo" => fail kit.runtime_error("Nothing to redo."),
@@ -218,47 +218,41 @@ fn preview(inv: kit.Invocation, s: Session) -> Answer needs { std.sys.Fs, std.sy
     }
 }
 
-/// Errors the Python harness reports, with their name in JSON; the rest are the ones it crashes on.
-fn reported(kind: str) -> Option<str> {
-    match kind {
-        "FileNotFoundError" => .Some("file_not_found"), "FileExistsError" => .Some("file_exists"),
-        "ValueError" | "IndexError" | "RuntimeError" | "JSONDecodeError" | "UnicodeDecodeError" => .Some(kind.clone()),
-        _ => .None,
-    }
+/// How this harness names each class of exception. The ones it doesn't know crash, as Python does: the traceback
+/// goes to stderr even with --json.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", error: "Error", traceback: true, renames: [
+        ("FileNotFoundError", "file_not_found"), ("FileExistsError", "file_exists"),
+    ], keep: ["ValueError", "IndexError", "RuntimeError", "JSONDecodeError", "UnicodeDecodeError"] }
 }
-/// An exception nobody catches, as Python prints it.
-fn crash(f: kit.Fail) -> kit.Exit {
-    let name = match f.kind { "JSONDecodeError" => "json.decoder.JSONDecodeError", "TimeoutExpired" => "subprocess.TimeoutExpired", k => k.clone() }
-    kit.Exit { code: 1, err: "Traceback (most recent call last):\n$name: ${f.message}\n" }
+
+/// One run: open `--project`, do the command, save what changed, then print; if the save fails it warns on stderr
+/// after the output. Saving before printing differs from Python (which prints first and, if that write fails, exits
+/// without auto-saving): the edit is not lost on a full disk or a closed stdout pipe. `NOTES.md` says so.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let s = Session {}
+    let path = inv.root.at("project_path").as_text()
+    // A project that can't be opened crashes the Python harness, whatever the command.
+    // Opening `--project` happens in the root callback, which the Python harness doesn't guard: it crashes.
+    if !path.is_empty() {
+        let opened = open_scene(path) catch { e => { let (_, err) = kit.crash_lines(e); return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 1, err } }) } }
+        s = Session { project: opened, path: .Some(path) }
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let answer = run(inv, mut s) catch {
+            kit.Fail { kind, message } => return .Err(kit.Fail { kind, message }),
+            kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        }
+    let printed = match answer { .Data { message, data } => kit.render(data, message, js), .Raw { text } => text.clone() }
+    let warning = ""
+    if s.modified && !inv.root.at("dry_run").truthy() && s.file().is_some() {
+        let _ = s.save("") catch { e => { warning = "Warning: Auto-save failed: ${e.message}\n"; "" } }
+    }
+    .Ok(kit.Outcome.Done { out: printed, err: warning })
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            let js = inv.root.at("use_json").truthy()
-            let s = Session {}
-            let path = inv.root.at("project_path").as_text()
-            // A project that can't be opened crashes the Python harness, whatever the command.
-            if !path.is_empty() { s = Session { project: open_scene(path) catch { e => fail crash(e) }, path: .Some(path) } }
-            inv.ready()?
-            let answer = run(inv, mut s) catch {
-                kit.Fail { kind, message } => {
-                    let f = kit.Fail { kind: kind.clone(), message: message.clone() }
-                    let .Some(label) = reported(kind) else { fail crash(f) }
-                    if js { fail kit.Exit { code: 1, out: "${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n" } }
-                    fail kit.Exit { code: 1, err: "Error: $message\n" }
-                },
-                kit.Exit { code, out, err } => fail kit.Exit { code, out: out.clone(), err: err.clone() },
-            }
-            kit.echo(match answer { .Data { message, data } => kit.render(data, message, js), .Raw { text } => text.clone() })?
-            if s.modified && !inv.root.at("dry_run").truthy() && s.file().is_some() {
-                let _ = s.save("") catch { e => { kit.echo_err("Warning: Auto-save failed: ${e.message}\n")?; "" } }
-            }
-            0
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } => 1,
-        }
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }
