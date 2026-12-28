@@ -299,3 +299,21 @@ test "nth counts negative indexes from the end, as Python's v[-1] does" {
     assert v_said(try { nth(dict([("a", int(1))]), -1)? }) == "KeyError: -1"
     assert v_said(try { nth(int(1), -1)? }) == "TypeError: 'int' object is not subscriptable"
 }
+
+test "divide with a divisor of another type or a float-written huge int gives Python's answer" {
+    let huger = Value.Big { digits: "1${std.text.repeat("0", 400)}" }
+    assert f_said(try { divide(int(5), text("a"), "float")? }) == "TypeError: unsupported operand type(s) for /: 'int' and 'str'"
+    assert f_said(try { divide(float(5.0), text("a"), "int")? }) == "TypeError: unsupported operand type(s) for /: 'float' and 'str'"
+    assert f_said(try { divide(text("a"), int(2), "int")? }) == "TypeError: unsupported operand type(s) for /: 'str' and 'int'"
+    assert f_said(try { divide(int(5), .Null, "float")? }) == "TypeError: unsupported operand type(s) for /: 'int' and 'NoneType'"
+    assert f_said(try { divide(int(1), huger.clone(), "float")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(int(1), huger.clone(), "int")? }) == "ok:0.0"
+    assert f_said(try { divide(float(1.0), huger.clone(), "float")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(int(5), float(2.5), "int")? }) == "ok:2.0"
+    assert f_said(try { divide(int(5), float(0.0), "int")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(float(5.0), huger.clone(), "int")? }) == "OverflowError: int too large to convert to float"
+    assert f_said(try { divide(int(10), int(0), "float")? }) == "ZeroDivisionError: float division by zero"
+    assert f_said(try { divide(int(10), int(0), "int")? }) == "ZeroDivisionError: division by zero"
+    assert f_said(try { divide(boolean(true), float(2.5), "int")? }) == "ok:0.4"
+    assert f_said(try { divide(int(5), boolean(false), "float")? }) == "ZeroDivisionError: float division by zero"
+}

@@ -631,34 +631,35 @@ fn round_half_even(q: std.bigint.BigInt, r: std.bigint.BigInt, d: std.bigint.Big
     q
 }
 
-/// `v / by`, where `by` is the divisor written in the source: an `int` of any size when `by_type` is "int"
-/// (`Value.Int` or `Value.Big`), or a `float` (`Value.Float`) when it is "float".
+/// `v / by`, Python's `/` over two Values: `by` is any number (an int of any size, a bool or a float), not just a
+/// constant written in the source; `by_type` says how the source wrote it ("int" or "float"). An int-written divisor
+/// that is a float Value, or a float-written divisor that is an int Value, behaves as Python's actual operand types
+/// do (int / float, float / int); a float-written numeric divisor is converted to float first, so a 10**400 divisor
+/// is an OverflowError like `float(10**400)`. Non-numbers give Python's TypeError naming both types, and an int
+/// dividend is converted to float before a float divisor is checked for zero (`10**400 / 0.0` is OverflowError).
 pub fn divide(v: Value, by: Value, by_type: str) -> f64 fails { Fail } {
+    let vname = type_name(v)
     let bname = type_name(by)
-    if by_type == "int" {
-        if !is_int(by) { fail type_error("unsupported divisor type '$bname'") }
+    if !is_number(v) || !is_number(by) { fail type_error("unsupported operand type(s) for /: '$vname' and '$bname'") }
+    let float_divisor = by_type == "float" || by is .Float(_)
+    if float_divisor {
+        let y = if by is .Float(y) { y } else { int_to_float(by)? }
         if v is .Float(x) {
-            let y = int_to_float(by)?
             if y == 0.0 { fail zero_division(true) }
             return x / y
         }
-        if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$bname'") }
-        if int_digits(by) == "0" { fail zero_division(false) }
-        return ratio_to_f64(v, by)?
-    }
-    let y = by.as_f64()
-    if v is .Float(x) {
+        let x = int_to_float(v)?
         if y == 0.0 { fail zero_division(true) }
         return x / y
     }
-    if !is_int(v) { fail type_error("unsupported operand type(s) for /: '${type_name(v)}' and '$bname'") }
-    // CPython converts both sides to float before looking at the zero: a huge int and a zero divisor is an
-    // OverflowError, not a ZeroDivisionError.
-    let x = int_to_float(v)?
-    if y == 0.0 { fail zero_division(true) }
-    x / y
+    if v is .Float(x) {
+        let y = int_to_float(by)?
+        if y == 0.0 { fail zero_division(true) }
+        return x / y
+    }
+    if int_digits(by) == "0" { fail zero_division(false) }
+    ratio_to_f64(v, by)?
 }
-
 /// `int(v)` of a number or a text, as Python: 4300 digits at most, and the same message for each refusal.
 pub fn to_int(v: Value) -> Value fails { Fail } {
     match v {

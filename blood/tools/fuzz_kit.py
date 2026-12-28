@@ -63,6 +63,20 @@ def fault(s):
     try: defused(s.encode()); return None
     except (ET.ParseError, ValueError) as e: return str(e)
 
+# Python's answer for kit.divide(v, by, by_type), where by_type "float" says the divisor was written as a float:
+# both operands must be numbers; an int-written float divisor is converted to float (so 10**400 overflows), and an
+# int dividend is converted to float before a float divisor is checked for zero too.
+def py_div(v, by, by_type):
+    if not isinstance(v, (int, float, bool)) or not isinstance(by, (int, float, bool)):
+        raise TypeError(f"unsupported operand type(s) for /: '{type(v).__name__}' and '{type(by).__name__}'")
+    if by_type == "float" or isinstance(by, float):
+        y = float(by)
+        if isinstance(v, float): return v / y
+        x = float(v)
+        return x / y
+    if isinstance(v, float): return v / float(by)
+    return v / by
+
 # Python's own answer for the ops of the kit: ["ok", repr] or ["err", "Class: message"].
 def py_ans(f):
     try: return ["ok", repr(f())]
@@ -141,13 +155,25 @@ INT_DIVISORS = [0, 1, -1, 2, -3, 2**63, -2**63, 10**19, -10**19, 10**400, -10**4
 FLOAT_DIVISORS = [0.0, -0.0, 1.0, -1.0, 2.5, 1e-320, 1e308, float("inf"), -float("inf"), float("nan")]
 DIV_VALUES = [0, 1, -1, 10, -10, 2**53 + 1, 10**309, -10**309, 10**400, -10**400, 2**1024 - 2**970, -(2**1024 - 2**970), 2**1024 - 2**970 - 1, True, False,
               0.0, -0.0, 1.0, -1.0, 1e308, -1e308, float("inf"), -float("inf"), float("nan")]
+DIV_OTHER = ["a", None, [1], {"k": 1}, ""]
 for v in DIV_VALUES:
     for b in INT_DIVISORS:
         bump("div.edge")
-        Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": b, "x": 1.0, "ks": []}, py_ans(lambda v=v, b=b: v / b)))
+        Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": b, "x": 1.0, "ks": []}, py_ans(lambda v=v, b=b: py_div(v, b, "int"))))
     for x in FLOAT_DIVISORS:
         bump("div.edge")
-        Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": x, "ks": []}, py_ans(lambda v=v, x=x: v / x)))
+        Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": x, "ks": []}, py_ans(lambda v=v, x=x: py_div(v, x, "float"))))
+    # A float-written divisor that is an int at runtime, and divisors that aren't numbers at all, for both ops.
+    for b in (1, -2, 10**400, -(10**400), True, False):
+        bump("div.edge")
+        Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": b, "ks": []}, py_ans(lambda v=v, b=b: py_div(v, b, "float"))))
+    for x in (2.5, -0.5, 0.0, -0.0):
+        bump("div.edge")
+        Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": x, "x": 1.0, "ks": []}, py_ans(lambda v=v, x=x: py_div(v, x, "int"))))
+    for o in DIV_OTHER:
+        bump("div.edge")
+        Q.append(({"op": "py", "do": "div_int", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": o, "x": 1.0, "ks": []}, py_ans(lambda v=v, o=o: py_div(v, o, "int"))))
+        Q.append(({"op": "py", "do": "div_float", "v": v, "w": None, "k": "a", "i": 0, "d": None, "b": 1, "x": o, "ks": []}, py_ans(lambda v=v, o=o: py_div(v, o, "float"))))
 REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits", "num.huge_int",
     "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
     "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable", "div.big_divisor", "div.edge", "nth.negative", "nth.nonnegative"] + ["op." + op for op in OPS])
