@@ -1,0 +1,40 @@
+/// cli-anything-intelwatch: one command that forwards every argument to `npx intelwatch`, inheriting the terminal.
+namespace intelwatch
+
+const MISSING: str = "Error: 'npx' command not found. Please ensure Node.js is installed (https://nodejs.org/) and available in your PATH."
+
+/// What the process exits with: Python's `subprocess.call` returns a signal as a negative number and `sys.exit`
+/// keeps the low byte of the status.
+fn status(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { number } => (256u16 - number.to_u16()).to_u8(),
+        .Unknown => 1,
+    }
+}
+
+/// Runs `npx intelwatch` with the arguments Click left over and answers what it exited with, or prints Python's
+/// message when `npx` isn't on PATH. Any other spawn failure is an exception Python doesn't catch.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Process } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let cmd = std.sys.command("npx")
+    std.sys.arg(mut cmd, "intelwatch")
+    for a in inv.rest { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(kit.Outcome.Done { err: "\x1b[31m${MISSING}\x1b[0m\n", code: 1 }),
+        e => return .Err(kit.os_fail(e)),
+    }
+    let exit = std.sys.IoChild.wait(move child) catch { e => return .Err(kit.os_fail(e)) }
+    .Ok(kit.Outcome.Done { code: status(exit) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // There is no root --json option: `--json` is forwarded to npx like everything else. An exception the
+        // harness doesn't catch is Python's traceback, so `traceback` keeps that heading.
+        let naming = kit.Naming { json_flag: "use_json", traceback: true }
+        kit.start(SPEC, naming, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
