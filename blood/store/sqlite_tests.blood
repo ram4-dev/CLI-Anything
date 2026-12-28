@@ -225,6 +225,29 @@ test "reports sqlite3's usual errors and messages" {
             assert err_is(r, "OperationalError", "custom collation custom is not supported by bsqlite")
             let r: Result<Exec, Error> = try db.execute("SELECT name FROM t WHERE name MATCH 'x'", [])
             assert err_is(r, "OperationalError", "MATCH outside FTS5 is not supported by bsqlite")
+            // Messages that differ from CPython's, as the README lists them.
+            let r: Result<Exec, Error> = try db.execute("ALTER TABLE nope RENAME TO x", [])
+            assert err_is(r, "OperationalError", "no such column: nope")
+            let r: Result<Exec, Error> = try db.execute("ALTER TABLE t ADD COLUMN name", [])
+            assert err_is(r, "OperationalError", "incomplete input")
+            let r: Result<Exec, Error> = try db.execute("SELECT abs()", [])
+            assert err_is(r, "OperationalError", "near \"(\": syntax error")
+            let r: Result<Exec, Error> = try db.execute("SELECT json('{bad')", [])
+            assert err_is(r, "OperationalError", "near \"SELECT\": syntax error")
+            let r: Result<Exec, Error> = try db.execute("CREATE VIRTUAL TABLE v USING fts4(a)", [])
+            assert err_is(r, "OperationalError", "unsupported SQLite feature")
+            let r: Result<Exec, Error> = try db.execute("WITH c AS (SELECT 1) INSERT INTO t(name, k) VALUES('b', 'ok')", [])
+            assert err_is(r, "OperationalError", "unsupported SQLite feature")
+            let r: Result<Exec, Error> = try db.execute("PRAGMA unknown_thing", [])
+            assert err_is(r, "OperationalError", "unsupported SQLite feature")
+            let r: Result<Exec, Error> = try db.execute("PRAGMA unknown_thing = 1", [])
+            assert err_is(r, "OperationalError", "unsupported SQLite feature")
+            let rows = db.query("PRAGMA table_info(t)", [])?
+            assert rows.len() == 3
+            let rows = db.query("PRAGMA user_version", [])?
+            assert rows.len() == 1
+            let rows = db.query("PRAGMA foreign_keys = ON", [])?
+            assert rows.is_empty()
 
             db.rollback()?
             let _ = db.execute("PRAGMA foreign_keys = ON", [])?
@@ -443,6 +466,60 @@ c.close()
             assert !seen.contains(v)
             seen.push(v)
         }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "explicit begin in WAL waits for the other writer, then fails like CPython, and stays failed until rollback" {
+    provide { std.sys.Host } {
+        let dir = folder("begin-wal")?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            db.commit()?
+        }
+        kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0
+        let holder = r#"
+import sqlite3, sys, time
+path, ready, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
+c = sqlite3.connect(path, isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO t(x) VALUES(900)")
+open(ready, "w").close()
+time.sleep(secs)
+c.execute("COMMIT")
+c.close()
+"#
+        kit.write_text("$dir/holder.py", holder)?
+        assert kit.run(["/bin/sh", "-c", "python3 \"$dir/holder.py\" \"$path\" \"$dir/locked\" 1.0 >/dev/null 2>&1 & echo ok"], 10)?.code == 0
+        assert wait_for("$dir/locked", 10_000)
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        db.begin()?
+        let t0 = std.sys.Clock.now()
+        let first: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(1)", [])
+        let ms = (std.sys.Clock.now() - t0) / 1_000_000
+        // It waits out the other writer's hold, then reports the lock like CPython's explicit transaction.
+        assert err_is(first, "OperationalError", "database is locked")
+        assert ms >= 700 && ms <= 2500
+        assert db.in_transaction()
+        // Wait until the holder is surely gone; the lock inside this explicit transaction stays held by
+        // bsqlite until the transaction ends.
+        std.sys.Clock.sleep(std.time.millis(400))
+        let again: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+        assert err_is(again, "OperationalError", "database is locked")
+        db.rollback()?
+        assert !db.in_transaction()
+        // After the rollback an implicit transaction works and only one row was added.
+        let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
+        db.commit()?
+        let rows = db.query("SELECT x FROM t ORDER BY x", [])?
+        assert rows.len() == 2
+        assert kit.show(rows[0].values[0]) == "3"
+        assert kit.show(rows[1].values[0]) == "900"
         std.sys.Fs.remove_tree(dir)?
     }
 }
