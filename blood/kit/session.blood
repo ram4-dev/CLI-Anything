@@ -1,0 +1,49 @@
+/// Live session files shared by the preview harnesses: a folder locked between processes and a session.json replaced
+/// whole, so a poller's heartbeat can't undo a command and a reader never sees half a file.
+namespace kit
+
+/// Keeps other processes from changing the session until the descriptor is closed. Where folders can't be locked it
+/// works as in Python.
+pub fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
+    let fd = std.sys.Fs.open(dir, .Read) catch { e => fail os_fail(e) }
+    let _ = try std.sys.Fs.lock(fd, .Exclusive)
+    fd
+}
+
+/// The session in `dir`, or an empty dict when there is none yet. A broken one is an error.
+pub fn load_session(dir: str) -> Value needs { std.sys.Fs } fails { Fail } {
+    let path = "$dir/session.json"
+    if is_file(path) { read_json(path)? } else { dict([]) }
+}
+
+/// Replaces session.json whole: the poller, the viewer and the commands read it at any time.
+pub fn write_session(dir: str, v: Value) needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.write_atomic("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
+}
+
+/// Merges dicts recursively into `into`.
+pub fn merge_session(mut into: Value, more: Value) {
+    if more is .Dict(d) {
+        for i in 0..d.len() {
+            if d.values[i] is .Dict(_) && into.at(d.keys[i]) is .Dict(_) { let inner = into.at(d.keys[i]); merge_session(mut inner, d.values[i]); into.set(d.keys[i], move inner) }
+            else { into.set(d.keys[i], d.values[i].clone()) }
+        }
+    }
+}
+
+/// Merges `updates` into session.json and writes it, while the caller already holds `dir`.
+pub fn merge_updates(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let v = load_session(dir)?
+    if !v.truthy() { fail not_found("Live preview session not found: $dir") }
+    merge_session(mut v, updates)
+    v.set("updated_at", text(now_utc()))
+    write_session(dir, v)?
+}
+
+/// Reads, merges `updates` into session.json and replaces it whole, under the folder lock.
+pub fn update_session(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    if !is_dir(dir) { fail not_found("Live preview session not found: $dir") }
+    let held = lock_folder(dir)?
+    defer std.sys.Fs.close_quiet(move held)
+    merge_updates(dir, updates)?
+}

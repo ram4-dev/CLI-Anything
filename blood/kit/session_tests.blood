@@ -1,0 +1,94 @@
+namespace kit
+
+const PY_LOCK: str = r#"import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("locked")
+time.sleep(30)"#
+const PERL_LOCK: str = r#"use Fcntl qw(:flock);
+sysopen(my $fh, $ARGV[0], 0) or die "open";
+flock($fh, LOCK_EX) or die "lock";
+open(my $m, ">", $ARGV[1]) or die "marker";
+print $m "locked";
+close $m;
+sleep 30;"#
+
+fn session_folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/kit-session-$name-${uuid_hex()?}"
+    make_dirs(dir)?
+    dir
+}
+fn discard_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+fn wait_file(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if is_file(path) { return true }
+        sleep_ms(10)
+        waited += 10
+    }
+    is_file(path)
+}
+
+fn hold_lock_elsewhere(dir: str, marker: str) -> Option<Child> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let argv: Vec<str> = if which("python3") is .Some(py) { [py, "-c", PY_LOCK, dir.clone(), marker.clone()] }
+        else if which("perl") is .Some(pe) { [pe, "-e", PERL_LOCK, dir.clone(), marker.clone()] }
+        else { return .None }
+    .Some(launch(argv, .Null, .Null)?)
+}
+
+fn update_writer(dir: str, id: str, count: u64) -> Result<bool, Fail> needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..count {
+        let done: Result<(), Fail> = try update_session(dir, dict([("w_${id}_$i", int(i.to_i64()))]))
+        if done is .Err(e) { return .Err(e) }
+    }
+    .Ok(true)
+}
+
+test "a folder locked by another process keeps the lock, and a session file is replaced whole" {
+    provide { std.sys.Host } {
+        let dir = session_folder("lock")?
+        defer discard_tree(dir)
+        let marker = "$dir/marker"
+        let holder = hold_lock_elsewhere(dir, marker)?
+        let held = wait_file(marker, 2000)
+        let was_held = held && holder.is_some()
+        let fd = std.sys.Fs.open(dir, .Read)?
+        let denied = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { _ => true }
+        let stopped = if holder is .Some(c) { c.stop() catch { _ => false } } else { false }
+        let gone = if holder is .Some(c) { c.wait_gone(2000) } else { true }
+        let acquired = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        discard_tree(dir)
+        assert was_held && denied
+        assert stopped && gone && acquired
+    }
+}
+
+test "two writers at once keep every update and every read sees whole JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = session_folder("writers")?
+        defer discard_tree(dir)
+        write_session(dir, dict([("seed", text("x"))]))?
+        let count: u64 = 12
+        let ran = std.tasks.all_n(2, 2, { i => update_writer(dir, if i == 0 { "a" } else { "b" }, count) })
+        let both = match ran { .Ok(xs) => xs.len() == 2 && xs[0] && xs[1], .Err(_) => false }
+        let v = load_session(dir)?
+        let have: u64 = 0
+        let seen: u64 = 0
+        if v is .Dict(d) {
+            for i in 0..d.len() {
+                let k = d.keys[i]
+                if k.starts_with("w_") {
+                    have += 1
+                    let after = k[2..k.len()].clone()
+                    let parts = after.split("_")
+                    if parts.len() == 2 { seen += 1 }
+                }
+            }
+        }
+        let seed = v.at("seed").as_text()
+        discard_tree(dir)
+        assert both && seed == "x" && have == count * 2 && seen == have
+    }
+}

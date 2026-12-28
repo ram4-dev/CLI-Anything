@@ -164,3 +164,9 @@ pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } fails 
     Ran { code, stdout: line_ends(out.stdout), stderr: line_ends(out.stderr), timed_out: out.timed_out }
 }
 priv fn line_ends(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Reads a JSON file with Python's `JSONDecodeError` message when it is broken.
+pub fn read_json(path: str) -> Value needs { std.sys.Fs } fails { Fail } {
+    let raw = read_text(path)?
+    loads(raw) catch { BadJson { message } => fail Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
