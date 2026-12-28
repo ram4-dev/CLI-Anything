@@ -29,7 +29,7 @@ fn with_trajectory(move m: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.E
     m
 }
 
-fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail } {
+fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     let ed = s.editor()?
     if recipe != "quick" { fail kit.value_error("Unknown preview recipe: ${kit.str_repr(recipe)}. Available: quick") }
     let source = project_fingerprint(s)?

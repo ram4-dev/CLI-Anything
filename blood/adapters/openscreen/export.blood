@@ -98,15 +98,21 @@ fn make_temp_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fail
     dir
 }
 
-fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio, std.sys.Process } { if aloud { say("  [$stage] $message\n") } }
+/// A progress line. A failed write leaves with its code as `kit.Exit`, not by ending the process, so `render`'s
+/// `defer` still removes its temporary clips.
+fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio } fails { kit.Exit } {
+    if aloud {
+        kit.echo("  [$stage] $message\n") catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind) } }
+    }
+}
 
 /// Renders the project into `output`, telling its steps when `aloud`.
-fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {
+fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
     let ed = s.editor()?
     let source = source_video(s)?
     if !is_video(source)? { fail kit.not_found("Source video not found: ${kit.show(source)}. Set it with: project set-video <path>") }
     let video = source.as_text()
-    step(aloud, "probe", "Probing source video...")
+    step(aloud, "probe", "Probing source video...")?
     let meta = probe(video)?
     let source_width = meta.at("width").as_f64()
     let source_height = meta.at("height").as_f64()
@@ -143,13 +149,13 @@ fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs,
     height = even(height)
 
     let all = pieces(zooms, speeds, trims, meta.at("duration").as_f64())?
-    step(aloud, "timeline", "Built ${all.len()} segments")
+    step(aloud, "timeline", "Built ${all.len()} segments")?
 
     let dir = make_temp_dir()?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let clips: Vec<str> = []
     for i in 0..all.len() {
-        step(aloud, "segment", "Segment ${i + 1}/${all.len()}")
+        step(aloud, "segment", "Segment ${i + 1}/${all.len()}")?
         let p = all[i]
         let framing = ""
         if !p.zoom.is_null() {
@@ -170,13 +176,13 @@ fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs,
         render_clip(video, clip, Clip { start: p.start.clone(), end: p.end.clone(), speed: p.speed.clone(), crop: framing, width, height, fps })?
         clips.push(clip)
     }
-    step(aloud, "concat", "Concatenating ${clips.len()} segments")
+    step(aloud, "concat", "Concatenating ${clips.len()} segments")?
     let joined = "$dir/concat.mp4"
     concat(clips, dir, joined)?
-    step(aloud, "composite", "Adding background and padding")
+    step(aloud, "composite", "Adding background and padding")?
     kit.hashable(background)?
     composite(joined, output, Canvas { width: canvas_width, height: canvas_height, video_width: width, video_height: height, color: background_color(background), fps })?
-    step(aloud, "verify", "Verifying output...")
+    step(aloud, "verify", "Verifying output...")?
     let made = probe(output)?
     kit.dict([("output", kit.text(kit.abspath(output))), ("file_size", made.at("file_size")), ("duration", made.at("duration")), ("width", made.at("width")), ("height", made.at("height")), ("codec", made.at("codec")), ("segments_rendered", kit.uint(clips.len()))])
 }

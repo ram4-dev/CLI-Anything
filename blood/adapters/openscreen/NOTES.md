@@ -9,6 +9,7 @@
 | `export render`, `preview capture` that fail | leave their temporary clips behind | remove them |
 | rendering a region with negative or infinite speed | never ends and takes all the memory | refuses the speed |
 | a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
+| plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
 ## Defects kept for compatibility
 

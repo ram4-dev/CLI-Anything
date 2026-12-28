@@ -8,6 +8,7 @@
 | paths with `#`, `?`, `%` | truncated: different notes can become one file | encoded |
 | paths with `..` | reach other API routes, such as deleting the active note | refused |
 | certificate | never checked | checked against `OBSIDIAN_CA_FILE` when set, else the system's store |
+| plain output with stdout on a closed pipe | prints `Error: [Errno 32] Broken pipe` (its `except Exception`) and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
 ## Defects kept for compatibility
 

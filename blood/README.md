@@ -115,7 +115,7 @@ own name; any other class would be `unexpected` with the line `Unexpected error:
 | obsidian | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name, `Error: ...` on stderr | `except Exception` names every class (`type(e).__name__`), `Error: ...` on stderr |
 | drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...), `IndexError`, `RuntimeError` | `unexpected` | `Unexpected error: ...` |
 | openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
-| blender | `use_json` | `file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `unexpected` | Python's `Traceback (most recent call last):` and the class |
+| blender | `use_json` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
 
 `kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
 subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`
