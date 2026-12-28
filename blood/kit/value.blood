@@ -274,9 +274,9 @@ pub fn str_repr(s: str) -> str {
         else if c == 13 { out.push("\\r") }
         else if c == 9 { out.push("\\t") }
         else if c == 39 && quote == "'" { out.push("\\'") }
-        else if c < 32 || (c >= 127 && c <= 160) || c == 173 { out.push("\\x"); out.push(hex(c, 2)) }
-        else if c >= 0x10000 && !printable_wide(c) { out.push("\\U"); out.push(hex(c, 8)) }
-        else if unprintable(c) { out.push("\\u"); out.push(hex(c, 4)) }
+        else if c < 32 || (c < 0x100 && nonprintable(c)) { out.push("\\x"); out.push(hex(c, 2)) }
+        else if c >= 0x10000 && nonprintable(c) { out.push("\\U"); out.push(hex(c, 8)) }
+        else if c >= 0x100 && nonprintable(c) { out.push("\\u"); out.push(hex(c, 4)) }
         else { std.text.push_scalar(mut out, c) }
     }
     out.push(quote)
@@ -324,19 +324,6 @@ pub fn strip(s: str) -> str {
         at += width
     }
     if from >= to { "" } else { s[from..to].clone() }
-}
-/// The separators, formats and private characters `str.isprintable` rejects in the basic plane.
-priv fn unprintable(c: u32) -> bool {
-    c == 0x1680 || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f)
-        || c == 0x3000 || c == 0xfeff || (c >= 0xe000 && c <= 0xf8ff) || c >= 0xfff0 && c <= 0xfffb
-}
-/// In the planes above the basic one, `repr` escapes tags, variation selectors, private use and unassigned ends;
-/// the table of assigned scalars isn't here, so what looks like text (letters, marks, pictures) stays.
-priv fn printable_wide(c: u32) -> bool {
-    if (c >= 0xe0000 && c <= 0xe007f) || (c >= 0xe0100 && c <= 0xe01ef) { return false }
-    if (c >= 0xf0000 && c <= 0xffffd) || (c >= 0x100000 && c <= 0x10fffd) { return false }
-    if c >= 0x10fffe { return false }
-    c >= 0x10000
 }
 priv fn hex(n: u32, width: u64) -> str {
     let digits = "0123456789abcdef"

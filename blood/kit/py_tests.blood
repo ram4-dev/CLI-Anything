@@ -107,6 +107,11 @@ test "sorted_by compares like CPython's timsort: mixed keys name the same pair" 
 
 test "int and float read Unicode digits and refuse control spaces as Python does" {
     assert v_said(try { to_int(text("١٢"))? }) == "ok:12"
+    // The five fonts of mathematical digits share one run of 50 in the table: each is worth 0-9.
+    assert v_said(try { to_int(text("𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"))? }) == "ok:123456789"
+    assert v_said(try { to_int(text("𝟢"))? }) == "ok:0"; assert v_said(try { to_int(text("𝟢𝟣𝟨"))? }) == "ok:16"
+    assert (try { to_float(text("𝟘.𝟝"))? } catch { kit.Fail { .. } => -1.0 }) == 0.5
+    assert (try { to_float(text("𝟝e𝟚"))? } catch { kit.Fail { .. } => -1.0 }) == 500.0
     assert v_said(try { to_int(text("１_２"))? }) == "ok:12"
     assert v_said(try { to_int(text("\u{a0} ٧ "))? }) == "ok:7"
     assert v_said(try { to_int(text("\u{1c}12"))? }) == "ValueError: invalid literal for int() with base 10: '\\x1c12'"
@@ -117,17 +122,16 @@ test "int and float read Unicode digits and refuse control spaces as Python does
     assert f_said(try { to_float(text("١__٢"))? }) == "ValueError: could not convert string to float: '١__٢'"
 }
 
-test "str_repr escapes what Python repres as escapes" {
+test "str_repr escapes exactly what Python's repr escapes, in every plane" {
     let cases: Vec<(str, str)> = [
-        ("a\u{a0}b", "'a\\xa0b'"), ("a\u{3000}b", "'a\\u3000b'"), ("a\u{feff}b", "'a\\ufeffb'"),
+        ("a\u{a0}b", "'a\\xa0b'"), ("a\u{3000}b", "'a\\u3000b'"), ("a\u{feff}b", "'a\\ufeffb'"), ("a\u{fffb}b", "'a\\ufffbb'"),
         ("a\u{200b}b", "'a\\u200bb'"), ("a\u{2060}b", "'a\\u2060b'"), ("a\u{1680}b", "'a\\u1680b'"), ("a\u{2028}b", "'a\\u2028b'"),
         ("a\u{7f}b", "'a\\x7fb'"), ("a\u{ad}b", "'a\\xadb'"), ("a\u{85}b", "'a\\x85b'"), ("a\u{1}b", "'a\\x01b'"),
-        ("a\u{1f5fa}b", "'a\u{1f5fa}b'"), ("a\u{e0001}b", "'a\\U000e0001b'"), ("a\u{300}b", "'a\u{300}b'"),
-        ("a\u{e000}b", "'a\\ue000b'"),
+        ("a\u{1f5fa}b", "'a\u{1f5fa}b'"), ("a\u{e0001}b", "'a\\U000e0001b'"), ("a\u{10fffd}b", "'a\\U0010fffdb'"), ("a\u{300}b", "'a\u{300}b'"),
+        ("a\u{e000}b", "'a\\ue000b'"), ("a\u{e0100}b", "'a\u{e0100}b'"), ("a\u{d7ff}b", "'a\\ud7ffb'"), ("a\u{13433}b", "'a\\U00013433b'"),
+        ("a\\b", "'a\\\\b'"), ("a'b", "\"a'b\""),
     ]
     for c in cases { assert str_repr(c.0) == c.1 }
-    // Unassigned or private scalars above U+FFFF (U+10FFFD, a tag in U+E0000) and unassigned ones below (U+D7FF) escape
-    // in Python; the table of all scalars is not here, so only the tags and private-use blocks are copied.
 }
 
 test "sorted_by sorts like CPython on runs, reversals and 64..2000 keys, and keeps every element" {
