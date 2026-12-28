@@ -20,6 +20,7 @@ pub linear struct Db {
     priv inner: bsqlite.Database,
     priv rw: bool,
     priv timeout_ms: i64,
+    priv path: str,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -128,11 +129,13 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
     let timeout = clamp_timeout(timeout_ms)
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
+        let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
         let attempt = try bsqlite.Database.open(path)
+        release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone() }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, false) }
@@ -153,7 +156,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone() }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -173,11 +176,13 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     }
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
+        let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
         let attempt = try bsqlite.Database.open_rw(path)
+        release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: true, timeout_ms: timeout }
+                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone() }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_error_at(path, e, true) }
@@ -351,6 +356,89 @@ priv fn retry_sleep(tries: u64, deadline: u64) needs { std.sys.Clock, std.sys.Ra
     std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
 }
 
+/// A shared whole-file flock on the database's parent directory while a connection is opened, so an
+/// open does not overlap a journal-mode switch (which takes the same lock exclusively in Blood).
+fn take_shared_dir_lock(path: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if path.is_empty() || path == ":memory:" { return .None }
+    let parent = kit.parent(path)
+    let dir = if parent.is_empty() { ".".clone() } else { parent }
+    match (try std.sys.Fs.open(dir.clone(), .Read)) {
+        .Ok(fd) => {
+            let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000
+            loop {
+                let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+                match got {
+                    .Ok(_) => return .Some(fd),
+                    .Err(_) => {
+                        if std.sys.Clock.now() >= deadline {
+                            std.sys.close_quiet(move fd)
+                            fail Error { kind: "OperationalError", message: "database is locked" }
+                        }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    },
+                }
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Serializes Blood connections changing the journal mode: `bsqlite`'s journal-mode switch can
+/// poison a connection when two switches race. The lock is a whole-file flock on the database's
+/// parent directory (no sidecar file, and bsqlite's own locks are on the database files).
+fn take_journal_lock(path: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if path.is_empty() || path == ":memory:" { return .None }
+    let parent = kit.parent(path)
+    let dir = if parent.is_empty() { ".".clone() } else { parent }
+    match (try std.sys.Fs.open(dir.clone(), .Read)) {
+        .Ok(fd) => {
+            let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000
+            let tries: u64 = 0
+            loop {
+                tries += 1
+                let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+                match got {
+                    .Ok(_) => return .Some(fd),
+                    .Err(_) => {
+                        if std.sys.Clock.now() >= deadline {
+                            std.sys.close_quiet(move fd)
+                            fail Error { kind: "OperationalError", message: "database is locked" }
+                        }
+                        retry_sleep(tries, deadline)
+                    },
+                }
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The journal mode a `PRAGMA journal_mode = X` write asks for, lower-case, when X is one bsqlite
+/// supports ("wal" or "delete").
+priv fn journal_mode_target(sql: str) -> Option<str> {
+    let up = std.text.upper(sql)
+    let at: Option<u64> = try std.text.find(up, "=")
+    match at {
+        .None => return .None,
+        .Some(i) => {
+            let tail = up[i + 1..up.len()].clone()
+            let bits = tail.split(";")
+            if bits.is_empty() { return .None }
+            let word = bits[0].clone().trim()
+            if word == "WAL" { return .Some("wal".clone()) }
+            if word == "DELETE" { return .Some("delete".clone()) }
+        },
+    }
+    .None
+}
+
+fn release_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match opt {
+        .Some(fd) => std.sys.close_quiet(move fd),
+        .None => (),
+    }
+}
+
 priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     let depth: u64 = 0
     for t in toks {
@@ -477,7 +565,9 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                 },
             }
             if returning {
+                let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
                 let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.returning_params(sql, owned.view_of())
+                release_fd(move dir_lock)
                 match res {
                     .Ok(rs) => {
                         let rows = rows_to_dicts(rs)?
@@ -497,7 +587,9 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                     },
                 }
             }
+            let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
             let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+            release_fd(move dir_lock)
             match res {
                 .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
                 .Err(e) => {
@@ -517,7 +609,9 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     }
     if is_dml {
         if returning {
+            let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
             let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.returning_params(sql, owned.view_of())
+            release_fd(move dir_lock)
             match res {
                 .Ok(rs) => {
                     let rows = rows_to_dicts(rs)?
@@ -526,14 +620,95 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                 .Err(e) => fail map_error(mut db, sql, params, e, write),
             }
         }
+        let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
         let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+        release_fd(move dir_lock)
         match res {
             .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
             .Err(e) => fail map_error(mut db, sql, params, e, write),
         }
     }
     if is_pragma || is_query {
+        let jtarget: Option<str> = if is_pragma && write && db.rw && !db.in_transaction() { journal_mode_target(sql) } else { .None }
+        if is_pragma && write {
+            // A PRAGMA write may need the write lock (PRAGMA journal_mode = WAL is common per
+            // connection). Like the implicit-transaction loop, wait outside the engine with its
+            // own wait at zero and a jittered sleep, retrying until the layer's timeout; a PRAGMA
+            // write is idempotent to repeat. Changing the journal mode also takes the directory
+            // lock exclusively for each attempt so Blood statements do not overlap the switch.
+            db.inner.set_busy_timeout(std.time.millis(0))
+            defer db.inner.set_busy_timeout(std.time.millis(db.timeout_ms))
+            let deadline = std.sys.Clock.now() + db.timeout_ms.to_u64() * 1_000_000
+            let tries: u64 = 0
+            loop {
+                tries += 1
+                let dir_lock: Option<std.os.Fd> = if jtarget is .Some(_) {
+                    let now = std.sys.Clock.now()
+                    let left = if now >= deadline { 0i64 } else { ((deadline - now) / 1_000_000).to_i64() }
+                    take_journal_lock(db.path.clone(), left)?
+                } else {
+                    .None
+                }
+                let done = false
+                let done_rows: Vec<kit.Dict> = []
+                let retryable: Option<bsqlite.Error> = .None
+                let fatal: Option<Error> = .None
+                if jtarget is .Some(want) {
+                    // If the header already has the requested journal mode, a read returns it
+                    // without entering bsqlite's mode switch, which can poison a connection around
+                    // concurrent opens and switches.
+                    let read_res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params("PRAGMA journal_mode", owned.view_of())
+                    match read_res {
+                        .Ok(rs) => match (try rows_to_dicts(rs)) {
+                            .Ok(rows) => {
+                                if rows.len() == 1 && kit.show(rows[0].values[0]) == want {
+                                    done = true
+                                    done_rows = rows
+                                }
+                            },
+                            .Err(err) => fatal = .Some(err),
+                        },
+                        .Err(e) => {
+                            if e is .Busy || e is .Io { retryable = .Some(e) } else { fatal = .Some(map_error(mut db, sql, params, e, write)) }
+                        },
+                    }
+                }
+                if !done && retryable is .None && fatal is .None {
+                    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params(sql, owned.view_of())
+                    match res {
+                        .Ok(rs) => match (try rows_to_dicts(rs)) {
+                            .Ok(rows) => {
+                                done_rows = rows
+                                done = true
+                            },
+                            .Err(err) => fatal = .Some(err),
+                        },
+                        .Err(e) => {
+                            if e is .Busy || e is .Io { retryable = .Some(e) } else { fatal = .Some(map_error(mut db, sql, params, e, write)) }
+                        },
+                    }
+                }
+                release_fd(move dir_lock)
+                match fatal {
+                    .Some(err) => fail err,
+                    .None => (),
+                }
+                if done {
+                    return Exec { rows: done_rows, changes: -1, last_insert_rowid: db.inner.last_insert_rowid() }
+                }
+                if std.sys.Clock.now() < deadline {
+                    retry_sleep(tries, deadline)
+                    continue
+                }
+                match retryable {
+                    .Some(e) => fail map_error(mut db, sql, params, e, write),
+                    .None => fail Error { kind: "OperationalError", message: "database is locked" },
+                }
+            }
+        }
+        let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
         let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params(sql, owned.view_of())
+        release_fd(move dir_lock)
         match res {
             .Ok(rs) => {
                 let rows = rows_to_dicts(rs)?
@@ -542,7 +717,10 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
             .Err(e) => fail map_error(mut db, sql, params, e, write),
         }
     }
+
+    let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
     let res: Result<i64, bsqlite.Error> = try db.inner.exec_params(sql, owned.view_of())
+    release_fd(move dir_lock)
     match res {
         .Ok(_) => Exec { rows: [], changes: -1, last_insert_rowid: db.inner.last_insert_rowid() },
         .Err(e) => fail map_error(mut db, sql, params, e, write),

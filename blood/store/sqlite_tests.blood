@@ -450,6 +450,152 @@ fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.
     std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
 }
 
+fn hold_write_lock(dir: str, path: str, tag: str, seconds: f64) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let script = r#"
+import sqlite3, sys, time
+path, ready, done, seconds = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+c = sqlite3.connect(path, isolation_level=None, timeout=5)
+c.execute("BEGIN IMMEDIATE")
+open(ready, "w").close()
+time.sleep(seconds)
+c.execute("ROLLBACK")
+c.close()
+open(done, "w").close()
+"#
+    let w = try kit.write_text("$dir/holder.py", script)
+    match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
+    std.sys.Fs.remove("$dir/locked_$tag") catch { _ => () }
+    std.sys.Fs.remove("$dir/unlocked_$tag") catch { _ => () }
+    let line = "setsid python3 \"$dir/holder.py\" \"$path\" \"$dir/locked_$tag\" \"$dir/unlocked_$tag\" \"$seconds\" >/dev/null 2>&1 < /dev/null & echo $!"
+    let ran = try kit.run(["/bin/sh", "-c", line], 10)
+    match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
+}
+
+test "a PRAGMA write waits for a held write lock on a new and on a journal-normal database" {
+    provide { std.sys.Host } {
+        let tdir = folder("pragma-wait")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        for pre in 0..2 {
+            let path = "$dir/app_${pre}.db"
+            // Open first: the PRAGMA itself must wait for the lock, not the open.
+            let db = open_rw_with_timeout(path.clone(), 5000)?
+            defer Db.close(move db)
+            if pre == 1 {
+                // An existing database in journal normal mode with a table.
+                let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+                db.commit()?
+            }
+            let started = hold_write_lock(dir.clone(), path.clone(), "${pre}", 0.4)?
+            assert started.code == 0
+            assert wait_for("$dir/locked_${pre}", 5000)
+            let t0 = std.sys.Clock.now()
+            let exec = db.execute("PRAGMA journal_mode = WAL", [])?
+            let elapsed = (std.sys.Clock.now() - t0) / 1_000_000
+            assert elapsed >= 250
+            assert exec.rows.len() == 1 && kit.show(cell(exec.rows[0], "journal_mode")) == "wal"
+            let _ = db.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+            assert wait_for("$dir/unlocked_${pre}", 5000)
+            let rows = db.query("SELECT COUNT(*) AS c FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+        }
+    }
+}
+
+/// One of three racing writers: opens the database, writes `ready`, busy-waits for `go` and then
+/// runs `PRAGMA journal_mode = WAL`, CREATE, INSERT and commit on its own connection.
+fn pragma_wal_worker(path: str, go: str, ready: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            std.sys.Fs.write(ready, std.bytes.of_str("1")) catch { _ => () }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while !kit.exists(go) && std.sys.Clock.now() < deadline { }
+            match (try db.execute("PRAGMA journal_mode = WAL", [])) {
+                .Ok(_) => match (try db.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)", [])) {
+                    .Ok(_) => match (try db.execute("INSERT INTO t(x) VALUES(${val})", [])) {
+                        .Ok(_) => match (try db.commit()) {
+                            .Ok(_) => (),
+                            .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                        },
+                        .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "create ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "pragma ${e.kind}: ${e.message}",
+            }
+            Db.close(move db)
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
+}
+
+test "three concurrent PRAGMA journal_mode = WAL settle on a new and on a journal-normal database" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tdir = folder("pragma-race")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        for pre in 0..2 {
+            let failed: u64 = 0
+            for trial in 0..15 {
+                let path = "$dir/app_${pre}_${trial}.db"
+                if pre == 1 {
+                    let db = open_rw(path.clone())?
+                    defer Db.close(move db)
+                    let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+                    db.commit()?
+                }
+                let go = "$dir/go_${pre}_${trial}"
+                let r0 = "$dir/r0_${pre}_${trial}"
+                let r1 = "$dir/r1_${pre}_${trial}"
+                let r2 = "$dir/r2_${pre}_${trial}"
+                let o0 = "$dir/o0_${pre}_${trial}"
+                let o1 = "$dir/o1_${pre}_${trial}"
+                let o2 = "$dir/o2_${pre}_${trial}"
+                let p0 = path.clone()
+                let p1 = path.clone()
+                let p2 = path.clone()
+                let g0 = go.clone()
+                let g1 = go.clone()
+                let g2 = go.clone()
+                let rr0 = r0.clone()
+                let rr1 = r1.clone()
+                let rr2 = r2.clone()
+                let oo0 = o0.clone()
+                let oo1 = o1.clone()
+                let oo2 = o2.clone()
+                scope {
+                    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    tasks.push(fork { pragma_wal_worker(p0.clone(), g0.clone(), rr0.clone(), oo0.clone(), 1); () })
+                    tasks.push(fork { pragma_wal_worker(p1.clone(), g1.clone(), rr1.clone(), oo1.clone(), 2); () })
+                    tasks.push(fork { pragma_wal_worker(p2.clone(), g2.clone(), rr2.clone(), oo2.clone(), 3); () })
+                    assert wait_for(r0.clone(), 5000)
+                    assert wait_for(r1.clone(), 5000)
+                    assert wait_for(r2.clone(), 5000)
+                    std.sys.Fs.write(go.clone(), std.bytes.of_str("go")) catch { _ => () }
+                    for task in move tasks { let _ = std.tasks.Task.join(task); () }
+                    ()
+                }
+                let a = std.sys.Fs.read_text(o0.clone()) catch { _ => "missing".clone() }
+                let b = std.sys.Fs.read_text(o1.clone()) catch { _ => "missing".clone() }
+                let c = std.sys.Fs.read_text(o2.clone()) catch { _ => "missing".clone() }
+                if !(a.is_empty() && b.is_empty() && c.is_empty()) {
+                    failed += 1
+                    std.sys.Stdio.eprintln("pre ${pre} trial ${trial}: '${a}' '${b}' '${c}'")
+                }
+                let check = open(path.clone())?
+                defer Db.close(move check)
+                let rows = check.query("SELECT COUNT(*) AS c FROM t", [])?
+                assert rows.len() == 1 && kit.show(rows[0].values[0]) == "3"
+            }
+            assert failed == 0
+        }
+    }
+}
+
 test "two writers creating the same new database at once both succeed, like CPython" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("create-race")?
