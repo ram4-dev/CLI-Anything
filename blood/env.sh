@@ -2,38 +2,55 @@
 # Works in bash and zsh, on macOS arm64 and Linux x86-64/arm64. Brings uv too when it's missing. What it can't bring, Clang 16+
 # and ffmpeg (only for openscreen, wavetone, quietshrink and the like), it asks for: see .rstack/machine-setup.sh.
 _ver=0.0.24; _uv=0.12.1
-# One compiler store per checkout, in ~/.cache/cli-anything-blood/db/<number>. Each one remembers the checkout it
+# One compiler store per checkout, in ~/.cache/cli-anything-blood/db/<number>. Each store remembers the checkout it
 # belongs to (.checkout) and when it was last used (.used, seconds since the epoch). Sourcing this file trims them:
-# see _blood_gc. BLOOD_DB_TTL_H (hours, 24) and BLOOD_DB_MAX_GB (gigabytes, 4) set the limits.
+# see _blood_gc. BLOOD_DB_TTL_H (hours, default 24) and BLOOD_DB_MAX_GB (gigabytes, default 4; decimals allowed) set
+# the two limits.
 _mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
-_blood_gc() { # DBROOT OWN: removes stores we can spare, and nothing else. Quiet; it must never fail.
-  local db="$1" own="$2" ownname="${2##*/}" ttl="${BLOOD_DB_TTL_H:-24}" maxgb="${BLOOD_DB_MAX_GB:-4}"
-  local sortd recs sorted tf pf now d name kb used age gone p state total remaining todo maxkb
-  case "$ttl" in ''|*[!0-9]*) ttl=24 ;; esac
-  case "$maxgb" in ''|*[!0-9]*) maxgb=4 ;; esac
+_digits() { # STRING DIGITS: a whole number of at most DIGITS digits, or failure when STRING is not one
+  local v; v="$(printf '%s' "$1" | sed 's/^0*//')"
+  case "$v" in '') echo 0; return 0 ;; *[!0-9]*) return 1 ;; esac
+  [ "${#v}" -le "$2" ] || v="$3"
+  printf '%s' "$v"
+}
+_gb_kb() { # GIGABYTES -> whole kilobytes; fails unless it is a plain non-negative number with decimals
+  case "$1" in ''|*[!0-9.]*|*.*.*|.*|*.) return 1 ;; esac
+  case "$1" in *[0-9]*) ;; *) return 1 ;; esac
+  case "${1%%.*}" in *[0-9]*) [ "${#1}" -le 12 ] || return 1 ;; *) [ "${#1}" -le 12 ] || return 1 ;; esac
+  awk -v g="$1" 'BEGIN { printf "%.0f", g * 1048576 }' 2>/dev/null
+}
+_blood_gc() { # DBROOT OWN: removes the stores we can spare and nothing else. Quiet, and it never fails.
+  local db="$1" own="$2" ownname="${2##*/}" ttl maxkb sortd recs sorted tf pf now d name kb used age gone p
+  local state total remaining todo
+  ttl="$(_digits "${BLOOD_DB_TTL_H:-24}" 6 999999)" || ttl=24
+  maxkb="$(_gb_kb "${BLOOD_DB_MAX_GB:-4}")" || maxkb=$(( 4 * 1048576 ))
+  case "$maxkb" in ''|*[!0-9]*) maxkb=$(( 4 * 1048576 )) ;; esac
+  case "$maxkb" in ''|*[!0-9]*) return 0 ;; esac
   now="$(date +%s 2>/dev/null)"; case "$now" in ''|*[!0-9]*) return 0 ;; esac
   sortd="$(find "$db" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null)"
   # Nothing but our own store: nothing to weigh or remove.
   case "$sortd" in ''|"$db/$ownname") return 0 ;; esac
   recs=""; total=0
-  # find only prints real directories (never a link), and only numeric names become records, so any other name, a link
-  # or a store outside db/ is left alone. Splitting the list by lines is safe: the names kept are digits.
+  # find prints only real folders (never a link), and only numeric names become records, so any other name, a link,
+  # or anything outside db/ is left alone. Splitting the list by lines is safe: the names that pass are digits.
   while IFS= read -r d; do
     name="${d##*/}"
     case "$name" in ''|*[!0-9]*) continue ;; esac
     [ -L "$d" ] && continue
     kb="$(du -sk "$d" 2>/dev/null)"; kb="${kb%%[!0-9]*}"; [ -n "$kb" ] || kb=0
     total=$(( total + kb ))
-    used=""; [ -f "$d/.used" ] && IFS= read -r used < "$d/.used" 2>/dev/null
+    used=""
+    if [ -f "$d/.used" ]; then IFS= read -r used < "$d/.used" 2>/dev/null || used=""; fi
     case "$used" in ''|*[!0-9]*) used="$(_mtime "$d")" ;; esac
     case "$used" in ''|*[!0-9]*) used=0 ;; esac
     age=$(( now - used )); [ "$age" -lt 0 ] && age=0
     gone=0
     if [ -f "$d/.checkout" ]; then
-      p=""; IFS= read -r p < "$d/.checkout" 2>/dev/null
+      p=""; IFS= read -r p < "$d/.checkout" 2>/dev/null || p=""
       [ -n "$p" ] && [ ! -e "$p" ] && gone=1
     fi
-    # A store with neither .used nor a readable date is an old one: its directory's date decides.
+    # A store with no .used (one from before this change) is judged by the date of its folder, which is what
+    # _mtime gave us. A store with no .checkout is kept unless it is old.
     state=keep
     [ "$name" = "$ownname" ] && state=own
     [ "$state" = keep ] && { [ "$gone" = 1 ] || [ "$age" -gt $(( ttl * 3600 )) ]; } && state=drop
@@ -44,20 +61,21 @@ $sortd
 EOF
   [ -n "$recs" ] || return 0
   sorted="$(printf '%s' "$recs" | sort -rn -k1,1 2>/dev/null)" || sorted="$recs"
-  tf="$own/.gc.$$"; pf="$own/.ps.$$"
-  printf '%s\n' "$sorted" > "$tf" 2>/dev/null || return 0
+  tf="$(mktemp "$own/.gc.XXXXXX" 2>/dev/null)" || return 0
+  printf '%s\n' "$sorted" > "$tf" 2>/dev/null || { rm -f "$tf" 2>/dev/null; return 0; }
   todo=0; remaining=$total
   while read -r age kb state p; do
     case "$state" in drop) todo=$(( todo + 1 )); remaining=$(( remaining - kb )) ;; esac
   done < "$tf"
-  maxkb=$(( maxgb * 1048576 ))
   if [ "$todo" -eq 0 ] && [ "$remaining" -le "$maxkb" ]; then rm -f "$tf" 2>/dev/null; return 0; fi
   # Is a store in use? A running compiler names its store in its arguments (--db DIR). Without a process list we
-  # cannot tell, so we remove nothing. Scanning it costs ~50 ms, and only happens when there is something to remove.
+  # cannot tell, so then we remove nothing. The scan costs tens of milliseconds and only happens when there is
+  # something to remove.
+  pf="$(mktemp "$own/.ps.XXXXXX" 2>/dev/null)" || { rm -f "$tf" 2>/dev/null; return 0; }
   ps -A -ww -o args= > "$pf" 2>/dev/null
   if [ ! -s "$pf" ]; then rm -f "$tf" "$pf" 2>/dev/null; return 0; fi
   _in_use() { grep -qF -- "$1" "$pf"; }
-  _drop() { # PATH KB: re-checks the name and the place, removes the store and counts what it freed
+  _drop() { # PATH KB: checks the name and the place once more, removes the store and counts what it freed
     local n="${1##*/}" par="${1%/*}"
     case "$n" in ''|*[!0-9]*) return 0 ;; esac
     [ "$par" = "$db" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$n" != "$ownname" ] || return 0
@@ -65,11 +83,12 @@ EOF
     rm -rf "$1" 2>/dev/null
     [ -e "$1" ] || remaining=$(( remaining - $2 ))
   }
-  # Oldest first: stores of gone checkouts and unused ones; then the oldest ones while the total passes maxgb.
+  # Oldest first: stores of checkouts that are gone and ones nobody used for longer than allowed.
   while read -r age kb state p; do
     [ "$state" = drop ] || continue
     _drop "$p" "$kb"
   done < "$tf"
+  # Still over the size limit: the oldest remaining ones go, one at a time, until the total fits.
   if [ "$remaining" -gt "$maxkb" ]; then
     while read -r age kb state p; do
       [ "$remaining" -gt "$maxkb" ] || break
@@ -117,9 +136,10 @@ _blood_env() {
   export BLOOD_DB_DIR="$cache/db/$(printf %s "$here" | cksum | cut -d' ' -f1)"
   # Blood refuses caches others can write to, which is what `mkdir` makes under a umask of 0002.
   mkdir -p "$BLOOD_PKG_CACHE" "$cache/db" "$BLOOD_DB_DIR" && chmod go-w "$cache" "$cache/db" "$BLOOD_PKG_CACHE" || return 1
-  # What this store is and when it was last used, written whole and moved into place so a reader never sees half.
+  # Which checkout this store is, and when it was last used. Each file is written whole and moved into place, so a
+  # reader never sees half of it and two shells writing at once still leave one whole value.
   { printf '%s\n' "$here" > "$BLOOD_DB_DIR/.checkout.$$" && mv -f "$BLOOD_DB_DIR/.checkout.$$" "$BLOOD_DB_DIR/.checkout"; } 2>/dev/null || rm -f "$BLOOD_DB_DIR/.checkout.$$" 2>/dev/null
   { date +%s > "$BLOOD_DB_DIR/.used.$$" && mv -f "$BLOOD_DB_DIR/.used.$$" "$BLOOD_DB_DIR/.used"; } 2>/dev/null || rm -f "$BLOOD_DB_DIR/.used.$$" 2>/dev/null
   _blood_gc "$cache/db" "$BLOOD_DB_DIR" || :
 }
-_blood_env; _r=$?; unset -f _blood_env _get _blood_gc _mtime; unset _ver _uv; return $_r 2>/dev/null || exit $_r
+_blood_env; _r=$?; unset -f _blood_env _get _blood_gc _mtime _digits _gb_kb; unset _ver _uv; return $_r 2>/dev/null || exit $_r

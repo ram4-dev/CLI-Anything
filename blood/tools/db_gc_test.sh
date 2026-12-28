@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# db_gc_test.sh   proves the cache trim of blood/env.sh, on a folder of its own and never on the machine's cache.
+#   - a store remembers its checkout (.checkout) and when it was last used (.used);
+#   - loading env.sh removes stores of checkouts that are gone, ones unused for longer than allowed, and the oldest
+#     ones while the total passes the size allowed; both limits come from the environment;
+#   - it never removes the store it belongs to, nor one a compiler is using, nor anything that is not a directory of
+#     db/ with a numeric name; a bad limit, a path with spaces or a link leave the rest alone;
+#   - stores without those files (the old ones) are dropped by the date of their folder;
+#   - it works in bash and zsh, and costs under 0.2 s when there is nothing to remove.
+# The stand-in compiler is a script named `blood` in a fake toolchain: it shows up in `ps` with `--db DIR`, as the
+# real one does, so the test can tell a store in use from one at rest without running a real compile.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd -P)"   # blood/
+box="$(mktemp -d /tmp/db-gc-test.XXXXXX)"
+kids=()
+cleanup() { for p in ${kids[@]+"${kids[@]}"}; do kill "$p" 2>/dev/null || true; done; rm -rf "$box"; }
+trap cleanup EXIT
+fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
+shells=(); for s in bash zsh; do command -v "$s" >/dev/null && shells+=("$s"); done
+[ ${#shells[@]} -gt 0 ] || { echo "neither bash nor zsh here"; exit 1; }
+# ago SECONDS: a timestamp that many seconds before now, in touch's format
+ago() { local t=$(( $(date +%s) - $1 )); date -r "$t" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$t" +%Y%m%d%H%M.%S; }
+# kbsize PATH: kilobytes PATH takes, as du counts them
+kbsize() { local kb; kb="$(du -sk "$1" 2>/dev/null)"; printf '%s' "${kb%%[!0-9]*}"; }
+
+# A checkout with the real env.sh and a fake toolchain, so nothing is downloaded and no real compiler runs.
+mk_co() { # NAME [WITH SPACES] -> prints the checkout path
+  local co="$box/$1" t="$box/$1/cache/cli-anything-blood/toolchain/0.0.24"
+  mkdir -p "$co/blood" "$t" "$co/cache/cli-anything-blood/pkgs" "$co/cache/cli-anything-blood/db"
+  cp "$here/env.sh" "$co/blood/env.sh"
+  printf '#!/bin/sh\n[ -z "${FAKE_BLOOD_SLEEP:-}" ] || sleep "$FAKE_BLOOD_SLEEP"\necho "fake blood $*"\n' > "$t/blood"
+  chmod +x "$t/blood"
+  printf '%s' "$co"
+}
+# load CO SHELL [VAR=VALUE...]: sources CO's env.sh the way a user does, with a cache of its own; prints the store
+load() { local co="$1" sh="$2"; shift 2; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ); }
+dbdir() { printf '%s/cache/cli-anything-blood/db' "$1"; }
+# store CO NAME KB AGE_SECONDS [GONE]: a store named NAME with KB of data, last used AGE_SECONDS ago; GONE=1 names a
+# checkout that does not exist
+store() {
+  local d; d="$(dbdir "$1")/$2"; mkdir -p "$d"
+  printf '%s\n' "$(( $(date +%s) - $4 ))" > "$d/.used"; touch -t "$(ago "$4")" "$d/.used"
+  if [ "${5:-0}" = 1 ]; then printf '%s\n' "$1/no-such-checkout" > "$d/.checkout"; else printf '%s\n' "$1" > "$d/.checkout"; fi
+  dd if=/dev/zero of="$d/data.bin" bs=1024 count="$3" 2>/dev/null
+  printf '%s' "$d"
+}
+exists() { [ -e "$1" ]; }
+consts() { local d; for d in "$@"; do [ -z "$(ls -A "$d" | grep -E '^\.(gc|ps|checkout|used)\.' || true)" ]; done; }
+
+# --- 1. Remembers checkout and last use; drops gone checkouts and ones past the limit; keeps the fresh ones.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "one-$sh")"
+  d_gone="$(store "$co" 111 8 60 1)"
+  d_old="$(store "$co" 222 8 $(( 25 * 3600 )) 0)"
+  d_fresh="$(store "$co" 333 8 60 0)"
+  own="$(load "$co" "$sh")"
+  [ "$(cat "$own/.checkout" 2>/dev/null)" = "$(cd "$co/blood" && pwd -P)" ] && case "$(cat "$own/.used" 2>/dev/null)" in ''|*[!0-9]*) false ;; *) true ;; esac \
+    && ok "$sh: a store remembers its checkout and when it was last used" || bad "$sh: the store has no .checkout or no .used"
+  exists "$d_gone" && bad "$sh: kept the store of a checkout that is gone" || ok "$sh: dropped the store of a checkout that is gone"
+  exists "$d_old" && bad "$sh: kept a store unused for 25 hours" || ok "$sh: dropped a store unused for 25 hours"
+  exists "$d_fresh" && ok "$sh: kept a store used recently" || bad "$sh: dropped a store used recently"
+  exists "$own" && ok "$sh: kept its own store" || bad "$sh: removed its own store"
+  consts "$own" && ok "$sh: leaves no temporary file behind" || bad "$sh: left a temp file in the store"
+  # The age limit comes from the environment.
+  d_three="$(store "$co" 555 4 $(( 3 * 3600 )) 0)"
+  load "$co" "$sh" BLOOD_DB_TTL_H=4 >/dev/null
+  exists "$d_three" && ok "$sh: BLOOD_DB_TTL_H=4 keeps a 3-hour-old store" || bad "$sh: dropped a store newer than BLOOD_DB_TTL_H"
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 >/dev/null
+  exists "$d_three" && bad "$sh: BLOOD_DB_TTL_H=1 kept a 3-hour-old store" || ok "$sh: BLOOD_DB_TTL_H=1 drops it"
+  exists "$own" || bad "$sh: removed its own store after another load"
+done
+
+# --- 2. Total passes the limit: the oldest go until it fits; never the one that is ours.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "two-$sh")"; db="$(dbdir "$co")"; mkdir -p "$db"
+  own="$(load "$co" "$sh")"
+  dd if=/dev/zero of="$own/data.bin" bs=1024 count=600 2>/dev/null; printf '%s\n' "$(date +%s)" > "$own/.used"; touch "$own/.used"
+  d1="$(store "$co" 10 600 50 0)"
+  d2="$(store "$co" 20 600 40 0)"
+  d3="$(store "$co" 30 600 30 0)"
+  d4="$(store "$co" 40 600 20 0)"
+  onekb="$(kbsize "$d4")"; ownkb="$(kbsize "$own")"
+  # Room for our own store and two of the four: the two oldest must go and the newest two must stay.
+  want_kb=$(( ownkb + 2 * onekb + onekb / 2 ))
+  gb="$(awk -v k="$want_kb" 'BEGIN { printf "%.6f", k / 1048576 }')"
+  limit_kb="$(awk -v g="$gb" 'BEGIN { printf "%d", g * 1048576 }')"
+  load "$co" "$sh" BLOOD_DB_TTL_H=100 BLOOD_DB_MAX_GB="$gb" >/dev/null
+  exists "$own" && ok "$sh: the size limit never drops its own store" || bad "$sh: the size limit dropped its own store"
+  exists "$d1" && bad "$sh: kept the oldest store while over the limit" || ok "$sh: dropped the oldest store"
+  exists "$d2" && bad "$sh: kept the second oldest store while over the limit" || ok "$sh: dropped the second oldest store"
+  exists "$d3" && exists "$d4" && ok "$sh: kept the newer stores, trimming stopped as soon as it fit" || bad "$sh: dropped a newer store it had room for"
+  total="$(kbsize "$db")"
+  [ "$total" -le "$limit_kb" ] && ok "$sh: the total is now under BLOOD_DB_MAX_GB (${total} KB <= ${limit_kb} KB)" || bad "$sh: total ${total} KB is still over ${limit_kb} KB"
+  # A generous limit and age keep everything.
+  d5="$(store "$co" 50 4 $(( 48 * 3600 )) 0)"
+  load "$co" "$sh" BLOOD_DB_TTL_H=100 BLOOD_DB_MAX_GB=100 >/dev/null
+  exists "$d5" && ok "$sh: generous limits keep an old store" || bad "$sh: removed a store under generous limits"
+done
+
+# --- 3. Never removes a store in use, even when it is old and the total is over the limit.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "three-$sh")"; db="$(dbdir "$co")"; mkdir -p "$db"
+  own="$(load "$co" "$sh")"
+  d_busy="$(store "$co" 60 900 $(( 48 * 3600 )) 0)"
+  d_free="$(store "$co" 61 900 $(( 48 * 3600 )) 0)"
+  d_gone="$(store "$co" 62 900 60 1)"
+  FAKE_BLOOD_SLEEP=60 "$co/cache/cli-anything-blood/toolchain/0.0.24/blood" --db "$d_busy" build >/dev/null 2>&1 &
+  busy=$!; kids+=("$busy")
+  sleep 0.4
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_busy" && ok "$sh: kept the store a running compiler holds" || bad "$sh: removed the store a running compiler holds"
+  exists "$d_free" && bad "$sh: kept an old store while over the limit" || ok "$sh: dropped the old store nobody holds"
+  exists "$d_gone" && bad "$sh: kept the gone checkout's store" || ok "$sh: dropped the gone checkout's store"
+  kill "$busy" 2>/dev/null || true; wait "$busy" 2>/dev/null || true
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_busy" && bad "$sh: kept a store after the compiler let go of it" || ok "$sh: dropped it once no compiler holds it"
+done
+
+# --- 4. Several shells loading at once: all succeed, keep their own store, and leave no temp file.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "four-$sh")"; mkdir -p "$(dbdir "$co")"
+  pids=(); i=0
+  while [ $i -lt 6 ]; do
+    ( load "$co" "$sh" BLOOD_DB_TTL_H=0 BLOOD_DB_MAX_GB=0 > "$box/par.$i" 2>&1 ) &
+    pids+=($!); i=$(( i + 1 ))
+  done
+  worst=0; for p in "${pids[@]}"; do wait "$p" || worst=1; done
+  [ "$worst" = 0 ] && ok "$sh: six loads at once all succeed" || bad "$sh: a load failed with six at once"
+  n=0; for f in "$box"/par.*; do [ -s "$f" ] && n=$(( n + 1 )); done
+  [ "$n" = 6 ] && ok "$sh: all six loads got a store" || bad "$sh: only $n of 6 loads got a store"
+  rm -f "$box"/par.*
+  own="$(load "$co" "$sh")"
+  exists "$own" && ok "$sh: the store survived the concurrent loads" || bad "$sh: the store did not survive concurrent loads"
+  consts "$own" && ok "$sh: concurrent loads left no temp file" || bad "$sh: concurrent loads left a temp file"
+done
+
+# --- 5. Only direct folders of db/ with a numeric name are candidates; odd limits, a path with spaces and a link
+# leave everything else alone.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "five-$sh")"; db="$(dbdir "$co")"; mkdir -p "$db"
+  own="$(load "$co" "$sh")"
+  mkdir -p "$db/not-a-number" "$db/12a" "$db/-1" "$box/target"
+  printf 'x' > "$db/12345"; printf 'keep\n' > "$db/not-a-number/inside"; printf 'keep\n' > "$box/target/precious"
+  ln -s "$box/target" "$db/99"
+  d_old="$(store "$co" 70 8 $(( 48 * 3600 )) 0)"
+  for limit in "" "abc" "0" "-1" "1.5" " 4 " "1e9" "99999999999999999999"; do
+    load "$co" "$sh" BLOOD_DB_TTL_H="$limit" BLOOD_DB_MAX_GB="$limit" >/dev/null || bad "$sh: a load failed with limit '$limit'"
+  done
+  # A checkout under a path with spaces: it loads, writes its own store and trims its own db.
+  co2="$(mk_co "two words/co")"; db2="$(dbdir "$co2")"; mkdir -p "$db2/80" "$db2/81"
+  printf '%s\n' "$co2/no-such" > "$db2/80/.checkout"; printf '%s\n' "$co2/no-such" > "$db2/81/.checkout"
+  dd if=/dev/zero of="$db2/81/big.bin" bs=1024 count=64 2>/dev/null
+  own2="$( ( cd "$co2" && env XDG_CACHE_HOME="$co2/cache" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
+  case "$own2" in *"two words"*) ok "$sh: a checkout under a path with spaces loads and writes its store" ;; *) bad "$sh: a path with spaces gave '$own2'" ;; esac
+  exists "$db2/80" || exists "$db2/81" && bad "$sh: kept an old store of a checkout with spaces in its path" || ok "$sh: dropped old stores of a checkout with spaces in its path"
+  exists "$box/target/precious" && [ -L "$db/99" ] && ok "$sh: a link in db/ is not followed and its target stays" || bad "$sh: a link in db/ took its target or went itself"
+  exists "$db/12345" && exists "$db/not-a-number/inside" && [ -d "$db/12a" ] && [ -d "$db/-1" ] \
+    && ok "$sh: a file and non-numeric names in db/ stay" || bad "$sh: removed something that is not a numeric folder"
+  exists "$own" && exists "$db/not-a-number" && [ -d "$db/-1" ] && ok "$sh: its own store and odd-named folders survived the odd limits" || bad "$sh: the odd limits took its own store or an odd-named folder"
+  # A store of ours that is gone and old did go in that last load (the loop ended with a huge limit, so the gone
+  # one went and the rest stayed).
+  [ -d "$db" ] && ok "$sh: db/ itself stays" || bad "$sh: db/ went away"
+done
+
+# --- 6. Stores from before this change (no .checkout, no .used) are dropped by the date of their folder.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "six-$sh")"; db="$(dbdir "$co")"; mkdir -p "$db"
+  own="$(load "$co" "$sh")"
+  d_old="$(store "$co" 90 8 0 0)"; rm -f "$d_old/.used" "$d_old/.checkout"; touch -t "$(ago $(( 48 * 3600 )))" "$d_old"
+  d_new="$(store "$co" 91 8 0 0)"; rm -f "$d_new/.used" "$d_new/.checkout"; touch -t "$(ago 60)" "$d_new"
+  printf '%s\n' "$co/blood" > "$own/.checkout"; printf '%s\n' "$(date +%s)" > "$own/.used"; touch "$own/.used"
+  load "$co" "$sh" BLOOD_DB_TTL_H=24 >/dev/null
+  exists "$d_old" && bad "$sh: kept an old store with no metadata" || ok "$sh: dropped an old store with no metadata by its folder's date"
+  exists "$d_new" && ok "$sh: kept a recent store with no metadata" || bad "$sh: dropped a recent store with no metadata"
+done
+
+# --- 7. Cost: under 0.2 s when there is nothing to remove, in both shells.
+now_ms() { date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1000*1000))' ; }
+for sh in "${shells[@]}"; do
+  co="$(mk_co "seven-$sh")"; own="$(load "$co" "$sh")"
+  printf '%s\n' "$co/blood" > "$own/.checkout"; printf '%s\n' "$(date +%s)" > "$own/.used"; touch "$own/.used"
+  worst=0
+  for i in 1 2 3 4 5; do
+    t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
+    ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -gt "$worst" ] && worst=$ms
+  done
+  [ "$worst" -lt 200 ] && ok "$sh: nothing to remove took ${worst} ms at worst (under 200)" || bad "$sh: a load took ${worst} ms with nothing to remove"
+  d_drop="$(store "$co" 92 8 $(( 48 * 3600 )) 0)"
+  t0="$(now_ms)"; load "$co" "$sh" BLOOD_DB_TTL_H=24 >/dev/null; t1="$(now_ms)"; ms=$(( (t1 - t0) / 1000000 ))
+  exists "$d_drop" && bad "$sh: kept a store it should drop" || ok "$sh: one store to drop took ${ms} ms"
+done
+
+[ $fail = 0 ] && echo "✔ the cache trim keeps the space bounded, never cuts a build and works in bash and zsh" || exit 1
