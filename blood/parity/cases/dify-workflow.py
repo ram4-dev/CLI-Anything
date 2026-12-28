@@ -1,7 +1,7 @@
 """Every command against parity/fake_dify_workflow.py, found as `dify-workflow` on PATH.
 $HOME/wire.log holds the arguments each version sent to it, so parity.py compares both the output and what was forwarded.
 """
-import atexit, json, pathlib, shutil, sys, tempfile
+import atexit, json, pathlib, shlex, shutil, sys, tempfile
 
 BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-dify-", dir="/tmp"))
 atexit.register(shutil.rmtree, BIN)
@@ -15,6 +15,7 @@ for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-dify-workflow"
+HARNESS = pathlib.Path(__file__).resolve().parents[3] / "dify-workflow" / "agent-harness"
 RUN = BIN / "run-dify"
 RUN.write_text(f"""#!/bin/sh
 if [ -n "$PYTHONPATH" ]; then
@@ -42,6 +43,58 @@ sys.stderr.buffer.write(payload("stderr"))
 sys.stderr.buffer.flush()
 sys.exit(int(FAKE.get("code", 0)))
 """
+DECOY_MODULE = """from pathlib import Path
+import sys
+Path("decoy-ran").write_text("yes")
+sys.stdout.write("desde la carpeta\\n")
+"""
+MODULE_CHECK = r'''import pathlib, shutil, subprocess, sys, tempfile
+BLOOD = __BLOOD__
+REAL = __PYTHON__
+root = pathlib.Path(tempfile.mkdtemp(prefix="dify-modcheck-"))
+try:
+    shim = root / "bin"; shim.mkdir()
+    py = shim / "python3"
+    py.write_text("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-P\" ]; then echo 'Unknown option: -P' >&2; exit 2; fi\ndone\nexec " + __REAL_SH__ + " \"$@\"\n")
+    py.chmod(0o755)
+    base_env = {"PATH": str(shim), "HOME": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    def setup(name, with_installed=False):
+        work = root / name; work.mkdir()
+        (work / "dify_workflow").mkdir()
+        (work / "dify_workflow" / "__init__.py").write_text("")
+        (work / "dify_workflow" / "cli.py").write_text(
+            "from pathlib import Path\n"
+            "Path('decoy-ran').write_text('yes')\n"
+            "print('desde la carpeta')\n"
+        )
+        site = None
+        if with_installed:
+            site = work / "site"
+            (site / "dify_workflow").mkdir(parents=True)
+            (site / "dify_workflow" / "__init__.py").write_text("")
+            (site / "dify_workflow" / "cli.py").write_text(
+                "from pathlib import Path\n"
+                "Path('installed-ran').write_text('yes')\n"
+                "print('desde instalado')\n"
+            )
+        return work, site
+    def run(work, pythonpath, *args):
+        env = dict(base_env, PYTHONPATH=pythonpath)
+        p = subprocess.run([BLOOD, *args], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout, p.stderr
+    for name, pp in (("empty", ""), ("colon", ":")):
+        work, _ = setup("no-" + name)
+        rc, out, err = run(work, pp, "inspect", "x")
+        assert rc == 1 and out == "" and "dify-workflow command not found" in err, (name, rc, out, err)
+        assert not (work / "decoy-ran").exists(), name
+    for name, ppf in (("plain", lambda s: str(s)), ("leading", lambda s: ":" + str(s)), ("trailing", lambda s: str(s) + ":")):
+        work, site = setup("mod-" + name, with_installed=True)
+        rc, out, err = run(work, ppf(site), "inspect", "x")
+        assert rc == 0 and out == "desde instalado\n" and err == "", (name, rc, out, err)
+        assert (work / "installed-ran").exists() and not (work / "decoy-ran").exists(), name
+finally:
+    shutil.rmtree(root, ignore_errors=True)
+'''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable)))
 
 both = lambda *a: [list(a), [*a, "--json"]]
 fake = lambda **k: ("write", "fake.json", json.dumps(k))
@@ -110,10 +163,12 @@ CASES = [
     ("failures", [step for k, a in FAILURES for step in [fake(**k), ["inspect", a[1]], ["inspect", a[1], "--json"]]]),
     ("without upstream", [("env", {"PATH": NO_UPSTREAM}), ["inspect", "x"], ["inspect", "x", "--json"],
         ["edit", "add-node", "-f", "w.yaml"], ["--help"], ["--version"], ["config"], ["nope"]]),
-    ("python module fallback", [("env", {"PATH": NO_UPSTREAM}),
-        ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", FAKE_MODULE),
+    ("python module fallback", [("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods", "PYTHONSAFEPATH": "1"}),
+        ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", DECOY_MODULE),
+        ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
         fake(stdout="desde modulo ñ\n"), ["inspect", "x", "--json"], ["edit", "add-node", "-f", "w.yaml", "-j"],
         fake(code=4, stderr="falla modulo\n"), ["validate", "w.yaml"]]),
+    ("module fallback only uses installed modules", [("write", "check.py", MODULE_CHECK), ("sh", f'"{sys.executable}" check.py')]),
     ("upstream lookup", [("write", "fake.json", "{}"),
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}:/usr/bin:/bin"}), ["inspect", "lookup"],
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}:/usr/bin:/bin"}), ["inspect", "lookup"]]),

@@ -22,13 +22,18 @@ fn rstrip(s: str) -> str {
     if to == 0 { "" } else { s[0..to].clone() }
 }
 
-/// `importlib.util.find_spec("dify_workflow") is not None` in some Python on PATH.
+/// Python's `sys.path` without the working folder or empty entries (including the `-c` slot and empty
+/// `PYTHONPATH` entries). Works on Python older than 3.11, which has no `-P`.
+const PY_FIND: str = "import importlib.util, os, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"
+const PY_RUN: str = "import os, runpy, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]; runpy.run_module('dify_workflow.cli', run_name='__main__', alter_sys=True)"
+
+/// `importlib.util.find_spec("dify_workflow") is not None` in some Python on PATH, installed modules only.
 fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let py = kit.which("python3") ?? kit.which("python") ?? ""
     if py.is_empty() { return .None }
     let cmd = std.sys.command(py)
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)")
+    std.sys.arg(mut cmd, PY_FIND)
     let out = std.sys.run_bytes(cmd, 0) catch { _ => return .None }
     if out.spawn is .Some(_) { return .None }
     match out.status {
@@ -40,7 +45,7 @@ fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.
 /// `require_dify_workflow_command`: the upstream program, or Python with its module.
 fn upstream() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     if kit.which("dify-workflow") is .Some(path) { return [path] }
-    if python_with_module() is .Some(py) { return [py, "-m", "dify_workflow.cli"] }
+    if python_with_module() is .Some(py) { return [py, "-c", PY_RUN] }
     fail kit.runtime_error(MISSING)
 }
 
