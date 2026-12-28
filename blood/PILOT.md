@@ -7,7 +7,7 @@ Lines are without blanks, comments, the interactive skin, tests and the generate
 | ollama | 732 | 208 | 13 / 93 | 131 → 2 | yes, with a small model; not embeddings, which that model lacks |
 | obsidian | 676 | 168 | 11 / 85 | 127 → 1 | yes, on a test vault, also behind an MCP runtime |
 | drawio | 1830 | 590 | 38 / 672 | 62 → 1 | files read and written by both; the app isn't installed, so no real export |
-| openscreen | 2175 | 671 | 44 / 1427 | 143 → 71 | yes: ffmpeg renders, byte-identical |
+| openscreen | 2175 | 671 | 45 / 1429 | 143 → 71 | yes: ffmpeg renders, byte-identical |
 | browser | 1627 | 517 | 53 / 1103 | 1150 → 79 | **no**: only a stand-in for DOMShell |
 | blender | 4066 | 1810 | 59 / 2195 | 90 → 1 | yes: Blender 5.3.1, same pixels |
 
