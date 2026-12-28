@@ -10,4 +10,5 @@ Package {
         Dep { name: "toml", source: .Blood }
     ]
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
 }

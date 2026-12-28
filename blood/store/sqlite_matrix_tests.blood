@@ -1,0 +1,273 @@
+/// The busy-wait matrix against CPython: rollback-journal and WAL, 2, 3 and 5 writers, Blood alone
+/// and mixed with CPython, with CPython readers alongside. Every run checks the final counter,
+/// `integrity_check`, that no writer or reader failed, and that it finished in a reasonable time.
+namespace store.sqlite
+
+const WRITER_ROUNDS: u64 = 20
+const MATRIX_REPEAT: u64 = 2
+
+fn matrix_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/store-matrix-${kit.uuid_hex()?}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// One CPython writer: `rounds` transactions of `UPDATE c SET v = v + 1 WHERE id = 1`, committed.
+fn py_writer_script() -> str {
+    r#"
+import sqlite3, sys, time
+mode, path, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3])
+c = sqlite3.connect(path, isolation_level=None, timeout=30)
+if mode == "wal":
+    c.execute("PRAGMA journal_mode=WAL")
+for _ in range(rounds):
+    for attempt in range(400):
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE c SET v = v + 1 WHERE id = 1")
+            c.execute("COMMIT")
+            break
+        except sqlite3.OperationalError:
+            try: c.execute("ROLLBACK")
+            except Exception: pass
+            time.sleep(0.005)
+c.close()
+"#
+}
+
+/// One CPython reader: reads the counter as fast as it can for `seconds`.
+fn py_reader_script() -> str {
+    r#"
+import sqlite3, sys, time
+path, out, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+reads = 0
+fails = 0
+end = time.time() + seconds
+while time.time() < end:
+    try:
+        c = sqlite3.connect(path, timeout=30)
+        c.execute("SELECT v FROM c WHERE id = 1").fetchone()
+        c.close()
+        reads += 1
+    except Exception:
+        fails += 1
+        time.sleep(0.002)
+open(out, "w").write("%d %d" % (reads, fails))
+"#
+}
+
+fn setup_script() -> str {
+    r#"
+import sqlite3, sys
+mode, path = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(path, isolation_level=None)
+if mode == "wal":
+    c.execute("PRAGMA journal_mode=WAL")
+c.execute("DROP TABLE IF EXISTS c")
+c.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)")
+c.execute("INSERT INTO c VALUES(1, 0)")
+c.close()
+"#
+}
+
+fn check_script() -> str {
+    r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+v = c.execute("SELECT v FROM c WHERE id = 1").fetchone()[0]
+integ = [r[0] for r in c.execute("PRAGMA integrity_check")]
+c.close()
+print("%d %s" % (v, ",".join(integ)))
+"#
+}
+
+/// One Blood writer: `rounds` implicit transactions of the same UPDATE, committed. Writes how many
+/// rounds it completed and its first error, if any, to `out`.
+fn blood_writer(path: str, rounds: u64, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done: u64 = 0
+    let failure = ""
+    match (try open_rw_with_timeout(path, 30_000)) {
+        .Err(e) => failure = e.message.clone(),
+        .Ok(db) => {
+            defer Db.close(move db)
+            let i: u64 = 0
+            while i < rounds {
+                if failure.is_empty() {
+                    match (try db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])) {
+                        .Ok(_) => match (try db.commit()) {
+                            .Ok(_) => done += 1,
+                            .Err(e) => failure = e.message.clone(),
+                        },
+                        .Err(e) => failure = e.message.clone(),
+                    }
+                }
+                i += 1
+            }
+        },
+    }
+    std.sys.Fs.write(out, std.bytes.of_str("${done}|${failure}")) catch { _ => () }
+}
+
+fn elapsed_ms(t0: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t0) / 1_000_000 }
+
+/// Runs one cell of the matrix: `mode` ("delete" or "wal"), `blood` Blood writers and `python`
+/// CPython writers (at most 5 and 2), each doing `rounds` increments, with up to 2 CPython readers.
+/// CPython processes are launched from one shell in the background; the Blood writers run in forks.
+fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let path = "$dir/app.db"
+    let total = (blood + python) * WRITER_ROUNDS
+    let label = "${mode} blood=${blood} python=${python} readers=${readers}"
+
+    let ran = kit.run(["python3", "$dir/setup.py", mode.clone(), path.clone()], 20)?
+    assert ran.code == 0
+
+    // The CPython side: writers and readers all started together in the background, then a done marker.
+    let script = "#!/bin/sh\n"
+    if python >= 1 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_0' 2>&1 & P0=$$!\n") }
+    if python >= 2 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_1' 2>&1 & P1=$$!\n") }
+    if readers >= 1 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_0' 1.0 >/dev/null 2>&1 & R0=$$!\n") }
+    if readers >= 2 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_1' 1.0 >/dev/null 2>&1 & R1=$$!\n") }
+    if python >= 1 { script.push("wait $$P0; echo $$? > '@DIR@/py_0.rc'\n") }
+    if python >= 2 { script.push("wait $$P1; echo $$? > '@DIR@/py_1.rc'\n") }
+    if readers >= 1 { script.push("wait $$R0\n") }
+    if readers >= 2 { script.push("wait $$R1\n") }
+    script.push("echo done > '@DIR@/bg_done'\n")
+    script = script.replace("@DIR@", dir.clone()).replace("@MODE@", mode.clone()).replace("@PATH@", path.clone()).replace("@ROUNDS@", "${WRITER_ROUNDS}")
+    kit.write_text("$dir/bg.sh", script)?
+    let _ = std.sys.Fs.remove("$dir/bg_done") catch { _ => () }
+
+    let t0 = std.sys.Clock.now()
+    let started = kit.run(["/bin/sh", "-c", "sh \"$dir/bg.sh\" >/dev/null 2>&1 & echo ok"], 10)?
+    assert started.code == 0
+    // One task per Blood writer (at most 5), each doing its rounds.
+    let p0 = path.clone()
+    let p1 = path.clone()
+    let p2 = path.clone()
+    let p3 = path.clone()
+    let p4 = path.clone()
+    let w0 = "$dir/bl_0".clone()
+    let w1 = "$dir/bl_1".clone()
+    let w2 = "$dir/bl_2".clone()
+    let w3 = "$dir/bl_3".clone()
+    let w4 = "$dir/bl_4".clone()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if blood >= 1 { tasks.push(fork { blood_writer(p0.clone(), WRITER_ROUNDS, w0.clone()); () }) }
+        if blood >= 2 { tasks.push(fork { blood_writer(p1.clone(), WRITER_ROUNDS, w1.clone()); () }) }
+        if blood >= 3 { tasks.push(fork { blood_writer(p2.clone(), WRITER_ROUNDS, w2.clone()); () }) }
+        if blood >= 4 { tasks.push(fork { blood_writer(p3.clone(), WRITER_ROUNDS, w3.clone()); () }) }
+        if blood >= 5 { tasks.push(fork { blood_writer(p4.clone(), WRITER_ROUNDS, w4.clone()); () }) }
+        for t in move tasks { let _ = std.tasks.Task.join(t) }
+        ()
+    }
+    let ms = elapsed_ms(t0)
+    // The background CPython side must be finished too.
+    let waited: u64 = 0
+    while waited < 30_000 && !kit.exists("$dir/bg_done") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
+    assert kit.exists("$dir/bg_done")
+
+    // Every Blood writer completed every round with no error.
+    let outs: Vec<str> = [w0, w1, w2, w3, w4]
+    for i in 0..blood {
+        let body = std.sys.Fs.read_text(outs[i]) catch { _ => "missing".clone() }
+        let bar = body.rfind("|") catch { std.NotFound { .. } => 0u64 }
+        let done = body[0..bar].clone()
+        let err = if bar < body.len() { body[bar + 1..body.len()].clone() } else { "".clone() }
+        assert done == "${WRITER_ROUNDS}" && err.is_empty()
+    }
+    // Every CPython writer exited 0, and every reader made reads with no failure.
+    if python >= 1 {
+        let rc = std.sys.Fs.read_text("$dir/py_0.rc") catch { _ => "1".clone() }
+        assert rc.trim() == "0"
+    }
+    if python >= 2 {
+        let rc = std.sys.Fs.read_text("$dir/py_1.rc") catch { _ => "1".clone() }
+        assert rc.trim() == "0"
+    }
+    let reader_outs: Vec<str> = ["$dir/rd_0".clone(), "$dir/rd_1".clone()]
+    for i in 0..readers {
+        let body = std.sys.Fs.read_text(reader_outs[i]) catch { _ => "missing".clone() }
+        let parts = body.split(" ")
+        assert parts.len() == 2
+        let reads = std.num.parse_u64(parts[0]) ?? 0
+        let fails = std.num.parse_u64(parts[1]) ?? 1
+        assert fails == 0 && reads > 0
+    }
+
+    // The counter is exactly the number of increments, and CPython's integrity_check says ok.
+    let checked = kit.run(["python3", "$dir/check.py", path.clone()], 30)?
+    assert checked.code == 0
+    assert checked.stdout.trim() == "${total} ok"
+    // A generous bound: CPython does this in milliseconds; a lock wait that went wrong costs 5 s each.
+    assert ms < 4000
+    std.sys.Stdio.eprintln("  ${label}: ${total} rows, ${ms} ms")
+    ()
+}
+
+@timeout(ms: 180_000)
+test "matrix against CPython: journal modes x writers x mix x readers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = matrix_folder()?
+        kit.write_text("$dir/writer.py", py_writer_script())?
+        kit.write_text("$dir/reader.py", py_reader_script())?
+        kit.write_text("$dir/setup.py", setup_script())?
+        kit.write_text("$dir/check.py", check_script())?
+        for repeat in 0..MATRIX_REPEAT {
+            for mode in ["delete", "wal"] {
+                // Blood alone: 2, 3 and 5 writers.
+                matrix_cell(dir, mode, 2, 0, 0)?
+                matrix_cell(dir, mode, 3, 0, 0)?
+                matrix_cell(dir, mode, 5, 0, 0)?
+                // Mixed with CPython writers.
+                matrix_cell(dir, mode, 2, 1, 0)?
+                matrix_cell(dir, mode, 3, 2, 0)?
+                // With readers alongside.
+                matrix_cell(dir, mode, 3, 0, 2)?
+                matrix_cell(dir, mode, 2, 1, 2)?
+                matrix_cell(dir, mode, 5, 0, 2)?
+            }
+            std.sys.Stdio.eprintln("repeat ${repeat + 1} of ${MATRIX_REPEAT} done")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a Blood writer holding a write transaction doesn't starve CPython readers" {
+    provide { std.sys.Host } {
+        let dir = matrix_folder()?
+        let path = "$dir/app.db"
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)", [])?
+            let _ = db.execute("INSERT INTO c VALUES(1, 0)", [])?
+            db.commit()?
+        }
+        kit.write_text("$dir/reader.py", py_reader_script())?
+        // CPython readers run for 1.5 s while this process holds a Blood write transaction for the same time.
+        let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 1.5 >/dev/null 2>&1 & echo ok"], 10)?
+        assert r.code == 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        {
+            let db = open_rw(path)?
+            defer Db.close(move db)
+            let _ = db.execute("BEGIN", [])?
+            let _ = db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])?
+            std.sys.Clock.sleep(std.time.millis(1500))
+            db.rollback()?
+        }
+        let waited: u64 = 0
+        while waited < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
+        let body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
+        let parts = body.split(" ")
+        assert parts.len() == 2
+        let reads = std.num.parse_u64(parts[0]) ?? 0
+        let fails = std.num.parse_u64(parts[1]) ?? 1
+        assert fails == 0
+        // CPython's own writer lets readers run thousands of times; a Blood writer must not leave a reader
+        // stuck for the whole transaction.
+        assert reads > 50
+        std.sys.Stdio.eprintln("reads during a 1.5 s Blood write transaction: ${reads}, failures ${fails}")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
