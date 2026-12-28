@@ -11,6 +11,21 @@ FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_pm2.py"
 for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("folder", lambda p: p.mkdir())):
     (BIN / name).mkdir()
     make(BIN / name / "pm2")
+# Folders whose pm2 can be found but not started, and ones whose output isn't UTF-8.
+for name, body, mode in (
+    ("noexec", b"#!/bin/sh\necho hi\n", 0o644),
+    ("badelf", b"\x7fELFjunk\n", 0o755),
+    ("badshebang", b"#!/nonexistent/interp\n", 0o755),
+    ("badout", b'#!/bin/sh\nprintf "abc\\377def"\n', 0o755),
+    ("baderr", b'#!/bin/sh\nprintf ok; printf "\\376" >&2\n', 0o755),
+    ("silent", b"#!/bin/sh\nexit 0\n", 0o755),
+    ("fails", b"#!/bin/sh\necho boom >&2\nexit 3\n", 0o755),
+):
+    (BIN / name).mkdir()
+    (BIN / name / "pm2").write_bytes(body)
+    (BIN / name / "pm2").chmod(mode)
+(BIN / "dangling").mkdir()
+(BIN / "dangling" / "pm2").symlink_to("/nonexistent/interp")
 # An empty folder: only the machine's own /usr/bin and /bin remain.
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
@@ -79,6 +94,18 @@ CASES = [
         ("write", "pm2-state.json", "[]\n"), *both("system", "save"),
         ("env", {"PATH": "/nonexistent"}), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
         ("env", {"PATH": f"{BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}),
+    ]),
+    ("a pm2 that can't start", [
+        *[step for name in ("noexec", "badelf", "badshebang", "dangling") for step in (
+            ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
+    ]),
+    ("a pm2 that can't be read", [
+        ("env", {"PATH": f"{BIN}/badout"}), *both("process", "list"), *both("system", "version"),
+        ("env", {"PATH": f"{BIN}/baderr"}), *both("process", "list"),
+    ]),
+    ("a pm2 that says nothing or fails", [
+        ("env", {"PATH": f"{BIN}/silent"}), *both("process", "list"), *both("system", "version"), *both("system", "save"),
+        ("env", {"PATH": f"{BIN}/fails"}), *both("process", "list"), *both("lifecycle", "restart", "x"), *both("logs", "view", "x"), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
     ]),
     ("--describe", [["--describe"]]),
 ]

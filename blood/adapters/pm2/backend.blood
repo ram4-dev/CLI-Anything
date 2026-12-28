@@ -99,13 +99,9 @@ fn run_pm2(argv: Vec<str>, capture_json: bool, timeout: u64) -> Answer needs { s
     if timeout > 0 { std.sys.timeout(mut cmd, timeout * 1_000_000_000) }
     let out = try { std.sys.run_bytes(cmd, 0)? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => return none_result(false, -1, "", "Command timed out after ${timeout}s: ${std.text.join(full, " ")}"),
-        e => fail kit.os_fail(e),
+        e => return spawn_answer(e.kind, pm2)?,
     }
-    if out.spawn is .Some(e) {
-        // Python's FileNotFoundError is caught and answered as a failed result; the rest it raises.
-        if e.kind is .NotFound { return none_result(false, -1, "", "pm2 binary not found at: $pm2") }
-        fail spawn_fail(e.kind, pm2)
-    }
+    if out.spawn is .Some(e) { return spawn_answer(e.kind, pm2)? }
     if out.timed_out { return none_result(false, -1, "", "Command timed out after ${timeout}s: ${std.text.join(full, " ")}") }
     let stdout = decode(out.stdout)?
     let stderr = decode(out.stderr)?
@@ -171,6 +167,13 @@ fn pm2_jlist() -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } f
     if r.success && r.data is .List(_) { r.data } else { kit.list([]) }
 }
 
+/// What `subprocess.run` makes of an executable that can't be started: a failed result for a missing file (a
+/// dangling link or a shebang whose interpreter isn't there), the exception for the rest.
+fn spawn_answer(kind: std.sys.IoKind, pm2: str) -> Answer fails { kit.Fail } {
+    if kind is .NotFound { return none_result(false, -1, "", "pm2 binary not found at: $pm2") }
+    fail spawn_fail(kind, pm2.clone())
+}
+
 /// The exception `subprocess.run` raises when the executable can't be started: PermissionError for a file that may
 /// be read but not run, and OSError with the errno text for anything else (a broken ELF header is errno 8).
 fn spawn_fail(kind: std.sys.IoKind, pm2: str) -> kit.Fail {
@@ -181,7 +184,7 @@ fn spawn_fail(kind: std.sys.IoKind, pm2: str) -> kit.Fail {
     }
 }
 fn os_text(code: i32) -> str {
-    if code == 8 { "Exec format error" } else { std.sys.IoKind.message(.Other { code }) }
+    if code == 8 { "Exec format error".clone() } else if code == 13 { "Permission denied".clone() } else { std.sys.IoKind.message(.Other { code }) }
 }
 
 /// `pm2_describe(name)`: the first process whose name or pm_id matches, by text; None when there is none.
