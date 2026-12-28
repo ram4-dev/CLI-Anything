@@ -1,0 +1,187 @@
+/// cli-anything-pm2: manages processes through the `pm2` command, printing the harness' tables and JSON envelope.
+namespace pm2
+
+/// `_output(data, as_json)` of pm2_cli.py, as the text `click.echo` prints: one line per call, each with its newline.
+fn output(data: kit.Value, js: bool) -> str fails { kit.Fail } {
+    if js {
+        let body = if data is .Str(s) { kit.dumps(kit.dict([("result", kit.text(s.clone()))]), .{ indent: 2 }) } else { kit.dumps(data, .{ indent: 2 }) }
+        return "$body\n"
+    }
+    if data is .Str(s) { return "${s.clone()}\n" }
+    if data is .Dict(d) {
+        let out = ""
+        if d.has("message") {
+            let prefix = if (kit.get(data, "success", kit.boolean(true))?) .truthy() { "OK" } else { "ERROR" }
+            out.push("[$prefix] ${(kit.get(data, "message", kit.text(""))?).as_text()}\n")
+            let content = kit.get(data, "content", kit.text(""))?
+            if content.truthy() { out.push("${kit.show(content)}\n") }
+            let instructions = kit.get(data, "instructions", kit.text(""))?
+            if instructions.truthy() { out.push("${kit.show(instructions)}\n") }
+            return out
+        }
+        for i in 0..d.len() { out.push("  ${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+        return out
+    }
+    if data is .List(items) {
+        if !items.is_empty() && items[0] is .Dict(_) {
+            let .Dict(first) = items[0] else { return "" }
+            let head: Vec<str> = []
+            for k in first.keys { head.push(pad(k.clone())) }
+            let header = std.text.join(head, "  ")
+            let out = "$header\n${std.text.repeat("-", std.text.char_count(header))}\n"
+            for row in items {
+                let cells: Vec<str> = []
+                for k in first.keys { cells.push(pad(kit.show(kit.get(row, k.clone(), kit.text(""))?))) }
+                out.push("${std.text.join(cells, "  ")}\n")
+            }
+            return out
+        }
+        let out = ""
+        for item in items { out.push("${kit.show(item)}\n") }
+        return out
+    }
+    "${kit.show(data)}\n"
+}
+
+/// `f"{s:<15}"`: pads with spaces up to 15 characters (not bytes).
+fn pad(s: str) -> str {
+    let n = std.text.char_count(s)
+    if n >= 15 { s.clone() } else { "$s${std.text.repeat(" ", 15 - n)}" }
+}
+
+/// `_format_bytes(b)`: 0 is "0 B", the rest through B, KB, MB, GB with one decimal.
+fn format_bytes(b: kit.Value) -> str fails { kit.Fail } {
+    if kit.equal(b, kit.int(0)) { return "0 B" }
+    let units: Vec<str> = ["B", "KB", "MB", "GB"]
+    let i: u64 = 0
+    let val = kit.to_float(b)?
+    while val >= 1024.0 && i < 3 { val = val / 1024.0; i += 1 }
+    "${kit.fixed(val, 1)} ${units[i]}"
+}
+
+/// `max(0, x)` in Python: the float when it is greater than zero, else the int 0 (a NaN gives 0 too).
+fn floor_1000(x: f64) -> f64 { if x > 0.0 { py_floordiv(x, 1000.0) } else { 0.0 } }
+/// Python's float `//`: nan for a non-finite left side, floor of the quotient otherwise.
+fn py_floordiv(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { std.f64.floor(a / b) } }
+/// Python's float `%`.
+fn py_mod(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { a - py_floordiv(a, b) * b } }
+
+/// `_format_uptime(pm_uptime)` with `now_ms = int(time.time() * 1000)`. The whole-number and float results differ in
+/// Python (int division for a whole number, float division past 2^53 or for a float timestamp), so both are here.
+fn format_uptime(pm_uptime: kit.Value, now_ms: i64) -> str fails { kit.Fail } {
+    if kit.equal(pm_uptime, kit.int(0)) { return "N/A" }
+    if pm_uptime is .Float(_) { return uptime_float(pm_uptime.as_f64(), now_ms) }
+    if !kit.is_number(pm_uptime) { fail kit.type_error("unsupported operand type(s) for -: 'int' and '${kit.type_name(pm_uptime)}'") }
+    let d = big_sub(now_ms, pm_uptime)
+    if d.starts_with("-") || d == "0" { return "0s" }
+    let diff = big_div(d, 1000)
+    let n = big_compare(diff, "60")
+    if n < 0 { return "${diff}s" }
+    let secs = big_mod(diff, 60)
+    let mins = big_div(diff, 60)
+    if big_compare(diff, "3600") < 0 { return "${mins}m ${secs}s" }
+    let hours = big_div(diff, 3600)
+    let hour_mins = big_div(big_mod(diff, 3600), 60)
+    if big_compare(diff, "86400") < 0 { return "${hours}h ${hour_mins}m" }
+    "${big_div(diff, 86400)}d ${big_div(big_mod(diff, 86400), 3600)}h"
+}
+
+/// The float path: `max(0, now_ms - pm_uptime) // 1000` and float division from there on, so `1e30` gives "0s"
+/// (its floor division is nan, and every comparison against it is false) while `-inf` gives "nand nanh".
+fn uptime_float(pm: f64, now_ms: i64) -> str {
+    let diff_s = floor_1000(now_ms.to_f64() - pm)
+    if diff_s < 60.0 { return "${kit.float_repr(diff_s)}s" }
+    if diff_s < 3600.0 { return "${kit.float_repr(py_floordiv(diff_s, 60.0))}m ${kit.float_repr(py_mod(diff_s, 60.0))}s" }
+    if diff_s < 86400.0 { return "${kit.float_repr(py_floordiv(diff_s, 3600.0))}h ${kit.float_repr(py_floordiv(py_mod(diff_s, 3600.0), 60.0))}m" }
+    "${kit.float_repr(py_floordiv(diff_s, 86400.0))}d ${kit.float_repr(py_floordiv(py_mod(diff_s, 86400.0), 3600.0))}h"
+}
+
+// ── Whole numbers as decimal text, so uptime timestamps past 64 bits work as they do in Python ──
+fn big_compare(a: str, b: str) -> i64 {
+    let na = a.starts_with("-")
+    let nb = b.starts_with("-")
+    if na != nb { return if na { -1 } else { 1 } }
+    let da = if na { a[1..a.len()].clone() } else { a.clone() }
+    let db = if nb { b[1..b.len()].clone() } else { b.clone() }
+    let c = if da.len() != db.len() { if da.len() < db.len() { -1 } else { 1 } } else { match std.text.cmp(da, db) { .Less => -1, .Greater => 1, .Equal => 0 } }
+    let c: i64 = c
+    if na { -c } else { c }
+}
+fn big_sub(a: i64, b: kit.Value) -> str {
+    let x = std.bigint.BigInt.from_i64(a)
+    let y = big_of_py(b)
+    std.bigint.BigInt.to_str(std.bigint.BigInt.sub(x, y))
+}
+fn big_of_py(v: kit.Value) -> std.bigint.BigInt {
+    match v {
+        .Big(d) => std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero(),
+        .Bool(b) => std.bigint.BigInt.from_i64(if b { 1 } else { 0 }),
+        .Int(n) => std.bigint.BigInt.from_i64(n),
+        _ => std.bigint.BigInt.zero(),
+    }
+}
+fn big_div(d: str, by: i64) -> str {
+    let a = std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero()
+    let (q, _) = std.bigint.BigInt.div_rem(a, std.bigint.BigInt.from_i64(by)) catch { std.DivByZero { .. } => return "0" }
+    std.bigint.BigInt.to_str(q)
+}
+fn big_mod(d: str, by: i64) -> str {
+    let a = std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero()
+    let (_, r) = std.bigint.BigInt.div_rem(a, std.bigint.BigInt.from_i64(by)) catch { std.DivByZero { .. } => return "0" }
+    std.bigint.BigInt.to_str(r)
+}
+
+/// `processes.list_processes` for the text output: "No PM2 processes running." or one table row per process.
+fn list_processes_text(procs: kit.Value, now_ms: i64) -> kit.Value fails { kit.Fail } {
+    let items = procs.items()
+    if items.is_empty() { return kit.text("No PM2 processes running.") }
+    let rows: Vec<kit.Value> = []
+    for p in items {
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        rows.push(kit.dict([
+            ("id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+            ("memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+            ("restarts", kit.get(env, "restart_time", kit.int(0))?),
+            ("uptime", kit.text(format_uptime(kit.get(env, "pm_uptime", kit.int(0))?, now_ms)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+/// How the harness names errors: it has no handler of its own, so an exception is an uncaught traceback on stderr
+/// and `--json` never wraps it.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "as_json", traceback: true }
+}
+
+/// The run inside the common startup: the command, then what to print.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let out = run(inv, js) catch {
+        kit.Fail { kind, message } => return .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+    .Ok(kit.Outcome.Done { out })
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    match inv.path {
+        "process list" => {
+            let procs = pm2_jlist()?
+            let data = if js { procs.clone() } else { list_processes_text(procs, now_ms)? }
+            output(data, js)?
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
