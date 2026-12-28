@@ -46,6 +46,12 @@ test "inserts and deletes paths while keeping the rest of the document" {
     assert removed.starts_with("# header\na = 1 # keep")
     assert removed.contains("[server]")
     assert !removed.contains("b = 2")
+    // A missing path inserts like tomlkit for a root key and inside an existing table; a new table at
+    // the end has no blank separator line, and a path under a table that doesn't exist inserts [u]
+    // where tomlkit raises NonExistentKey (README says so).
+    assert set_string("a = 1 # keep\n[t]\nb = 2\n", "z", "x")? == "a = 1 # keep\nz = \"x\"\n[t]\nb = 2\n"
+    assert set_string("a = 1\n[t]\nb = 2\n", "t.z", "x")? == "a = 1\n[t]\nb = 2\nz = \"x\"\n"
+    assert set_string("a = 1\n", "u.z", "x")? == "a = 1\n\n[u]\nz = \"x\"\n"
 }
 
 test "changing a string keeps tomlkit's quote style and matches keys case-sensitively" {
