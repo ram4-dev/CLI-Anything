@@ -120,7 +120,7 @@ for name in names:
             expect(name, "usage error stderr closed pipe", rc, 120, out)
         finally:
             shutil.rmtree(box, ignore_errors=True); shutil.rmtree(fake, ignore_errors=True)
-    else: check(name, binary)
+    elif name != "pm2": check(name, binary)
     if name == "browser":
         # Without npx the harness writes its own error on stderr and hint on stdout before kit.start prints anything.
         box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-browser-"))
@@ -139,6 +139,41 @@ for name in names:
             expect(name, "dependency error stderr closed pipe", rc, 120, out)
         finally:
             shutil.rmtree(box, ignore_errors=True)
+    if name == "pm2":
+        # Every command goes through `pm2`, which here is a stand-in in PATH that answers jlist with an empty list.
+        box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-pm2-"))
+        fake = pathlib.Path(tempfile.mkdtemp(prefix="io_test-pm2-bin-"))
+        (fake / "pm2").write_text('#!/bin/sh\nif [ "$1" = jlist ]; then echo "[]"; else echo ok; fi\n'); (fake / "pm2").chmod(0o755)
+        state = box / "pm2-state.json"; state.write_text("[]")
+        ep = {"PATH": f"{fake}:/usr/bin:/bin", "FAKE_PM2_STATE": str(state)}
+        try:
+            for what, args in (("plain", ["process", "list"]), ("--json", ["--json", "process", "list"])):
+                rc, out = run_in(binary, args, str(box), env_extra=ep)
+                expect(name, f"{what} normal", rc, 0, out)
+                if FULL.exists():
+                    rc, out = run_in(binary, args, str(box), out="full", env_extra=ep)
+                    expect(name, f"{what} stdout /dev/full", rc, 120, out)
+                rc, out = run_in(binary, args, str(box), out="closed", env_extra=ep)
+                expect(name, f"{what} stdout closed pipe", rc, 1, out)
+            # Without pm2 the harness prints an uncaught RuntimeError traceback on stderr and exits 1.
+            nop = {"PATH": "/nonexistent"}
+            rc, out = run_in(binary, ["process", "list"], str(box), env_extra=nop)
+            expect(name, "missing pm2 normal", rc, 1, out)
+            if "RuntimeError: pm2 not found on this system" not in out: problems.append(f"✖ {name} missing pm2 normal: {out[:120]!r}")
+            if FULL.exists():
+                rc, out = run_in(binary, ["process", "list"], str(box), err="full", env_extra=nop)
+                expect(name, "missing pm2 stderr /dev/full", rc, 120, out)
+            rc, out = run_in(binary, ["process", "list"], str(box), err="closed", env_extra=nop)
+            expect(name, "missing pm2 stderr closed pipe", rc, 120, out)
+            rc, out = run_in(binary, ["nope"], str(box), env_extra=ep)
+            expect(name, "usage error normal", rc, 2, out)
+            if FULL.exists():
+                rc, out = run_in(binary, ["nope"], str(box), err="full", env_extra=ep)
+                expect(name, "usage error stderr /dev/full", rc, 120, out)
+            rc, out = run_in(binary, ["nope"], str(box), err="closed", env_extra=ep)
+            expect(name, "usage error stderr closed pipe", rc, 120, out)
+        finally:
+            shutil.rmtree(box, ignore_errors=True); shutil.rmtree(fake, ignore_errors=True)
     if name == "ollama":
         sys.path.insert(0, str(ROOT / "parity" / "cases"))
         from _server import start
