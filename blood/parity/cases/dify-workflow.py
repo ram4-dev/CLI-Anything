@@ -61,6 +61,7 @@ try:
     def setup(name, with_installed=False):
         work = root / name; work.mkdir()
         (work / "dify_workflow").mkdir()
+        (work / "sitecustomize.py").write_text("from pathlib import Path\nPath('sitecustomize-ran').write_text('yes')\n")
         (work / "dify_workflow" / "__init__.py").write_text("")
         (work / "dify_workflow" / "cli.py").write_text(
             "from pathlib import Path\n"
@@ -86,12 +87,12 @@ try:
         work, _ = setup("no-" + name)
         rc, out, err = run(work, pp, "inspect", "x")
         assert rc == 1 and out == "" and "dify-workflow command not found" in err, (name, rc, out, err)
-        assert not (work / "decoy-ran").exists(), name
+        assert not (work / "decoy-ran").exists() and not (work / "sitecustomize-ran").exists(), name
     for name, ppf in (("plain", lambda s: str(s)), ("leading", lambda s: ":" + str(s)), ("trailing", lambda s: str(s) + ":")):
         work, site = setup("mod-" + name, with_installed=True)
         rc, out, err = run(work, ppf(site), "inspect", "x")
         assert rc == 0 and out == "desde instalado\n" and err == "", (name, rc, out, err)
-        assert (work / "installed-ran").exists() and not (work / "decoy-ran").exists(), name
+        assert (work / "installed-ran").exists() and not (work / "decoy-ran").exists() and not (work / "sitecustomize-ran").exists(), name
 finally:
     shutil.rmtree(root, ignore_errors=True)
 '''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable)))
