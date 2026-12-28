@@ -12,11 +12,17 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
 ```bash
-. blood/env.sh          # downloads the pinned compiler once, checks it, and sets its caches
+. blood/env.sh          # downloads the pinned compiler once, checks it, sets its caches and trims the old ones
 blood/build.sh NAME     # dist/cli-anything-NAME
 blood/parity/run.sh NAME [-k TEXT] [-v] [-j N]
 blood/verify.sh [NAME...]   # everything a change must pass; without names, what changed since origin/blood
 ```
+Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`, which remembers the checkout it
+belongs to and when it was last used. Sourcing `blood/env.sh` removes the stores of checkouts that are gone, the ones
+unused for more than `BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones while the total passes
+`BLOOD_DB_MAX_GB` gigabytes (4 by default), never the store of the shell loading it nor one a running `blood` holds.
+`tools/db_gc_test.sh` proves it; `verify.sh` runs it.
+
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
 The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
