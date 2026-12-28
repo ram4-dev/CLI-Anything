@@ -254,7 +254,7 @@ priv fn begin_immediate(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let tries: u64 = 0
     loop {
         tries += 1
-        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN IMMEDIATE")
+        let began: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "BEGIN IMMEDIATE")?
         match began {
             .Ok(_) => return,
             .Err(e) => {
@@ -285,7 +285,7 @@ pub fn Db.begin(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } 
         return
     }
     // A read-only handle cannot take a write lock: its BEGIN is deferred like CPython's.
-    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "BEGIN")?
     match res {
         .Ok(_) => (),
         .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
@@ -294,7 +294,7 @@ pub fn Db.begin(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } 
 
 pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !db.in_transaction() { return }
-    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("COMMIT")
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "COMMIT")?
     match res {
         .Ok(_) => (),
         .Err(e) => fail map_error(mut db, "COMMIT", [], e, true),
@@ -303,7 +303,7 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error }
 
 pub fn Db.rollback(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !db.in_transaction() { return }
-    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("ROLLBACK")
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "ROLLBACK")?
     match res {
         .Ok(_) => (),
         .Err(e) => fail map_error(mut db, "ROLLBACK", [], e, false),
@@ -473,6 +473,25 @@ fn release_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
     }
 }
 
+/// Runs one engine call with the directory lock shared, so it does not overlap a journal-mode
+/// switch (which takes the same lock exclusively). Lock failure is returned as Error; callers that
+/// only clean up use `shared_rollback`, which ignores it.
+priv fn shared_engine_exec(mut db: Db, sql: str) -> Result<bsqlite.Outcome, bsqlite.Error> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let dir_lock = take_shared_dir_lock(db.path.clone(), db.timeout_ms)?
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec(sql)
+    release_fd(move dir_lock)
+    res
+}
+
+priv fn shared_rollback(mut db: Db) needs { std.sys.Fs, std.sys.Clock } {
+    let dir_lock: Option<std.os.Fd> = match (try take_shared_dir_lock(db.path.clone(), db.timeout_ms)) {
+        .Ok(lock) => lock,
+        .Err(_) => .None,
+    }
+    let _ = try db.inner.exec("ROLLBACK")
+    release_fd(move dir_lock)
+}
+
 priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     let depth: u64 = 0
     for t in toks {
@@ -509,7 +528,7 @@ priv fn begin_implicit_error(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.
     let tries: u64 = 0
     loop {
         tries += 1
-        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+        let began: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "BEGIN")?
         match began {
             .Ok(_) => return,
             .Err(e) => {
@@ -576,7 +595,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
         if db.rw {
             begin_immediate(mut db)?
         } else {
-            let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+            let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "BEGIN")?
             match res {
                 .Ok(_) => (),
                 .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
@@ -596,7 +615,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
         let tries: u64 = 0
         loop {
             tries += 1
-            let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+            let began: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "BEGIN")?
             match began {
                 .Ok(_) => (),
                 .Err(e) => {
@@ -618,14 +637,14 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                     },
                     .Err(e) => {
                         if e is .Busy && !db.inner.is_poisoned() {
-                            let _ = try db.inner.exec("ROLLBACK")
+                            shared_rollback(mut db)
                             if std.sys.Clock.now() < deadline {
                                 retry_sleep(tries, deadline)
                                 continue
                             }
                             fail Error { kind: "OperationalError", message: "database is locked" }
                         }
-                        if compile_stage_error(e) { let _ = try db.inner.exec("ROLLBACK") }
+                        if compile_stage_error(e) { shared_rollback(mut db) }
                         fail map_error(mut db, sql, params, e, write)
                     },
                 }
@@ -637,14 +656,14 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                 .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
                 .Err(e) => {
                     if e is .Busy && !db.inner.is_poisoned() {
-                        let _ = try db.inner.exec("ROLLBACK")
+                        shared_rollback(mut db)
                         if std.sys.Clock.now() < deadline {
                             retry_sleep(tries, deadline)
                             continue
                         }
                         fail Error { kind: "OperationalError", message: "database is locked" }
                     }
-                    if compile_stage_error(e) { let _ = try db.inner.exec("ROLLBACK") }
+                    if compile_stage_error(e) { shared_rollback(mut db) }
                     fail map_error(mut db, sql, params, e, write)
                 },
             }
