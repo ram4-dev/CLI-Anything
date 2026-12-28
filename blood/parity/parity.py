@@ -18,6 +18,9 @@ import argparse, concurrent.futures, difflib, importlib.util, os, pathlib, re, s
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent / "tools"))
+from py_iso import ensure
+_extra = HERE.parent / "adapters" / sys.argv[1] / "requirements.txt" if len(sys.argv) > 1 else None
+ensure(_extra if _extra and _extra.exists() else None)
 from entry import entry
 COMMON = [(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?", "<TIME>")]
 # Known and accepted: the interactive mode is not ported, so the root help differs.

@@ -1,5 +1,6 @@
 """Random values, numbers, XML and dates through CPython and the Blood kit: every answer must be the same text."""
-import copy, datetime, hashlib, json, operator, random, struct, subprocess, sys
+import copy, datetime, hashlib, json, operator, os, random, struct, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from py_iso import ensure; ensure()
 from xml.etree import ElementTree as ET
 from defusedxml.ElementTree import fromstring as defused
 ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1); N = int(sys.argv[3]) if len(sys.argv) > 3 else 4000

@@ -2,6 +2,7 @@
 texts Click would print (at its non-terminal width). Run with a Python that can import the adapter:
   gen_spec.py package.module[:cli] prog-name blood_namespace > spec.blood"""
 import importlib, json, os, sys
+from py_iso import ensure; ensure(pythonpath=os.environ.get("PYTHONPATH"))
 os.environ["COLUMNS"] = "80"; os.environ.pop("PYTHONPATH_EXTRA", None)
 import click
 

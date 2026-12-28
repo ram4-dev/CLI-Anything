@@ -9,7 +9,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
-| `tools/` | `spec.sh NAME` regenerates a spec; `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
+| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check |
 
 `fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; a NaN and infinities are in the mix, `equal` compares as CPython's `json` decoder leaves them (one NaN object), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`).
 
@@ -20,6 +20,16 @@ blood/parity/run.sh NAME [-k TEXT] [-v] [-j N]
 blood/verify.sh [NAME...]   # everything a change must pass; without names, what changed since origin/blood
 ```
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
+
+The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
+
+```bash
+tools/py.sh python parity/net_parity.py dist/netcheck              # Python 3.12 + tools/requirements.txt only
+tools/py.sh --with PATH/requirements.txt python PATH/fuzz_thing.py  # also the packages of that requirements file
+tools/py.sh --pythonpath "../NAME/agent-harness" python tools/gen_spec.py ...  # only what needs to import a harness
+```
+
+`--with FILE` can be repeated (a tool with its own `requirements.txt`, like `tools/spec.sh` does for an adapter's) and takes a path relative to the folder you run `py.sh` from. `--pythonpath DIR` sets `PYTHONPATH` to `DIR` and is the only way to add a folder besides `--with`; any `PYTHONPATH` inherited from the shell is dropped. `py_iso.ensure(*with_files, pythonpath=None)` takes the same extra requirements files so a script started by hand re-runs itself with them.
 
 `parity/blender_real.py` renders with real Blender through both versions and compares pixels.
 
