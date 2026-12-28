@@ -4,7 +4,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`), background programs that know their own process (`background`), locked live sessions replaced whole (`session`) |
 | `net/` | HTTP as the Python harnesses use it: query parameters, headers, JSON, forms, multipart, auth, redirects, cookies, charset text, streaming lines and downloads, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |

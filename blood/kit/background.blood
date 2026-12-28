@@ -24,6 +24,9 @@ pub fn alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
         let rest = stat[close + 1..stat.len()].trim()
         // A zombie (Z) or dead (X) process is no longer running.
         if !rest.is_empty() && (rest.byte(0) == 90 || rest.byte(0) == 88) { return false }
+    } else if !std.os.windows() {
+        let state = run(["/bin/ps", "-p", "$pid", "-o", "stat="], 5) catch { _ => return true }
+        if state.code == 0 && state.stdout.trim().starts_with("Z") { return false }
     }
     true
 }
