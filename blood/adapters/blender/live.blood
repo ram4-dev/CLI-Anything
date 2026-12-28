@@ -2,8 +2,6 @@
 /// poller that renders again when the project file changes.
 namespace blender
 
-const SIGTERM: i32 = 15
-
 fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     s.loaded()?
     let base = "${std.sys.Env.var("HOME") ?? ""}/.cli-anything/previews"
@@ -76,15 +74,8 @@ fn update_session(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Cloc
     write_updates(dir, updates)?
 }
 
-/// The process id in `v`, when it can be one.
-fn process_id(v: kit.Value) -> Option<u64> {
-    let n: Option<kit.Value> = try kit.to_int(v)
-    if n is .Some(x) { if x.as_i64() > 0 && x.as_i64() <= 2147483647 { return .Some(x.as_i64().to_u64()) } }
-    .None
-}
-fn is_running(v: kit.Value) -> bool needs { std.sys.Process } {
-    let .Some(pid) = process_id(v) else { return false }
-    try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
+fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if kit.child_of(poller) is .Some(c) { c.running() } else { false }
 }
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
@@ -136,7 +127,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     let project_flag = if s.file() is .Some(f) { " --project $f" } else { "" }
     let root_flag = if live.root is .Some(r) { " --root-dir $r" } else { "" }
     let poller = kit.or_value(old.at("poller"), kit.dict([]))
-    poller.set("running", kit.boolean(is_running(poller.at("pid"))))
+    poller.set("running", kit.boolean(poller_running(poller)))
     let state = kit.or_value(old.at("source_state"), kit.dict([]))
     if s.file() is .Some(f) { state.set("source_type", kit.text("project-file")); state.set("project_path", kit.text(f)) }
     state.set("project_name", kit.get(s.project, "name")?)
@@ -195,7 +186,8 @@ fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { 
     let v = read_json("$dir/session.json")?
     let poller = kit.get(v, "poller")?
     if poller.truthy() {
-        kit.put(mut poller, "running", kit.boolean(is_running(poller.at("pid"))))?
+        let running = poller_running(poller)
+        kit.put(mut poller, "running", kit.boolean(running))?
         v.set("poller", move poller)
     }
     let t = trajectory(dir)?
@@ -211,10 +203,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let v = live_status(s, recipe, root)?
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
-    let ended = false
-    if process_id(poller.at("pid")) is .Some(pid) {
-        ended = try { std.sys.Process.kill(pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail kit.Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
-    }
+    let ended = if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
     poller.set("running", kit.boolean(false))
     poller.set("stopped_at", now.clone())
     poller.set("last_exit_reason", kit.text("manual-stop"))
@@ -231,17 +220,6 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
 
 // ── The poller and the viewer ────────────────────────────────────────────────
 
-/// Starts a program that outlives this one and returns its process id.
-fn launch(argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> u32 needs { std.sys.Process } fails { kit.Fail } {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail kit.os_fail(e) }
-    match move child.detach() {
-        .Ok(pid) => pid,
-        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail kit.os_fail(error) },
-    }
-}
-
 fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
     let real = kit.resolve(dir)
     // Held across the launch, so the poller's first heartbeat waits until its spawn details are in the file and their
@@ -251,8 +229,9 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
     let me = kit.which("cli-anything-blender") ?? (std.sys.Process.self_path() catch { e => fail kit.os_fail(e) })
     let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", dir.clone()]
     let log = "$dir/poller.log"
-    let pid = kit.int(launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?.to_i64())
-    let command = kit.texts(argv)
+    let command = kit.texts(argv.clone())
+    let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?
+    let pid = kit.int(child.pid.to_i64())
     write_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])
 }
@@ -260,8 +239,8 @@ fn spawn_viewer(dir: str, refresh: kit.Value) -> kit.Value needs { std.sys.Fs, s
     let hub = kit.which("cli-hub")
     let argv: Vec<str> = [hub.clone() ?? "cli-hub", "previews", "watch", dir.clone(), "--open", "--poll-ms", kit.show(refresh)]
     if hub.is_none() { return kit.dict([("launched", kit.boolean(false)), ("command", kit.texts(argv)), ("reason", kit.text("cli-hub not found on PATH"))]) }
-    let pid = launch(argv, .Null, .Null)?
-    kit.dict([("launched", kit.boolean(true)), ("pid", kit.int(pid.to_i64())), ("command", kit.texts(argv))])
+    let child = kit.launch(argv.clone(), .Null, .Null)?
+    kit.dict([("launched", kit.boolean(true)), ("pid", kit.int(child.pid.to_i64())), ("command", kit.texts(argv))])
 }
 
 /// One round of the poller: renders if the project file changed since the last time.

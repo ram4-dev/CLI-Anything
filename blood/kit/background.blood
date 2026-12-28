@@ -1,0 +1,92 @@
+/// Programs that outlive the process that started them, and checking that a process id is still the one launched.
+namespace kit
+
+const SIGTERM: i32 = 15
+
+/// A program started in the background. `argv` is the command line it must still have to be ours: a process that
+/// inherits the number later has a different one.
+pub struct Child { pid: u64, argv: Vec<str> }
+
+/// The process id in `v`, when it can be one.
+pub fn process_id(v: Value) -> Option<u64> {
+    let n: Option<Value> = try to_int(v)
+    if n is .Some(x) { if x.as_i64() > 0 && x.as_i64() <= 2147483647 { return .Some(x.as_i64().to_u64()) } }
+    .None
+}
+
+/// `kill(pid, 0)`: whether some process has this number and hasn't exited. Permission denied still means it is there.
+pub fn alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let there = try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
+    if !there { return false }
+    if std.os.linux() {
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return true }
+        let close = stat.rfind(")") catch { _ => return true }
+        let rest = stat[close + 1..stat.len()].trim()
+        // A zombie (Z) or dead (X) process is no longer running.
+        if !rest.is_empty() && (rest.byte(0) == 90 || rest.byte(0) == 88) { return false }
+    }
+    true
+}
+
+fn same_command(pid: u64, argv: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.os.linux() {
+        let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return false }
+        let actual = std.text.from_utf8_lossy(bytes.view_of())
+        return actual == "${std.text.join(argv, "\x00")}\x00"
+    }
+    let .Some(ps) = which("ps") else { return false }
+    let ran = run([ps, "-ww", "-p", "$pid", "-o", "command="], 5) catch { _ => return false }
+    if ran.code != 0 { return false }
+    let line = ran.stdout.trim()
+    if line == std.text.join(argv, " ") { return true }
+    if argv.is_empty() || !line.starts_with(argv[0]) { return false }
+    for arg in argv { if !line.contains(arg) { return false } }
+    true
+}
+
+/// The child described by a session record with `pid` and `command`, or Null members when it can't be one.
+pub fn child_of(record: Value) -> Option<Child> {
+    if !(record is .Dict(_)) { return .None }
+    let .Some(pid) = process_id(record.at("pid")) else { return .None }
+    let command = record.at("command")
+    if !(command is .List(_)) { return .None }
+    let argv: Vec<str> = []
+    for item in command.items() { argv.push(item.as_text()) }
+    if argv.is_empty() { return .None }
+    .Some(Child { pid, argv })
+}
+
+/// Starts `argv` detached from this process, with the given output streams. The process keeps its own session.
+pub fn launch(move argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> Child needs { std.sys.Process } fails { Fail } {
+    if argv.is_empty() { fail runtime_error("no program to launch") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail os_fail(e) }
+    let pid = match move child.detach() {
+        .Ok(p) => p,
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail os_fail(error) },
+    }
+    Child { pid: pid.to_u64(), argv }
+}
+
+/// Whether the process is still there, whether it is still the one launched, and both at once.
+pub fn Child.alive(c: Child) -> bool needs { std.sys.Process, std.sys.Fs } { alive(c.pid) }
+pub fn Child.is_ours(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { alive(c.pid) && same_command(c.pid, c.argv) }
+pub fn Child.running(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { c.is_ours() }
+
+/// Sends SIGTERM to the process only when it is still the one launched. False when it is gone or isn't ours.
+pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fail } {
+    if !c.is_ours() { return false }
+    try { std.sys.Process.kill(c.pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+}
+
+/// Waits up to `ms` for the process to leave; True when it is gone.
+pub fn Child.wait_gone(c: Child, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if !alive(c.pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
+    }
+    !alive(c.pid)
+}

@@ -1,0 +1,41 @@
+namespace kit
+
+fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let _ = Child.stop(c) catch { _ => false }
+}
+
+fn wait_ours(c: Child, ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if Child.is_ours(c) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
+    }
+    Child.is_ours(c)
+}
+
+test "a background child is known as ours, and a different command with its number is left alone" {
+    provide { std.sys.Host } {
+        let child = launch(["/bin/sleep", "30"], .Null, .Null)?
+        defer { let c = child.clone(); quiet_stop(c) }
+        let ready = wait_ours(child, 2000)
+        let alive = Child.alive(child)
+        let ours = Child.is_ours(child)
+        let different = Child { pid: child.pid, argv: ["/bin/sleep", "29"] }
+        let not_ours = !Child.is_ours(different)
+        let refused = !(Child.stop(different) catch { _ => true })
+        let still_there = Child.alive(child) && Child.is_ours(child)
+        let signalled = Child.stop(child) catch { _ => false }
+        let gone = Child.wait_gone(child, 2000)
+        assert ready && alive && ours
+        assert not_ours && refused && still_there
+        assert signalled && gone
+    }
+}
+
+test "launching a missing program fails and starts nothing" {
+    provide { std.sys.Host } {
+        let failure = try { let _ = launch(["/no/such/program-for-kit"], .Null, .Null)?; "" } catch { Fail { kind, .. } => kind.clone() }
+        assert failure == "FileNotFoundError"
+    }
+}
