@@ -7,14 +7,18 @@ ET.register_namespace("svg", "urn:svg"); R = random.Random(int(sys.argv[2]) if l
 CH = "ab ñ🗺\n\t\r\"'\\/<>&;é\x01\x7f\u2028=-0"
 def fp(v): return "sha256:" + hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 def txt(n=8, bad=""): return "".join(R.choice([c for c in CH if c not in bad]) for _ in range(R.randrange(n)))
+# Which branch of the generator each value came from, and which op each py request asked for; every one must be
+# taken at least once or the run fails, so a dead branch can't hide (the text branch was dead for a while).
+COUNTS = {}
+def bump(kind): COUNTS[kind] = COUNTS.get(kind, 0) + 1
 def num():
     k = R.randrange(6)
-    if k == 0: return R.randrange(-10**6, 10**6)
-    if k == 1: return R.randrange(-10**25, 10**25)
-    if k == 2: return round(R.uniform(-1000, 1000), R.randrange(5))
-    if k == 3: return R.uniform(-1, 1) * 10.0 ** R.randrange(-20, 25)
-    if k == 4: return float(R.randrange(-1000, 1000))
-    x = struct.unpack("d", R.randbytes(8))[0]; return x if x == x and abs(x) != float("inf") else 0.5
+    if k == 0: bump("num.small_int"); return R.randrange(-10**6, 10**6)
+    if k == 1: bump("num.big_int"); return R.randrange(-10**25, 10**25)
+    if k == 2: bump("num.round"); return round(R.uniform(-1000, 1000), R.randrange(5))
+    if k == 3: bump("num.uniform"); return R.uniform(-1, 1) * 10.0 ** R.randrange(-20, 25)
+    if k == 4: bump("num.float_int"); return float(R.randrange(-1000, 1000))
+    bump("num.bits"); x = struct.unpack("d", R.randbytes(8))[0]; return x if x == x and abs(x) != float("inf") else 0.5
 def val(d=3):
     k = R.randrange(8 if d else 5)
     if k < 2: return num()
@@ -56,20 +60,27 @@ def py_ans(f):
     try: return ["ok", repr(f())]
     except Exception as e: return ["err", f"{type(e).__name__}: {e}"]
 def py_value():
-    k = R.randrange(10)
-    if k == 9: return R.choice([float("nan"), float("inf"), -float("inf"), -0.0])
+    k = R.randrange(13)
+    if k == 12: bump("value.special_float"); return R.choice([float("nan"), float("inf"), -float("inf"), -0.0])
     if k < 5: return num()
-    if k < 5: return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c") for _ in range(R.randrange(6)))
-    if k in (5, 6): return R.choice([None, True, False])
-    if k == 7: return [py_value() for _ in range(R.randrange(3))]
-    return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
+    if k < 8:
+        bump("value.text")
+        return txt(6) if R.random() < .5 else "".join(R.choice("01ab ñ-+9 '١\u00a0\x1c𝟘") for _ in range(R.randrange(6)))
+    if k < 10:
+        v = R.choice([None, True, False]); bump("value.none" if v is None else "value.bool"); return v
+    if k == 10: bump("value.list"); return [py_value() for _ in range(R.randrange(3))]
+    bump("value.dict"); return {R.choice(["a", "k", "ñ", ""]): py_value() for _ in range(R.randrange(3))}
+OPS = ["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append"]
 def py_q():
-    op = R.choice(["get", "member", "nth", "size", "each", "less", "more", "equal", "contains", "hash", "div_int", "div_float", "int", "float", "sorted", "put", "append"])
+    op = R.choice(OPS); bump("op." + op)
     v = py_value(); w = py_value(); k = R.choice(["a", "k", "ñ", "", "b"]); i = R.randrange(4)
     d = py_value(); b = R.choice([0, 1, 2, -3, 7]); x = R.choice([0.0, 1.0, 2.0, -3.0, 0.5, 1e-320, 1e308, 7.0])
-    # Keys of mixed types, and lists long enough to reach merging (minrun is 32..64) and galloping.
-    pool = [py_value() for _ in range(R.randrange(1, 5))]
-    if R.random() < .3: pool = [R.randrange(3), float(R.randrange(3)) + 0.5, "a", None, R.randrange(3)]
+    # Keys of mixed types, keys equal but of different types (0, False, 0.0: sorted is stable, so their order shows),
+    # and lists long enough to reach merging (minrun is 32..64) and galloping.
+    pool = [py_value() for _ in range(R.randrange(1, 5))]; bump("keys.mixed")
+    roll = R.random()
+    if roll < .25: pool = [R.randrange(3), float(R.randrange(3)) + 0.5, "a", None, R.randrange(3)]; bump("keys.mixed_types")
+    elif roll < .5: pool = R.choice([[0, False, 0.0], [1, True, 1.0], [0, False, 0.0, 1, True, 1.0], [0, -0.0, 0.0, False, 0]]); bump("keys.equal_distinguishable")
     ks = [R.choice(pool) for _ in range(R.choice([0, 1, 2, 3, 4, 5, 8, 20, 70, 200]))]
     q = {"op": "py", "do": op, "v": v, "w": w, "k": k, "i": i, "d": d, "b": float(b), "x": x, "ks": ks}
     if op == "get": want = py_ans(lambda: getattr(v, "get")(k, d))
@@ -113,6 +124,12 @@ for _ in range(N):
     if ("encoding" not in s or "'utf-8'" in s) and s.count("<!DOCTYPE") == s.count("<!DOCTYPE html>"): Q.append(({"op": "fault", "s": s}, fault(s)))
     s = "".join(R.choice("0123456789_.eE+- ") for _ in range(R.randrange(8))) if R.random() < .7 else repr(num()); Q.append(({"op": "number", "s": s}, [attempt(int, s), attempt(float, s)]))
     us = R.randrange(-10**15, 4 * 10**15) * R.choice([1, 1, 10**6 // 10**6]); Q.append(({"op": "iso", "x": us * 1000}, (datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=us)).isoformat()))
+REQUIRED = (["num.small_int", "num.big_int", "num.round", "num.uniform", "num.float_int", "num.bits",
+    "value.special_float", "value.text", "value.none", "value.bool", "value.list", "value.dict",
+    "keys.mixed", "keys.mixed_types", "keys.equal_distinguishable"] + ["op." + op for op in OPS])
+dead = [k for k in REQUIRED if COUNTS.get(k, 0) == 0]
+print("branches: " + ", ".join(f"{k}={COUNTS.get(k, 0)}" for k in REQUIRED))
+if dead: sys.exit("generator branches never taken: " + ", ".join(dead))
 p = subprocess.run([sys.argv[1]], input="".join(json.dumps(q) + "\n" for q, _ in Q).encode(), capture_output=True)
 out = p.stdout.decode().split("\n")[:-1]; bad = {}
 if len(out) != len(Q): sys.exit(f"answers {len(out)} of {len(Q)}; {p.stderr.decode()[-400:]}")
