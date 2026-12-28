@@ -302,7 +302,13 @@ def main():
         cases.append(("headers", scenario(H, [
             {"method": "GET", "url": "/echo", "headers": [["X-A", "1"], ["x-miX", "two"]], "show_headers": ["X-A", "missing"]},
             {"method": "GET", "url": "/echo", "headers": [["X-T", "text/plain"]]},
+            {"method": "GET", "url": "/headers/repeated", "show_headers": ["X-A", "Set-Cookie", "X-None"]},
         ])))
+        # 2b. repeated headers keep every Set-Cookie in a session, and Reply.header joins values
+        cases.append(("repeated headers and cookies", scenario(H, [
+            {"method": "GET", "url": "/headers/repeated", "show_headers": ["X-A", "Set-Cookie"]},
+            {"method": "GET", "url": "/echo"},
+        ], session=True)))
         # 3. json
         cases.append(("json", scenario(H, [
             {"method": "POST", "url": "/echo", "json": {"a": "ñ", "b": [1, 2], "c": None, "d": 1.0, "e": True, "emoji": "🗺", "empty": ""}},

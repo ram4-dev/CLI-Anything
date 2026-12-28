@@ -113,6 +113,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(302, "", [("Location", "/status/404")])
         if route == "/redirect/setcookie":
             return self.reply(302, "", [("Location", "/echo?after=cookie"), ("Set-Cookie", "hop=1; Path=/")])
+        if route == "/headers/repeated":
+            return self.reply(200, "ok", [("Content-Type", "text/plain"), ("X-A", "1"), ("X-A", "2"),
+                                          ("Set-Cookie", "h1=1; Path=/"), ("Set-Cookie", "h2=2; Path=/")])
         if route == "/cookie/many":
             return self.reply(200, "ok", [("Set-Cookie", f"c{i}=1; Path=/") for i in range(60)])
         if route == "/cookie/set":
