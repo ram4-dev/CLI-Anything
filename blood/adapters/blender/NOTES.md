@@ -11,7 +11,7 @@
 | several unknown modifier parameters | listed in an order that changes on every run | listed as given |
 | live session files | written in place, without a lock: a poller's heartbeat can undo a command | replaced whole, under a lock |
 | background poller | started as `python -m ...` when the program isn't on PATH | starts itself |
-| `preview live stop` | signals the saved process id, even when a different process has that number by then | signals only when the process still has the poller's command line; a foreign process is left alone, and `running` is false |
+| `preview live stop` | signals the saved process id, even when a different process has that number by then | signals only when the pid still has the process start time saved at launch (`process_start`, field 22 of `/proc/<pid>/stat` or `ps -o lstart=`); a foreign process is left alone, and `running` is false. A session without `process_start` (like one written by the Python harness) is not taken as ours: `running` is false and `stop` doesn't signal it. Python's live session code copies the `poller` dict, so it preserves `process_start` when it rewrites session.json |
 | two captures in the same second | the second one fails because its folder already exists | gets its own folder, with `_2`, `_3`... |
 | an error the harness doesn't know (a bug) | Python's traceback on stderr, also with `--json` | **still** `Traceback (most recent call last):` and the class on stderr, even with `--json`: kept on purpose, see below |
 
@@ -38,3 +38,5 @@ know (`file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError
 ## Tried on the real thing
 
 Blender 5.3.1: `parity/blender_real.py`, same pixels.
+
+Python's harness wrote a live session in poll mode: Blood's `preview live status` reported `running: false` and `preview live stop` returned `terminated: false` without signalling its poller. Python's `preview live push` rewrote a Blood session and kept `process_start`, so Blood still saw the poller as its own. With a `#!/bin/sh` wrapper using `exec` and with a pip-style `#!/usr/bin/python3` entry point on PATH, four `preview live start --mode poll --source-poll-ms 250` left one poller, and `preview live stop` terminated it.

@@ -48,11 +48,41 @@ pub fn bundle_root(software: str, recipe: str, project: Option<str>, root: Optio
     "${previews_dir(project, root)}/${slug(software)}/${slug(recipe)}"
 }
 
-/// Every manifest.json under `dir`, last path first.
+fn strip_leading_zeros(s: str) -> str {
+    let at: u64 = 0
+    while at + 1 < s.len() && s.byte(at) == 48 { at += 1 }
+    s[at..s.len()].clone()
+}
+/// Orders paths with digit runs compared as numbers, so `_10` comes after `_9`.
+fn natural_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if ca >= 48 && ca <= 57 && cb >= 48 && cb <= 57 {
+            let si = i
+            let sj = j
+            while i < a.len() && a.byte(i) >= 48 && a.byte(i) <= 57 { i += 1 }
+            while j < b.len() && b.byte(j) >= 48 && b.byte(j) <= 57 { j += 1 }
+            let da = strip_leading_zeros(a[si..i].clone())
+            let db = strip_leading_zeros(b[sj..j].clone())
+            if da.len() != db.len() { return if da.len() < db.len() { .Less } else { .Greater } }
+            let c = std.text.cmp(da, db)
+            if !(c is .Equal) { return c }
+            continue
+        }
+        if ca != cb { return if ca < cb { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
+}
+/// Every manifest.json under `dir`, last path first, with numeric suffixes in numeric order.
 fn manifests(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     walk(dir, mut out)
-    out.sort()
+    out.sort_by({ (a: str, b: str) -> Ordering => natural_cmp(a, b) })
     let n = out.len()
     let back: Vec<str> = []
     for i in 0..n { back.push(out[n - 1 - i].clone()) }
@@ -223,7 +253,8 @@ pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
 pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
     let t = load_trajectory(session_dir)?
-    let steps = t.at("steps").items()
+    let raw_steps = t.at("steps")
+    let steps: Vec<Value> = if raw_steps.truthy() { each(raw_steps)? } else { [] }
     let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
     let n = steps.len() + 1
     let id = "step-${std.text.repeat("0", 4 - std.num.min("$n".len(), 4))}$n"
@@ -239,7 +270,7 @@ pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: 
     if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
     t.set("steps", list(move steps))
     let path = trajectory_path(session_dir)
-    write_json_file(path, t) catch { e => fail os_fail(e) }
+    std.sys.Fs.write_atomic(path, "${dumps(t, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
     t.set("_trajectory_path", text(path))
     t.set("latest_step", step)
     t

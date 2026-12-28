@@ -5,7 +5,7 @@ parent = int(sys.argv[3])
 fd = os.open(sys.argv[1], os.O_RDONLY)
 fcntl.flock(fd, fcntl.LOCK_EX)
 open(sys.argv[2], "w").write("locked")
-end = time.time() + 30
+end = time.time() + 5
 while time.time() < end and os.getppid() == parent:
     time.sleep(0.02)"#
 const PERL_LOCK: str = r#"use Fcntl qw(:flock);
@@ -15,11 +15,11 @@ flock($fh, LOCK_EX) or die "lock";
 open(my $m, ">", $ARGV[1]) or die "marker";
 print $m "locked";
 close $m;
-my $end = time() + 30;
+my $end = time() + 5;
 while (time() < $end && getppid() == $parent) { select undef, undef, undef, 0.02; }"#
 
-fn session_folder(name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let dir = "/tmp/kit-session-$name-${uuid_hex()?}"
+fn session_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${std.sys.temp_dir()}/kit-session-$name-${uuid_hex()?}"
     make_dirs(dir)?
     dir
 }
@@ -45,8 +45,16 @@ fn hold_lock_elsewhere(dir: str, marker: str) -> Option<Child> needs { std.sys.F
 
 fn update_writer(dir: str, id: str, count: u64) -> Result<bool, Fail> needs { std.sys.Fs, std.sys.Clock } {
     for i in 0..count {
-        let done: Result<(), Fail> = try update_session(dir, dict([("w_${id}_$i", int(i.to_i64()))]))
+        let done: Result<(), Fail> = try update_session(dir, dict([("w_${id}_$i", text("${id}_$i ${"x".repeat(400)}"))]))
         if done is .Err(e) { return .Err(e) }
+    }
+    .Ok(true)
+}
+fn read_reader(dir: str, count: u64) -> Result<bool, Fail> needs { std.sys.Fs } {
+    for _ in 0..count {
+        let raw = std.sys.Fs.read_text("$dir/session.json") catch { _ => return .Ok(false) }
+        let parsed = loads(raw) catch { BadJson { .. } => return .Ok(false) }
+        if !(parsed is .Dict(_)) { return .Ok(false) }
     }
     .Ok(true)
 }
@@ -79,9 +87,13 @@ test "two writers at once keep every update and every read sees whole JSON" {
         let dir = session_folder("writers")?
         defer discard_tree(dir)
         write_session(dir, dict([("seed", text("x"))]))?
+        let before = std.sys.Fs.stat("$dir/session.json")?.inode
+        update_session(dir, dict([("seed", text("x"))]))?
+        let after = std.sys.Fs.stat("$dir/session.json")?.inode
+        let replaced = before != after
         let count: u64 = 12
-        let ran = std.tasks.all_n(2, 2, { i => update_writer(dir, if i == 0 { "a" } else { "b" }, count) })
-        let both = match ran { .Ok(xs) => xs.len() == 2 && xs[0] && xs[1], .Err(_) => false }
+        let ran = std.tasks.all_n(3, 3, { i => if i == 2 { read_reader(dir, 200) } else { update_writer(dir, if i == 0 { "a" } else { "b" }, count) } })
+        let all = match ran { .Ok(xs) => xs.len() == 3 && xs[0] && xs[1] && xs[2], .Err(_) => false }
         let v = load_session(dir)?
         let have: u64 = 0
         let seen: u64 = 0
@@ -98,6 +110,6 @@ test "two writers at once keep every update and every read sees whole JSON" {
         }
         let seed = v.at("seed").as_text()
         discard_tree(dir)
-        assert both && seed == "x" && have == count * 2 && seen == have
+        assert replaced && all && seed == "x" && have == count * 2 && seen == have
     }
 }

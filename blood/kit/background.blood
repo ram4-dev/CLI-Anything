@@ -1,11 +1,12 @@
-/// Programs that outlive the process that started them, and checking that a process id is still the one launched.
+/// Programs that outlive the process that started them, identified by process id and the time they started: a process
+/// that later inherits the same number has another start time.
 namespace kit
 
 const SIGTERM: i32 = 15
 
-/// A program started in the background. `argv` is the command line it must still have to be ours: a process that
-/// inherits the number later has a different one.
-pub struct Child { pid: u64, argv: Vec<str> }
+/// A program started in the background. `start` is the process start marker taken when it launched: field 22 of
+/// `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere. Empty means its identity couldn't be read, so it isn't ours.
+pub struct Child { pid: u64, start: str }
 
 /// The process id in `v`, when it can be one.
 pub fn process_id(v: Value) -> Option<u64> {
@@ -14,72 +15,104 @@ pub fn process_id(v: Value) -> Option<u64> {
     .None
 }
 
+/// State (not zombie) and start marker from `/proc/<pid>/stat`.
+fn linux_state(pid: u64) -> Option<(bool, str)> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return .None }
+    let close = stat.rfind(")") catch { _ => return .None }
+    let rest = stat[close + 1..stat.len()].trim()
+    let parts: Vec<str> = []
+    for p in rest.split(" ") { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.len() < 20 { return .None }
+    let state = parts[0].clone()
+    let running = !(state == "Z" || state == "X")
+    .Some((running, parts[19].clone()))
+}
+
+/// The start marker of `pid`: field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
+pub fn start_of(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() {
+        if linux_state(pid) is .Some((_, start)) { return .Some(start) }
+        return .None
+    }
+    if std.os.windows() { return .None }
+    let ran = run(["/bin/ps", "-ww", "-p", "$pid", "-o", "lstart="], 5) catch { _ => return .None }
+    if ran.code != 0 { return .None }
+    let line = ran.stdout.trim()
+    if line.is_empty() { .None } else { .Some(line.clone()) }
+}
+
 /// `kill(pid, 0)`: whether some process has this number and hasn't exited. Permission denied still means it is there.
 pub fn alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
     let there = try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
     if !there { return false }
     if std.os.linux() {
-        let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return true }
-        let close = stat.rfind(")") catch { _ => return true }
-        let rest = stat[close + 1..stat.len()].trim()
-        // A zombie (Z) or dead (X) process is no longer running.
-        if !rest.is_empty() && (rest.byte(0) == 90 || rest.byte(0) == 88) { return false }
-    } else if !std.os.windows() {
+        if linux_state(pid) is .Some((running, _)) { return running }
+        return true
+    }
+    if !std.os.windows() {
         let state = run(["/bin/ps", "-p", "$pid", "-o", "stat="], 5) catch { _ => return true }
-        if state.code == 0 && state.stdout.trim().starts_with("Z") { return false }
+        if state.code == 0 {
+            let s = state.stdout.trim()
+            if s.starts_with("Z") || s.starts_with("X") { return false }
+        }
     }
     true
 }
 
-fn same_command(pid: u64, argv: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Whether `pid` is alive and still has the start marker `start`. A missing marker is never ours.
+fn still_ours(pid: u64, start: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if start.is_empty() { return false }
     if std.os.linux() {
-        let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return false }
-        let actual = std.text.from_utf8_lossy(bytes.view_of())
-        return actual == "${std.text.join(argv, "\x00")}\x00"
+        match linux_state(pid) {
+            .Some((running, current)) => running && current == start,
+            .None => false,
+        }
+    } else if std.os.windows() {
+        false
+    } else {
+        if !alive(pid) { return false }
+        match start_of(pid) {
+            .Some(current) => current == start,
+            .None => false,
+        }
     }
-    let .Some(ps) = which("ps") else { return false }
-    let ran = run([ps, "-ww", "-p", "$pid", "-o", "command="], 5) catch { _ => return false }
-    if ran.code != 0 { return false }
-    let line = ran.stdout.trim()
-    if line == std.text.join(argv, " ") { return true }
-    if argv.is_empty() || !line.starts_with(argv[0]) { return false }
-    for arg in argv { if !line.contains(arg) { return false } }
-    true
 }
 
-/// The child described by a session record with `pid` and `command`, or Null members when it can't be one.
+/// The child described by a session record with `pid` and `process_start`, or Null when it doesn't carry them.
 pub fn child_of(record: Value) -> Option<Child> {
     if !(record is .Dict(_)) { return .None }
     let .Some(pid) = process_id(record.at("pid")) else { return .None }
-    let command = record.at("command")
-    if !(command is .List(_)) { return .None }
-    let argv: Vec<str> = []
-    for item in command.items() { argv.push(item.as_text()) }
-    if argv.is_empty() { return .None }
-    .Some(Child { pid, argv })
+    let stored = record.at("process_start")
+    if !(stored is .Str(_)) { return .None }
+    let start = stored.as_text()
+    if start.is_empty() { return .None }
+    .Some(Child { pid, start })
 }
 
 /// Starts `argv` detached from this process, with the given output streams. The process keeps its own session.
-pub fn launch(move argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> Child needs { std.sys.Process } fails { Fail } {
+pub fn launch(move argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> Child needs { std.sys.Process, std.sys.Fs } fails { Fail } {
     if argv.is_empty() { fail runtime_error("no program to launch") }
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail os_fail(e) }
-    let pid = match move child.detach() {
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let taken = start_of(pid) ?? ""
+    let detached = match move child.detach() {
         .Ok(p) => p,
         .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail os_fail(error) },
     }
-    Child { pid: pid.to_u64(), argv }
+    let start = if !taken.is_empty() { taken } else { start_of(detached.to_u64()) ?? "" }
+    Child { pid: detached.to_u64(), start }
 }
 
 /// Whether the process is still there, whether it is still the one launched, and both at once.
 pub fn Child.alive(c: Child) -> bool needs { std.sys.Process, std.sys.Fs } { alive(c.pid) }
-pub fn Child.is_ours(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { alive(c.pid) && same_command(c.pid, c.argv) }
-pub fn Child.running(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { c.is_ours() }
+pub fn Child.is_ours(c: Child) -> bool needs { std.sys.Fs, std.sys.Process } { still_ours(c.pid, c.start) }
+pub fn Child.running(c: Child) -> bool needs { std.sys.Fs, std.sys.Process } { still_ours(c.pid, c.start) }
 
 /// Sends SIGTERM to the process only when it is still the one launched, waits for it to leave and kills it if it stays.
 /// False when it was already gone or isn't ours; a foreign process is never signalled.
-pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
+pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Fail } {
     if !c.is_ours() { return false }
     let sent = try { std.sys.Process.kill(c.pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
     if !sent { return false }

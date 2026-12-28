@@ -15,7 +15,10 @@ SHOW = [J + P + ["scene", "json"], run("render", "script", "o.png")]
 # Bundle ids, fingerprints and live session names depend on the time and the folder: numbered, so that they must still agree with each other.
 IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(?=-quick)"]
 # Process ids, and the program's own name when the poller starts itself.
-MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"), (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
+MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"),
+    # Blood records the poller's process start time; Python has no such field.
+    (r'\n[ \t]*"process_start":\s*"[^"]*",', ""), (r',\n[ \t]*"process_start":\s*"[^"]*"', ""), (r'\n[ \t]*process_start: [^\n]*', ""),
+    (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
 
 GROUPS = {"scene": "new open save info profiles json", "object": "add remove duplicate transform set list get", "material": "create assign set list get",
     "modifier": "list-available info add remove set list", "camera": "add set set-active list", "light": "add set list",

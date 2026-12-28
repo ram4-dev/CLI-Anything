@@ -1,10 +1,13 @@
 namespace kit
 
-fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// Keeps a child alive only while the test process lives, and at most five seconds: a failed assert can't leave it.
+const WATCH: str = r#"p=$1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.05; done"#
+
+fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let _ = Child.stop(c) catch { _ => false }
 }
 
-fn wait_ours(c: Child, ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn wait_ours(c: Child, ms: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let waited: u64 = 0
     while waited <= ms {
         if Child.is_ours(c) { return true }
@@ -14,14 +17,22 @@ fn wait_ours(c: Child, ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys
     Child.is_ours(c)
 }
 
-test "a background child is known as ours, and a different command with its number is left alone" {
+fn bg_discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn watcher_args(extra: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["/bin/sh", "-c", WATCH, "kit-bg", "${std.sys.Process.pid()}"]
+    for a in extra { argv.push(a.clone()) }
+    argv
+}
+
+test "a background child is known as ours, and a different start with its number is left alone" {
     provide { std.sys.Host } {
-        let child = launch(["/bin/sleep", "30"], .Null, .Null)?
+        let child = launch(watcher_args([]), .Null, .Null)?
         defer { let c = child.clone(); quiet_stop(c) }
         let ready = wait_ours(child, 2000)
         let alive = Child.alive(child)
         let ours = Child.is_ours(child)
-        let different = Child { pid: child.pid, argv: ["/bin/sleep", "29"] }
+        let different = Child { pid: child.pid, start: "another-process-start" }
         let not_ours = !Child.is_ours(different)
         let refused = !(Child.stop(different) catch { _ => true })
         let still_there = Child.alive(child) && Child.is_ours(child)
@@ -31,6 +42,38 @@ test "a background child is known as ours, and a different command with its numb
         assert ready && alive && ours
         assert not_ours && refused && still_there
         assert signalled && gone && dead
+    }
+}
+
+test "a program started through a #! script with exec is still ours" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-${uuid_hex()?}"
+        make_dirs(dir)?
+        defer bg_discard(dir)
+        let script = "$dir/cli-wrapper"
+        write_text(script, "#!/bin/sh\nexec /bin/sh -c 'p=$$1; i=0; while kill -0 \"$$p\" 2>/dev/null && [ $$i -lt 100 ]; do i=$$((i+1)); sleep 0.05; done' sh \"$$1\"\n")?
+        let fd = std.sys.Fs.open(script, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let child = launch([script, "${std.sys.Process.pid()}"], .Null, .Null)?
+        defer { let c = child.clone(); quiet_stop(c) }
+        let ready = wait_ours(child, 2000)
+        let ours = Child.is_ours(child)
+        let signalled = Child.stop(child) catch { _ => false }
+        let gone = Child.wait_gone(child, 2000)
+        let dead = if gone { true } else { quiet_stop(child); Child.wait_gone(child, 2000) }
+        bg_discard(dir)
+        assert ready && ours && signalled && gone && dead
+    }
+}
+
+test "a session record without process_start is not taken as ours" {
+    provide { std.sys.Host } {
+        let pid = int(std.sys.Process.pid().to_i64())
+        let no_start = child_of(dict([("pid", pid.clone()), ("command", texts(["/bin/sleep", "30"]))]))
+        let wrong_start = child_of(dict([("pid", pid), ("process_start", text("not-this-start"))]))
+        let wrong_is_ours = if wrong_start is .Some(c) { c.is_ours() } else { true }
+        assert no_start.is_none() && !wrong_is_ours
     }
 }
 
