@@ -1,14 +1,17 @@
-"""Differential fuzz of the store layers against CPython: sqlite3, zipfile, PyYAML safe_load/safe_dump, and tomlkit."""
+"""Differential fuzz of the store layers against CPython: sqlite3, zipfile, PyYAML safe_load/safe_dump, and tomlkit.
+Run it through tools/py.sh --with store/requirements.txt, or directly and it re-runs itself there."""
+import os, pathlib, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
+from py_iso import ensure
+ensure(pathlib.Path(__file__).with_name("requirements.txt"))
 import datetime
 import json
 import math
-import os
 import random
 import shutil
 import sqlite3
 import struct
 import subprocess
-import sys
 import tempfile
 import zipfile
 

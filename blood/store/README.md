@@ -87,8 +87,9 @@ Everything below fails; the ones store can recognise from the SQL or the databas
 
 ```sh
 . blood/env.sh && "$BLOOD" --db "$BLOOD_DB_DIR" build store.fuzzcheck.main -o blood/dist/storecheck
-uv run -q --no-project --python 3.12 --with-requirements blood/store/requirements.txt \
-  python blood/store/fuzz_store.py blood/dist/storecheck 1 400
+blood/tools/py.sh --with blood/store/requirements.txt python blood/store/fuzz_store.py blood/dist/storecheck 1 400
 ```
+
+Run through `blood/tools/py.sh` the Python that compares is isolated: Python 3.12 with only the pinned packages plus `store/requirements.txt` (PyYAML and tomlkit). Run directly with any Python, `store/fuzz_store.py` calls `py_iso.ensure()` and re-runs itself through `tools/py.sh --with store/requirements.txt`.
 
 `blood/verify.sh` runs it for seeds 1 and 27 with 400 cases each when `store/`, `package.lock` or `workspace.blood` changed (`SEED` adds a seed, `STORE_FUZZ_N` sets the count).
