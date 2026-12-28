@@ -70,9 +70,8 @@ From this wrapper:
   those codecs, and `net` falls back to UTF-8 with U+FFFD. When no charset is sent, `requests` also
   guesses with charset_normalizer (or Debian's `chardet`) and can pick those codecs, while here it
   is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1; that guess is also what
-  happens with no JSON/text type (for example `application/vnd.api+json`, octet-stream). `zlib` and
-  `rot13` are not text codecs: `requests` raises `LookupError` when they are named, and `net`
-  decodes as UTF-8 with U+FFFD. None of the harnesses still to port receives those Asian codecs:
+  happens with no JSON/text type (for example `application/vnd.api+json`, octet-stream). None of
+  the harnesses still to port receives those Asian codecs:
   the pending ones that use `net` (adguardhome, anygen, chromadb, comfyui, firefly-iii, jumpserver,
   mailchimp, minimax, n8n, novita, openrefine, rms, seaclip, siyuan, wiremock, zoom) talk JSON APIs
   in UTF-8, including the Chinese ones (minimax, novita, siyuan, jumpserver); the other Chinese
