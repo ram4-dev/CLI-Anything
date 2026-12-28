@@ -12,6 +12,7 @@
 | live session files | written in place, without a lock: a poller's heartbeat can undo a command | replaced whole, under a lock |
 | background poller | started as `python -m ...` when the program isn't on PATH | starts itself |
 | `preview live stop` | signals the saved process id, even when a different process has that number by then | signals only when the process still has the poller's command line; a foreign process is left alone, and `running` is false |
+| two captures in the same second | the second one fails because its folder already exists | gets its own folder, with `_2`, `_3`... |
 | an error the harness doesn't know (a bug) | Python's traceback on stderr, also with `--json` | **still** `Traceback (most recent call last):` and the class on stderr, even with `--json`: kept on purpose, see below |
 
 ## Numbers read from files and options
@@ -32,7 +33,6 @@ know (`file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError
 
 - `render execute` only writes a script; `preview capture` renders.
 - Material keyframes never reach the script. Frame 0 renders the current frame. Two material names that differ in punctuation share a variable.
-- Two captures within the same second collide.
 - `session undo` and `redo` do nothing between commands.
 
 ## Tried on the real thing

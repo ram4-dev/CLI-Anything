@@ -57,3 +57,21 @@ test "a trajectory appends steps whether it is missing or valid" {
         assert count == 2 && current == "step-0002" && latest == "push" && exists
     }
 }
+
+test "two captures in the same second get different folders" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live } {
+        let dir = bundle_folder("same-second")?
+        defer bundle_discard(dir)
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "source", options: dict([]), version: "1.0.0", root: .Some(dir.clone()) }
+        let first = prepare_bundle(k.clone(), true)?
+        let second = prepare_bundle(k.clone(), true)?
+        let third = prepare_bundle(k, true)?
+        let a = first.at("bundle_id").as_text()
+        let b = second.at("bundle_id").as_text()
+        let c = third.at("bundle_id").as_text()
+        let distinct_dirs = first.at("bundle_dir").as_text() != second.at("bundle_dir").as_text() && second.at("bundle_dir").as_text() != third.at("bundle_dir").as_text()
+        let same_second = a.starts_with("19700101T000000Z_") && b.starts_with("19700101T000000Z_") && c.starts_with("19700101T000000Z_")
+        bundle_discard(dir)
+        assert a != b && b != c && distinct_dirs && same_second
+    }
+}

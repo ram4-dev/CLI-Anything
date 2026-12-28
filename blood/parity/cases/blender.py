@@ -136,8 +136,8 @@ CASES = [
     ("only material keyframes", [NEW, run("object", "add", "cube"), run("animation", "keyframe", "0", "1", "material.alpha", "0.5"), run("render", "script", "o.png")]),
 ]
 def apart(steps):
-    """A bundle's id has the second it was made in: the same scene twice in one second is refused, or shares its id under
-    another root. Both versions do it, but the faster one more often, so what makes bundles waits for the next second."""
+    """A bundle's id has the second it was made in: Python refuses the same scene twice in one second because its folder
+    exists (Blood gives the second one its own folder), so what makes bundles waits for the next second to compare."""
     for s in steps:
         if s[0] not in ("write", "env", "call", "sh") and "preview" in s and {"capture", "start", "push"} & set(s) and "--help" not in s: yield wait(1.02)
         yield s

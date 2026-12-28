@@ -89,6 +89,25 @@ pub fn latest_bundle(software: str, recipe: Option<str>, kind: Option<str>, proj
     .Null
 }
 
+/// Makes the bundle's folder, adding `_2`, `_3`... when the same second already made one, atomically so two
+/// captures at once never share it.
+fn new_bundle_dir(base: str, base_id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(base)?
+    loop (n: u64 = 1) {
+        let id = if n == 1 { base_id.clone() } else { "${base_id}_$n" }
+        let dir = "$base/$id"
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(dir)
+        match made {
+            .Ok(_) => {
+                let inner: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir("$dir/artifacts")
+                if inner is .Err(e) { let _ = try std.sys.Fs.remove(dir); fail e }
+                break dir
+            },
+            .Err(e) => if e.kind is .Exists { continue(n + 1) } else { fail e },
+        }
+    }
+}
+
 /// `prepare_bundle`: `{"cached": true, "manifest", ...}`, or a new empty folder to fill.
 pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let options = if k.options.is_null() { dict([]) } else { k.options.clone() }
@@ -108,10 +127,9 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
     }
     let now = iso(std.sys.Clock.wall().ns)
     let stamp = now[0..19].clone().replace("-", "").replace(":", "")
-    let id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
-    let dir = "$base/$id"
-    if std.sys.Fs.exists("$dir/artifacts")? { fail std.sys.IoError { kind: .Exists, path: "$dir/artifacts" } }
-    std.sys.Fs.make_dir_all("$dir/artifacts")?
+    let base_id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
+    let dir = new_bundle_dir(base, base_id)?
+    let id = basename(dir)
     let full = resolve(dir)
     dict([("cached", boolean(false)), ("cache_key", text(cache_key)), ("bundle_id", text(id)), ("bundle_dir", text(full)), ("artifacts_dir", text("$full/artifacts")),
         ("manifest_path", text("$full/manifest.json")), ("summary_path", text("$full/summary.json"))])
