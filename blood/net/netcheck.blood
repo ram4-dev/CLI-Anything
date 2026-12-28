@@ -1,0 +1,153 @@
+/// netcheck: performs requests described as JSON on stdin with net and prints one JSON answer per step.
+/// Used by parity/net_parity.py to compare net with requests, request by request.
+namespace net
+
+fn pairs_of(v: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in v.items() {
+        let p: Vec<kit.Value> = item.items()
+        if p.len() >= 2u64 { out.push((p[0].as_text(), p[1].as_text())) }
+    }
+    out
+}
+
+fn auth_of(v: kit.Value) -> Auth {
+    if !(v is .Dict(_)) { return Auth.None }
+    match v.at("kind").as_text() {
+        "basic" => Auth.Basic { username: v.at("username").as_text(), password: v.at("password").as_text() },
+        "bearer" => Auth.Bearer { token: v.at("token").as_text() },
+        "token" => Auth.Token { token: v.at("token").as_text() },
+        _ => Auth.None,
+    }
+}
+
+fn files_of(v: kit.Value) -> Vec<File> {
+    let out: Vec<File> = []
+    for item in v.items() {
+        let data_b64: str = item.at("data_b64").as_text()
+        let bytes: [u8] = data_b64
+        let data: Vec<u8> = std.enc.base64_decode_vec(bytes, .Standard) catch { _ => [] }
+        out.push(File {
+            field: item.at("field").as_text(), filename: item.at("filename").as_text(),
+            content_type: item.at("content_type").as_text(), data,
+        })
+    }
+    out
+}
+
+fn request_of(step: kit.Value, base: str) -> Request {
+    let url: str = step.at("url").as_text()
+    let full: str = if url.starts_with("http://") || url.starts_with("https://") { url } else if base.is_empty() { url } else { "$base$url" }
+    let headers: Vec<(str, str)> = pairs_of(step.at("headers"))
+    let timeout_ms: u64 = if step.at("timeout_ms").is_null() { 0u64 } else { step.at("timeout_ms").as_i64().to_u64() }
+    let max_bytes: u64 = if step.at("max_bytes").is_null() { 0u64 } else { step.at("max_bytes").as_i64().to_u64() }
+    let allow_redirects: bool = if step.at("allow_redirects").is_null() { true } else { step.at("allow_redirects").truthy() }
+    Request {
+        method: step.at("method").as_text(), url: full, headers,
+        body: if step.at("body").is_null() { Option.None } else { Option.Some(step.at("body").as_text()) },
+        timeout_ms, params: step.at("params"), json: step.at("json"), data: step.at("data"),
+        files: files_of(step.at("files")), auth: auth_of(step.at("auth")), max_bytes, allow_redirects,
+    }
+}
+
+fn summary(reply: Reply, show_headers: Vec<(str, str)>, include_body: bool) -> kit.Value {
+    let out: Vec<(str, kit.Value)> = [
+        ("status", kit.int(reply.status.to_i64())),
+        ("content_type", kit.text(reply.content_type)),
+        ("url", kit.text(reply.url)),
+        ("text", kit.text(reply.text)),
+    ]
+    if include_body {
+        let bytes: [u8] = reply.body.view_of()
+        out.push(("body_b64", kit.text(std.enc.base64_str(bytes, .Standard))))
+    }
+    let hs: Vec<kit.Value> = []
+    for name in show_headers { hs.push(kit.list([kit.text(name.0), kit.text(reply.header(name.0) ?? "")])) }
+    out.push(("headers", kit.list(move hs)))
+    kit.dict(move out)
+}
+
+fn error_summary(e: Error) -> kit.Value {
+    let kind: str = match e {
+        .Connect { .. } => "connect",
+        .Timeout => "timeout",
+        .Other { .. } => "other",
+    }
+    kit.dict([("error_kind", kit.text(kind)), ("detail", kit.text(Error.message(e)))])
+}
+
+fn show_headers_of(step: kit.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in step.at("show_headers").items() { out.push((name.as_text(), "")) }
+    out
+}
+
+fn write_stream_line(line: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("L:${kit.dumps(kit.text(line))}\n") ?? return false
+    true
+}
+
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let input: str = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 28)?.view_of())
+    let specs: Vec<kit.Value> = []
+    let trimmed: str = input.trim()
+    if trimmed.starts_with("[") { specs = (kit.loads(trimmed) ?? kit.list([])).items() } else {
+        for line in input.split("\n") { if !line.trim().is_empty() { specs.push(kit.loads(line) ?? kit.Value.Null) } }
+    }
+    for spec in specs {
+        let base: str = spec.at("base").as_text()
+        let use_session: bool = spec.at("session").truthy()
+        let s: Session = Session.new() catch { _ => { std.sys.Stdio.write_out("{\"error_kind\":\"other\",\"detail\":\"no random\"}\n")?; continue } }
+        let sess: kit.Value = spec.at("session_spec")
+        if use_session {
+            for h in pairs_of(sess.at("headers")) { Session.set_header(mut s, h.0, h.1) }
+            if !sess.at("auth").is_null() { Session.set_auth(mut s, auth_of(sess.at("auth"))) }
+        }
+        for step in spec.at("steps").items() {
+            let r: Request = request_of(step, base)
+            let show: Vec<(str, str)> = show_headers_of(step)
+            let include_body: bool = !step.at("omit_body").truthy()
+            let outcome: Result<Reply, Error> = try {
+                if step.at("stream").truthy() {
+                    if use_session { Result.Ok(Session.stream_lines(mut s, r, { line => write_stream_line(line) })?) } else { Result.Ok(stream_lines(r, { line => write_stream_line(line) })?) }
+                } else if !step.at("download").is_null() {
+                    let path: str = step.at("download").as_text()
+                    if use_session { Result.Ok(Session.download(mut s, r, path)?) } else { Result.Ok(download(r, path)?) }
+                } else {
+                    if use_session { Result.Ok(Session.send(mut s, r)?) } else { Result.Ok(send(r)?) }
+                }
+            } catch {
+                std.sys.IoError { .. } => Result.Err(Error.Other { detail: "io error" }),
+                e => Result.Err(move e),
+            }
+            match outcome {
+                .Ok(reply) => {
+                    if step.at("raise").truthy() {
+                        let raised: Option<str> = try { Reply.raise_for_status(reply)?; Option.None } catch { kit.Fail { message } => Option.Some(message.clone()) }
+                        match raised {
+                            .Some(message) => { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("http_error", kit.text(message))]), .{ ascii: false })}\n")? },
+                            .None => { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("http_error", kit.text(""))]), .{ ascii: false })}\n")? },
+                        }
+                    } else {
+                        std.sys.Stdio.write_out("${kit.dumps(summary(reply, show, include_body), .{ ascii: false })}\n")?
+                    }
+                },
+                .Err(err) => { std.sys.Stdio.write_out("${kit.dumps(error_summary(err), .{ ascii: false })}\n")? },
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        try {
+            run()?
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

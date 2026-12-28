@@ -30,10 +30,11 @@ fn encode_path(path: str) -> str fails { kit.Fail } {
     out
 }
 
-fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${s.key}"), ("Accept", "application/json")]
     if !content_type.is_empty() { headers.push(("Content-Type", content_type.clone())) }
-    let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone() }) catch {
+    // The Python harness gives every command requests' timeout of 30 seconds.
+    let reply = net.send(net.Request { method: method.clone(), url: "${std.text.trim_matches(s.host, "/")}$endpoint", headers, body: body.clone(), timeout_ms: 30_000 }) catch {
         net.Error.Connect { detail } => fail kit.runtime_error(if detail.contains("nknownIssuer") {
             "The certificate of ${s.host} is not trusted. Set OBSIDIAN_CA_FILE to the plugin's certificate (${s.host}/obsidian-local-rest-api.crt)."
         } else { "Cannot connect to Obsidian REST API at ${s.host}. Is Obsidian running with the Local REST API plugin enabled?" }),
@@ -49,7 +50,7 @@ fn api(s: Server, method: str, endpoint: str, content_type: str, body: Option<st
     if method == "GET" || method == "POST" { kit.dict([("content", kit.text(reply.text))]) } else { kit.dict([("status", kit.text("ok"))]) }
 }
 
-fn note(s: Server, method: str, path: str, body: Option<str>) -> kit.Value needs { http.Client } fails { kit.Fail } {
+fn note(s: Server, method: str, path: str, body: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     api(s, method, "/vault/${encode_path(path)?}", if body.is_some() { "text/markdown" } else { "" }, body)?
 }
 
@@ -86,7 +87,7 @@ fn hits(r: kit.Value, simple: bool) -> str {
     out
 }
 
-fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std.sys.Fs } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     if inv.path != "session status" && s.key.is_empty() { fail kit.runtime_error("API key required. Use --api-key or set OBSIDIAN_API_KEY env var.") }
     let path = inv.text("path")
     match inv.path {
@@ -151,7 +152,7 @@ fn run(inv: kit.Invocation, js: bool, s: Server) -> str needs { http.Client, std
 }
 
 /// What to print, or the failure the harness reports. `ca_error` is why OBSIDIAN_CA_FILE couldn't be read.
-fn serve(inv: kit.Invocation, js: bool, ca_error: str) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn serve(inv: kit.Invocation, js: bool, ca_error: str) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let host = inv.root.at("host").as_text()
     let key = inv.root.at("api_key").as_text()
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }

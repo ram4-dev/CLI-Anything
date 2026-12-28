@@ -16,8 +16,8 @@ IDS = [r"\b(?:zoom|speed|trim|ann)_[0-9a-f]{8}\b"]
 MASKS = [
     (r"session_\d{10}", "session_<TIME>"), (r'"timestamp": \d+\.\d+', '"timestamp": <TIME>'), (r"timestamp: \d+\.\d+", "timestamp: <TIME>"),
     (r"openscreen_export_\w{8}", "openscreen_export_<ID>"),
-    # Addresses vary in length, so the 500 characters kept of ffmpeg's messages start at a different one.
-    (r" @ 0x[0-9a-f]+", " @ <PTR>"), (r"stderr: [^\]\n]{0,40}\]", "stderr: <CUT>]"), (r"Qavg: [\d.]+|Qavg: nan", "Qavg: <NOISE>"), (r"elapsed=[\d:.]+", "elapsed=<TIME>"), (r"speed= *[\d.e+]+x", "speed=<TIME>"),
+    # ffmpeg's stderr is cut to its last 500 characters; variable-length parts after the cut (Qavg's digits, addresses) move where it starts, so drop the partial first line.
+    (r" @ 0x[0-9a-f]+", " @ <PTR>"), (r'stderr: [^\n]*?(?P<nl>\\n|\n)(?=[^\n"])', r'stderr: <CUT>\g<nl>'), (r"Qavg: [\d.]+|Qavg: nan", "Qavg: <NOISE>"), (r"elapsed=[\d:.]+", "elapsed=<TIME>"), (r"speed= *[\d.e+]+x", "speed=<TIME>"),
     # The folder, the times and the session differ between runs, and these are hashes of them.
     (r"sha256:[0-9a-f]{64}", "<SHA>"), (r"\d{8}T\d{6}Z_[0-9a-f]{8}_", "<TIME>_<SHA>_"),
 ]
