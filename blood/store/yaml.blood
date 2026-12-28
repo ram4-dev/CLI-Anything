@@ -86,6 +86,12 @@ priv fn hashable(k: Value) -> () fails { Error } {
 }
 
 priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error } {
+    build_key(doc, id, depth, false)?
+}
+
+/// Builds a node. As PyYAML's `flatten_mapping` does, a mapping key tagged `!!value` (a bare `=`) is
+/// re-tagged `!!str` and loaded as the string "="; as a value it still fails.
+priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool) -> Value fails { Error } {
     if depth > 256 { fail Error { kind: "RecursionError", message: "maximum recursion depth exceeded" } }
     let resolved = if doc.kind(id) is .Alias {
         match doc.resolve(id) {
@@ -101,6 +107,12 @@ priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error
         .Scalar => {
             let style = doc.scalar_style(resolved)
             let text = doc.as_str(resolved) ?? ""
+            if as_key && style is yaml.ScalarStyle.Plain && (tag_opt is .None || tag_opt is .Some(full) && full == "tag:yaml.org,2002:value") {
+                let is_val_tag = tag_opt is .Some(full) && full == "tag:yaml.org,2002:value"
+                if is_val_tag || plain_tag(text) == "value" {
+                    return Value.Str { value: text.clone() }
+                }
+            }
             parse_scalar(text, style, tag_opt)?
         },
         .Seq => {
@@ -108,7 +120,7 @@ priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error
             let items: Vec<Value> = []
             let count = doc.child_count(resolved)
             for i in 0..count {
-                if doc.at(resolved, i) is .Some(child) { items.push(build(doc, child, depth + 1)?) }
+                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false)?) }
             }
             Value.List { items }
         },
@@ -119,14 +131,34 @@ priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { Error
             for i in 0..pairs {
                 let .Some(knode) = doc.at(resolved, i * 2) else { continue }
                 let .Some(vnode) = doc.at(resolved, i * 2 + 1) else { continue }
-                let key = build(doc, knode, depth + 1)?
+                let key = build_key(doc, knode, depth + 1, true)?
                 hashable(key)?
-                let value = build(doc, vnode, depth + 1)?
+                let value = build_key(doc, vnode, depth + 1, false)?
                 put_entry(mut entries, key, value)
             }
             Value.Map { entries }
         },
         _ => fail Error { kind: "ConstructorError", message: "unexpected node" },
+    }
+}
+
+/// PyYAML's composer refuses a second anchor with the same name in one document (`ComposerError`);
+/// the `yaml` package accepts it, so check the anchors here.
+priv fn check_anchors(doc: yaml.Doc) -> () fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..doc.node_count() {
+        match doc.anchor(yaml.NodeId { idx: i.to_u32() }) {
+            .Some(bytes) => {
+                let name = std.text.from_utf8_lossy(bytes)
+                for seen in names {
+                    if seen == name {
+                        fail Error { kind: "ComposerError", message: "found duplicate anchor '$name'; first occurrence" }
+                    }
+                }
+                names.push(name)
+            },
+            .None => (),
+        }
     }
 }
 
@@ -138,6 +170,7 @@ pub fn load(text: str) -> Value fails { Error } {
         fail Error { kind: "ComposerError", message: "expected a single document in the stream" }
     }
     let .Some(root) = doc.root_id() else { return Value.Null }
+    check_anchors(doc)?
     build(doc, root, 0)?
 }
 

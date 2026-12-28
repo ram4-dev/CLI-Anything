@@ -118,6 +118,14 @@ test "floats and long keys follow PyYAML" {
     // A bare `=` is PyYAML's `value` tag, which its SafeLoader has no constructor for.
     let eq = try { load("a: =")?; false } catch { Error { kind, message } => kind == "ConstructorError" && message.contains("value") }
     assert eq
+    // As a mapping key, PyYAML re-tags `!!value` as `str` and reads it as "=".
+    assert load("=: 1")? == map([(s("="), i(1))])
+    assert load("? =\n: 2\n")? == map([(s("="), i(2))])
+    assert load("x:\n  =: 1\n")? == map([(s("x"), map([(s("="), i(1))]))])
+    assert load("- {= : 1}\n")? == list([map([(s("="), i(1))])])
+    // A repeated anchor is a ComposerError in PyYAML.
+    let dup = try { load("a: &x 1\nb: &x 2")?; false } catch { Error { kind, message } => kind == "ComposerError" && message.contains("duplicate anchor 'x'") }
+    assert dup
 }
 
 test "converts to and from kit values" {
