@@ -260,6 +260,23 @@ priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
     out
 }
 
+/// A short jittered nap before retrying a busy statement: 1 to 4 ms for the first tries, then
+/// 1 to 25 ms so several writers don't wake in step; never past the deadline.
+priv fn retry_sleep(tries: u64, deadline: u64) needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return }
+    let left_ms = (deadline - now) / 1_000_000
+    let pick: u64 = if tries < 4 {
+        std.num.min(tries, 4u64)
+    } else {
+        let b = std.sys.Random.bytes(1) catch { _ => Vec.new<u8>() }
+        let r: u64 = if b.len() > 0 { b[0].to_u64() } else { tries % 8u64 }
+        r % 25u64 + 1u64
+    }
+    let nap = std.num.min(pick, if left_ms == 0 { 1 } else { left_ms })
+    std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+}
+
 priv fn with_is_dml(toks: Vec<Tok>) -> bool {
     let depth: u64 = 0
     for t in toks {
@@ -276,7 +293,7 @@ pub fn Db.set_busy_timeout(mut db: Db, ms: i64) {
     db.inner.set_busy_timeout(std.time.millis(clamped))
 }
 
-pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     stamp_clock(mut db.inner)
     let toks = lex(sql)
     let plan = plan_params(toks.clone())
@@ -312,17 +329,23 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     let returning = is_dml && has_word(toks, "RETURNING")
     let write = is_dml || is_ddl || (is_pragma && sql.contains("="))
     if is_dml && !db.in_transaction() {
-        // An implicit transaction of our own: if another writer holds the WAL write lock, the engine
-        // refuses the first write with Busy and the snapshot is stale. Nothing was committed, so roll
-        // back and start again until the connection's timeout runs out, as CPython does.
+        // An implicit transaction of our own. On a rollback-journal database `bsqlite`'s BEGIN takes
+        // a shared whole-file lock and the first write asks for it exclusively. If the engine waited
+        // there, every waiting writer would keep its shared lock and none could get the exclusive one.
+        // So the engine's wait is set to zero for the loop: Busy comes back at once, ROLLBACK lets go
+        // of the shared lock, and we sleep a little (jittered) and try again until the layer's timeout.
+        db.inner.set_busy_timeout(std.time.millis(0))
+        defer db.inner.set_busy_timeout(std.time.millis(db.timeout_ms))
         let deadline = std.sys.Clock.now() + db.timeout_ms.to_u64() * 1_000_000
+        let tries: u64 = 0
         loop {
+            tries += 1
             let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
             match began {
                 .Ok(_) => (),
                 .Err(e) => {
                     if e is .Busy && std.sys.Clock.now() < deadline {
-                        std.sys.Clock.sleep(std.time.millis(20))
+                        retry_sleep(tries, deadline)
                         continue
                     }
                     fail map_error(mut db, "BEGIN", [], e, false)
@@ -336,10 +359,13 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                         return Exec { rows, changes: db.inner.changes(), last_insert_rowid: db.inner.last_insert_rowid() }
                     },
                     .Err(e) => {
-                        if e is .Busy && std.sys.Clock.now() < deadline {
+                        if e is .Busy && !db.inner.is_poisoned() {
                             let _ = try db.inner.exec("ROLLBACK")
-                            std.sys.Clock.sleep(std.time.millis(20))
-                            continue
+                            if std.sys.Clock.now() < deadline {
+                                retry_sleep(tries, deadline)
+                                continue
+                            }
+                            fail Error { kind: "OperationalError", message: "database is locked" }
                         }
                         fail map_error(mut db, sql, params, e, write)
                     },
@@ -349,10 +375,13 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
             match res {
                 .Ok(n) => return Exec { rows: [], changes: n, last_insert_rowid: db.inner.last_insert_rowid() },
                 .Err(e) => {
-                    if e is .Busy && std.sys.Clock.now() < deadline && !db.inner.is_poisoned() {
+                    if e is .Busy && !db.inner.is_poisoned() {
                         let _ = try db.inner.exec("ROLLBACK")
-                        std.sys.Clock.sleep(std.time.millis(20))
-                        continue
+                        if std.sys.Clock.now() < deadline {
+                            retry_sleep(tries, deadline)
+                            continue
+                        }
+                        fail Error { kind: "OperationalError", message: "database is locked" }
                     }
                     fail map_error(mut db, sql, params, e, write)
                 },
@@ -393,13 +422,13 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     }
 }
 
-pub fn Db.query(mut db: Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn Db.query(mut db: Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let out = db.execute(sql, params)?
     let Exec { rows, .. } = out
     rows
 }
 
-pub fn Db.query_one(mut db: Db, sql: str, params: Vec<kit.Value>) -> Option<kit.Dict> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn Db.query_one(mut db: Db, sql: str, params: Vec<kit.Value>) -> Option<kit.Dict> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let rows = db.query(sql, params)?
     if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
 }
