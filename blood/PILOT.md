@@ -1,6 +1,6 @@
 # Pilot: six harnesses (updated after the kit and net merges)
 
-Lines are without blanks, comments, the interactive skin, tests and the generated spec. "ms" is the mean per command over the parity cases, process start included, from the last `verify.sh` run on 7d1c808.
+Lines are without blanks, comments, the interactive skin, tests and the generated spec. "ms" is the mean per command over the parity cases, process start included; they move a little from run to run.
 
 | Harness | Python | Blood | Cases / commands | ms, Python → Blood | Tried on the real thing |
 |---|---|---|---|---|---|
