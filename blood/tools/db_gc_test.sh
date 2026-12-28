@@ -31,14 +31,19 @@ age() { local t; t="$(ago "$2")"; touch -t "$t" "$1"/* "$1"/.[!.]* 2>/dev/null |
 # A checkout with the real env.sh and a fake toolchain, so nothing is downloaded and no real compiler runs.
 mk_co() { # NAME -> prints the checkout path
   local co="$box/$1" t="$box/$1/cache/cli-anything-blood/toolchain/0.0.24"
-  mkdir -p "$co/blood" "$t" "$co/cache/cli-anything-blood/pkgs" "$co/cache/cli-anything-blood/db"
+  mkdir -p "$co/blood" "$t" "$co/cache/cli-anything-blood/pkgs" "$co/cache/cli-anything-blood/db" "$co/bin"
+  printf '#!/bin/sh
+exit 0
+' > "$co/bin/uv"; printf '#!/bin/sh
+exit 0
+' > "$co/bin/ffmpeg"; chmod +x "$co/bin/uv" "$co/bin/ffmpeg"
   cp "$here/env.sh" "$co/blood/env.sh"
   printf '#!/bin/sh\n[ -z "${FAKE_BLOOD_SLEEP:-}" ] || sleep "$FAKE_BLOOD_SLEEP"\necho "fake blood $*"\n' > "$t/blood"
   chmod +x "$t/blood"
   printf '%s' "$co"
 }
 # load CO SHELL [VAR=VALUE...]: sources CO's env.sh the way a user does, with a cache of its own; prints the store
-load() { local co="$1" sh="$2"; shift 2; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ); }
+load() { local co="$1" sh="$2"; shift 2; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$@" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ); }
 dbdir() { printf '%s/cache/cli-anything-blood/db' "$1"; }
 # store CO NAME KB AGE_SECONDS [GONE]: a store named NAME with KB of data, last used AGE_SECONDS ago; GONE=1 names a
 # checkout that does not exist. The folder, the files in it and .used are all put back in time.
@@ -195,12 +200,12 @@ for sh in "${shells[@]}"; do
   done
   # A cache reached with a trailing slash, or through a link, is the same cache and still trims.
   co1="$(mk_co "five-slash-$sh")"; d_slash="$(store "$co1" 71 8 $(( 48 * 3600 )) 0)"
-  own1="$( ( cd "$co1" && env XDG_CACHE_HOME="$co1/cache/" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
+  own1="$( ( cd "$co1" && env XDG_CACHE_HOME="$co1/cache/" PATH="$co1/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own1" in *"//"*) bad "$sh: XDG_CACHE_HOME with a trailing slash left a // in the store path: $own1" ;; *) ok "$sh: a trailing slash in XDG_CACHE_HOME gives a clean store path" ;; esac
   exists "$d_slash" && bad "$sh: a trailing slash kept an old store" || ok "$sh: a trailing slash still trims"
   co3="$(mk_co "five-link-$sh")"; d_l="$(store "$co3" 72 8 $(( 48 * 3600 )) 0)"
   ln -s "$co3/cache" "$box/cache-link-$sh"
-  own3="$( ( cd "$co3" && env XDG_CACHE_HOME="$box/cache-link-$sh" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
+  own3="$( ( cd "$co3" && env XDG_CACHE_HOME="$box/cache-link-$sh" PATH="$co3/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own3" in *"cache-link"*) bad "$sh: a cache reached through a link left the link in the store path: $own3" ;; *) ok "$sh: a cache reached through a link gives a store under the real path" ;; esac
   exists "$d_l" && bad "$sh: a linked cache kept an old store" || ok "$sh: a linked cache still trims"
   # A checkout under a path with spaces: it loads, writes its own store and trims its own db.
@@ -208,7 +213,7 @@ for sh in "${shells[@]}"; do
   printf '%s\n' "$co2/no-such" > "$db2/80/.checkout"; printf '%s\n' "$co2/no-such" > "$db2/81/.checkout"
   dd if=/dev/zero of="$db2/81/big.bin" bs=1024 count=64 2>/dev/null
   age "$db2/80" 60; age "$db2/81" 60
-  own2="$( ( cd "$co2" && env XDG_CACHE_HOME="$co2/cache" "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
+  own2="$( ( cd "$co2" && env XDG_CACHE_HOME="$co2/cache" PATH="$co2/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own2" in *"two words"*) ok "$sh: a checkout under a path with spaces loads and writes its store" ;; *) bad "$sh: a path with spaces gave '$own2'" ;; esac
   exists "$db2/80" || exists "$db2/81" && bad "$sh: kept an old store of a checkout with spaces in its path" || ok "$sh: dropped old stores of a checkout with spaces in its path"
   exists "$box/target/precious" && [ -L "$db/99" ] && ok "$sh: a link in db/ is not followed and its target stays" || bad "$sh: a link in db/ took its target or went itself"
@@ -231,23 +236,72 @@ for sh in "${shells[@]}"; do
   exists "$d_new" && ok "$sh: kept a recent store with no metadata" || bad "$sh: dropped a recent store with no metadata"
 done
 
-# --- 7. The shell is left as it was found: a function of the user called _mtime or _digits lives, and no function of
-# ours stays behind.
+# --- 7. The shell is left as it was found: the user's functions and variables live, and nothing of ours stays.
 cat > "$box/userfn.sh" <<'EOF'
 _mtime() { echo mine; }
 _digits() { echo mine too; }
+todo="buy milk"; state=s; total=1; remaining=2; cands=c; n=3; sizes=4; line=l; name=nm; kb=5; used=u; age=6; gone=7
+p=pp; d=dd; ttl=8; maxkb=9; now=10; sortd=so; recs=r; sorted=st; tf=tfff; pf=pfff; own=oo; ownname=on; db=dbx
+here=h; cache=ca; tool=to; host=ho; sum=su; uvhost=uv; uvsum=us; c=co; m=mm; ok=o; t=t2
 . "$1" >/dev/null 2>&1
 echo "$(_mtime) $(_digits)"
+echo "$todo|$state|$total|$remaining|$cands|$n|$sizes|$line|$name|$kb|$used|$age|$gone|$p|$d|$ttl|$maxkb|$now|$sortd|$recs|$sorted|$tf|$pf|$own|$ownname|$db|$here|$cache|$tool|$host|$sum|$uvhost|$uvsum|$c|$m|$ok|$t"
 EOF
+want="buy milk|s|1|2|c|3|4|l|nm|5|u|6|7|pp|dd|8|9|10|so|r|st|tfff|pfff|oo|on|dbx|h|ca|to|ho|su|uv|us|co|mm|o|t2"
 cat > "$box/leftover.sh" <<'EOF'
 . "$1" >/dev/null 2>&1
-if [ -n "$ZSH_VERSION" ]; then print -l ${(k)functions}; else declare -F | sed 's/^declare -f //; s/^ *//'; fi | grep -c "_blood_env"
+if [ -n "$ZSH_VERSION" ]; then print -l ${(k)functions}; else declare -F | sed 's/^declare -f //; s/^ *//'; fi | grep "_blood_env" | grep -v '^_blood_env_gc$' | grep -v '^_blood_env_drop$' | grep -v '^_blood_env_in_use$'
+EOF
+cat > "$box/newvars.sh" <<'EOF'
+set > "$2"
+. "$1" >/dev/null 2>&1
+set > "$3"
 EOF
 for sh in "${shells[@]}"; do
-  got="$( cd "$box" && "$sh" ./userfn.sh "$here/env.sh" 2>/dev/null || true )"
-  case "$got" in "mine mine too"*) ok "$sh: a user function called _mtime or _digits survives loading env.sh" ;; *) bad "$sh: env.sh removed or broke a user function ('$got')" ;; esac
-  left="$( cd "$box" && "$sh" ./leftover.sh "$here/env.sh" 2>/dev/null | tr -d ' ' || true )"
-  [ "${left:-0}" = 0 ] && ok "$sh: no _blood_env function is left behind" || bad "$sh: $left _blood_env functions are left behind"
+  co="$(mk_co "seven-$sh")"
+  got="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" "$box/userfn.sh" "$co/blood/env.sh" 2>/dev/null || true )"
+  f1="$(printf '%s\n' "$got" | sed -n 1p)"; vars="$(printf '%s\n' "$got" | sed -n 2p)"
+  case "$f1" in "mine mine too") ok "$sh: a user function called _mtime or _digits survives loading env.sh" ;; *) bad "$sh: env.sh removed or broke a user function ('$f1')" ;; esac
+  [ "$vars" = "$want" ] && ok "$sh: env.sh does not change the user's variables (todo, state, ...)" || bad "$sh: env.sh changed a user variable: $vars"
+  left="$( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" "$box/leftover.sh" "$co/blood/env.sh" 2>/dev/null || true )"
+  [ -z "$left" ] && ok "$sh: no _blood_env function is left behind" || bad "$sh: left behind: $left"
+  # Whatever name env.sh adds to the shell has to be one of its own.
+  ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" "$box/newvars.sh" "$co/blood/env.sh" "$box/set.before.$sh" "$box/set.after.$sh" ) >/dev/null 2>&1 || true
+  added="$(comm -13 <(sed 's/=.*//' "$box/set.before.$sh" | sort -u) <(sed 's/=.*//' "$box/set.after.$sh" | sort -u) 2>/dev/null | grep -vE '^(BLOOD|BLOOD_TOOLCHAIN|BLOOD_PKG_CACHE|BLOOD_DB_DIR|PATH|PWD|OLDPWD|_|SHLVL|LINES|COLUMNS|RANDOM|SECONDS|LINENO|EPOCHSECONDS|EPOCHREALTIME|PIPESTATUS|status|pipestatus)$' || true)"
+  [ -z "$added" ] && ok "$sh: loading env.sh adds no stray variable to the shell" || bad "$sh: env.sh left variables behind: $(printf '%s' "$added" | tr '\n' ' ')"
+done
+
+# --- 10. db/ reached through a link is not ours to clean: nothing in its target goes, not even a .trash leftover.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "ten-$sh")"; db="$(dbdir "$co")"; target="$box/target-db-$sh"
+  rm -rf "$db"; mkdir -p "$target/222" "$target/.trash.999999.1700000000/in"
+  printf 'x' > "$target/.trash.999999.1700000000/in/f"; printf 'keep\n' > "$target/222/x"
+  touch -t "$(ago $(( 48 * 3600 )))" "$target/222" "$target/222"/* "$target/.trash.999999.1700000000" 2>/dev/null || true
+  ln -s "$target" "$db"
+  out="$(load "$co" "$sh" 2>/dev/null || true)"
+  case "$out" in */db/[0-9]*) [ -d "$out" ] && ok "$sh: a linked db/ still gives a store path" || bad "$sh: a linked db/ gave a path that is not there: $out" ;; *) bad "$sh: a linked db/ gave '$out'" ;; esac
+  [ -d "$target/.trash.999999.1700000000" ] && ok "$sh: a linked db/ leaves the .trash of its target alone" || bad "$sh: a linked db/ removed a .trash from its target"
+  exists "$target/222" && ok "$sh: a linked db/ leaves the stores of its target alone" || bad "$sh: a linked db/ removed a store from its target"
+  rm -f "$db"
+done
+
+# --- 11. A date that cannot be read or is not believable: the store stays. When in doubt, keep.
+for sh in "${shells[@]}"; do
+  co="$(mk_co "eleven-$sh")"
+  load "$co" "$sh" >/dev/null
+  # A store with no .used and a folder dated 1970.
+  d_1970="$(store "$co" 301 8 0 0)"; rm -f "$d_1970/.used" "$d_1970/.checkout"
+  touch -t 197001020000 "$d_1970" "$d_1970"/* "$d_1970"/.[!.]* 2>/dev/null || true
+  # A store whose .used is 0 and whose folder is also old (1970).
+  d_zero="$(store "$co" 302 8 0 0)"; printf '0\n' > "$d_zero/.used"
+  touch -t 197001020000 "$d_zero" "$d_zero"/* "$d_zero"/.[!.]* 2>/dev/null || true
+  # A store whose .used is garbage and whose folder is old.
+  d_junk="$(store "$co" 303 8 0 0)"; printf 'yesterday\n' > "$d_junk/.used"
+  touch -t 197001020000 "$d_junk" "$d_junk"/* "$d_junk"/.[!.]* 2>/dev/null || true
+  load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
+  exists "$d_1970" && ok "$sh: a store dated 1970 is kept" || bad "$sh: removed a store whose folder says 1970"
+  exists "$d_zero" && ok "$sh: a store whose .used is 0 is kept" || bad "$sh: removed a store with .used 0"
+  exists "$d_junk" && ok "$sh: a store whose .used is garbage is kept" || bad "$sh: removed a store whose .used is garbage"
 done
 
 # --- 8. Cost: under 0.2 s when there is nothing to remove, in both shells.
@@ -257,7 +311,7 @@ for sh in "${shells[@]}"; do
   printf '%s\n' "$(cd "$co/blood" && pwd -P)" > "$own/.checkout"; printf '%s\n' "$(date +%s)" > "$own/.used"
   worst=0
   for i in 1 2 3 4 5; do
-    t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
+    t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
     ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -gt "$worst" ] && worst=$ms
   done
   [ "$worst" -lt 200 ] && ok "$sh: nothing to remove took ${worst} ms at worst (under 200)" || bad "$sh: a load took ${worst} ms with nothing to remove"

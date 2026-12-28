@@ -9,25 +9,36 @@ _ver=0.0.24; _uv=0.12.1
 # default 24) and BLOOD_DB_MAX_GB (gigabytes, default 4; decimals allowed) set the two limits. The limits compare
 # wall-clock times: a clock that jumps forward by more than the limit makes fresh stores look old, and one that jumps
 # back keeps them; the next load with a right clock puts .used back in place.
-_blood_env_newest() { # PATH...: the newest mtime among them, in seconds; 0 when none can be read
-  local out t m=0
+_blood_env_newest() { # NOW PATH...: the newest mtime among the paths that looks like a real date, or nothing when none does
+  local now="$1" p out t m=""
+  shift
   case "${ZSH_VERSION:-}" in ?*) setopt local_options null_glob ;; esac
-  out="$(stat -c %Y "$@" 2>/dev/null)" || out="$(stat -f %m "$@" 2>/dev/null)"
+  local -a ok; ok=()
+  for p in "$@"; do
+    # A wildcard that found nothing stays written as it is in bash; such a path is not there and is skipped here.
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    ok+=("$p")
+  done
+  [ "${#ok[@]}" -gt 0 ] || return 0
+  if [ "${_blood_env_stat:-c}" = c ]; then out="$(stat -c %Y "${ok[@]}" 2>/dev/null)"; else out="$(stat -f %m "${ok[@]}" 2>/dev/null)"; fi
   for t in $(printf '%s\n' "$out"); do
     case "$t" in ''|*[!0-9]*) continue ;; esac
-    [ "$t" -gt "$m" ] && m="$t"
+    # Not a date we can trust: before 2001 (a zero, a 1970, the numbers of a disk) or ahead of the clock.
+    [ "$t" -ge 1000000000 ] || continue
+    [ "$t" -le $(( now + 3600 )) ] || continue
+    if [ -z "$m" ] || [ "$t" -gt "$m" ]; then m="$t"; fi
   done
   printf '%s' "$m"
 }
-_blood_env_last_use() { # STORE NOW: the newest of .used, the folder and its direct entries; a value ahead of the clock is ignored
-  local u=0 t
+_blood_env_last_use() { # STORE NOW: the newest time of use in seconds that looks real, or nothing when none does
+  local u="" t
   case "${ZSH_VERSION:-}" in ?*) setopt local_options null_glob ;; esac
-  if [ -f "$1/.used" ]; then IFS= read -r u < "$1/.used" 2>/dev/null || u=0; fi
-  case "$u" in ''|*[!0-9]*) u=0 ;; esac
-  # More than an hour ahead of the clock: a clock that moved, not a use.
-  [ "$u" -gt $(( $2 + 3600 )) ] && u=0
-  t="$(_blood_env_newest "$1" "$1"/* "$1"/.[!.]* "$1"/..?*)"
-  [ "$t" -gt "$u" ] && u="$t"
+  if [ -f "$1/.used" ]; then IFS= read -r u < "$1/.used" 2>/dev/null || u=""; fi
+  case "$u" in ''|*[!0-9]*) u="" ;; esac
+  # Before 2001 or more than an hour ahead of the clock: not a use we can trust.
+  if [ -n "$u" ]; then { [ "$u" -ge 1000000000 ] && [ "$u" -le $(( $2 + 3600 )) ]; } || u=""; fi
+  t="$(_blood_env_newest "$2" "$1" "$1"/* "$1"/.[!.]* "$1"/..?*)"
+  if [ -n "$t" ] && { [ -z "$u" ] || [ "$t" -gt "$u" ]; }; then u="$t"; fi
   printf '%s' "$u"
 }
 _blood_env_digits() { # STRING DIGITS MAX: a whole number of at most DIGITS digits, clamped to MAX; fails when STRING is not one
@@ -44,9 +55,13 @@ _blood_env_gb_kb() { # GIGABYTES: whole kilobytes; fails unless it is a plain nu
 }
 _blood_env_gc() { # DB OWN: removes the stores we can spare and nothing else. Quiet, and it never fails.
   local db="$1" own="$2" ownname="${2##*/}" ttl maxkb now sortd recs sorted tf pf d name kb used age gone p
-  local state total remaining cands n sizes line
+  local state total remaining todo cands n sizes line _blood_env_stat
   # A glob that matches nothing stays as-is instead of stopping the shell (zsh does that by default).
   case "${ZSH_VERSION:-}" in ?*) setopt local_options null_glob ;; esac
+  # One probe for the whole load: GNU stat takes -c, BSD stat takes -f.
+  if stat -c %Y . >/dev/null 2>&1; then _blood_env_stat=c; else _blood_env_stat=m; fi
+  # db/ a link: the stores in its target are not ours to touch, and neither are their leftovers.
+  [ -d "$db" ] && [ ! -L "$db" ] || return 0
   ttl="$(_blood_env_digits "${BLOOD_DB_TTL_H:-24}" 6 999999)" || ttl=24
   maxkb="$(_blood_env_gb_kb "${BLOOD_DB_MAX_GB:-4}")" || maxkb=$(( 4 * 1048576 ))
   case "$maxkb" in ''|*[!0-9]*) return 0 ;; esac
@@ -91,15 +106,22 @@ EOF
     kb="${kb%%[!0-9]*}"; [ -n "$kb" ] || kb=0
     total=$(( total + kb ))
     used="$(_blood_env_last_use "$d" "$now")"
-    age=$(( now - used )); [ "$age" -lt 0 ] && age=0
     gone=0
     if [ -f "$d/.checkout" ]; then
       p=""; IFS= read -r p < "$d/.checkout" 2>/dev/null || p=""
       [ -n "$p" ] && [ ! -e "$p" ] && gone=1
     fi
-    state=keep
+    state=keep; age=0
     [ "$name" = "$ownname" ] && state=own
-    [ "$state" = keep ] && { [ "$gone" = 1 ] || [ "$age" -gt $(( ttl * 3600 )) ]; } && state=drop
+    if [ -z "$used" ]; then
+      # No date we can believe: hold it. When in doubt, a store stays.
+      [ "$state" = keep ] && state=hold
+    else
+      age=$(( now - used )); [ "$age" -lt 0 ] && age=0
+      if [ "$state" = keep ]; then
+        if [ "$gone" = 1 ] || [ "$age" -gt $(( ttl * 3600 )) ]; then state=drop; fi
+      fi
+    fi
     recs="$recs$age $kb $state $d
 "
   done <<< "$sizes"
@@ -213,4 +235,8 @@ _blood_env() {
   { date +%s > "$BLOOD_DB_DIR/.used.$$" && mv -f "$BLOOD_DB_DIR/.used.$$" "$BLOOD_DB_DIR/.used"; } 2>/dev/null || rm -f "$BLOOD_DB_DIR/.used.$$" 2>/dev/null
   _blood_env_gc "$cache/db" "$BLOOD_DB_DIR" || :
 }
-_blood_env; _blood_env_r=$?; unset -f _blood_env _blood_env_get _blood_env_gc _blood_env_newest _blood_env_last_use _blood_env_digits _blood_env_gb_kb _blood_env_in_use 2>/dev/null; unset _ver _uv; return $_blood_env_r 2>/dev/null || exit $_blood_env_r
+if _blood_env; then _blood_env_ok=1; else _blood_env_ok=0; fi
+unset -f _blood_env _blood_env_get _blood_env_gc _blood_env_newest _blood_env_last_use _blood_env_digits _blood_env_gb_kb _blood_env_in_use 2>/dev/null
+unset _ver _uv
+if [ "${_blood_env_ok:-0}" = 1 ]; then unset _blood_env_ok; return 0 2>/dev/null || exit 0; fi
+unset _blood_env_ok; return 1 2>/dev/null || exit 1
