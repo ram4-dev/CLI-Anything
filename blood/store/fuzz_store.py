@@ -198,6 +198,8 @@ def add_yaml_cases():
         "a: \"tab\\there\"\n", "a: [1, {b: 2, c: [3]}]\n", "a: 🗺\n",
         "- - '" + chr(0x2028) + "  |'\n", "k: ['" + chr(0x2028) + "  |']\n",
         "? '" + chr(0x2028) + "  |'\n: 1\n", "k:\n  - '" + chr(0x2028) + "  |'\n",
+        "=: 1\n", "? =\n: 2\n", "x:\n  =: 1\n", "- {= : 1}\n", "!!value y: 1\n",
+        "a: &x 1\nb: *x\n",
     ]
     for idx, text in enumerate(raw):
         expected = encode_py(yaml.safe_load(text))
@@ -209,7 +211,7 @@ def add_yaml_cases():
             return None
         add({"op": "yaml_load", "text": text}, check_raw)
 
-    bad = ["a: [1, 2\n", "a: *nope\n", "a: !unknown 1\n", "a: 2024-13-40\n", "- a\n b: c\n", "a: 1\n---\nb: 2\n"]
+    bad = ["a: [1, 2\n", "a: *nope\n", "a: !unknown 1\n", "a: 2024-13-40\n", "- a\n b: c\n", "a: 1\n---\nb: 2\n", "a: =\n", "a: &x 1\nb: &x 2\n", "- &x 1\n- &x 2\n"]
     for idx, text in enumerate(bad):
         python_fails = False
         try:
@@ -716,6 +718,24 @@ def add_zip_cases():
             return "zip_link: wrote before rejecting"
         return None
     add({"op": "zip_extract", "path": link_zip, "dir": link_dest}, check_link)
+
+    # a link that stays inside the destination folder: extraction still refuses to write through it
+    inside_dest = os.path.join(tmp, "zip-inside-dest")
+    os.makedirs(os.path.join(inside_dest, "real"))
+    os.symlink("real", os.path.join(inside_dest, "rel_link"))
+    inside_zip = os.path.join(tmp, "zip-inside.zip")
+    with zipfile.ZipFile(inside_zip, "w") as z:
+        z.writestr("rel_link/x.txt", "evil")
+        z.writestr("ok.txt", "fine")
+    def check_inside(got, dest=inside_dest):
+        if "error" not in got:
+            return "zip_inside: expected instead"
+        if got["error"][0] != "ValueError":
+            return f"zip_inside: kind {got['error']}"
+        if os.path.exists(os.path.join(dest, "real", "x.txt")):
+            return "zip_inside: wrote through a link inside the folder"
+        return None
+    add({"op": "zip_extract", "path": inside_zip, "dir": inside_dest}, check_inside)
 
     corrupt = os.path.join(tmp, "zip-corrupt.zip")
     with open(corrupt, "wb") as f:
