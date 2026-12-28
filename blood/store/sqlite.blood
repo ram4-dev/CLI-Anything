@@ -50,16 +50,9 @@ priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs
                     break
                 }
                 if ty == "index" {
-                    let open_at: Option<u64> = try std.text.find(up, "(")
-                    if open_at is .Some(at) {
-                        let close_at: Option<u64> = try std.text.find_from(up, ")", at)
-                        if close_at is .Some(end) {
-                            let inner = up[at + 1..end].clone()
-                            if inner.contains("(") || inner.contains(" + ") || inner.contains(" - ") || inner.contains(" * ") || inner.contains(" || ") || inner.contains(" / ") || inner.contains("COLLATE") {
-                                found = .Some("an index on an expression is not supported by bsqlite")
-                                break
-                            }
-                        }
+                    if index_is_expression(sql) {
+                        found = .Some("an index on an expression is not supported by bsqlite")
+                        break
                     }
                 }
             }

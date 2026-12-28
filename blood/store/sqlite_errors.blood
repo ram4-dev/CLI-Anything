@@ -264,7 +264,42 @@ priv fn contains_fn(toks: Vec<Tok>, lower_name: str) -> bool {
     false
 }
 
-priv fn unsupported_message(toks: Vec<Tok>) -> str {
+/// Whether a CREATE INDEX statement indexes an expression: an operator (`a||b`, `a+b`, `-a`,
+/// `a->>'x'`), a function call, `CASE`, `CAST`, `LIKE`, `GLOB`, `COLLATE` or a comparison inside the
+/// outer column list.
+priv fn index_is_expression(sql: str) -> bool {
+    let toks = lex(sql)
+    let seen_index = false
+    for i in 0..toks.len() {
+        if !seen_index {
+            if toks[i].kind == TK_WORD && toks[i].upper == "INDEX" { seen_index = true }
+            continue
+        }
+        if toks[i].kind == TK_SYM && toks[i].text == "(" {
+            let depth: u64 = 0
+            let k = i
+            while k < toks.len() {
+                if toks[k].kind == TK_SYM && toks[k].text == "(" { depth += 1 }
+                else if toks[k].kind == TK_SYM && toks[k].text == ")" { depth -= 1; if depth == 0 { break } }
+                else if depth > 1 { return true }
+                else if depth == 1 && toks[k].kind == TK_SYM && (toks[k].text == "+" || toks[k].text == "-" || toks[k].text == "*" || toks[k].text == "/" || toks[k].text == "|" || toks[k].text == "%" || toks[k].text == "~" || toks[k].text == "&" || toks[k].text == "<" || toks[k].text == ">") {
+                    return true
+                }
+                else if depth == 1 && toks[k].kind == TK_WORD && (toks[k].upper == "CASE" || toks[k].upper == "COLLATE" || toks[k].upper == "CAST" || toks[k].upper == "LIKE" || toks[k].upper == "GLOB" || toks[k].upper == "IS" || toks[k].upper == "IN" || toks[k].upper == "BETWEEN" || (toks[k].upper == "NOT" && k + 1 < toks.len() && toks[k + 1].upper == "NULL")) {
+                    return true
+                }
+                else if depth == 1 && toks[k].kind == TK_WORD && k + 1 < toks.len() && toks[k + 1].kind == TK_SYM && toks[k + 1].text == "(" {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn unsupported_message(sql: str, toks: Vec<Tok>) -> str {
     if has_pair(toks, "WITH", "RECURSIVE") { return "WITH RECURSIVE is not supported by bsqlite" }
     if first_word(toks) == "WITH" && has_self_referencing_cte(toks) { return "recursive WITH (a CTE that refers to itself without RECURSIVE) is not supported by bsqlite" }
     if has_word(toks, "ATTACH") { return "ATTACH is not supported by bsqlite" }
@@ -323,36 +358,8 @@ priv fn unsupported_message(toks: Vec<Tok>) -> str {
             }
         }
     }
-    if first == "CREATE" {
-        for i in 0..toks.len() {
-            if toks[i].kind == TK_WORD && toks[i].upper == "INDEX" {
-                for j in i..toks.len() {
-                    if toks[j].kind == TK_SYM && toks[j].text == "(" {
-                        let depth: u64 = 0
-                        let k = j
-                        while k < toks.len() {
-                            if toks[k].kind == TK_SYM && toks[k].text == "(" { depth += 1 }
-                            else if toks[k].kind == TK_SYM && toks[k].text == ")" { depth -= 1; if depth == 0 { break } }
-                            else if depth > 1 { return "an index on an expression is not supported by bsqlite" }
-                            // Inside the outermost column list, an operator, a function call, a CASE or a
-                            // COLLATE is an expression: `t(a + b)`, `t(abs(a))`, `t(a COLLATE NOCASE)`.
-                            else if depth == 1 && toks[k].kind == TK_SYM && (toks[k].text == "+" || toks[k].text == "-" || toks[k].text == "*" || toks[k].text == "/" || toks[k].text == "|" || toks[k].text == "%") {
-                                return "an index on an expression is not supported by bsqlite"
-                            }
-                            else if depth == 1 && toks[k].kind == TK_WORD && (toks[k].upper == "CASE" || toks[k].upper == "COLLATE" || toks[k].upper == "CAST" || toks[k].upper == "LIKE" || toks[k].upper == "GLOB") {
-                                return "an index on an expression is not supported by bsqlite"
-                            }
-                            else if depth == 1 && toks[k].kind == TK_WORD && k + 1 < toks.len() && toks[k + 1].kind == TK_SYM && toks[k + 1].text == "(" {
-                                return "an index on an expression is not supported by bsqlite"
-                            }
-                            k += 1
-                        }
-                        break
-                    }
-                }
-                break
-            }
-        }
+    if first == "CREATE" && index_is_expression(sql) {
+        return "an index on an expression is not supported by bsqlite"
     }
     // A subquery in IN/EXISTS that refers to the outer query: bsqlite only allows plain per-row SELECT
     // projections there, and LIMIT or ORDER BY on top are refused too.
@@ -531,7 +538,7 @@ priv fn map_error(mut db: Db, sql: str, params: Vec<kit.Value>, e: bsqlite.Error
         .NotFound => Error { kind: "OperationalError", message: missing_message(mut db, sql, toks) },
         .Constraint => map_constraint(mut db, sql, toks, params),
         .Ambiguous => Error { kind: "OperationalError", message: ambiguous_message(mut db, toks) },
-        .Unsupported => Error { kind: "OperationalError", message: unsupported_message(toks) },
+        .Unsupported => Error { kind: "OperationalError", message: unsupported_message(sql, toks) },
         .Busy => Error { kind: "OperationalError", message: "database is locked" },
         .Io => Error { kind: "OperationalError", message: "disk I/O error" },
         .Full => Error { kind: "OperationalError", message: "database or disk is full" },

@@ -1122,6 +1122,20 @@ test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, 
             let r: Result<Exec, Error> = try db.execute("CREATE INDEX ix ON t(a + b)", [])
             assert err_is(r, "OperationalError", "an index on an expression is not supported by bsqlite")
         }
+        // Other expression forms CPython accepts: operators without spaces, unary minus, -> and CASE.
+        let exprs: Vec<str> = ["a || b", "a+b", "-a", "a->>'x'", "CASE WHEN a IS NULL THEN b ELSE a END"]
+        for i in 0..exprs.len() {
+            let expr = exprs[i].clone()
+            let script = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE t(a TEXT, b TEXT)'); c.execute('CREATE INDEX ix ON t(' + sys.argv[2] + ')'); c.commit(); c.close()"
+            kit.write_text("$dir/make_${i}.py", script)?
+            assert kit.run(["python3", "$dir/make_${i}.py", "$dir/expr_${i}.db", expr.clone()], 20)?.code == 0
+            assert open_rw_error_is("$dir/expr_${i}.db", "an index on an expression is not supported by bsqlite")
+            let mem = open_rw(":memory:")?
+            defer Db.close(move mem)
+            let _ = mem.execute("CREATE TABLE t(a TEXT, b TEXT)", [])?
+            let r: Result<Exec, Error> = try mem.execute("CREATE INDEX ix ON t(${expr})", [])
+            assert err_is(r, "OperationalError", "an index on an expression is not supported by bsqlite")
+        }
         // A UTF-16 database (made by CPython, header at byte 56) is named, not called damaged,
         // for reading and for writing.
         let make_u16 = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('PRAGMA encoding=' + repr(sys.argv[2])); c.execute('CREATE TABLE t(a TEXT)'); c.execute(\"INSERT INTO t VALUES('hi')\"); c.commit(); c.close()"

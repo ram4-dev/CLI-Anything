@@ -99,6 +99,10 @@ test "float literals and long keys" {
     assert load("-.5")? == s("-.5")
     assert load("+.5")? == s("+.5")
     assert load("-.5e+3")? == s("-.5e+3")
+    assert load("1.0e+31_000")? == s("1.0e+31_000")
+    assert load("1.0e+31")? == f(1.0e31)
+    assert dump(s("1.0e+31_000"))? == "1.0e+31_000\n...\n"
+    assert dump(map([(s("k"), s("1.0e+31_000"))]))? == "k: 1.0e+31_000\n"
     assert load(".5")? == f(0.5)
     assert load("-1.5")? == f(-1.5)
     assert load("!!float 1")? == f(1.0)

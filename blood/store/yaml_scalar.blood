@@ -81,6 +81,15 @@ priv fn dec_digits_ok(s: str, from: u64, to: u64, allowed_digits: str) -> bool {
     digits > 0
 }
 
+/// ASCII digits only, at least one (YAML's float exponent has no underscores).
+priv fn digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
 priv fn radix_magnitude(digits: str, radix: u8) -> str {
     let mag = "0"
     for i in 0..digits.len() {
@@ -193,7 +202,7 @@ priv fn float_pattern_ok(text: str) -> bool {
     if !exp_part.is_empty() {
         if exp_part.byte(0) != '-' && exp_part.byte(0) != '+' { return false }
         let rest = exp_part[1..exp_part.len()]
-        if rest.is_empty() || !dec_digits_ok(rest, 0, rest.len(), "0123456789") { return false }
+        if !digits_only(rest) { return false }
     }
     let dot: Option<u64> = try mantissa.find_from(".", 0)
     let .Some(dot_at) = dot else { return false }
@@ -316,7 +325,7 @@ priv fn yaml_float(text: str) -> Option<Value> {
     if !exp_part.is_empty() {
         if exp_part.byte(0) != '-' && exp_part.byte(0) != '+' { return .None }
         let rest = exp_part[1..exp_part.len()]
-        if rest.is_empty() || !dec_digits_ok(rest, 0, rest.len(), "0123456789") { return .None }
+        if !digits_only(rest) { return .None }
     }
     let dot: Option<u64> = try mantissa.find_from(".", 0)
     let .Some(dot_at) = dot else { return .None }
