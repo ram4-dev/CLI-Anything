@@ -42,6 +42,11 @@ def spec_summary(status, headers, url, text, body, show, omit_body):
     if not omit_body: out["body_b64"] = base64.b64encode(body).decode()
     return out
 
+def has_auth(step, spec):
+    if step.get("auth"): return True
+    if re.match(r"https?://[^/?#]*@", step["url"]): return True
+    return bool(spec.get("session") and (spec.get("session_spec") or {}).get("auth"))
+
 def apply_auth_headers(headers, auth, session):
     if not auth: return None
     k = auth.get("kind", "")
@@ -97,7 +102,7 @@ def run_python(spec, workdir):
             if spec.get("session"): resp = sess.request(method, url, **kw)
             else: resp = requests.request(method, url, **kw)
         except Exception as e:
-            out.append(({"python_error": type(e).__name__, "message": str(e)[:400]}, [])); continue
+            out.append(({"python_error": type(e).__name__, "message": str(e)[:400], "auth": has_auth(step, spec)}, [])); continue
         try:
             if step.get("raise"):
                 try:
@@ -147,8 +152,9 @@ def norm_summary(s):
     if "python_error" in s:
         # requests raises; net reports it as an error. A non-latin-1 basic-auth credential is a
         # UnicodeEncodeError in requests (message names the character); net refuses it without
-        # echoing the character, so compare the reason, not the character.
-        if s.get("python_error") == "UnicodeEncodeError":
+        # echoing the character, so compare the reason, not the character. Only that auth error
+        # is translated; every other error keeps requests' own message.
+        if s.get("python_error") == "UnicodeEncodeError" and s.get("auth"):
             return {"error_kind": "other", "detail": "basic auth username or password is not latin-1"}
         return {"error_kind": "other", "detail": s.get("message", "")}
     if isinstance(s.get("url"), str):
@@ -490,6 +496,16 @@ def main():
         else:
             bad[0] += 1
             print(f"✖ the stand-in server did not see the credentials: {seen[:300]}")
+        # Only requests' authentication UnicodeEncodeError is translated to net's message; a
+        # UnicodeEncodeError from anywhere else keeps its own message.
+        total[0] += 1
+        auth_norm = norm_summary({"python_error": "UnicodeEncodeError", "message": "'latin-1' codec", "auth": True})
+        other_norm = norm_summary({"python_error": "UnicodeEncodeError", "message": "'ascii' codec", "auth": False})
+        if auth_norm == {"error_kind": "other", "detail": "basic auth username or password is not latin-1"} and other_norm == {"error_kind": "other", "detail": "'ascii' codec"}:
+            print("✔ only the auth UnicodeEncodeError is translated to net's message")
+        else:
+            bad[0] += 1
+            print(f"✖ UnicodeEncodeError translation: auth={auth_norm} other={other_norm}")
         for name, spec, want_kind, secret in secret_tests:
             total[0] += 1
             try:

@@ -41,6 +41,10 @@ Python harnesses need it.
 From `pkg/http`:
 
 - Header text is serialized as UTF-8, where `requests` sends latin-1; ASCII headers match.
+- `User-Agent` is `blood` (the default of `pkg/http`), where `requests` sends
+  `python-requests/2.32.5`: net tells servers what it is instead of pretending to be requests.
+  `parity/fake_net.py` leaves `user-agent` out of echoes for the same reason; a caller that needs
+  another agent sets the header.
 - A raw `body` (or `data` string) with no `Content-Type` gets `pkg/http`'s default
   (`application/octet-stream` for bytes); `requests` sends no Content-Type.
 - `DELETE` and `OPTIONS` without a body send no `Content-Length`; `requests` sends `Content-Length: 0`.
