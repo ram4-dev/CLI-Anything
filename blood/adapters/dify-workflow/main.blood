@@ -149,6 +149,7 @@ fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Proce
         if timed { continue }
         if n == 0 { done = true }
     }
+    if !stopped && interrupted(watch) { stopped = true }
     if stopped {
         std.sys.ReadPipeChild.abort(move child)
         close_watch(move watch)

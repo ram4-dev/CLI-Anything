@@ -178,11 +178,13 @@ CASES.append(("stderr on success is dropped", [fake(stdout="ok\n", stderr="aviso
     fake(stderr="solo aviso\n"), ["validate", "w2"], fake(stdout="salida\n", stderr="warn1\nwarn2\n"), ["guide", "--json"]]))
 PIPE = ("sh", f'printf %s \'{{"title":"desde stdin"}}\' | "{RUN}" edit update-node -f w.yaml --id code1 --data-file /dev/stdin > out.txt 2> err.txt; echo $? > rc.txt')
 CASES.append(("stdin is inherited", [fake(stdin=True, stdout="listo\n"), PIPE]))
-CTRL = r"""import os, signal, subprocess, time
+CTRL_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-proc = subprocess.Popen([__RUN__, "inspect", "x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+args = __ARGS__
+outname = sys.argv[1] if len(sys.argv) > 1 else "result.txt"
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 5
 while not Path("started").exists() and time.time() < deadline:
     time.sleep(0.02)
@@ -214,7 +216,13 @@ for name in ("started",):
         Path(name).unlink()
     except FileNotFoundError:
         pass
-Path("result.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive_child={alive}\n")
-""".replace("__RUN__", repr(str(RUN)))
+Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive_child={alive}\n")
+"""
+CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', 'x']")
+CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', os.fsdecode(b'caf\\xe9.yaml')]")
 CASES.append(("ctrl-c aborts and kills upstream", [("write", "ctrl.py", CTRL),
     fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl.py")]))
+CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL_RAW),
+    fake(sleep=30, die_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py die.txt"),
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py ignore.txt"),
+    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt")]))

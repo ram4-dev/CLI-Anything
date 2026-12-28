@@ -5,8 +5,13 @@ from pathlib import Path
 
 FAKE = json.loads(Path("fake.json").read_text()) if Path("fake.json").exists() else {}
 HOME = Path(os.environ["HOME"])
+if FAKE.get("die_sigint"):
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 if FAKE.get("ignore_sigint"):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+if "sigint_exit" in FAKE:
+    _code = int(FAKE["sigint_exit"])
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(_code))
 want_stdin = FAKE.get("stdin", False)
 data = sys.stdin.buffer.read() if want_stdin else b""
 
