@@ -202,8 +202,50 @@ pub fn Db.in_transaction(db: Db) -> bool { db.inner.is_in_transaction() }
 pub fn Db.last_insert_rowid(db: Db) -> i64 { db.inner.last_insert_rowid() }
 pub fn Db.changes(db: Db) -> i64 { db.inner.changes() }
 
-pub fn Db.begin(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+/// Starts a write transaction at once (`BEGIN IMMEDIATE`), waiting with the same jittered retry as an
+/// implicit write transaction up to `db.timeout_ms`. `bsqlite`'s deferred `BEGIN` takes a shared
+/// lock and waiting inside the engine would hold it, so two writers that both start with `BEGIN`
+/// and write afterwards would wait until the timeout and one would lose. Taking the write lock at
+/// the start avoids that; the difference from CPython is only when a deferred writer waits: at its
+/// `BEGIN` here, at its first write there.
+priv fn begin_immediate(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    db.inner.set_busy_timeout(std.time.millis(0))
+    defer db.inner.set_busy_timeout(std.time.millis(db.timeout_ms))
+    let deadline = std.sys.Clock.now() + db.timeout_ms.to_u64() * 1_000_000
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let began: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN IMMEDIATE")
+        match began {
+            .Ok(_) => return,
+            .Err(e) => {
+                if e is .Busy && std.sys.Clock.now() < deadline {
+                    retry_sleep(tries, deadline)
+                    continue
+                }
+                fail map_error(mut db, "BEGIN", [], e, false)
+            },
+        }
+    }
+}
+
+/// `BEGIN` or `BEGIN TRANSACTION`, without `IMMEDIATE`, `EXCLUSIVE` or `DEFERRED`.
+priv fn is_plain_begin(toks: Vec<Tok>) -> bool {
+    for t in toks {
+        if t.kind == TK_SYM && t.text == ";" { continue }
+        if t.kind == TK_WORD && (t.upper == "BEGIN" || t.upper == "TRANSACTION") { continue }
+        return false
+    }
+    true
+}
+
+pub fn Db.begin(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if db.in_transaction() { fail Error { kind: "OperationalError", message: "cannot start a transaction within a transaction" } }
+    if db.rw {
+        begin_immediate(mut db)?
+        return
+    }
+    // A read-only handle cannot take a write lock: its BEGIN is deferred like CPython's.
     let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
     match res {
         .Ok(_) => (),
@@ -399,6 +441,18 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     let is_ddl = !is_dml && !is_pragma && !is_query && !is_tx
     let returning = is_dml && has_word(toks, "RETURNING")
     let write = is_dml || is_ddl || (is_pragma && sql.contains("="))
+    if first == "BEGIN" && is_plain_begin(toks.clone()) {
+        if db.rw {
+            begin_immediate(mut db)?
+        } else {
+            let res: Result<bsqlite.Outcome, bsqlite.Error> = try db.inner.exec("BEGIN")
+            match res {
+                .Ok(_) => (),
+                .Err(e) => fail map_error(mut db, "BEGIN", [], e, false),
+            }
+        }
+        return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
+    }
     if is_dml && !db.in_transaction() {
         // An implicit transaction of our own. On a rollback-journal database `bsqlite`'s BEGIN takes
         // a shared whole-file lock and the first write asks for it exclusively. If the engine waited

@@ -193,6 +193,27 @@ priv fn has_pair(toks: Vec<Tok>, a: str, b: str) -> bool {
     false
 }
 
+/// `KIND JOIN` or `KIND OUTER JOIN`.
+priv fn has_join(toks: Vec<Tok>, kind: str) -> bool {
+    for i in 0..toks.len() {
+        if toks[i].kind != TK_WORD || toks[i].upper != kind { continue }
+        if i + 1 < toks.len() && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "JOIN" { return true }
+        if i + 2 < toks.len() && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "OUTER" && toks[i + 2].kind == TK_WORD && toks[i + 2].upper == "JOIN" { return true }
+    }
+    false
+}
+
+/// A keyword word outside parentheses (so a `FROM` inside a subquery does not count).
+priv fn has_word_depth0(toks: Vec<Tok>, w: str) -> bool {
+    let depth: u64 = 0
+    for t in toks {
+        if t.kind == TK_SYM && t.text == "(" { depth += 1; continue }
+        if t.kind == TK_SYM && t.text == ")" { if depth > 0 { depth -= 1 }; continue }
+        if depth == 0 && t.kind == TK_WORD && t.upper == w { return true }
+    }
+    false
+}
+
 priv fn has_word(toks: Vec<Tok>, w: str) -> bool {
     for t in toks { if t.kind == TK_WORD && t.upper == w { return true } }
     false

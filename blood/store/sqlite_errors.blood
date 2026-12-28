@@ -35,6 +35,37 @@ priv fn cte_names(toks: Vec<Tok>) -> Vec<str> {
     out
 }
 
+/// A `WITH` whose CTE body names that same CTE without the `RECURSIVE` keyword: bsqlite refuses it too,
+/// and this lets the message say so.
+priv fn has_self_referencing_cte(toks: Vec<Tok>) -> bool {
+    if first_word(toks) != "WITH" { return false }
+    let i: u64 = 1
+    while i < toks.len() {
+        if toks[i].kind == TK_WORD && (toks[i].upper == "RECURSIVE" || toks[i].upper == "SELECT") { i += 1; continue }
+        let .Some(name) = ident_at(toks, i) else { i += 1; continue }
+        let after = i + 1
+        if after >= toks.len() { break }
+        let pos = after
+        if is_sym(toks[pos], "(") { pos = find_close(toks, pos) + 1 }
+        if pos < toks.len() && toks[pos].kind == TK_WORD && toks[pos].upper == "AS" {
+            pos += 1
+            if pos < toks.len() && is_sym(toks[pos], "(") {
+                let close = find_close(toks, pos)
+                let upper_name = std.text.upper(name)
+                for k in pos + 1..close {
+                    let t = toks[k]
+                    if t.kind == TK_WORD && t.upper == upper_name { return true }
+                    if t.kind == TK_IDQ && std.text.upper(unquote_ident(t)) == upper_name { return true }
+                }
+                pos = close + 1
+            }
+            if pos < toks.len() && is_sym(toks[pos], ",") { i = pos + 1; continue }
+        }
+        break
+    }
+    false
+}
+
 priv fn ref_tables(toks: Vec<Tok>) -> Vec<RefTable> {
     let out: Vec<RefTable> = []
     let depth: u64 = 0
@@ -100,6 +131,7 @@ priv fn insert_column_list(toks: Vec<Tok>, table: TableCols) -> Option<(str, str
 
 priv fn missing_message(mut db: Db, sql: str, toks: Vec<Tok>) -> str needs { std.sys.Fs } {
     let first = first_word(toks)
+    if first == "UPDATE" && has_word_depth0(toks, "FROM") { return "UPDATE ... FROM is not supported by bsqlite" }
     if first == "DROP" {
         let kind: str = if toks.len() > 1 && toks[1].kind == TK_WORD { std.text.lower(toks[1].upper) } else { "" }
         if toks.len() > 2 && toks[2].kind == TK_WORD && (toks[2].upper == "TABLE" || toks[2].upper == "INDEX" || toks[2].upper == "VIEW" || toks[2].upper == "TRIGGER") {
@@ -183,6 +215,9 @@ priv fn missing_message(mut db: Db, sql: str, toks: Vec<Tok>) -> str needs { std
                 return "no such function: $name"
             }
             if in_list(allow, name) || in_list(known_cols, name) || is_rowid_name(name) { i += 1; continue }
+            if t.kind == TK_IDQ {
+                return "no such column: ${name} (double-quoted text is not a string literal in bsqlite)"
+            }
             return "no such column: $name"
         }
         i += 1
@@ -231,16 +266,17 @@ priv fn contains_fn(toks: Vec<Tok>, lower_name: str) -> bool {
 
 priv fn unsupported_message(toks: Vec<Tok>) -> str {
     if has_pair(toks, "WITH", "RECURSIVE") { return "WITH RECURSIVE is not supported by bsqlite" }
-    if has_pair(toks, "ATTACH", "DATABASE") || has_word(toks, "ATTACH") { return "ATTACH is not supported by bsqlite" }
+    if first_word(toks) == "WITH" && has_self_referencing_cte(toks) { return "recursive WITH (a CTE that refers to itself without RECURSIVE) is not supported by bsqlite" }
+    if has_word(toks, "ATTACH") { return "ATTACH is not supported by bsqlite" }
     if has_word(toks, "DETACH") { return "DETACH is not supported by bsqlite" }
     if has_word(toks, "ANALYZE") { return "ANALYZE is not supported by bsqlite" }
     if has_word(toks, "EXPLAIN") { return "EXPLAIN is not supported by bsqlite" }
     if has_pair(toks, "VACUUM", "INTO") { return "VACUUM INTO is not supported by bsqlite" }
     if has_word(toks, "REGEXP") { return "REGEXP is not supported by bsqlite" }
     if has_word(toks, "TEMP") || has_word(toks, "TEMPORARY") { return "TEMP objects are not supported by bsqlite" }
-    if has_pair(toks, "RIGHT", "JOIN") { return "RIGHT JOIN is not supported by bsqlite" }
-    if has_pair(toks, "FULL", "JOIN") { return "FULL JOIN is not supported by bsqlite" }
-    if has_pair(toks, "NATURAL", "JOIN") { return "NATURAL JOIN is not supported by bsqlite" }
+    if has_join(toks, "RIGHT") { return "RIGHT JOIN is not supported by bsqlite" }
+    if has_join(toks, "FULL") { return "FULL JOIN is not supported by bsqlite" }
+    if has_join(toks, "NATURAL") { return "NATURAL JOIN is not supported by bsqlite" }
     if has_word(toks, "MATCH") { return "MATCH outside FTS5 is not supported by bsqlite" }
     if has_word(toks, "COLLATE") {
         for i in 0..toks.len() - 1 {
