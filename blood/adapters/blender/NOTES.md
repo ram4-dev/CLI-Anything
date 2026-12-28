@@ -15,7 +15,7 @@
 
 ## Numbers read from files and options
 
-Number parsing (`kit.parse_int`/`kit.parse_float`) follows Python's `int()`/`float()` for values from a scene file or an option too, not only for Click options: Unicode decimal digits and Unicode White_Space count. So `render script` with location `["١", "1\u2028", " 2 "]` writes `(١, 1 ,  2 )` as Python does (a syntax error in the generated script, never code run: only digits and spaces pass); other text that isn't a number is quoted by Blood (Python pastes it raw).
+Number parsing (`kit.parse_int`/`kit.parse_float`) follows Python's `int()`/`float()` for values from a scene file or an option too, not only for Click options: Unicode decimal digits and Unicode White_Space count. So `render script` with location `["١", "1\u2028", " 2 "]` writes `(١, 1 ,  2 )` as Python does (a syntax error in the generated script, never code run: only digits, spaces, underscores and the float words `inf`, `nan` and `Infinity` pass; Python writes those words raw too and they give a `NameError` in Blender); other text that isn't a number is quoted by Blood (Python pastes it raw).
 
 ## Why this one keeps the `Traceback` heading
 

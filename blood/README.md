@@ -9,9 +9,9 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
-| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `fuzz_urls.py` the browser's URL check |
+| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython, `fuzz_urls.py` the browser's URL check |
 
-`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
+`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0, using the fake `npx` of the parity suite so it never touches npm or the network; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
 
@@ -34,7 +34,7 @@ blood/verify.sh [NAME...]   # everything a change must pass; without names, what
 ```
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
-The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `check_sort.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
+The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `check_sort.py`, `check_errors.py`, `io_test.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
 
 ```bash
 tools/py.sh python parity/net_parity.py dist/netcheck              # Python 3.12 + tools/requirements.txt only
@@ -106,15 +106,23 @@ pub fn main() -> u8 {
 ```
 
 In the Python harness of that example, `--json` is the root flag `use_json`, a `RuntimeError` is called
-`runtime_error` in JSON, and a `ValueError` or `IndexError` keeps its name; any other class would be
-`unexpected` with the line `Unexpected error: ...`. Per harness today:
+`runtime_error` in JSON, and a `ValueError` or `IndexError` (or a subclass such as `JSONDecodeError`) keeps its
+own name; any other class would be `unexpected` with the line `Unexpected error: ...`. Per harness today:
 
-| Harness | JSON flag | In JSON | Unknown class | Stderr of an unknown class |
+| Harness | JSON flag | In JSON | Unknown class in Blood | In Python |
 |---|---|---|---|---|
-| ollama, obsidian, browser | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name | `Error: ...` |
-| drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `EntitiesForbidden` | `unexpected` | `Unexpected error: ...` |
+| ollama, browser | `use_json` | `RuntimeError` as `runtime_error`; `ValueError`, `IndexError` and their subclasses as their own names (`JSONDecodeError`, `UnicodeDecodeError`...) | its own name, `Error: ...` on stderr | its `handle_error` has no `except Exception`: an unknown class is an uncaught traceback on stderr (`Error: ...` with its name is what Blood did before and still does) |
+| obsidian | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name, `Error: ...` on stderr | `except Exception` names every class (`type(e).__name__`), `Error: ...` on stderr |
+| drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...), `IndexError`, `RuntimeError` | `unexpected` | `Unexpected error: ...` |
 | openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
 | blender | `use_json` | `file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `unexpected` | Python's `Traceback (most recent call last):` and the class |
+
+`kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
+subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`
+and the rest under `OSError`); a `keep` match reports the real class name, a `renames` match the renamed word. The
+hierarchy (`kit.python_parent`) is CPython 3.12's for the builtins and the `json`, `subprocess`, `xml.etree`,
+`defusedxml` and `requests` classes harnesses report (not `ExceptionGroup`, which has two bases);
+`tools/check_errors.py`, run by `verify.sh`, compares the parent chain and 632 `Naming.label` answers with CPython.
 
 The Python exceptions over values that came from a file (a member that isn't a dict, a string where a list was
 expected, `a < b` over mismatched types, `int("x")`, division by zero...) are `kit.get`, `kit.member`, `kit.nth`,

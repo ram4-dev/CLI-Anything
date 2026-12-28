@@ -10,8 +10,9 @@ fn quoted(v: kit.Value) -> str {
 }
 /// A number from the scene, as Python's `str(value)` writes it. Text that Python's `float()` reads as a number
 /// (also with Unicode digits or Unicode spaces, which `kit.parse_float` accepts like Python) is written as it is,
-/// as Python does: Blender then refuses the script with a syntax error, it can't run code (only digits and spaces
-/// pass); any other text is quoted as a string.
+/// as Python does: Blender then refuses the script with a syntax error, it can't run code (only digits, spaces,
+/// underscores and the float words `inf`, `nan` and `Infinity` pass; Python writes those raw too and they give a
+/// `NameError`); any other text is quoted as a string.
 fn num(v: kit.Value) -> str { if v is .Str(s) { if kit.parse_float(s).is_none() { return kit.str_repr(s) } }; kit.show(v) }
 /// `v.get(key, default)` as a number, the default being written as JSON.
 fn num_of(v: kit.Value, key: str, default: str) -> str fails { kit.Fail } { num(kit.get(v, key, kit.lit(default))?) }

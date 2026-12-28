@@ -30,8 +30,9 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 `kit.start(SPEC, naming, body)` is the whole startup: it parses the command line (answering `--help`, `--describe`
 and usage errors), reads the root option that asks for JSON, runs `body`, prints the `Outcome` it returns and
 reports the `kit.Fail` it returns: a failure thrown in the body is caught there and returned as `.Err`, since an
-open failure row can't cross the callback. Nothing in an adapter parses `argv`, prints an error envelope or calls
-`kit.leave` on its own. `Outcome.Done` has `out` (through `kit.echo`, which drops terminal codes like `click.echo`),
+open failure row can't cross the callback. Nothing in an adapter parses `argv` or calls `kit.leave` on its own. A
+harness that prints its own error envelope before the common one (browser's `dependency_error` and `daemon_error`,
+as its Python CLI does) uses `kit.echo`/`kit.echo_err` like the rest. `Outcome.Done` has `out` (through `kit.echo`, which drops terminal codes like `click.echo`),
 `raw` (through `sys.stdout.write`, codes kept: a streamed answer) and `err` (stderr, through `kit.echo_err`). The body is the adapter's function, with `inv.ready()` inside it after the root
 callback's work, because Click reports a bad option only after the root callback has run.
 
@@ -82,8 +83,9 @@ pub fn main() -> u8 {
 
 Rules that go with it:
 - `kit.Naming`: `json_flag` is the root option that prints JSON (`use_json`, `json_mode`); `renames` and `keep`
-  are the harness's JSON names for the classes it knows; `keep_all` is for a harness whose `except Exception`
-  gives every class its own name; `unknown`, `error`, `unknown_error` and `traceback` say what an unknown
+  are the harness's JSON names for the classes it knows, and each also covers its Python subclasses
+  (`JSONDecodeError` under `ValueError`, `FileNotFoundError` under `OSError`; see `kit.python_parent`); `keep_all`
+  is for a harness whose `except Exception` gives every class its own name; `unknown`, `error`, `unknown_error` and `traceback` say what an unknown
   class looks like. `blood/README.md` lists the six harnesses' values.
 - Values read from a file are Python's: use `kit.get`, `kit.member`, `kit.nth`, `kit.size`, `kit.each`,
   `kit.less`, `kit.more`, `kit.equal`, `kit.sorted_by`, `kit.to_int`, `kit.to_float`, `kit.divide`,
