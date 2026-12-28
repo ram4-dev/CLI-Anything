@@ -47,7 +47,7 @@ def param(p, ctx):
 
 nodes = []
 def walk(cmd, path, parent):
-    ctx = click.Context(cmd, info_name=path[-1] if path else prog, parent=parent)
+    ctx = click.Context(cmd, info_name=path[-1] if path else prog, parent=parent, **(cmd.context_settings or {}))
     group = isinstance(cmd, click.Group)
     nodes.append({"path": " ".join(path), "group": group, "hidden": cmd.hidden, "help": (cmd.help or "").strip(),
                   "help_text": cmd.get_help(ctx), "usage": cmd.get_usage(ctx),
