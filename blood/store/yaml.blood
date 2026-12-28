@@ -135,25 +135,39 @@ priv fn integer_bigint(v: Value) -> Option<std.bigint.BigInt> {
     }
 }
 
-/// Compares a Big (outside i64) with a float exactly the way Python does. NaN compares Equal here.
+/// Compares an exact big integer with a float exactly the way Python does. NaN compares Equal here.
 priv fn bigint_float_cmp(n: std.bigint.BigInt, f: f64) -> Ordering {
     if std.f64.is_nan(f) { return Ordering.Equal }
     if std.f64.is_infinite(f) { return if f > 0.0 { Ordering.Less } else { Ordering.Greater } }
-    // A Big is outside i64: its magnitude is at least 2^63.
-    if f > -9223372036854775808.0 && f < 9223372036854775808.0 {
-        if std.bigint.BigInt.is_neg(n) { return Ordering.Less }
-        return Ordering.Greater
-    }
-    // |f| >= 2^63: a finite float is an integer; write it as m * 2^e (m positive magnitude).
     let bits: u64 = f.to_bits()
-    let neg = (bits >> 63u32) != 0u64
+    let neg_f = (bits >> 63u32) != 0u64
     let exp_raw: u64 = (bits >> 52u32) & 0x7ffu64
     let frac: u64 = bits & 0xfffffffffffffu64
     let m: u64 = if exp_raw == 0u64 { frac } else { frac | 4503599627370496u64 }
-    let e: u64 = if exp_raw < 1075u64 { return if neg { Ordering.Less } else { Ordering.Greater } } else { exp_raw - 1075u64 }
-    let shifted = std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e)
-    let target = if neg { std.bigint.BigInt.neg(shifted) } else { shifted }
-    bigint_cmp(n, target)
+    if m == 0u64 {
+        return bigint_cmp(n.clone(), std.bigint.BigInt.zero())
+    }
+    let neg_n = std.bigint.BigInt.is_neg(n)
+    if neg_n != neg_f {
+        return if neg_n { Ordering.Less } else { Ordering.Greater }
+    }
+    let mag_n = if neg_n { std.bigint.BigInt.abs(n) } else { n }
+    let e: i64 = if exp_raw == 0u64 { -1074i64 } else { exp_raw.to_i64() - 1075i64 }
+    let mag_cmp: Ordering = if e >= 0i64 {
+        let target = std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e.to_u64())
+        bigint_cmp(mag_n, target)
+    } else if std.bigint.BigInt.bit_len(mag_n) > 53u64 {
+        // e < 0 means |f| < 2^53, so a bigger magnitude is strictly greater; no huge shift.
+        Ordering.Greater
+    } else {
+        let lhs = std.bigint.BigInt.shl(mag_n, (-e).to_u64())
+        bigint_cmp(lhs, std.bigint.BigInt.from_u64(m))
+    }
+    if neg_n {
+        match mag_cmp { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+    } else {
+        mag_cmp
+    }
 }
 
 priv fn put_entry(mut entries: Vec<(Value, Value)>, key: Value, value: Value) {

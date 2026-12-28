@@ -499,7 +499,10 @@ priv fn numeric_cmp(a: Value, b: Value) -> Ordering {
     }
     if a_float {
         let .Float { value: f } = a else { return Ordering.Equal }
-        if integer_bigint(b) is .Some(n) { return bigint_float_cmp(n, f) }
+        if integer_bigint(b) is .Some(n) {
+            let c = bigint_float_cmp(n, f)
+            return match c { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+        }
         return Ordering.Equal
     }
     let .Float { value: f } = b else { return Ordering.Equal }

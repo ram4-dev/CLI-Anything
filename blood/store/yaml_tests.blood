@@ -149,6 +149,11 @@ test "integer and float keys compare exactly, like Python's dict" {
     assert v == map([(Value.Big { digits: "100000000000000000000" }, s("a")), (f(1.0e25), s("b"))])
     // Sorting for dump compares ints with floats exactly too (float 2^53 before int 2^53+1).
     assert dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))? == "9007199254740992.0: b\n9007199254740993: a\n"
+    // Booleans and negative ints sort against floats in both input orders.
+    assert dump(map([(f(1.0e20), Value.Null), (b(false), i(1))]))? == "false: 1\n1.0e+20: null\n"
+    assert dump(map([(b(false), i(1)), (f(1.0e20), Value.Null)]))? == "false: 1\n1.0e+20: null\n"
+    assert dump(map([(f(1.5), Value.Null), (i(-2), i(1))]))? == "-2: 1\n1.5: null\n"
+    assert dump(map([(i(-2), i(1)), (f(1.5), Value.Null)]))? == "-2: 1\n1.5: null\n"
     let back = load(dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))?)?
     assert back == map([(f(9007199254740992.0), s("b")), (i(9007199254740993), s("a"))])
 }
