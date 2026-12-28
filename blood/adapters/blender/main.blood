@@ -226,7 +226,9 @@ fn naming() -> kit.Naming {
     ], keep: ["ValueError", "IndexError", "RuntimeError", "JSONDecodeError", "UnicodeDecodeError"] }
 }
 
-/// One run: open `--project`, do the command, print, then save what changed and warn if that fails.
+/// One run: open `--project`, do the command, save what changed, then print; if the save fails it warns on stderr
+/// after the output. Saving before printing differs from Python (which prints first and, if that write fails, exits
+/// without auto-saving): the edit is not lost on a full disk or a closed stdout pipe. `NOTES.md` says so.
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let s = Session {}
     let path = inv.root.at("project_path").as_text()

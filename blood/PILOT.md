@@ -28,7 +28,7 @@ Shared code: 2,915 lines in `kit`, 1,810 in `net` and 183 in `mcp` (blank lines 
 ## Done since the first pilot
 - Python's exceptions over values from files live in `kit/py.blood`; `adapters/openscreen/py.blood` and `adapters/blender/py.blood` are gone.
 - Every `main` shares `kit.start` (`kit/start.blood`): parsing, `--help`, `--describe`, the error envelope and the exit code. What each harness calls its errors is a `kit.Naming` (`blood/README.md` lists the six).
-- Uncaught errors: blender keeps Python's `Traceback (most recent call last):` heading for classes it doesn't know (`adapters/blender/NOTES.md`); the other five say `Unexpected error: ...` or `unexpected` in JSON.
+- Uncaught errors: blender keeps Python's `Traceback (most recent call last):` heading for classes it doesn't know (`adapters/blender/NOTES.md`); ollama, obsidian and browser name every class (`Error: ...`, or its own name in JSON); drawio and openscreen say `Unexpected error: ...` or `unexpected` for classes they don't know (`blood/README.md`).
 - `kit.pixels` clamps coordinates at ±10^15 pixels; the Python harnesses' `int()` doesn't (openscreen's `NOTES.md`).
 - `net/` grew: streaming lines and downloads, cookies, redirects, multipart, auth, charset text, over `pkg/http`; `parity/net_parity.py` compares 29 scenarios with Python's `requests`.
 
