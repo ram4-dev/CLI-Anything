@@ -83,8 +83,10 @@ From this wrapper:
   drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`
   drops it). `pkg/http` caps 3000 cookies per domain (raised from its default 50); `requests` has
   no per-domain limit, so past 3000 cookies on one host the oldest are dropped here.
-- `Host` is sent without a trailing dot (`localhost.`), while `Reply.url` keeps it; `requests`
-  sends and reports `localhost:port`.
+- A host with a trailing dot (`localhost.`): `Host` is sent without the dot and `Reply.url` keeps
+  it, as `requests` does. When dialing, net also strips the trailing dot, so `127.0.0.1.` connects
+  here; `requests` leaves it to the resolver, which resolves `localhost.` through hosts but fails
+  for `127.0.0.1.`.
 - `Location` with userinfo keeps no credentials; `requests` keeps them in `Response.url` too.
 - Media types without a charset are matched case-sensitively like `requests`: `Text/Plain` is not
   `text`, so the bytes are guessed (ASCII, valid UTF-8, BOM UTF-16, ISO-8859-1) instead of
