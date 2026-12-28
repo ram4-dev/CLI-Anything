@@ -17,7 +17,7 @@ tail -1 dist/fuzz.log
 if printf '%s\n' "$changed" | grep -qE '^blood/(store/|package\.lock$|workspace\.blood$)'; then
   echo "== store fuzz"; b build store.fuzzcheck.main -o dist/storecheck
   for seed in "${SEED:-1}" 27; do
-    uv run -q --no-project --python 3.12 --with-requirements store/requirements.txt python store/fuzz_store.py dist/storecheck "$seed" "${STORE_FUZZ_N:-400}" > "dist/store_fuzz_$seed.log" 2>&1 || { tail -40 "dist/store_fuzz_$seed.log"; echo "store fuzz FAILED (seed $seed)"; exit 1; }
+    tools/py.sh --with store/requirements.txt python store/fuzz_store.py dist/storecheck "$seed" "${STORE_FUZZ_N:-400}" > "dist/store_fuzz_$seed.log" 2>&1 || { tail -40 "dist/store_fuzz_$seed.log"; echo "store fuzz FAILED (seed $seed)"; exit 1; }
     echo "seed $seed: $(tail -1 "dist/store_fuzz_$seed.log")"
   done
 fi
