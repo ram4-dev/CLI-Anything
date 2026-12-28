@@ -68,6 +68,19 @@ class H(http.server.BaseHTTPRequestHandler):
             "/text/utf32": ("hola ñ".encode("utf-32"), "text/plain; charset=utf-32"),
             "/text/utf32le": ("hola ñ".encode("utf-32-le"), "text/plain; charset=utf-32-le"),
             "/text/utf32be": ("hola ñ".encode("utf-32-be"), "text/plain; charset=utf-32-be"),
+            "/text/utf16le-bom": (b"\xff\xfe" + "hola ñ".encode("utf-16-le"), "text/plain; charset=utf-16-le"),
+            "/text/utf16be-bom": (b"\xfe\xff" + "hola ñ".encode("utf-16-be"), "text/plain; charset=utf-16-be"),
+            "/text/utf16le-bebom": (b"\xfe\xff" + "hi".encode("utf-16-be"), "text/plain; charset=utf-16-le"),
+            "/text/utf16be-lebom": (b"\xff\xfe" + "hi".encode("utf-16-le"), "text/plain; charset=utf-16-be"),
+            "/text/utf32le-bom": (b"\xff\xfe\x00\x00" + "hola ñ".encode("utf-32-le"), "text/plain; charset=utf-32-le"),
+            "/text/utf32be-bom": (b"\x00\x00\xfe\xff" + "hola ñ".encode("utf-32-be"), "text/plain; charset=utf-32-be"),
+            "/text/utf32le-bebom": (b"\x00\x00\xfe\xff" + "hi".encode("utf-32-be"), "text/plain; charset=utf-32-le"),
+            "/text/utf32be-lebom": (b"\xff\xfe\x00\x00" + "hi".encode("utf-32-le"), "text/plain; charset=utf-32-be"),
+            "/text/utf16-hi-stray": (b"\x00\xd8\x41", "text/plain; charset=utf-16"),
+            "/text/utf16le-hi-stray": (b"\x00\xd8\x41", "text/plain; charset=utf-16-le"),
+            "/text/utf16be-hi-stray": (b"\xd8\x00\x41", "text/plain; charset=utf-16-be"),
+            "/text/utf16le-hihi-stray": (b"\x41\x00\x00\xd8\x00\xd8\x41", "text/plain; charset=utf-16-le"),
+            "/text/utf16le-lo-stray": (b"\x00\xdc\x41", "text/plain; charset=utf-16-le"),
             "/text/cp1252": (b"\x80\x93hi\x94", "text/plain; charset=windows-1252"),
             "/text/cp1251": (b"\xcf\xf0\xe8\xe2\xe5\xf2", "text/plain; charset=windows-1251"),
             "/text/koi8": (b"\xf0\xd2\xc9\xd7\xc5\xd4", "text/plain; charset=KOI8-R"),
@@ -84,6 +97,12 @@ class H(http.server.BaseHTTPRequestHandler):
             "/text/empty-charset-json": (b"\xf1and\xfa", "application/json; charset="),
             "/text/json-upper": (json.dumps({"a": "ñ"}, ensure_ascii=False).encode(), "Application/JSON"),
         }
+        if route == "/text/dup-content-type":
+            return self.reply(200, b"caf\xe9", [("Content-Type", "text/plain; charset=ISO-8859-1"),
+                                                 ("Content-Type", "text/plain; charset=utf-8")])
+        if route == "/text/dup-content-type2":
+            return self.reply(200, b"caf\xe9", [("Content-Type", "text/plain; charset=utf-8"),
+                                                 ("Content-Type", "text/plain; charset=ISO-8859-1")])
         if route in texts:
             b, ct = texts[route]
             return self.reply(200, b, [("Content-Type", ct)])
@@ -105,6 +124,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(302, "", [("Location", "/status/404")])
         if route == "/redirect/setcookie":
             return self.reply(302, "", [("Location", "/echo?after=cookie"), ("Set-Cookie", "hop=1; Path=/")])
+        if route == "/headers/repeated":
+            return self.reply(200, "ok", [("Content-Type", "text/plain"), ("X-A", "1"), ("X-A", "2"),
+                                          ("Set-Cookie", "h1=1; Path=/"), ("Set-Cookie", "h2=2; Path=/")])
         if route == "/cookie/many":
             return self.reply(200, "ok", [("Set-Cookie", f"c{i}=1; Path=/") for i in range(60)])
         if route == "/cookie/set":

@@ -415,11 +415,15 @@ priv fn has_uri_scheme(s: str) -> bool {
     colon < slash && colon < question
 }
 
-/// The URL to dial: requests sends `Host` without a trailing dot (the URL keeps it in `.url`).
+/// The URL to dial: urllib3 normalizes percent escapes again when it sends (a lone `%` in the
+/// query becomes `%25`, even when it came from a text `params=`), and requests sends `Host`
+/// without a trailing dot (the URL keeps it in `.url`).
 pub fn dial_url(url: str) -> str {
     let (parts, _): (Parts, Option<(str, str)>) = parse_normalized(url) catch { _ => return url.clone() }
-    if parts.host.len <= 1u64 || !parts.host.ends_with(".") { return url.clone() }
-    let bare: str = parts.host[0..parts.host.len - 1u64].clone()
-    let fixed: Parts = Parts { scheme: parts.scheme.clone(), host: bare, port: parts.port, path: parts.path.clone(), query: parts.query.clone(), fragment: parts.fragment.clone() }
-    url_from_parts(fixed)
+    if parts.host.len > 1u64 && parts.host.ends_with(".") {
+        let bare: str = parts.host[0..parts.host.len - 1u64].clone()
+        let fixed: Parts = Parts { scheme: parts.scheme.clone(), host: bare, port: parts.port, path: parts.path.clone(), query: parts.query.clone(), fragment: parts.fragment.clone() }
+        return url_from_parts(fixed)
+    }
+    url_from_parts(parts)
 }
