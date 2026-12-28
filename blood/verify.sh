@@ -16,6 +16,8 @@ echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tool
 tail -1 dist/fuzz.log
 echo "== sort"; tools/py.sh python tools/check_sort.py dist/kitcheck > dist/sort.log 2>&1 || { tail -40 dist/sort.log; echo "sort FAILED"; exit 1; }
 tail -1 dist/sort.log
+echo "== errors"; tools/py.sh python tools/check_errors.py dist/kitcheck > dist/errors.log 2>&1 || { tail -40 dist/errors.log; echo "errors FAILED"; exit 1; }
+tail -1 dist/errors.log
 echo "== net"
 "$BLOOD" --db "$BLOOD_DB_DIR" build net.main -o dist/netcheck
 fail=0

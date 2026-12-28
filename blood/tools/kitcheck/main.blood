@@ -53,6 +53,14 @@ fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Env } {
         "number" => kit.dumps(kit.texts([kit.show(kit.parse_int(s) ?? .Null), kit.show(if kit.parse_float(s) is .Some(x) { kit.float(x) } else { .Null })])),
         "py" => kit.dumps(py(q)),
         "fault" => kit.dumps(kit.opt_text(kit.xml_fault(s))),
+        "parent" => kit.dumps(kit.opt_text(kit.python_parent(s))),
+        "label" => {
+            let renames: Vec<(str, str)> = q.at("renames").items().map({ p => (p.items()[0].as_text(), p.items()[1].as_text()) })
+            let keep: Vec<str> = q.at("keep").items().map({ x => x.as_text() })
+            let n = kit.Naming { json_flag: "", renames: move renames, keep: move keep, keep_all: q.at("keep_all").truthy(), unknown: q.at("unknown").as_text() }
+            let (label, known) = kit.Naming.label(n, s)
+            kit.dumps(kit.list([kit.text(label), kit.boolean(known)]))
+        },
         _ => kit.dumps(kit.text(kit.iso(q.at("x").as_i64()))),
     }
 }

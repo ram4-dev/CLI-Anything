@@ -31,10 +31,47 @@ pub struct Naming {
     traceback: bool = false,
 }
 
-/// The name this harness gives a class, and whether it knows it.
+/// The immediate base class of a Python exception, as CPython 3.12 has it: the builtins, plus the `json`,
+/// `subprocess`, `xml.etree`, `defusedxml` and `requests` classes that harnesses report. `BaseException` has
+/// no parent here (its parent is `object`), and an unknown name returns None.
+pub fn python_parent(kind: str) -> Option<str> {
+    match kind {
+        "FloatingPointError" | "OverflowError" | "ZeroDivisionError" => .Some("ArithmeticError"),
+        "BaseExceptionGroup" | "Exception" | "GeneratorExit" | "KeyboardInterrupt" | "SystemExit" => .Some("BaseException"),
+        "BrokenPipeError" | "ConnectionAbortedError" | "ConnectionRefusedError" | "ConnectionResetError" => .Some("ConnectionError"),
+        "DTDForbidden" | "EntitiesForbidden" | "ExternalReferenceForbidden" | "NotSupportedError" => .Some("DefusedXmlException"),
+        "ArithmeticError" | "AssertionError" | "AttributeError" | "BufferError" | "EOFError" | "ImportError" | "LookupError" | "MemoryError" | "NameError" | "OSError" | "ReferenceError" | "RuntimeError" | "StopAsyncIteration" | "StopIteration" | "SubprocessError" | "SyntaxError" | "SystemError" | "TypeError" | "ValueError" | "Warning" => .Some("Exception"),
+        "ModuleNotFoundError" => .Some("ImportError"),
+        "TabError" => .Some("IndentationError"),
+        "IndexError" | "KeyError" => .Some("LookupError"),
+        "UnboundLocalError" => .Some("NameError"),
+        "BlockingIOError" | "ChildProcessError" | "ConnectionError" | "FileExistsError" | "FileNotFoundError" | "InterruptedError" | "IsADirectoryError" | "NotADirectoryError" | "PermissionError" | "ProcessLookupError" | "RequestException" | "TimeoutError" => .Some("OSError"),
+        "HTTPError" => .Some("RequestException"),
+        "NotImplementedError" | "RecursionError" => .Some("RuntimeError"),
+        "CalledProcessError" | "TimeoutExpired" => .Some("SubprocessError"),
+        "IndentationError" | "ParseError" => .Some("SyntaxError"),
+        "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => .Some("UnicodeError"),
+        "DefusedXmlException" | "JSONDecodeError" | "UnicodeError" => .Some("ValueError"),
+        "BytesWarning" | "DeprecationWarning" | "EncodingWarning" | "FutureWarning" | "ImportWarning" | "PendingDeprecationWarning" | "ResourceWarning" | "RuntimeWarning" | "SyntaxWarning" | "UnicodeWarning" | "UserWarning" => .Some("Warning"),
+        _ => .None,
+    }
+}
+
+/// The name this harness gives a class, and whether it knows it. Python's `except` catches subclasses too, so a
+/// class listed in `renames` or `keep` also covers its subclasses in `python_parent`'s hierarchy: with
+/// `keep: ["ValueError", "IndexError"]`, a `JSONDecodeError` or `UnicodeDecodeError` is caught and keeps its own
+/// name; with `renames: [("ValueError", "validation")]`, it is called `validation`. A `keep` match returns the
+/// real class (`type(e).__name__` in Python), a `renames` match returns the renamed word.
 pub fn Naming.label(n: Naming, kind: str) -> (str, bool) {
-    for p in n.renames { if p.0 == kind { return (p.1.clone(), true) } }
-    for k in n.keep { if k == kind { return (kind.clone(), true) } }
+    let at = kind.clone()
+    while true {
+        for p in n.renames { if p.0 == at { return (p.1.clone(), true) } }
+        for k in n.keep { if k == at { return (kind.clone(), true) } }
+        match python_parent(at) {
+            .Some(parent) => at = parent,
+            .None => break,
+        }
+    }
     if n.keep_all { return (kind.clone(), true) }
     (n.unknown.clone(), false)
 }
