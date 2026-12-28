@@ -147,6 +147,19 @@ test "alias expansion has a node limit and names it clearly" {
     assert load("a: &x [1, 2]\nb: *x\n")? == map([(s("a"), list([i(1), i(2)])), (s("b"), list([i(1), i(2)]))])
 }
 
+test "a large document without aliases is not counted against alias expansion" {
+    // 7000 maps with 15 nodes each: over 100,000 nodes, but none come from an alias.
+    let doc = ""
+    for i in 0..7000 {
+        doc.push("- {a: 1, b: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}\n")
+    }
+    let v = load(doc)?
+    match v {
+        .List { items } => assert items.len() == 7000,
+        _ => assert false,
+    }
+}
+
 test "integer and float keys compare exactly, like Python's dict" {
     // 2^53 and 2^53+1 are different ints even though both round to the same f64.
     let v = load("9007199254740993: a\n9007199254740992: b\n")?

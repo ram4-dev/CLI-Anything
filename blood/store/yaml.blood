@@ -175,11 +175,75 @@ priv fn bigint_float_cmp(n: std.bigint.BigInt, f: f64) -> Ordering {
     }
 }
 
-priv fn put_entry(mut entries: Vec<(Value, Value)>, key: Value, value: Value) {
-    for i in 0..entries.len() {
-        if key_equal(entries[i].0, key) {
-            entries[i] = (entries[i].0.clone(), value.clone())
-            return
+/// The exact integer value of a finite float, when it is integral (so it equals an Int/Big key).
+priv fn float_integral_bigint(f: f64) -> Option<std.bigint.BigInt> {
+    if !std.f64.is_finite(f) { return .None }
+    if f == 0.0 { return .Some(std.bigint.BigInt.zero()) }
+    let bits: u64 = f.to_bits()
+    let neg = (bits >> 63u32) != 0u64
+    let exp_raw: u64 = (bits >> 52u32) & 0x7ffu64
+    let frac: u64 = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_raw == 0u64 { frac } else { frac | 4503599627370496u64 }
+    let e: i64 = if exp_raw == 0u64 { -1074i64 } else { exp_raw.to_i64() - 1075i64 }
+    let mag: std.bigint.BigInt = if e >= 0i64 {
+        std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e.to_u64())
+    } else {
+        let sh: u64 = (-e).to_u64()
+        if sh >= 64u64 { return .None }
+        let mask = (1u64 << sh.to_u32()) - 1u64
+        if (m & mask) != 0u64 { return .None }
+        std.bigint.BigInt.from_u64(m >> sh.to_u32())
+    }
+    .Some(if neg { std.bigint.BigInt.neg(mag) } else { mag })
+}
+
+/// A bucket string equal exactly for keys that `key_equal` considers equal (numbers share one decimal
+/// integer form; integral floats equal Int/Big; -0.0 equals 0; NaN is never equal and handled apart).
+priv fn key_bucket(v: Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "i:1".clone() } else { "i:0".clone() },
+        .Int { value } => "i:$value".clone(),
+        .Big { digits } => match (try std.bigint.BigInt.parse(digits.clone())) {
+            .Ok(bi) => "i:${std.bigint.BigInt.to_str(bi)}".clone(),
+            .Err(_) => "big:$digits".clone(),
+        },
+        .Float { value } => {
+            if std.f64.is_nan(value) { return "f:nan".clone() }
+            if std.f64.is_infinite(value) { return if value > 0.0 { "f:inf".clone() } else { "f:-inf".clone() } }
+            match float_integral_bigint(value) {
+                .Some(bi) => "i:${std.bigint.BigInt.to_str(bi)}".clone(),
+                .None => "f:${value.to_bits()}".clone(),
+            }
+        },
+        .Str { value } => "s:$value".clone(),
+        .Date { text } => "d:$text".clone(),
+        .DateTime { text } => "t:$text".clone(),
+        .List { .. } => "list".clone(),
+        .Map { .. } => "map".clone(),
+    }
+}
+
+priv fn put_entry(mut entries: Vec<(Value, Value)>, mut index: Map<str, u64>, key: Value, value: Value) {
+    let nan = match key {
+        .Float { value: f } => std.f64.is_nan(f),
+        _ => false,
+    }
+    if !nan {
+        let bucket = key_bucket(key.clone())
+        match index.lookup(bucket.clone()) {
+            .Some(i) => {
+                if i < entries.len() && key_equal(entries[i].0.clone(), key.clone()) {
+                    entries[i] = (entries[i].0.clone(), value.clone())
+                    return
+                }
+            },
+            .None => {
+                let i = entries.len()
+                entries.push((key.clone(), value.clone()))
+                index.insert(bucket, i)
+                return
+            },
         }
     }
     entries.push((key.clone(), value.clone()))
@@ -194,23 +258,27 @@ priv fn hashable(k: Value) -> () fails { Error } {
 }
 
 priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: u64) -> Value fails { Error } {
-    build_key(doc, id, depth, false, mut budget)?
+    build_key(doc, id, depth, false, false, mut budget)?
 }
 
 /// Builds a node. As PyYAML's `flatten_mapping` does, a mapping key tagged `!!value` (a bare `=`) is
 /// re-tagged `!!str` and loaded as the string "="; as a value it still fails.
-priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool, mut budget: u64) -> Value fails { Error } {
+priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool, counting: bool, mut budget: u64) -> Value fails { Error } {
     if depth > 256 { fail Error { kind: "RecursionError", message: "maximum recursion depth exceeded" } }
-    if budget == 0 {
-        fail Error { kind: "YAMLError", message: "YAML alias expansion exceeds the limit of ${MAX_EXPANDED_NODES} nodes" }
-    }
-    budget -= 1
-    let resolved = if doc.kind(id) is .Alias {
+    let is_alias = doc.kind(id) is .Alias
+    let resolved = if is_alias {
         match doc.resolve(id) {
             .Some(r) => r,
             .None => fail Error { kind: "ConstructorError", message: "found undefined alias" },
         }
     } else { id }
+    let under_alias = counting || is_alias
+    if under_alias {
+        if budget == 0 {
+            fail Error { kind: "YAMLError", message: "YAML alias expansion exceeds the limit of ${MAX_EXPANDED_NODES} nodes" }
+        }
+        budget -= 1
+    }
     let tag_opt: Option<str> = match doc.tag(resolved) {
         .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
         .None => .None,
@@ -232,21 +300,22 @@ priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool, mut 
             let items: Vec<Value> = []
             let count = doc.child_count(resolved)
             for i in 0..count {
-                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false, mut budget)?) }
+                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false, under_alias, mut budget)?) }
             }
             Value.List { items }
         },
         .Map => {
             check_collection_tag(tag_opt, "map")?
             let entries: Vec<(Value, Value)> = []
+            let index: Map<str, u64> = Map.new()
             let pairs = doc.child_count(resolved) / 2
             for i in 0..pairs {
                 let .Some(knode) = doc.at(resolved, i * 2) else { continue }
                 let .Some(vnode) = doc.at(resolved, i * 2 + 1) else { continue }
-                let key = build_key(doc, knode, depth + 1, true, mut budget)?
+                let key = build_key(doc, knode, depth + 1, true, under_alias, mut budget)?
                 hashable(key)?
-                let value = build_key(doc, vnode, depth + 1, false, mut budget)?
-                put_entry(mut entries, key, value)
+                let value = build_key(doc, vnode, depth + 1, false, under_alias, mut budget)?
+                put_entry(mut entries, mut index, key, value)
             }
             Value.Map { entries }
         },

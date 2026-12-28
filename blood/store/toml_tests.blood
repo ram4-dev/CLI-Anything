@@ -88,6 +88,11 @@ test "parses TOML into kit values and reports errors clearly" {
     }
     let bad: Result<kit.Value, Error> = try parse("a = ")
     assert parse_err_is(bad, "TOMLDecodeError")
+    let big: Result<kit.Value, Error> = try parse("x = 9223372036854775808\n")
+    match big {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "TOMLDecodeError" && e.message.contains("integer out of range for i64"),
+    }
     let missing: Result<str, Error> = try delete_path("a = 1\n", "nope")
     assert err_is(missing, "NotFound")
     let conflict: Result<str, Error> = try set_value("a = 1\n", "a.b", "2")

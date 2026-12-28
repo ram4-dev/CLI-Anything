@@ -121,10 +121,97 @@ pub fn read_with(path: str, limits: Limits) -> Archive needs { std.sys.Fs } fail
 
 pub fn Archive.to_bytes(a: Archive) -> Vec<u8> { zip.Archive.to_bytes(a.inner) }
 
+priv fn follow_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn write_in_place(full: str, shown: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(full, .Truncate) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of()) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+}
+
+/// Saves bytes the way `kit.save_project` saves text: resolve a link and write its target, refuse a
+/// read-only target without touching it, keep the mode, and replace atomically when the folder allows
+/// a new file. A hard-linked file (nlink > 1) or a file in a folder that takes no new files is written
+/// in place, which keeps the links and still succeeds like CPython, at the cost of a possible partial
+/// file if the process dies mid-write.
+priv fn write_bytes_saved(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full = kit.resolve(path)
+    let shown = kit.abspath(path)
+    kit.make_dirs(kit.parent(shown))?
+    if kit.is_dir(full) { fail std.sys.io(.IsDir, shown) }
+    let old = follow_stat(full.clone())
+    let exists = old.is_some()
+    let is_regular = match old {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+    if !exists || is_regular {
+        if exists {
+            let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        if exists {
+            match old {
+                .Some(st) => if st.nlink > 1u64 {
+                    write_in_place(full.clone(), shown.clone(), data.clone())?
+                    return
+                },
+                .None => (),
+            }
+        }
+        try {
+            let new = std.sys.AtomicFile.create(full.clone(), match old {
+                .Some(st) => st.mode.to_u32() & 0o777,
+                .None => 0o666,
+            })?
+            std.sys.AtomicFile.write_all(new, data.view_of()) catch { std.sys.IoError { kind, path } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, path) } }
+            match old {
+                .Some(st) => {
+                    let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+                    let _ = try std.sys.set_file_mode(fd, st.mode.to_u32() & 0o777)
+                    std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full.clone())) catch { std.sys.IoError { kind, path } => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(kind, path) } }
+                },
+                .None => { std.sys.AtomicFile.commit(move new)?; }
+            }
+            return
+        } catch {
+            // The folder may take no new files: write the existing file in place then.
+            std.sys.IoError { kind, .. } => if !(kind is .Denied && exists) { fail std.sys.io(kind, shown) },
+        }
+    }
+    write_in_place(full, shown, data.clone())?
+}
+
 /// Rewriting an archive keeps names, order, methods, CRC-32, compressed payloads, `version_made_by` and
 /// `external_attrs`. Entry comments, extra fields, timestamps and the archive comment are not kept.
-pub fn Archive.write(a: Archive, path: str) -> () needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.write(path, a.to_bytes()) catch { e => fail io_error(e) }
+pub fn Archive.write(a: Archive, path: str) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let data = a.to_bytes()
+    write_bytes_saved(path, data) catch { e => fail io_error(e) }
+}
+
+/// Writes one extracted entry: an existing file is truncated in place (so its mode and hard links stay,
+/// like CPython's `open(path, "wb")`, and a read-only file fails untouched); a new file is created
+/// whole with an atomic commit.
+priv fn write_extracted(target: str, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    match follow_stat(target.clone()) {
+        .Some(st) => {
+            if st.kind is .Dir { fail io_error(std.sys.io(.IsDir, target)) }
+            let fd = std.sys.Fs.open(target.clone(), .Truncate) catch { e => fail io_error(e) }
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data.view_of()) catch { e => fail io_error(e) }
+        },
+        .None => {
+            let new = std.sys.AtomicFile.create(target.clone(), 0o666) catch { e => fail io_error(e) }
+            std.sys.AtomicFile.write_all(new, data.view_of()) catch { e => { std.sys.AtomicFile.abort(move new); fail io_error(e) } }
+            std.sys.AtomicFile.commit(move new) catch { e => fail io_error(e) }
+        },
+    }
 }
 
 pub fn Archive.names(a: Archive) -> Vec<str> {
@@ -271,17 +358,27 @@ pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.E
         names.push(e.path.clone())
         attrs.push(e.external_attrs)
     }
+    let root = real_target(dir)
+    // Refuse every unsafe name or pre-existing link before writing anything.
     for i in 0..names.len() {
         if !safe_entry(names[i], attrs[i]) {
             fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
         }
+        let target = join_path(dir, names[i])
+        // The destination itself, or a folder on the way, may be a link that leads outside `dir`.
+        let real = real_target(target)
+        if !is_inside(root, real) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
+        }
+        if has_link_on_way(dir, names[i]) || is_link(target) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]} (a link already exists there)" }
+        }
     }
     if !kit.is_dir(dir) { std.sys.Fs.make_dir_all(dir) catch { e => fail io_error(e) } }
-    let root = real_target(dir)
     for i in 0..names.len() {
         let name = names[i].clone()
         let target = join_path(dir, name)
-        // The destination itself, or a folder on the way, may be a link that leads outside `dir`.
+        // Check again before each write in case a link appeared after the first pass.
         let real = real_target(target)
         if !is_inside(root, real) {
             fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
@@ -295,6 +392,6 @@ pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.E
         }
         make_parents(target)?
         let data = zip.Archive.bytes_at(a.inner, i, zip_options(a.limits)) catch { e => fail map_error(e, name) }
-        std.sys.Fs.write(target, data) catch { e => fail io_error(e) }
+        write_extracted(target, data)?
     }
 }
