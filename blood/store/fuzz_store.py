@@ -695,6 +695,28 @@ def add_zip_cases():
             return None
         add({"op": "zip_extract", "path": p, "dir": out_dir}, check_unsafe)
 
+    # a link in the destination folder that leads outside: extract must not write through it
+    link_dest = os.path.join(tmp, "zip-link-dest")
+    outside_dir = os.path.join(tmp, "zip-outside")
+    os.makedirs(link_dest)
+    os.makedirs(outside_dir)
+    os.symlink(outside_dir, os.path.join(link_dest, "link"))
+    link_zip = os.path.join(tmp, "zip-link.zip")
+    with zipfile.ZipFile(link_zip, "w") as z:
+        z.writestr("link/pwned.txt", "evil")
+        z.writestr("fine.txt", "ok")
+    def check_link(got, outside=outside_dir, dest=link_dest):
+        if "error" not in got:
+            return "zip_link: expected ValueError"
+        if got["error"][0] != "ValueError":
+            return f"zip_link: kind {got['error']}"
+        if os.path.exists(os.path.join(outside, "pwned.txt")):
+            return "zip_link: wrote through the link"
+        if os.path.exists(os.path.join(dest, "fine.txt")):
+            return "zip_link: wrote before rejecting"
+        return None
+    add({"op": "zip_extract", "path": link_zip, "dir": link_dest}, check_link)
+
     corrupt = os.path.join(tmp, "zip-corrupt.zip")
     with open(corrupt, "wb") as f:
         f.write(b"not a zip file at all")

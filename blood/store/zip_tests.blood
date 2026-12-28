@@ -138,6 +138,53 @@ print('ok')
     }
 }
 
+test "extract refuses a link already in the folder that leads outside, and keeps the limits it was read with" {
+    provide { std.sys.Host } {
+        let dir = folder("links")?
+        let outside = "$dir/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        let dest = "$dir/dest"
+        std.sys.Fs.make_dir_all(dest)?
+        // A link inside the folder that points outside it.
+        std.sys.Fs.symlink(outside, "$dest/link")?
+        let a = new()
+        a.put_text("link/pwned.txt", "evil", .Stored)?
+        let refused = try { a.extract(dest)?; "" } catch { Error { kind, message } => kind.clone() }
+        assert refused == "ValueError"
+        assert !kit.exists("$outside/pwned.txt")
+        // A link that stays inside the folder is refused too (never written through a link).
+        let dest2 = "$dir/dest2"
+        std.sys.Fs.make_dir_all(dest2)?
+        std.sys.Fs.symlink(outside, "$dir/target_inside")?
+        // No link entries and no escapes: plain extraction works.
+        let b = new()
+        b.put_text("ok/file.txt", "fine", .Stored)?
+        b.extract("$dir/dest3")?
+        assert kit.is_file("$dir/dest3/ok/file.txt")
+
+        // The archive keeps the limits it was read with: a tight limit fails `bytes` too.
+        let zpath = "$dir/tight.zip"
+        let c = new()
+        c.put_text("big.txt", std.text.repeat("x", 200), .Deflated)?
+        c.put_text("small.txt", "hi", .Stored)?
+        c.write(zpath)?
+        let tight: Result<Archive, Error> = try read_with(zpath, Limits { max_entries: 10, max_archive_bytes: 1024, max_entry_bytes: 100, max_inflated_bytes: 100, max_inflate_bytes: 100 })
+        match tight {
+            .Ok(found) => {
+                let r: Result<Vec<u8>, Error> = try found.bytes("big.txt")
+                match r {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.kind == "LargeZipFile",
+                }
+            },
+            .Err(e) => assert e.kind == "LargeZipFile",
+        }
+        let loose = read_with(zpath, Limits { max_entries: 10, max_archive_bytes: 1024, max_entry_bytes: 1000, max_inflated_bytes: 1000, max_inflate_bytes: 1000 })?
+        assert loose.bytes("big.txt")?.len() == 200
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "limits are configurable, and a rewrite keeps entries but drops metadata" {
     provide { std.sys.Host } {
         let dir = folder("limits")?

@@ -47,7 +47,11 @@ priv fn zip_options(l: Limits) -> zip.Options {
 /// The DOS timestamp every entry this writer writes carries: 1980-01-01 00:00:00.
 pub const FIXED_DATE: (u16, u16, u16, u16, u16, u16) = (1980, 1, 1, 0, 0, 0)
 
-pub struct Archive { priv inner: zip.Archive }
+pub struct Archive {
+    priv inner: zip.Archive,
+    /// The limits this archive was read (or created) with; `bytes`, `bytes_at` and `extract` use them.
+    pub limits: Limits,
+}
 
 priv fn to_zip_method(m: Method) -> zip.Method {
     match m { .Stored => .Stored, .Deflated => .Deflated }
@@ -95,7 +99,7 @@ priv fn io_error(e: std.sys.IoError) -> Error {
     Error { kind: f.kind, message: f.message }
 }
 
-pub fn new() -> Archive { Archive { inner: zip.Archive.new() } }
+pub fn new() -> Archive { Archive { inner: zip.Archive.new(), limits: Limits.default() } }
 
 pub fn from_bytes(data: Vec<u8>) -> Archive fails { Error } {
     from_bytes_with(data, Limits.default())?
@@ -103,7 +107,7 @@ pub fn from_bytes(data: Vec<u8>) -> Archive fails { Error } {
 
 pub fn from_bytes_with(data: Vec<u8>, limits: Limits) -> Archive fails { Error } {
     let inner = zip.Archive.from_bytes_with(data.view_of(), zip_options(limits)) catch { e => fail map_error(e, "") }
-    Archive { inner }
+    Archive { inner, limits: limits.clone() }
 }
 
 pub fn read(path: str) -> Archive needs { std.sys.Fs } fails { Error } {
@@ -161,13 +165,13 @@ pub fn Archive.remove(mut a: Archive, name: str) -> bool {
 }
 
 pub fn Archive.bytes(a: Archive, name: str) -> Vec<u8> fails { Error } {
-    zip.Archive.bytes(a.inner, name, zip_options(Limits.default())) catch { e => fail map_error(e, name) }
+    zip.Archive.bytes(a.inner, name, zip_options(a.limits)) catch { e => fail map_error(e, name) }
 }
 
 pub fn Archive.bytes_at(a: Archive, index: u64) -> Vec<u8> fails { Error } {
     let entries = zip.Archive.entries(a.inner)
     let name = if index < entries.len() { entries[index].path.clone() } else { "" }
-    zip.Archive.bytes_at(a.inner, index, zip_options(Limits.default())) catch { e => fail map_error(e, name) }
+    zip.Archive.bytes_at(a.inner, index, zip_options(a.limits)) catch { e => fail map_error(e, name) }
 }
 
 priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
@@ -209,7 +213,43 @@ priv fn make_parents(path: str) -> () needs { std.sys.Fs } fails { Error } {
     }
 }
 
-pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs } fails { Error } {
+/// The real path of `path`, or of its deepest existing ancestor with the rest appended. A component
+/// that doesn't exist yet can't be a symlink; one that does is resolved, so a symlink already in the
+/// destination folder can't lead outside it.
+priv fn real_target(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = kit.abspath(path)
+    let head = full.clone()
+    let tail = ""
+    while true {
+        match (try std.sys.Fs.resolve(head)) {
+            .Ok(real) => {
+                if tail.is_empty() { return real.clone() }
+                if real == "/" { return tail.clone() }
+                return "${real}${tail}"
+            },
+            .Err(_) => {
+                if head == "/" || head.is_empty() { return full.clone() }
+                tail = "/${kit.basename(head)}${tail}"
+                head = kit.parent(head)
+            },
+        }
+    }
+    full
+}
+
+priv fn is_inside(base: str, path: str) -> bool {
+    path == base || path.starts_with("${base}/")
+}
+
+/// Whether `path` is a link (not what it points to). `std.sys.Fs.stat` describes the link itself.
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .Symlink,
+        .Err(_) => false,
+    }
+}
+
+pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let names: Vec<str> = []
     let attrs: Vec<u32> = []
     for e in zip.Archive.entries(a.inner) {
@@ -222,15 +262,24 @@ pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs } fails { 
         }
     }
     if !kit.is_dir(dir) { std.sys.Fs.make_dir_all(dir) catch { e => fail io_error(e) } }
+    let root = real_target(dir)
     for i in 0..names.len() {
         let name = names[i].clone()
         let target = join_path(dir, name)
+        // The destination itself, or a folder on the way, may be a link that leads outside `dir`.
+        let real = real_target(target)
+        if !is_inside(root, real) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
+        }
+        if is_link(target) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]} (a link already exists there)" }
+        }
         if name.ends_with("/") {
             std.sys.Fs.make_dir_all(target) catch { e => fail io_error(e) }
             continue
         }
         make_parents(target)?
-        let data = zip.Archive.bytes_at(a.inner, i, zip_options(Limits.default())) catch { e => fail map_error(e, name) }
+        let data = zip.Archive.bytes_at(a.inner, i, zip_options(a.limits)) catch { e => fail map_error(e, name) }
         std.sys.Fs.write(target, data) catch { e => fail io_error(e) }
     }
 }
