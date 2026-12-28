@@ -61,15 +61,19 @@ fn merge(mut into: kit.Value, more: kit.Value) {
         }
     }
 }
-fn update_session(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
-    if !kit.is_dir(dir) { fail kit.not_found("Live preview session not found: $dir") }
-    let held = hold(dir)?
-    defer std.sys.Fs.close_quiet(move held)
+/// Merges `updates` into the session and writes it, while the caller already holds `dir`.
+fn write_updates(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
     let v = load_session(dir)?
     if !v.truthy() { fail kit.not_found("Live preview session not found: $dir") }
     merge(mut v, updates)
     v.set("updated_at", kit.text(kit.now_utc()))
     write_session(dir, v)?
+}
+fn update_session(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    if !kit.is_dir(dir) { fail kit.not_found("Live preview session not found: $dir") }
+    let held = hold(dir)?
+    defer std.sys.Fs.close_quiet(move held)
+    write_updates(dir, updates)?
 }
 
 /// The process id in `v`, when it can be one.
@@ -239,12 +243,17 @@ fn launch(argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stre
 }
 
 fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
+    let real = kit.resolve(dir)
+    // Held across the launch, so the poller's first heartbeat waits until its spawn details are in the file and their
+    // order in the poller record is Python's.
+    let held = hold(real)?
+    defer std.sys.Fs.close_quiet(move held)
     let me = kit.which("cli-anything-blender") ?? (std.sys.Process.self_path() catch { e => fail kit.os_fail(e) })
     let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", dir.clone()]
     let log = "$dir/poller.log"
     let pid = kit.int(launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?.to_i64())
     let command = kit.texts(argv)
-    update_session(kit.resolve(dir), kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log))]))]))?
+    write_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])
 }
 fn spawn_viewer(dir: str, refresh: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
