@@ -21,7 +21,7 @@ _gb_kb() { # GIGABYTES -> whole kilobytes; fails unless it is a plain non-negati
 }
 _blood_gc() { # DBROOT OWN: removes the stores we can spare and nothing else. Quiet, and it never fails.
   local db="$1" own="$2" ownname="${2##*/}" ttl maxkb sortd recs sorted tf pf now d name kb used age gone p
-  local state total remaining todo
+  local state total remaining todo cands n sizes
   ttl="$(_digits "${BLOOD_DB_TTL_H:-24}" 6 999999)" || ttl=24
   maxkb="$(_gb_kb "${BLOOD_DB_MAX_GB:-4}")" || maxkb=$(( 4 * 1048576 ))
   case "$maxkb" in ''|*[!0-9]*) maxkb=$(( 4 * 1048576 )) ;; esac
@@ -30,23 +30,41 @@ _blood_gc() { # DBROOT OWN: removes the stores we can spare and nothing else. Qu
   sortd="$(find "$db" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null)"
   # Nothing but our own store: nothing to weigh or remove.
   case "$sortd" in ''|"$db/$ownname") return 0 ;; esac
-  recs=""; total=0
-  # find prints only real folders (never a link), and only numeric names become records, so any other name, a link,
-  # or anything outside db/ is left alone. Splitting the list by lines is safe: the names that pass are digits.
+  # Candidates: direct folders of db/ with a numeric name and not a link. find prints only real folders, and the
+  # name is checked again here, so any other name, a link or anything outside db/ is left alone. The names that
+  # pass are digits, so building the paths back from db/ is safe even when db/ has spaces.
+  cands=""; n=0
   while IFS= read -r d; do
+    case "${d##*/}" in ''|*[!0-9]*) continue ;; esac
+    [ -L "$d" ] && continue
+    cands="$cands$db/${d##*/}
+"
+    n=$(( n + 1 ))
+  done <<EOF
+$sortd
+EOF
+  [ "$n" -gt 0 ] || return 0
+  # Weigh them all with one du: it is the only slow part, and it prints "<KB><tab><path>". The positional
+  # parameters of this function hold the list; db and own are already saved in local variables.
+  set --
+  while IFS= read -r d; do [ -n "$d" ] && set -- "$@" "$d"; done <<EOF
+$cands
+EOF
+  sizes="$(du -sk "$@" 2>/dev/null)"
+  recs=""; total=0
+  while IFS=$'\t' read -r kb d; do
     name="${d##*/}"
     case "$name" in ''|*[!0-9]*) continue ;; esac
-    [ -L "$d" ] && continue
-    kb="$(du -sk "$d" 2>/dev/null)"; kb="${kb%%[!0-9]*}"; [ -n "$kb" ] || kb=0
+    kb="${kb%%[!0-9]*}"; [ -n "$kb" ] || kb=0
     total=$(( total + kb ))
     used=""
-    if [ -f "$d/.used" ]; then IFS= read -r used < "$d/.used" 2>/dev/null || used=""; fi
-    case "$used" in ''|*[!0-9]*) used="$(_mtime "$d")" ;; esac
+    if [ -f "$db/$name/.used" ]; then IFS= read -r used < "$db/$name/.used" 2>/dev/null || used=""; fi
+    case "$used" in ''|*[!0-9]*) used="$(_mtime "$db/$name")" ;; esac
     case "$used" in ''|*[!0-9]*) used=0 ;; esac
     age=$(( now - used )); [ "$age" -lt 0 ] && age=0
     gone=0
-    if [ -f "$d/.checkout" ]; then
-      p=""; IFS= read -r p < "$d/.checkout" 2>/dev/null || p=""
+    if [ -f "$db/$name/.checkout" ]; then
+      p=""; IFS= read -r p < "$db/$name/.checkout" 2>/dev/null || p=""
       [ -n "$p" ] && [ ! -e "$p" ] && gone=1
     fi
     # A store with no .used (one from before this change) is judged by the date of its folder, which is what
@@ -54,11 +72,10 @@ _blood_gc() { # DBROOT OWN: removes the stores we can spare and nothing else. Qu
     state=keep
     [ "$name" = "$ownname" ] && state=own
     [ "$state" = keep ] && { [ "$gone" = 1 ] || [ "$age" -gt $(( ttl * 3600 )) ]; } && state=drop
-    recs="$recs$age $kb $state $d
+    recs="$recs$age $kb $state $db/$name
 "
-  done <<EOF
-$sortd
-EOF
+  done <<< "$sizes"
+
   [ -n "$recs" ] || return 0
   sorted="$(printf '%s' "$recs" | sort -rn -k1,1 2>/dev/null)" || sorted="$recs"
   tf="$(mktemp "$own/.gc.XXXXXX" 2>/dev/null)" || return 0
