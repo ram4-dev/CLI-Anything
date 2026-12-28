@@ -1,6 +1,8 @@
 """check_specs.py [NAME...]: generates the spec of harnesses not ported yet and reads it with the kit, comparing every command
-with Click. Finds what tools/gen_spec.py or kit/click.blood don't support before somebody starts a port."""
+with Click. Finds what tools/gen_spec.py or kit/click.blood don't support before somebody starts a port.
+  tools/py.sh python tools/check_specs.py [NAME...]"""
 import json, os, pathlib, re, subprocess, sys
+from py_iso import ensure; ensure()
 from entry import entry
 root = pathlib.Path(__file__).resolve().parents[2]; bad = 0
 names = sys.argv[1:] or sorted(p.parent.name for p in root.glob("*/agent-harness") if not (root / "blood/adapters" / p.parent.name).exists())
