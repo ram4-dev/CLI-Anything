@@ -77,10 +77,18 @@ pub fn Child.alive(c: Child) -> bool needs { std.sys.Process, std.sys.Fs } { ali
 pub fn Child.is_ours(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { alive(c.pid) && same_command(c.pid, c.argv) }
 pub fn Child.running(c: Child) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } { c.is_ours() }
 
-/// Sends SIGTERM to the process only when it is still the one launched. False when it is gone or isn't ours.
-pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fail } {
+/// Sends SIGTERM to the process only when it is still the one launched, waits for it to leave and kills it if it stays.
+/// False when it was already gone or isn't ours; a foreign process is never signalled.
+pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
     if !c.is_ours() { return false }
-    try { std.sys.Process.kill(c.pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+    let sent = try { std.sys.Process.kill(c.pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+    if !sent { return false }
+    if c.wait_gone(2000) { return true }
+    if c.is_ours() {
+        let _ = try { std.sys.Process.kill(c.pid, std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = c.wait_gone(1000)
+    }
+    true
 }
 
 /// Waits up to `ms` for the process to leave; True when it is gone.

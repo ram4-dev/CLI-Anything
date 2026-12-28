@@ -1,6 +1,6 @@
 namespace kit
 
-fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let _ = Child.stop(c) catch { _ => false }
 }
 
@@ -27,9 +27,10 @@ test "a background child is known as ours, and a different command with its numb
         let still_there = Child.alive(child) && Child.is_ours(child)
         let signalled = Child.stop(child) catch { _ => false }
         let gone = Child.wait_gone(child, 2000)
+        let dead = if gone { true } else { quiet_stop(child); Child.wait_gone(child, 2000) }
         assert ready && alive && ours
         assert not_ours && refused && still_there
-        assert signalled && gone
+        assert signalled && gone && dead
     }
 }
 
