@@ -85,7 +85,16 @@ pub fn Error.message(e: Error) -> str {
 
 pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 400 }
 
-pub fn Reply.header(r: Reply, name: str) -> Option<str> { get_header(r.headers, name) }
+/// A repeated header gives its values joined with ", ", as requests' headers do; cookies use
+/// every Set-Cookie entry separately, so none is lost.
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    let found: Vec<str> = []
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { found.push(h.1.clone()) }
+    }
+    if found.is_empty() { return Option.None }
+    Option.Some(std.text.join(found, ", "))
+}
 
 pub fn Reply.json(r: Reply) -> kit.Value fails { kit.Fail } {
     kit.loads(r.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }

@@ -144,11 +144,6 @@ priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
     false
 }
 
-priv fn get_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    for h in headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
-    .None
-}
-
 priv fn set_header(mut headers: Vec<(str, str)>, name: str, value: str) {
     for i in 0..headers.len() {
         if std.text.eq_ignore_ascii_case(headers[i].0, name) {

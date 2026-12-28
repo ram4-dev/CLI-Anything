@@ -51,7 +51,9 @@ priv fn decode_utf_family(bytes: [u8], unit: u64, be_forced: Option<bool>, _requ
     let start: u64 = 0
     let big: bool = match be_forced { .Some(v) => v, .None => false }
     let size: u64 = unit / 8u64
-    if bytes.len >= size {
+    // Python's explicit utf-16-le/be and utf-32-le/be decoders use that byte order and keep a
+    // leading BOM as U+FEFF; only the generic utf-16/utf-32 codecs read and strip one.
+    if be_forced is .None && bytes.len >= size {
         if unit == 16u64 {
             if bytes[0] == 0xFFu8 && bytes[1] == 0xFEu8 { start = 2; big = false }
             else if bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 { start = 2; big = true }
@@ -69,7 +71,15 @@ priv fn decode_utf_family(bytes: [u8], unit: u64, be_forced: Option<bool>, _requ
             units.push_linear(u)
             i += 2u64
         }
-        if i < bytes.len { units.push_linear(0xFFFDu16) }
+        if i < bytes.len {
+            // Python's UTF-16 decoder reports a high surrogate followed by one stray byte as a
+            // single "unexpected end of data" replacement, not as two U+FFFD.
+            if units.len() > 0u64 {
+                let last: u16 = units[units.len() - 1u64]
+                if last >= 0xD800u16 && last <= 0xDBFFu16 { let _ = units.pop() ?? 0xFFFDu16 }
+            }
+            units.push_linear(0xFFFDu16)
+        }
         return std.utf16.utf16_to_utf8_lossy(units.view_of())
     }
     let i: u64 = start

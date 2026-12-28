@@ -12,11 +12,11 @@ const FORMATS: str = r#"["PNG", "JPEG", "BMP", "TIFF", "OPEN_EXR", "HDR", "FFMPE
 
 /// Applies the preset, then every setting in `want` that isn't Null.
 fn set_render(mut p: kit.Value, preset: str, want: kit.Value) -> kit.Value fails { kit.Fail } {
-    let render = get(p, "render", kit.dict([]))?
+    let render = kit.get(p, "render", kit.dict([]))?
     if !preset.is_empty() {
-        let all = lit(PRESETS)
+        let all = kit.lit(PRESETS)
         if !all.has(preset) { fail kit.value_error("Unknown render preset: $preset. Available: ${keys_repr(all)}") }
-        if all.at(preset) is .Dict(d) { for i in 0..d.len() { put(mut render, d.keys[i], d.values[i].clone())? } }
+        if all.at(preset) is .Dict(d) { for i in 0..d.len() { kit.put(mut render, d.keys[i], d.values[i].clone())? } }
     }
     if want is .Dict(d) {
         for i in 0..d.len() {
@@ -24,11 +24,11 @@ fn set_render(mut p: kit.Value, preset: str, want: kit.Value) -> kit.Value fails
             if v.is_null() { continue }
             let key = d.keys[i].clone()
             let shown = kit.show(v)
-            if (key == "resolution_x" || key == "resolution_y") && less(v, kit.int(1))? { fail kit.value_error("Resolution ${if key == "resolution_x" { "X" } else { "Y" }} must be positive: $shown") }
-            if key == "resolution_percentage" && (less(v, kit.int(1))? || more(v, kit.int(100))?) { fail kit.value_error("Resolution percentage must be 1-100: $shown") }
-            if key == "samples" && less(v, kit.int(1))? { fail kit.value_error("Samples must be positive: $shown") }
-            if key == "output_format" && !lit(FORMATS).items().contains(v) { fail kit.value_error("Invalid format: $shown. Valid: ${kit.repr(lit(FORMATS))}") }
-            put(mut render, key, move v)?
+            if (key == "resolution_x" || key == "resolution_y") && kit.less(v, kit.int(1))? { fail kit.value_error("Resolution ${if key == "resolution_x" { "X" } else { "Y" }} must be positive: $shown") }
+            if key == "resolution_percentage" && (kit.less(v, kit.int(1))? || kit.more(v, kit.int(100))?) { fail kit.value_error("Resolution percentage must be 1-100: $shown") }
+            if key == "samples" && kit.less(v, kit.int(1))? { fail kit.value_error("Samples must be positive: $shown") }
+            if key == "output_format" && !kit.lit(FORMATS).items().contains(v) { fail kit.value_error("Invalid format: $shown. Valid: ${kit.repr(kit.lit(FORMATS))}") }
+            kit.put(mut render, key, move v)?
         }
     }
     p.set("render", render.clone())
@@ -62,26 +62,26 @@ fn scaled(n: kit.Value, percent: kit.Value) -> str fails { kit.Fail } {
         if b >= -1_000_000 && b <= 1_000_000 { return "${std.i64.div_floor(a, 100) * b + std.i64.div_floor(std.i64.rem_floor(a, 100) * b, 100)}" }
     }
     if n is .Big(d) && percent is .Int(b) { if b > 0 && b <= 100 && !d.starts_with("-") { return times(d, b.to_u64()) } }
-    if (n is .Str(_) | .List(_)) && is_number(percent) {
-        fail type_error(if percent is .Float(_) { "can't multiply sequence by non-int of type 'float'" } else { "unsupported operand type(s) for //: '${type_name(n)}' and 'int'" })
+    if (n is .Str(_) | .List(_)) && kit.is_number(percent) {
+        fail kit.type_error(if percent is .Float(_) { "can't multiply sequence by non-int of type 'float'" } else { "unsupported operand type(s) for //: '${kit.type_name(n)}' and 'int'" })
     }
-    if !is_number(n) || !is_number(percent) { fail type_error("unsupported operand type(s) for *: '${type_name(n)}' and '${type_name(percent)}'") }
+    if !kit.is_number(n) || !kit.is_number(percent) { fail kit.type_error("unsupported operand type(s) for *: '${kit.type_name(n)}' and '${kit.type_name(percent)}'") }
     let x = std.f64.floor(n.as_f64() * percent.as_f64() / 100.0)
     if n is .Float(_) || percent is .Float(_) { kit.float_repr(x) } else { kit.fixed(x, 0) }
 }
 fn render_info(p: kit.Value) -> kit.Value fails { kit.Fail } {
-    let r = get(p, "render", kit.dict([]))?
-    let percent = get(r, "resolution_percentage", kit.int(100))?
+    let r = kit.get(p, "render", kit.dict([]))?
+    let percent = kit.get(r, "resolution_percentage", kit.int(100))?
     kit.dict([
-        ("engine", get(r, "engine", kit.text("CYCLES"))?), ("resolution", kit.text(size_text(r)?)),
-        ("effective_resolution", kit.text("${scaled(get(r, "resolution_x", kit.int(1920))?, percent)?}x${scaled(get(r, "resolution_y", kit.int(1080))?, percent)?}")),
-        ("resolution_percentage", percent.clone()), ("samples", get(r, "samples", kit.int(128))?), ("use_denoising", get(r, "use_denoising", kit.boolean(true))?),
-        ("film_transparent", get(r, "film_transparent", kit.boolean(false))?), ("output_format", get(r, "output_format", kit.text("PNG"))?), ("output_path", get(r, "output_path", kit.text("./render/"))?),
+        ("engine", kit.get(r, "engine", kit.text("CYCLES"))?), ("resolution", kit.text(size_text(r)?)),
+        ("effective_resolution", kit.text("${scaled(kit.get(r, "resolution_x", kit.int(1920))?, percent)?}x${scaled(kit.get(r, "resolution_y", kit.int(1080))?, percent)?}")),
+        ("resolution_percentage", percent.clone()), ("samples", kit.get(r, "samples", kit.int(128))?), ("use_denoising", kit.get(r, "use_denoising", kit.boolean(true))?),
+        ("film_transparent", kit.get(r, "film_transparent", kit.boolean(false))?), ("output_format", kit.get(r, "output_format", kit.text("PNG"))?), ("output_path", kit.get(r, "output_path", kit.text("./render/"))?),
     ])
 }
 fn presets() -> kit.Value {
     let out: Vec<kit.Value> = []
-    if lit(PRESETS) is .Dict(d) {
+    if kit.lit(PRESETS) is .Dict(d) {
         for i in 0..d.len() {
             let row = kit.dict([("name", kit.text(d.keys[i]))])
             for key in ["engine", "samples", "use_denoising", "resolution_percentage"] { row.set(key, d.values[i].at(key)) }
@@ -93,8 +93,8 @@ fn presets() -> kit.Value {
 
 fn render_scene(p: kit.Value, output: str, frame: kit.Value, animation: bool, overwrite: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     if kit.exists(output) && !overwrite && !animation { fail kit.Fail { kind: "FileExistsError", message: "Output file exists: $output. Use --overwrite." } }
-    let render = get(p, "render", kit.dict([]))?
-    let scene = get(p, "scene", kit.dict([]))?
+    let render = kit.get(p, "render", kit.dict([]))?
+    let scene = kit.get(p, "scene", kit.dict([]))?
     let full = kit.abspath(output)
     let dir = kit.parent(full)
     kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
@@ -102,9 +102,9 @@ fn render_scene(p: kit.Value, output: str, frame: kit.Value, animation: bool, ov
     let body = script(p, full, frame, animation)?
     std.sys.write_text(path, body) catch { e => fail kit.os_fail(e) }
     let out = kit.dict([
-        ("script_path", kit.text(path)), ("output_path", kit.text(full)), ("engine", get(render, "engine", kit.text("CYCLES"))?), ("resolution", kit.text(size_text(render)?)),
-        ("samples", get(render, "samples", kit.int(128))?), ("format", get(render, "output_format", kit.text("PNG"))?), ("animation", kit.boolean(animation)), ("command", kit.text("blender --background --python $path")),
+        ("script_path", kit.text(path)), ("output_path", kit.text(full)), ("engine", kit.get(render, "engine", kit.text("CYCLES"))?), ("resolution", kit.text(size_text(render)?)),
+        ("samples", kit.get(render, "samples", kit.int(128))?), ("format", kit.get(render, "output_format", kit.text("PNG"))?), ("animation", kit.boolean(animation)), ("command", kit.text("blender --background --python $path")),
     ])
-    if animation { out.set("frame_range", kit.text(frame_range(scene)?)) } else { out.set("frame", or(frame, get(scene, "frame_current", kit.int(1))?)) }
+    if animation { out.set("frame_range", kit.text(frame_range(scene)?)) } else { out.set("frame", kit.or_value(frame, kit.get(scene, "frame_current", kit.int(1))?)) }
     out
 }

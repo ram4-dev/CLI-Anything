@@ -33,3 +33,25 @@ test "which skips files nobody may run" {
         assert which("/bin").is_none()
     }
 }
+
+/// A command with a Bool flag and a case-insensitive Choice with non-ASCII choices.
+const PICK_SPEC: str = r#"{"prog":"p","nodes":[{"path":"","group":true,"hidden":false,"help":"","help_text":"","usage":"Usage: p","no_args":false,"alone":true,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"go","group":false,"hidden":false,"help":"","help_text":"","usage":"Usage: p go","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[{"name":"flag","kind":"option","opts":["--flag"],"off":[],"flag":"--flag","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"","hint":"'--flag'","missing":"Missing option '--flag'."},{"name":"x","kind":"option","opts":["--x"],"off":[],"flag":"--x","ty":"Choice","required":false,"default":null,"multiple":false,"nargs":1,"is_flag":false,"count":false,"help":"","hint":"'--x'","missing":"Missing option '--x'.","choices":["i","ss","σ"],"case_sensitive":false}]}]}"#
+
+fn pick(argv: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let inv = parse(PICK_SPEC, argv) catch { Exit { err, .. } => return ("", err.clone()) }
+    inv.ready() catch { Exit { err, .. } => return ("", err.clone()) }
+    (inv.args.at("x").as_text(), "")
+}
+
+test "Click's case-insensitive choices use Python's casefold (ß and ẞ to ss, ς to σ, İ not i)" {
+    provide { std.sys.Host } {
+        assert pick(["go", "--x", "ß"]).0 == "ss"
+        assert pick(["go", "--x", "ẞ"]).0 == "ss"
+        assert pick(["go", "--x", "ς"]).0 == "σ"
+        assert pick(["go", "--x", "SS"]).0 == "ss"
+        let (v, err) = pick(["go", "--x", "İ"])
+        assert v.is_empty() && err.contains("'İ' is not one of 'i', 'ss', 'σ'.")
+        let (v2, err2) = pick(["go", "--x", "ẞ"])
+        assert v2 == "ss" && err2.is_empty()
+    }
+}

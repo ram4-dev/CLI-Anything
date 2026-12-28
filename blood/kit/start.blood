@@ -1,0 +1,133 @@
+/// The common startup of a harness: parses the command line (which answers `--help`, `--describe` and usage errors),
+/// reads the root option that asks for JSON, runs the adapter's function, prints what it answered and reports what
+/// failed in the envelope that harness uses.
+namespace kit
+
+/// What a run leaves: text for stdout and stderr, a code, or an `Exit` that prints as it is.
+/// `out` goes through `kit.echo`, which drops the terminal codes `click.echo` drops; `raw` goes to stdout as
+/// it is, for what the Python harness writes with `sys.stdout.write` (a streamed answer).
+pub enum Outcome {
+    Done { out: str = "", raw: str = "", err: str = "", code: u8 = 0 },
+    Leave { exit: Exit },
+}
+
+/// How one harness names its errors, and which root option asks for JSON.
+pub struct Naming {
+    /// The root option that prints JSON, as the spec names it: "use_json", "json_mode"...
+    json_flag: str,
+    /// Classes reported with another name: ("RuntimeError", "runtime_error").
+    renames: Vec<(str, str)> = [],
+    /// Classes reported as they are, with their own name.
+    keep: Vec<str> = [],
+    /// Every class is reported with its own name, as a harness whose `except Exception` does that.
+    keep_all: bool = false,
+    /// JSON "type" for a class that is neither renamed nor kept.
+    unknown: str = "unexpected",
+    /// What a known class's line on stderr starts with.
+    error: str = "Error",
+    /// What an unknown class's line on stderr starts with: the harnesses say "Unexpected error".
+    unknown_error: str = "Unexpected error",
+    /// An unknown class prints as Python's uncaught exception: `Traceback (most recent call last):` and its name.
+    traceback: bool = false,
+}
+
+/// The immediate base class of a Python exception, as CPython 3.12 has it: the builtins, plus the `json`,
+/// `subprocess`, `xml.etree`, `defusedxml` and `requests` classes that harnesses report. `BaseException` has
+/// no parent here (its parent is `object`), and an unknown name returns None.
+pub fn python_parent(kind: str) -> Option<str> {
+    match kind {
+        "FloatingPointError" | "OverflowError" | "ZeroDivisionError" => .Some("ArithmeticError"),
+        "BaseExceptionGroup" | "Exception" | "GeneratorExit" | "KeyboardInterrupt" | "SystemExit" => .Some("BaseException"),
+        "BrokenPipeError" | "ConnectionAbortedError" | "ConnectionRefusedError" | "ConnectionResetError" => .Some("ConnectionError"),
+        "DTDForbidden" | "EntitiesForbidden" | "ExternalReferenceForbidden" | "NotSupportedError" => .Some("DefusedXmlException"),
+        "ArithmeticError" | "AssertionError" | "AttributeError" | "BufferError" | "EOFError" | "ImportError" | "LookupError" | "MemoryError" | "NameError" | "OSError" | "ReferenceError" | "RuntimeError" | "StopAsyncIteration" | "StopIteration" | "SubprocessError" | "SyntaxError" | "SystemError" | "TypeError" | "ValueError" | "Warning" => .Some("Exception"),
+        "ModuleNotFoundError" => .Some("ImportError"),
+        "TabError" => .Some("IndentationError"),
+        "IndexError" | "KeyError" => .Some("LookupError"),
+        "UnboundLocalError" => .Some("NameError"),
+        "BlockingIOError" | "ChildProcessError" | "ConnectionError" | "FileExistsError" | "FileNotFoundError" | "InterruptedError" | "IsADirectoryError" | "NotADirectoryError" | "PermissionError" | "ProcessLookupError" | "RequestException" | "TimeoutError" => .Some("OSError"),
+        "HTTPError" => .Some("RequestException"),
+        "NotImplementedError" | "RecursionError" => .Some("RuntimeError"),
+        "CalledProcessError" | "TimeoutExpired" => .Some("SubprocessError"),
+        "IndentationError" | "ParseError" => .Some("SyntaxError"),
+        "UnicodeDecodeError" | "UnicodeEncodeError" | "UnicodeTranslateError" => .Some("UnicodeError"),
+        "DefusedXmlException" | "JSONDecodeError" | "UnicodeError" => .Some("ValueError"),
+        "BytesWarning" | "DeprecationWarning" | "EncodingWarning" | "FutureWarning" | "ImportWarning" | "PendingDeprecationWarning" | "ResourceWarning" | "RuntimeWarning" | "SyntaxWarning" | "UnicodeWarning" | "UserWarning" => .Some("Warning"),
+        _ => .None,
+    }
+}
+
+/// The name this harness gives a class, and whether it knows it. Python's `except` catches subclasses too, so a
+/// class listed in `renames` or `keep` also covers its subclasses in `python_parent`'s hierarchy: with
+/// `keep: ["ValueError", "IndexError"]`, a `JSONDecodeError` or `UnicodeDecodeError` is caught and keeps its own
+/// name; with `renames: [("ValueError", "validation")]`, it is called `validation`. A `keep` match returns the
+/// real class (`type(e).__name__` in Python), a `renames` match returns the renamed word.
+pub fn Naming.label(n: Naming, kind: str) -> (str, bool) {
+    let at = kind.clone()
+    while true {
+        for p in n.renames { if p.0 == at { return (p.1.clone(), true) } }
+        for k in n.keep { if k == at { return (kind.clone(), true) } }
+        match python_parent(at) {
+            .Some(parent) => at = parent,
+            .None => break,
+        }
+    }
+    if n.keep_all { return (kind.clone(), true) }
+    (n.unknown.clone(), false)
+}
+
+/// The class as Python prints it in a traceback.
+pub fn python_class(kind: str) -> str {
+    match kind { "JSONDecodeError" => "json.decoder.JSONDecodeError", "TimeoutExpired" => "subprocess.TimeoutExpired", k => k.clone() }
+}
+
+/// The two lines for a failure: `(stdout, stderr)`, one of them empty.
+pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
+    let (kind, known) = Naming.label(n, e.kind)
+    if !known && n.traceback { return crash_lines(e) }
+    if js { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
+    let prefix = if known { n.error.clone() } else { n.unknown_error.clone() }
+    ("", "$prefix: ${e.message}\n")
+}
+
+/// An exception nobody catches, as Python prints it on stderr.
+pub fn crash_lines(e: Fail) -> (str, str) { ("", "Traceback (most recent call last):\n${python_class(e.kind)}: ${e.message}\n") }
+
+/// Prints a failure the way `naming` says. Returns the exit status: 1, or the write error's code when
+/// printing it failed.
+pub fn report(n: Naming, e: Fail, js: bool) -> u8 needs { std.sys.Stdio } {
+    let (out, err) = error_lines(n, e, js)
+    try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+    1
+}
+
+/// `sys.stdout.write(s)`: text as it is, terminal codes included (`click.echo` would drop them). Writes without
+/// letting a closed pipe kill the process.
+pub fn write_raw(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_out_no_sigpipe(s)? } }
+
+/// Prints an `Outcome` as `main` does: `Done` prints `out`, `raw`, then `err`; `Leave` prints its `Exit`.
+/// Returns its code, or the write error's code when a write fails (`1` for a closed stdout pipe, else `120`).
+pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
+    match o {
+        .Done { out, raw, err, code } => {
+            try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+            try { write_raw(raw)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+            try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+            code
+        },
+        .Leave { exit } => leave(exit),
+    }
+}
+
+/// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
+/// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
+/// A failed write to stdout or stderr never leaves with 0: see `write_code`.
+pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
+    let js = inv.root.at(naming.json_flag).truthy()
+    match body(inv, js) {
+        .Ok(o) => write_done(o),
+        .Err(e) => report(naming, e, js),
+    }
+}

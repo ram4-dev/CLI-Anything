@@ -101,9 +101,10 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                 let r = api(host, "POST", "/api/pull", kit.dict([("name", kit.text(name)), ("stream", kit.boolean(false))]), 600)?
                 return kit.render(r, "Pulled: $name", as_json)
             }
-            std.sys.Stdio.write_out("Pulling $name...\n")?
+            kit.echo("Pulling $name...\n")?
             let last = ""
             let stream_error: Option<str> = .None
+            let write_kind: Option<std.sys.IoKind> = .None
             let body = kit.dict([("name", kit.text(name)), ("stream", kit.boolean(true))])
             let _ = stream_api(host, "/api/pull", body, 300, { line =>
                 if line.trim().is_empty() { return true }
@@ -111,7 +112,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                 if c.has("error") { stream_error = .Some(c.at("error").as_text()); return false }
                 let status = c.at("status").as_text()
                 if status != last {
-                    std.sys.Stdio.write_out("  $status\n") ?? { stream_error = .Some("io error"); return false }
+                    try { kit.echo("  $status\n")? } catch { std.sys.IoError { kind, .. } => { write_kind = .Some(kind); return false } }
                     last = status.clone()
                 }
                 let completed: i64 = c.at("completed").as_i64()
@@ -127,12 +128,13 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                     }
                     let pct_text: str = "$pct"
                     while pct_text.len() < 3u64 { pct_text = " $pct_text" }
-                    std.sys.Stdio.write_out("\r  $bar $pct_text% (${format_size(completed)}/${format_size(total)})") ?? { stream_error = .Some("io error"); return false }
+                    try { kit.echo("\r  $bar $pct_text% (${format_size(completed)}/${format_size(total)})")? } catch { std.sys.IoError { kind, .. } => { write_kind = .Some(kind); return false } }
                 }
                 true
             })?
+            if write_kind is .Some(kind) { fail std.sys.io(kind, "<stdout>") }
             if stream_error is .Some(message) { fail kit.runtime_error(message) }
-            std.sys.Stdio.write_out("\nDone: $name\n")?
+            kit.echo("\nDone: $name\n")?
             ""
         },
         "model rm" => kit.render(api(host, "DELETE", "/api/delete", kit.dict([("name", kit.text(name))]), 30)?, "Deleted: $name", as_json),
@@ -168,6 +170,7 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
             }
             let is_chat = inv.path == "generate chat"
             let stream_error: Option<str> = .None
+            let write_kind: Option<std.sys.IoKind> = .None
             let _ = stream_api(host, endpoint, body, 300, { line =>
                 if line.trim().is_empty() { return true }
                 let c = kit.loads(line) catch { kit.BadJson { message } => { stream_error = .Some(message.clone()); return false } }
@@ -181,12 +184,14 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
                     if c.has("response") { c.at("response").as_text() } else { c.at("message").at("content").as_text() }
                 }
                 if !token.is_empty() {
-                    std.sys.Stdio.write_out(token) ?? { stream_error = .Some("io error"); return false }
+                    // Python writes each token with `sys.stdout.write`, not `click.echo`: raw, codes kept.
+                    try { kit.write_raw(token)? } catch { std.sys.IoError { kind, .. } => { write_kind = .Some(kind); return false } }
                 }
                 true
             })?
+            if write_kind is .Some(kind) { fail std.sys.io(kind, "<stdout>") }
             if stream_error is .Some(message) { fail kit.runtime_error(message) }
-            std.sys.Stdio.write_out("\n")?
+            kit.write_raw("\n")?
             ""
         },
         "embed text" => {
@@ -208,28 +213,21 @@ fn run(inv: kit.Invocation, as_json: bool, host: str) -> str needs { http.Client
     }
 }
 
+/// The run inside the common startup: a failure the harness reports, an `Exit`, or what it prints.
+fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let given = inv.root.at("host").as_text()
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, as_json, if given.is_empty() { DEFAULT_HOST } else { given })? })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
-        try {
-            let inv = kit.parse(SPEC, std.os.args())?
-            let as_json = inv.root.at("use_json").truthy()
-            let given = inv.root.at("host").as_text()
-            inv.ready()?
-            try {
-                std.sys.Stdio.write_out(run(inv, as_json, if given.is_empty() { DEFAULT_HOST } else { given })?)?
-                0
-            } catch {
-                kit.Fail { kind, message } => {
-                    let label = if kind == "RuntimeError" { "runtime_error" } else { kind.clone() }
-                    if as_json { std.sys.Stdio.write_out("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(label))]))}\n")? }
-                    else { std.sys.Stdio.eprintln("Error: $message") }
-                    1
-                },
-                _ => ?,
-            }
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } => 1,
-        }
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, as_json) })
     }
 }

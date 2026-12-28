@@ -1,17 +1,17 @@
-# Pilot: six harnesses (26-12-2026)
+# Pilot: six harnesses (updated after the kit and net merges)
 
-Lines are without blanks, comments, the interactive skin, tests and the generated spec. "ms" is the mean per command over the parity cases, process start included.
+Lines are without blanks, comments, the interactive skin, tests and the generated spec. "ms" is the mean per command over the parity cases, process start included; they move a little from run to run.
 
 | Harness | Python | Blood | Cases / commands | ms, Python → Blood | Tried on the real thing |
 |---|---|---|---|---|---|
-| ollama | 732 | 170 | 11 / 71 | 80 → 7 | yes, with a small model; not embeddings, which that model lacks |
-| obsidian | 676 | 167 | 11 / 85 | 71 → 6 | yes, on a test vault, also behind an MCP runtime |
-| drawio | 1830 | 590 | 38 / 672 | 40 → 3 | files read and written by both; the app isn't installed, so no real export |
-| openscreen | 2175 | 788 | 42 / 1385 | 69 → 24 | yes: ffmpeg renders, byte-identical |
-| browser | 1627 | 522 | 53 / 1103 | 677 → 116, four at a time | **no**: only a stand-in for DOMShell |
-| blender | 4066 | 1917 | 59 / 2195 | 38 → 3 | yes: Blender 5.3.1, same pixels |
+| ollama | 732 | 208 | 13 / 93 | 131 → 2 | yes, with a small model; not embeddings, which that model lacks |
+| obsidian | 676 | 168 | 11 / 85 | 127 → 1 | yes, on a test vault, also behind an MCP runtime |
+| drawio | 1830 | 590 | 38 / 672 | 62 → 1 | files read and written by both; the app isn't installed, so no real export |
+| openscreen | 2175 | 671 | 45 / 1429 | 143 → 71 | yes: ffmpeg renders, byte-identical |
+| browser | 1627 | 517 | 53 / 1103 | 1150 → 79 | **no**: only a stand-in for DOMShell |
+| blender | 4066 | 1810 | 59 / 2195 | 90 → 1 | yes: Blender 5.3.1, same pixels |
 
-Shared code: 2,222 lines in `kit`, 316 in `net` and `mcp`.
+Shared code: 2,915 lines in `kit`, 1,810 in `net` and 183 in `mcp` (blank lines and comments left out, tests included; the counts move with each change).
 
 ## What it taught
 - The generated spec is what makes this scale: no parameter, help text or usage error was written by hand.
@@ -25,7 +25,12 @@ Shared code: 2,222 lines in `kit`, 316 in `net` and `mcp`.
 - blender: `preview live stop` signals a saved process id without checking whose it is. Material keyframes never reach the script.
 - drawio, openscreen, blender: undo and redo do nothing between commands.
 
+## Done since the first pilot
+- Python's exceptions over values from files live in `kit/py.blood`; `adapters/openscreen/py.blood` and `adapters/blender/py.blood` are gone.
+- Every `main` shares `kit.start` (`kit/start.blood`): parsing, `--help`, `--describe`, the error envelope and the exit code. What each harness calls its errors is a `kit.Naming` (`blood/README.md` lists the six).
+- Uncaught errors: blender keeps Python's `Traceback (most recent call last):` heading for classes it doesn't know (`adapters/blender/NOTES.md`); ollama, obsidian and browser name every class (`Error: ...`, or its own name in JSON); drawio and openscreen say `Unexpected error: ...` or `unexpected` for classes they don't know (`blood/README.md`).
+- `kit.pixels` clamps coordinates at ±10^15 pixels; the Python harnesses' `int()` doesn't (openscreen's `NOTES.md`).
+- `net/` grew: streaming lines and downloads, cookies, redirects, multipart, auth, charset text, over `pkg/http`; `parity/net_parity.py` compares 29 scenarios with Python's `requests`.
+
 ## Before going on
-- `kit`: move the Python-like exceptions there (`adapters/openscreen/py.blood` and `adapters/blender/py.blood` overlap) and the error block every `main` repeats.
-- Decide how uncaught errors look: blender keeps Python's "Traceback" heading, drawio and openscreen report clean errors.
 - No binaries are published, signed or built in CI, and `cli-hub` doesn't know about these ports.

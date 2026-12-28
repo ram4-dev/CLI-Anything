@@ -5,7 +5,7 @@ requests runs on the isolated Python of tools/py.sh (tools/py_iso.py re-runs thi
 the system's packages started it), so it resolves charset_normalizer from tools/requirements.txt and not Debian's
 chardet, which would change its guesses.
 Every scenario runs through requests and through dist/netcheck with the same JSON steps."""
-import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import atexit, base64, json, os, pathlib, random, re, shutil, socket, ssl, subprocess, sys, tempfile, time, traceback, urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
 from py_iso import ensure; ensure()
 import requests, urllib3
@@ -96,7 +96,10 @@ def run_python(spec, workdir):
             if spec.get("session"): resp = sess.request(method, url, **kw)
             else: resp = requests.request(method, url, **kw)
         except Exception as e:
-            out.append(({"python_error": type(e).__name__, "message": str(e)[:400]}, [])); continue
+            # requests encodes Basic credentials in _basic_auth_str; only that UnicodeEncodeError
+            # is translated to net's message. A header or bearer token that fails to encode is not.
+            from_basic = any(frame.name == "_basic_auth_str" for frame in traceback.extract_tb(e.__traceback__))
+            out.append(({"python_error": type(e).__name__, "message": str(e)[:400], "basic_auth_latin1": from_basic}, [])); continue
         try:
             if step.get("raise"):
                 try:
@@ -144,10 +147,11 @@ def run_blood(spec, workdir):
 def norm_summary(s):
     s = json.loads(json.dumps(s))
     if "python_error" in s:
-        # requests raises; net reports it as an error. A non-latin-1 basic-auth credential is a
-        # UnicodeEncodeError in requests (message names the character); net refuses it without
-        # echoing the character, so compare the reason, not the character.
-        if s.get("python_error") == "UnicodeEncodeError":
+        # requests raises; net reports it as an error. A non-latin-1 Basic credential raises
+        # UnicodeEncodeError inside requests' _basic_auth_str (message names the character); net
+        # refuses it without echoing the character, so compare the reason, not the character.
+        # Only that Basic-auth error is translated; every other error keeps requests' own message.
+        if s.get("python_error") == "UnicodeEncodeError" and s.get("basic_auth_latin1"):
             return {"error_kind": "other", "detail": "basic auth username or password is not latin-1"}
         return {"error_kind": "other", "detail": s.get("message", "")}
     if isinstance(s.get("url"), str):
@@ -288,6 +292,11 @@ def main():
             {"method": "GET", "url": "/echo", "params": "x=1&y=2 a"},
             {"method": "GET", "url": "/echo", "params": "q=ñ x"},
             {"method": "GET", "url": "/echo?a=1", "params": "q=%C3%B1"},
+            {"method": "GET", "url": "/echo", "params": "q=50%"},
+            {"method": "GET", "url": "/echo", "params": "q=50%2"},
+            {"method": "GET", "url": "/echo", "params": "x=50% "},
+            {"method": "GET", "url": "/echo?a=1", "params": "q=50%"},
+            {"method": "GET", "url": "/echo?q=50%"},
             {"method": "GET", "url": "/echo?x=1&", "params": {"a": "1"}},
             {"method": "GET", "url": "/echo", "params": {"a": True, "b": 1.0}},
             {"method": "GET", "url": "/echo", "params": {"a": [1, None, 2], "b": [None], "c": [[1, None], 3], "d": [{"x": 1}, None]}},
@@ -296,7 +305,13 @@ def main():
         cases.append(("headers", scenario(H, [
             {"method": "GET", "url": "/echo", "headers": [["X-A", "1"], ["x-miX", "two"]], "show_headers": ["X-A", "missing"]},
             {"method": "GET", "url": "/echo", "headers": [["X-T", "text/plain"]]},
+            {"method": "GET", "url": "/headers/repeated", "show_headers": ["X-A", "Set-Cookie", "X-None"]},
         ])))
+        # 2b. repeated headers keep every Set-Cookie in a session, and Reply.header joins values
+        cases.append(("repeated headers and cookies", scenario(H, [
+            {"method": "GET", "url": "/headers/repeated", "show_headers": ["X-A", "Set-Cookie"]},
+            {"method": "GET", "url": "/echo"},
+        ], session=True)))
         # 3. json
         cases.append(("json", scenario(H, [
             {"method": "POST", "url": "/echo", "json": {"a": "ñ", "b": [1, 2], "c": None, "d": 1.0, "e": True, "emoji": "🗺", "empty": ""}},
@@ -388,9 +403,10 @@ def main():
             {"method": "GET", "url": "/redirect/cross"},
         ], session=True, session_spec={"auth": {"kind": "basic", "username": "user", "password": "secret"}, "headers": [["X-Sess", "1"]]})))
         # 10. text decoding
-        cases.append(("text charset", scenario(H, [
-            {"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/text/upper", "/text/json-upper", "/text/empty-charset", "/text/empty-charset-json", "/gzip"]
-        ])))
+        text_steps = [{"method": "GET", "url": p} for p in ["/text/latin1", "/text/latin1-none", "/text/latin1-alias", "/text/latin1-alias2", "/text/utf8", "/text/utf16", "/text/utf16be", "/text/utf32", "/text/utf32le", "/text/utf32be", "/text/utf16le-bom", "/text/utf16be-bom", "/text/utf16le-bebom", "/text/utf16be-lebom", "/text/utf32le-bom", "/text/utf32be-bom", "/text/utf32le-bebom", "/text/utf32be-lebom", "/text/utf16-hi-stray", "/text/utf16le-hi-stray", "/text/utf16be-hi-stray", "/text/utf16le-hihi-stray", "/text/utf16le-lo-stray", "/text/cp1252", "/text/cp1251", "/text/koi8", "/text/latin15", "/text/dup-charset", "/text/bogus", "/text/bom", "/text/replace", "/text/json", "/text/json-charset", "/text/plusjson", "/text/upper", "/text/json-upper", "/text/empty-charset", "/text/empty-charset-json", "/gzip"]]
+        text_steps.append({"method": "GET", "url": "/text/dup-content-type", "show_headers": ["Content-Type"]})
+        text_steps.append({"method": "GET", "url": "/text/dup-content-type2", "show_headers": ["Content-Type"]})
+        cases.append(("text charset", scenario(H, text_steps)))
         # 11. streams
         cases.append(("stream lines", scenario(H, [
             {"method": "GET", "url": "/stream/lines", "stream": True, "omit_body": True},
@@ -478,6 +494,36 @@ def main():
         else:
             bad[0] += 1
             print(f"✖ the stand-in server did not see the credentials: {seen[:300]}")
+        # Only requests' Basic-auth UnicodeEncodeError (raised by _basic_auth_str) is translated
+        # to net's fixed message; an error from a header or a bearer token keeps requests' own
+        # message. Real requests calls, not hand-made summaries.
+        total[0] += 1
+        checks = [
+            ("basic auth ascii + non-latin-1 header",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "u", "password": "p"}, "headers": [["X-A", "\u20ac"]]}],
+             False, None),
+            ("bearer token with non-latin-1",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "bearer", "token": "t\u20ac"}}],
+             False, None),
+            ("basic auth non-latin-1 password",
+             [{"method": "GET", "url": "/echo", "auth": {"kind": "basic", "username": "u", "password": "\u20ac"}}],
+             True, "basic auth username or password is not latin-1"),
+        ]
+        probe_bad = []
+        for label, steps, want_basic, want_detail in checks:
+            raw = run_python({"base": H, "steps": steps}, str(blroot))[0][0]
+            norm = norm_summary(raw)
+            if raw.get("python_error") != "UnicodeEncodeError" or bool(raw.get("basic_auth_latin1")) != want_basic:
+                probe_bad.append(f"{label}: raw={raw}")
+            elif want_detail is not None and norm.get("detail") != want_detail:
+                probe_bad.append(f"{label}: norm={norm}")
+            elif want_detail is None and (norm.get("detail") == "basic auth username or password is not latin-1" or "latin-1" not in norm.get("detail", "")):
+                probe_bad.append(f"{label}: wrongly translated norm={norm}")
+        if probe_bad:
+            bad[0] += 1
+            print("✖ only the Basic-auth UnicodeEncodeError is translated: " + "; ".join(probe_bad))
+        else:
+            print("✔ only the Basic-auth UnicodeEncodeError is translated to net's message")
         for name, spec, want_kind, secret in secret_tests:
             total[0] += 1
             try:

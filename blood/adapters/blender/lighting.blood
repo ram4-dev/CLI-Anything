@@ -8,7 +8,7 @@ fn add_camera(mut p: kit.Value, name: str, place: kit.Value, kind: str, focal: f
     let unique = unique_name(p, "cameras", if name.is_empty() { "Camera" } else { name })?
     let cam = kit.dict([
         ("id", next_id(p, "cameras")?), ("name", move unique), ("type", kit.text(kind)),
-        ("location", or(place.at("location"), kit.floats([0.0, 0.0, 5.0]))), ("rotation", or(place.at("rotation"), kit.floats([0.0, 0.0, 0.0]))),
+        ("location", kit.or_value(place.at("location"), kit.floats([0.0, 0.0, 5.0]))), ("rotation", kit.or_value(place.at("rotation"), kit.floats([0.0, 0.0, 0.0]))),
         ("focal_length", kit.float(focal)), ("sensor_width", kit.float(36.0)), ("clip_start", kit.float(0.1)), ("clip_end", kit.float(1000.0)),
         ("dof_enabled", kit.boolean(false)), ("dof_focus_distance", kit.float(10.0)), ("dof_aperture", kit.float(2.8)), ("is_active", kit.boolean(false)),
     ])
@@ -29,35 +29,35 @@ const CAMERA_PROPS: str = r#"["location", "rotation", "focal_length", "sensor_wi
 
 fn set_camera(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) fails { kit.Fail } {
     let cam = pick(p, "cameras", index, "Camera")?
-    if !lit(CAMERA_PROPS).items().contains(kit.text(prop)) { fail kit.value_error("Unknown camera property: $prop. Valid: ${kit.repr(lit(CAMERA_PROPS))}") }
+    if !kit.lit(CAMERA_PROPS).items().contains(kit.text(prop)) { fail kit.value_error("Unknown camera property: $prop. Valid: ${kit.repr(kit.lit(CAMERA_PROPS))}") }
     match prop {
         "location" | "rotation" => put_vector(mut cam, prop, value)?,
         "focal_length" | "sensor_width" | "clip_start" => {
-            let x = to_float(value)?
+            let x = kit.to_float(value)?
             if x <= 0.0 { fail kit.value_error("${capitalized(prop.replace("_", " "))} must be positive: ${kit.float_repr(x)}") }
-            put(mut cam, prop, kit.float(x))?
+            kit.put(mut cam, prop, kit.float(x))?
         },
         "type" => {
             let s = value.as_text()
             if s != "PERSP" && s != "ORTHO" && s != "PANO" { fail kit.value_error("Invalid camera type: $s. Valid: ['PERSP', 'ORTHO', 'PANO']") }
-            put(mut cam, "type", value.clone())?
+            kit.put(mut cam, "type", value.clone())?
         },
-        "name" => put(mut cam, "name", value.clone())?,
-        "dof_enabled" => put(mut cam, prop, kit.boolean(is_yes(value)))?,
-        _ => put(mut cam, prop, kit.float(to_float(value)?))?,
+        "name" => kit.put(mut cam, "name", value.clone())?,
+        "dof_enabled" => kit.put(mut cam, prop, kit.boolean(kit.is_true(value)))?,
+        _ => kit.put(mut cam, prop, kit.float(kit.to_float(value)?))?,
     }
-    put_item(mut p, "cameras", index.as_i64().to_u64(), cam)
+    kit.put_item(mut p, "cameras", index.as_i64().to_u64(), cam)
 }
 
 fn set_active_camera(mut p: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
     let _ = pick(p, "cameras", index, "Camera")?
-    for c in each(p.at("cameras"))? { put(mut c.clone(), "is_active", .Null)? }
+    for c in kit.each(p.at("cameras"))? { kit.put(mut c.clone(), "is_active", .Null)? }
     let i = index.as_i64().to_u64()
     activate(mut p, i)
-    kit.dict([("active_camera", need(p.at("cameras").item(i), "name")?), ("index", index.clone())])
+    kit.dict([("active_camera", kit.member(p.at("cameras").item(i), "name")?), ("index", index.clone())])
 }
 fn list_cameras(p: kit.Value) -> kit.Value fails { kit.Fail } {
-    kit.list(rows(get(p, "cameras", kit.list([]))?, "Camera", true, r#"{"type": "PERSP", "location": [0, 0, 5], "rotation": [0, 0, 0], "focal_length": 50.0, "is_active": false}"#)?)
+    kit.list(rows(kit.get(p, "cameras", kit.list([]))?, "Camera", true, r#"{"type": "PERSP", "location": [0, 0, 5], "rotation": [0, 0, 0], "focal_length": 50.0, "is_active": false}"#)?)
 }
 
 /// What each type of light has besides a place, a color and a power.
@@ -73,10 +73,10 @@ fn add_light(mut p: kit.Value, kind: str, name: str, place: kit.Value, power: ki
     let unique = unique_name(p, "lights", if name.is_empty() { capitalized(kit.lower(kind)) } else { name })?
     let light = kit.dict([
         ("id", next_id(p, "lights")?), ("name", move unique), ("type", kit.text(kind)),
-        ("location", or(place.at("location"), kit.floats([0.0, 0.0, 3.0]))), ("rotation", or(place.at("rotation"), kit.floats([0.0, 0.0, 0.0]))),
-        ("color", or(place.at("color"), kit.floats([1.0, 1.0, 1.0]))), ("power", if power.is_null() { kit.float(if kind == "SUN" { 1.0 } else { 1000.0 }) } else { power.clone() }),
+        ("location", kit.or_value(place.at("location"), kit.floats([0.0, 0.0, 3.0]))), ("rotation", kit.or_value(place.at("rotation"), kit.floats([0.0, 0.0, 0.0]))),
+        ("color", kit.or_value(place.at("color"), kit.floats([1.0, 1.0, 1.0]))), ("power", if power.is_null() { kit.float(if kind == "SUN" { 1.0 } else { 1000.0 }) } else { power.clone() }),
     ])
-    if lit(LIGHTS).at(kind) is .Dict(d) { for i in 0..d.len() { light.set(d.keys[i], d.values[i].clone()) } }
+    if kit.lit(LIGHTS).at(kind) is .Dict(d) { for i in 0..d.len() { light.set(d.keys[i], d.values[i].clone()) } }
     add_item(mut p, "lights", light)?
     light
 }
@@ -85,24 +85,24 @@ const LIGHT_PROPS: str = r#"["location", "rotation", "color", "power", "name", "
 
 fn set_light(mut p: kit.Value, index: kit.Value, prop: str, value: kit.Value) fails { kit.Fail } {
     let light = pick(p, "lights", index, "Light")?
-    if !lit(LIGHT_PROPS).items().contains(kit.text(prop)) { fail kit.value_error("Unknown light property: $prop. Valid: ${kit.repr(lit(LIGHT_PROPS))}") }
+    if !kit.lit(LIGHT_PROPS).items().contains(kit.text(prop)) { fail kit.value_error("Unknown light property: $prop. Valid: ${kit.repr(kit.lit(LIGHT_PROPS))}") }
     match prop {
         "location" | "rotation" => put_vector(mut light, prop, value)?,
         "color" => { if value.len() == 3 { unit_range(value)? }; put_vector(mut light, prop, value, " [R, G, B]")? },
-        "name" => put(mut light, prop, value.clone())?,
+        "name" => kit.put(mut light, prop, value.clone())?,
         "shape" => {
             let s = value.as_text()
             if s != "RECTANGLE" && s != "SQUARE" && s != "DISK" && s != "ELLIPSE" { fail kit.value_error("Invalid shape: $s. Valid: RECTANGLE, SQUARE, DISK, ELLIPSE") }
-            put(mut light, prop, value.clone())?
+            kit.put(mut light, prop, value.clone())?
         },
         _ => {
-            let x = to_float(value)?
+            let x = kit.to_float(value)?
             if prop == "power" && x < 0.0 { fail kit.value_error("Power must be non-negative: ${kit.float_repr(x)}") }
-            put(mut light, prop, kit.float(x))?
+            kit.put(mut light, prop, kit.float(x))?
         },
     }
-    put_item(mut p, "lights", index.as_i64().to_u64(), light)
+    kit.put_item(mut p, "lights", index.as_i64().to_u64(), light)
 }
 fn list_lights(p: kit.Value) -> kit.Value fails { kit.Fail } {
-    kit.list(rows(get(p, "lights", kit.list([]))?, "Light", true, r#"{"type": "POINT", "location": [0, 0, 3], "color": [1, 1, 1], "power": 1000}"#)?)
+    kit.list(rows(kit.get(p, "lights", kit.list([]))?, "Light", true, r#"{"type": "POINT", "location": [0, 0, 3], "color": [1, 1, 1], "power": 1000}"#)?)
 }

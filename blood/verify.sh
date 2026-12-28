@@ -12,7 +12,7 @@ fi
 store_changed=0
 if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store/|package\.lock$|workspace\.blood$)'; then store_changed=1; fi
 if [ $# -eq 0 ]; then
-  if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
+  if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store|kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
   else set -- $(printf '%s\n' "$changed" | sed -nE 's#^blood/adapters/([^/]+)/.*#\1#p; s#^blood/parity/cases/([^_/][^/]*)\.py#\1#p' | sort -u); fi
 fi
 b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
@@ -29,6 +29,10 @@ if [ "$store_changed" = 1 ]; then
     echo "seed $seed: $(tail -1 "dist/store_fuzz_$seed.log")"
   done
 fi
+echo "== sort"; tools/py.sh python tools/check_sort.py dist/kitcheck > dist/sort.log 2>&1 || { tail -40 dist/sort.log; echo "sort FAILED"; exit 1; }
+tail -1 dist/sort.log
+echo "== errors"; tools/py.sh python tools/check_errors.py dist/kitcheck > dist/errors.log 2>&1 || { tail -40 dist/errors.log; echo "errors FAILED"; exit 1; }
+tail -1 dist/errors.log
 echo "== net"
 "$BLOOD" --db "$BLOOD_DB_DIR" build net.main -o dist/netcheck
 fail=0
@@ -43,4 +47,8 @@ for n in "$@"; do
   parity/run.sh "$n" -j "${JOBS:-2}" > "dist/$n.log" 2>&1 || { fail=1; echo "parity FAILED: $n"; }
   grep -vE '^✔' "dist/$n.log" || true
 done
+if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
+  echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }
+  cat dist/io.log
+fi
 [ $fail = 0 ] && echo "ALL GREEN: ${*:-no adapters changed}" || { echo "FAILED"; exit 1; }

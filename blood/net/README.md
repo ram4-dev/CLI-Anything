@@ -22,8 +22,9 @@ Python harnesses need it.
 
 ## What matches requests
 
-- Query strings, JSON bodies, form bodies, `json` losing to `data` when both are given, multipart
-  with WHATWG escaping of `"`, CR and LF in `name` and `filename`, empty `data={}` sending nothing.
+- Query strings (including a text `params=` with a lone `%` sent as `%25`), JSON bodies, form
+  bodies, `json` losing to `data` when both are given, multipart with WHATWG escaping of `"`, CR
+  and LF in `name` and `filename`, empty `data={}` sending nothing.
 - Basic, bearer and token auth, including userinfo in the URL (removed from the URL that is sent
   and from `Reply.url`).
 - Redirects: at most 30, `303` and `302` rewrite every non-HEAD method to GET, `301` rewrites POST
@@ -31,7 +32,13 @@ Python harnesses need it.
   a change of host, scheme or port, cookies follow the jar.
 - Session cookies (RFC 6265), decoded text by charset with Python's codec aliases (the single-byte
   codecs iso-8859-2..16, windows-1250..1258, cp437..874, koi8-r/u, mac-roman; UTF-8/16/32 variants;
-  ASCII and Latin-1), and `raise_for_status()` with Python's `HTTPStatus` phrases.
+  ASCII and Latin-1), and `raise_for_status()` with Python's `HTTPStatus` phrases. Explicit
+  `utf-16-le/be` and `utf-32-le/be` keep their byte order and a leading BOM as U+FEFF, as Python's
+  codecs do; only `utf-16` and `utf-32` read and strip the BOM. Repeated `Content-Type` headers
+  are joined with `", "` for both `Reply.content_type` and text decoding, and the last `charset`
+  parameter wins, as in `requests`' `get_encoding_from_headers`.
+- Repeated response headers are joined with `", "` in `Reply.header()`, as in `requests`' headers,
+  and every `Set-Cookie` header is stored in the cookie jar.
 - Errors: `Error.Connect { detail }`, `Error.Timeout` and `Error.Other { detail }`. Details never
   carry the URL's userinfo, auth headers or cookie values. A host that only speaks TLS 1.2 fails
   here because Blood's TLS is 1.3 only and unaudited.
@@ -41,6 +48,10 @@ Python harnesses need it.
 From `pkg/http`:
 
 - Header text is serialized as UTF-8, where `requests` sends latin-1; ASCII headers match.
+- `User-Agent` is `blood` (the default of `pkg/http`), where `requests` sends
+  `python-requests/2.32.5`: net tells servers what it is instead of pretending to be requests.
+  `parity/fake_net.py` leaves `user-agent` out of echoes for the same reason; a caller that needs
+  another agent sets the header.
 - A raw `body` (or `data` string) with no `Content-Type` gets `pkg/http`'s default
   (`application/octet-stream` for bytes); `requests` sends no Content-Type.
 - `DELETE` and `OPTIONS` without a body send no `Content-Length`; `requests` sends `Content-Length: 0`.
@@ -56,19 +67,26 @@ From this wrapper:
 - Basic auth credentials are encoded as latin-1; anything wider fails the request with
   `Error.Other` (`basic auth username or password is not latin-1`), where `requests` raises
   `UnicodeEncodeError`. The error never repeats the credential.
-- Only the single-byte and UTF codecs listed above are supported. Multibyte Asian codecs
-  (Shift-JIS, EUC-JP, GBK, Big5 and so on) and `zlib`/`rot13` decode as UTF-8 with U+FFFD; `requests`
-  raises `LookupError` for them when they are named, and `requests` picks them automatically for
-  those responses when no charset is sent. With no charset and no JSON/text type (for example
-  `application/vnd.api+json`, octet-stream), `requests` guesses with charset_normalizer (or Debian's
-  `chardet`); here it is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1.
+- Only the single-byte and UTF codecs listed above are supported. When a response names a multibyte
+  Asian codec (Shift-JIS, EUC-JP, GBK, Big5 and so on), `requests` decodes it, because Python has
+  those codecs, and `net` falls back to UTF-8 with U+FFFD. When no charset is sent, `requests` also
+  guesses with charset_normalizer (or Debian's `chardet`) and can pick those codecs, while here it
+  is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1; that guess is also what
+  happens with no JSON/text type (for example `application/vnd.api+json`, octet-stream). None of
+  the harnesses still to port receives those Asian codecs:
+  the pending ones that use `net` (adguardhome, anygen, chromadb, comfyui, firefly-iii, jumpserver,
+  mailchimp, minimax, n8n, novita, openrefine, rms, seaclip, siyuan, wiremock, zoom) talk JSON APIs
+  in UTF-8, including the Chinese ones (minimax, novita, siyuan, jumpserver); the other Chinese
+  harness, mubu, calls its service with urllib rather than `net`.
 - Cookies follow RFC 6265 rather than Python's `cookielib`: a cookie without `=`, a `Max-Age` that
   is not a number, and `Domain=localhost` are kept or dropped differently (`requests` keeps `c` and
   drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`
   drops it). `pkg/http` caps 3000 cookies per domain (raised from its default 50); `requests` has
   no per-domain limit, so past 3000 cookies on one host the oldest are dropped here.
-- `Host` is sent without a trailing dot (`localhost.`), while `Reply.url` keeps it; `requests`
-  sends and reports `localhost:port`.
+- A host with a trailing dot (`localhost.`): `Host` is sent without the dot and `Reply.url` keeps
+  it, as `requests` does. When dialing, net also strips the trailing dot, so `127.0.0.1.` connects
+  here; `requests` leaves it to the resolver, which resolves `localhost.` through hosts but fails
+  for `127.0.0.1.`.
 - `Location` with userinfo keeps no credentials; `requests` keeps them in `Response.url` too.
 - Media types without a charset are matched case-sensitively like `requests`: `Text/Plain` is not
   `text`, so the bytes are guessed (ASCII, valid UTF-8, BOM UTF-16, ISO-8859-1) instead of

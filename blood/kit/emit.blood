@@ -57,14 +57,23 @@ pub fn strip_ansi(s: str, params: str = "0123456789;?") -> str {
     out.push(s[from..s.len()])
     out
 }
-/// `click.echo(s, nl=False)`: terminal codes that came with the data only reach a terminal.
-pub fn echo(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(if std.sys.Stdio.is_tty(1) { s.clone() } else { strip_ansi(s) })? }
+/// `click.echo(s, nl=False)`: terminal codes that came with the data only reach a terminal. Writes without
+/// letting a closed pipe kill the process, so the failure comes back as `IoError` (`BrokenPipe`).
+pub fn echo(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_out_no_sigpipe(if std.sys.Stdio.is_tty(1) { s.clone() } else { strip_ansi(s) })? } }
 /// The same on stderr.
-pub fn echo_err(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(if std.sys.Stdio.is_tty(2) { s.clone() } else { strip_ansi(s) })? }
+pub fn echo_err(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if !s.is_empty() { std.sys.Stdio.write_err_bytes_no_sigpipe(if std.sys.Stdio.is_tty(2) { s.clone() } else { strip_ansi(s) })? } }
 
-/// Prints and leaves: what `main` does with an `Exit`.
+/// The exit status for a failed write to stdout or stderr, as the Python harnesses give it: 1 for a closed
+/// stdout pipe (Click catches `EPIPE` and exits 1), 120 for any other failed write (CPython exits 120 when
+/// flushing a full stdout fails, as on `/dev/full`, and for a closed stderr pipe too).
+pub fn write_code(kind: std.sys.IoKind, stderr: bool = false) -> u8 {
+    if !stderr && kind is .BrokenPipe { 1 } else { 120 }
+}
+
+/// Prints and leaves: what `main` does with an `Exit`. A failed write decides the code instead.
 pub fn leave(e: Exit) -> u8 needs { std.sys.Stdio } {
-    try { echo(e.out)?; echo_err(e.err)? } catch { std.sys.IoError { .. } => () }
+    try { echo(e.out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
+    try { echo_err(e.err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
     e.code
 }
 
