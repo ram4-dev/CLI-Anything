@@ -17,10 +17,16 @@ blood/build.sh NAME     # dist/cli-anything-NAME
 blood/parity/run.sh NAME [-k TEXT] [-v] [-j N]
 blood/verify.sh [NAME...]   # everything a change must pass; without names, what changed since origin/blood
 ```
-Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`, which remembers the checkout it
-belongs to and when it was last used. Sourcing `blood/env.sh` removes the stores of checkouts that are gone, the ones
-unused for more than `BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones while the total passes
-`BLOOD_DB_MAX_GB` gigabytes (4 by default), never the store of the shell loading it nor one a running `blood` holds.
+Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`. A store remembers the checkout
+it belongs to (`.checkout`) and when it was last used (`.used`), and how recently it was used is the newest of `.used`,
+the store folder and its direct entries, so a store a build is writing to is never taken for old, even when it comes
+from before this change or its shell loaded `env.sh` days ago. Sourcing `blood/env.sh` removes the stores of
+checkouts that are gone, the ones unused for more than `BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones
+while the total passes `BLOOD_DB_MAX_GB` gigabytes (4 by default, decimals allowed). It never removes the store of the
+shell loading it, nor one a running `blood` holds: the process list is read again right before each store goes, and the
+store is renamed to `db/.trash.<pid>.<time>` before the removal, so a build that starts at that moment does not find it;
+a leftover `.trash` of a shell that is gone is removed on the next load. The limits compare wall-clock times, so a clock
+that jumps forward by more than the limit makes fresh stores look old; a `.used` ahead of the clock is ignored.
 `tools/db_gc_test.sh` proves it; `verify.sh` runs it.
 
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
