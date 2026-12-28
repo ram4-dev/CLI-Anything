@@ -116,6 +116,8 @@ own name; any other class would be `unexpected` with the line `Unexpected error:
 | drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...), `IndexError`, `RuntimeError` | `unexpected` | `Unexpected error: ...` |
 | openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
 | blender | `use_json` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
+| intelwatch | none (`--json` goes to npx) | none (it only forwards) | `Traceback (most recent call last):` and the class on stderr | the same |
+| dify-workflow | none (`--json` goes to upstream) | none (it only forwards) | `Traceback (most recent call last):` and the class on stderr | the same |
 
 `kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
 subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`

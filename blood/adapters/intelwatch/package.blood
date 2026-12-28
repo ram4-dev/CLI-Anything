@@ -1,0 +1,8 @@
+Package {
+    name: "intelwatch"
+    version: "1.0.0"
+    entry: "intelwatch.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

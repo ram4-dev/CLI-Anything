@@ -97,6 +97,37 @@ for name in names:
         problems.append(f"✖ {name}: no binary at {binary}"); continue
     if name == "browser": check(name, binary, env_extra=BROWSER_ENV)
     elif name == "dify-workflow": check(name, binary, env_extra=DIFY_ENV)
+    elif name == "intelwatch":
+        # Everything goes straight to npx, so the adapter's only write is the missing-npx error. With npx present it
+        # forwards; the comparison of what it forwards is in parity/cases/intelwatch.py.
+        box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-intelwatch-"))
+        fake = pathlib.Path(tempfile.mkdtemp(prefix="io_test-intelwatch-npx-"))
+        (fake / "npx").write_text('#!/bin/sh\necho ok\n'); (fake / "npx").chmod(0o755)
+        try:
+            for what, args in (("plain", ["--query", "x"]), ("--json", ["--json", "--query", "x"])):
+                rc, out = run_in(binary, args, str(box), env_extra={"PATH": f"{fake}:/usr/bin:/bin"})
+                expect(name, f"{what} forwards", rc, 0, out)
+                if out != "ok\n": problems.append(f"✖ {name} {what} forwards: got {out!r}")
+            ep = {"PATH": "/nonexistent"}
+            rc, out = run_in(binary, ["--query", "x"], str(box), env_extra=ep)
+            expect(name, "missing npx normal", rc, 1, out)
+            if "Error: 'npx' command not found" not in out: problems.append(f"✖ {name} missing npx normal: {out[:120]!r}")
+            if FULL.exists():
+                rc, out = run_in(binary, ["--query", "x"], str(box), err="full", env_extra=ep)
+                expect(name, "missing npx stderr /dev/full", rc, 120, out)
+                rc, out = run_in(binary, ["--query", "x"], str(box), out="full", env_extra=ep)
+                expect(name, "missing npx stdout /dev/full", rc, 1, out)
+            rc, out = run_in(binary, ["--query", "x"], str(box), err="closed", env_extra=ep)
+            expect(name, "missing npx stderr closed pipe", rc, 120, out)
+            rc, out = run_in(binary, ["--help=x"], str(box))
+            expect(name, "usage error normal", rc, 2, out)
+            if FULL.exists():
+                rc, out = run_in(binary, ["--help=x"], str(box), err="full")
+                expect(name, "usage error stderr /dev/full", rc, 120, out)
+            rc, out = run_in(binary, ["--help=x"], str(box), err="closed")
+            expect(name, "usage error stderr closed pipe", rc, 120, out)
+        finally:
+            shutil.rmtree(box, ignore_errors=True); shutil.rmtree(fake, ignore_errors=True)
     else: check(name, binary)
     if name == "browser":
         # Without npx the harness writes its own error on stderr and hint on stdout before kit.start prints anything.
