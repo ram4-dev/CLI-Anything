@@ -22,6 +22,8 @@ from pathlib import Path
 marker = Path("arrived").resolve()
 try: marker.unlink()
 except FileNotFoundError: pass
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 mode = sys.argv[2]
 if mode == "json":
     args = ["--json", "search", "slow:" + str(marker)]
@@ -29,7 +31,7 @@ elif mode == "body":
     args = ["search", "slowbody:" + str(marker)]
 else:
     args = ["search", "slow:" + str(marker)]
-proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=default_sigint)
 deadline = time.time() + 15
 while not marker.exists() and time.time() < deadline:
     time.sleep(0.02)
@@ -41,8 +43,8 @@ try:
 except subprocess.TimeoutExpired:
     proc.kill()
     out, err = proc.communicate()
-    dt = 0
-Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt < 2}\n")
+    dt = None
+Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\n")
 """.replace("__RUN__", repr(str(RUN)))
 ENV = {"EXA_API_KEY": "testkey", "EXA_BASE_URL": BASE}
 MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\.py:51): ExaWarning: )", "")]
