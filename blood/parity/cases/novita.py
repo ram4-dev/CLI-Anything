@@ -297,6 +297,17 @@ CASES = [
         stream("-p", "otra", "--model", "ssedone"),
         sess("status"),
     ]),
+    ("session write-only file", [
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": "viejo"}], "history": []}'),
+        ("sh", "chmod 200 ../home/.cli-anything-novita/session.json"),
+        sess("status"), sess("history"),
+        chat("-p", "x", "--model", "echo"),
+        stream("-p", "x", "--model", "ssedone"),
+        sess("clear"),
+        sess("status"),
+        ("sh", "chmod 600 ../home/.cli-anything-novita/session.json"),
+        sess("status"),
+    ]),
     ("session odd shapes", [
         home_file(".cli-anything-novita/session.json", '{"messages": {"a": 1}, "history": "abcd"}'),
         sess("status"),
