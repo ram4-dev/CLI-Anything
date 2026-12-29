@@ -4,14 +4,16 @@
 Reads each adapter's declaration from parity/cases/NAME.py, so adding an adapter doesn't edit this file:
 
   IO = {
-      "plain": [...], "json": [...], "bad": [...],  # generic runs; omit them if it doesn't write on its own
+      "plain": [...], "json": [...], "bad": [...],  # generic runs; all three or none (none when it doesn't write itself)
       "env": {...},                                 # optional extra environment for the generic runs
-      "own": [{"name": ..., "args": [...], "env": {...}, "out": "full"|"closed", "err": "full"|"closed",
+      "own": [{"name": ..., "args": [...], "env": {...}, "out": "pipe"|"full"|"closed", "err": "pipe"|"full"|"closed",
                "exit": N, "contains": ..., "nonempty": True}],  # its own cases
   }
+A declaration with an unknown key (also inside an "own" case), an empty list or command, a mode that isn't "pipe",
+"full" or "closed", or that ends up running no checks fails, saying what is wrong.
 Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
-plus a usage error on stderr. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
+plus a usage error on stderr. "contains" and "nonempty" on an own case are checks too. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
 import importlib.util, os, pathlib, shutil, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
@@ -48,6 +50,44 @@ def expect(name, what, got, want, text=""):
     checks += 1
     if got != want: problems.append(f"✖ {name} {what}: exit {got}, expected {want}{(' (' + text.strip()[:120] + ')') if text else ''}")
 
+TOP_KEYS = {"plain", "json", "bad", "env", "own"}
+OWN_KEYS = {"name", "args", "env", "out", "err", "exit", "contains", "nonempty"}
+MODES = {"pipe", "full", "closed"}
+
+def validate(name, io):
+    """Why this IO can't be used, or None. A typo must fail, not quietly run fewer checks."""
+    def bad(msg): return f"✖ {name}: IO in parity/cases/{name}.py {msg}"
+    for k in io:
+        if k not in TOP_KEYS: return bad(f"has an unknown key {k!r}; the keys are {', '.join(sorted(TOP_KEYS))}")
+    generic = [k for k in ("plain", "json", "bad") if k in io]
+    if generic and len(generic) != 3: return bad(f"declares {', '.join(generic)} but not all of \"plain\", \"json\" and \"bad\" (or none of them, with \"own\" cases)")
+    for k in generic:
+        if not isinstance(io[k], list) or not io[k] or not all(isinstance(x, str) for x in io[k]):
+            return bad(f"\"{k}\" must be a non-empty list of arguments")
+    if "env" in io and not isinstance(io["env"], dict): return bad('"env" must be a dict')
+    if "own" in io and (not isinstance(io["own"], list) or not io["own"]): return bad('"own" must be a non-empty list of cases')
+    own = io.get("own", [])
+    if not all(isinstance(c, dict) for c in own): return bad('"own" must be a list of cases')
+    for i, c in enumerate(own):
+        for k in c:
+            if k not in OWN_KEYS: return bad(f'own case {i} ({c.get("name", "?")!r}) has an unknown key {k!r}; the keys are {", ".join(sorted(OWN_KEYS))}')
+        if not isinstance(c.get("name"), str) or not c["name"]: return bad(f'own case {i} needs a "name"')
+        if not isinstance(c.get("args"), list) or not all(isinstance(x, str) for x in c["args"]): return bad(f'own case {i} needs "args" as a list of strings')
+        for m in ("out", "err"):
+            if m in c and c[m] not in MODES: return bad(f'own case {i} ({c["name"]!r}) has {m}={c[m]!r}; it must be "pipe", "full" or "closed"')
+        if not isinstance(c.get("exit"), int) or isinstance(c.get("exit"), bool): return bad(f'own case {i} ({c["name"]!r}) needs "exit" as a number')
+        if "contains" in c and not isinstance(c["contains"], str): return bad(f'own case {i} ({c["name"]!r}) needs "contains" as text')
+        if "nonempty" in c and not isinstance(c["nonempty"], bool): return bad(f'own case {i} ({c["name"]!r}) needs "nonempty" as true or false')
+        if "env" in c and not isinstance(c["env"], dict): return bad(f'own case {i} ({c["name"]!r}) needs "env" as a dict')
+    if not generic and not own:
+        return bad('needs "plain", "json" and "bad" commands, or "own" cases (each with "name", "args" and "exit")')
+    return None
+
+def expect_text(name, what, ok, why):
+    global checks
+    checks += 1
+    if not ok: problems.append(f"✖ {name} {what}: {why}")
+
 def load(name):
     path = CASES / f"{name}.py"
     if not path.is_file():
@@ -58,8 +98,8 @@ def load(name):
     io = getattr(m, "IO", None)
     if not isinstance(io, dict):
         return None, f"✖ {name}: parity/cases/{name}.py has no IO = {{...}}; add it with \"plain\", \"json\" and \"bad\" commands (or only \"own\" cases if it doesn't write on its own), optional \"env\", and \"own\" runs"
-    if not any(k in io for k in ("plain", "json")) and not io.get("own"):
-        return None, f"✖ {name}: IO in parity/cases/{name}.py needs \"plain\" and \"json\" commands, or \"own\" cases (each with \"name\", \"args\", \"exit\")"
+    err = validate(name, io)
+    if err: return None, err
     return io, None
 
 def generic(name, binary, io):
@@ -70,7 +110,7 @@ def generic(name, binary, io):
             if not args: continue
             rc, out = run_in(binary, args, str(box), env_extra=env_extra)
             expect(name, f"{what} normal", rc, 0, out)
-            if rc == 0 and not out.strip(): problems.append(f"✖ {name} {what} normal: wrote nothing")
+            if rc == 0: expect_text(name, f"{what} normal", bool(out.strip()), "wrote nothing")
             if FULL.exists():
                 rc, out = run_in(binary, args, str(box), out="full", env_extra=env_extra)
                 expect(name, f"{what} stdout /dev/full", rc, 120, out)
@@ -94,10 +134,10 @@ def own(name, binary, io):
         try:
             rc, text = run_in(binary, c["args"], str(box), out=out_mode, err=err_mode, env_extra=c.get("env"))
             expect(name, c["name"], rc, c["exit"], text)
-            if "contains" in c and c["contains"] not in text:
-                problems.append(f"✖ {name} {c['name']}: missing {c['contains']!r} in {text[:120]!r}")
-            if c.get("nonempty") and not text.strip():
-                problems.append(f"✖ {name} {c['name']}: wrote nothing")
+            if "contains" in c:
+                expect_text(name, c["name"], c["contains"] in text, f"missing {c['contains']!r} in {text[:120]!r}")
+            if c.get("nonempty"):
+                expect_text(name, c["name"], bool(text.strip()), "wrote nothing")
         finally:
             shutil.rmtree(box, ignore_errors=True)
 
@@ -112,7 +152,9 @@ for name in names:
         problems.append(f"✖ {name}: no binary at {binary}"); continue
     io, err = load(name)
     if err: problems.append(err); continue
+    before = checks
     generic(name, binary, io); own(name, binary, io)
+    if checks == before: problems.append(f"✖ {name}: IO in parity/cases/{name}.py ran no checks")
 if problems:
     print("\n".join(problems)); sys.exit(1)
 print(f"io: {len(names)} adapters, {checks} checks, all write failures exit non-zero")
