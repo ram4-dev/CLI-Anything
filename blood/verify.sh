@@ -110,7 +110,13 @@ elif [ -r /proc/meminfo ]; then
 fi
 case "$mem_mb" in ''|*[!0-9]*) mem_mb=2048 ;; esac
 slots="$(( mem_mb / 512 ))"; [ "$slots" -gt "$cores" ] && slots="$cores"; [ "$slots" -lt 1 ] && slots=1
-if [ -n "${JOBS:-}" ]; then inner="$JOBS"; outer="$(( slots / inner ))"; [ "$outer" -lt 1 ] && outer=1
+if [ -n "${JOBS:-}" ]; then
+  # JOBS is the cases per adapter at most; with more than one adapter it leaves at least two adapters at once so CI
+  # (JOBS=4 on 4 cores) still runs 2 adapters x 2 cases, and a single adapter gets all slots.
+  if [ $# -ge 2 ] && [ "$JOBS" -gt $(( slots / 2 )) ] && [ $(( slots / 2 )) -ge 1 ]; then inner=$(( slots / 2 )); else inner="$JOBS"; fi
+  [ "$inner" -gt "$slots" ] && inner="$slots"
+  case "$inner" in ''|*[!0-9]*|0) inner=1 ;; esac
+  outer="$(( slots / inner ))"; [ "$outer" -lt 1 ] && outer=1
 else inner=2; [ "$inner" -gt "$slots" ] && inner="$slots"; outer="$(( slots / inner ))" ; fi
 ADAPTER_TIMEOUT="${ADAPTER_TIMEOUT:-1800}"
 case "$ADAPTER_TIMEOUT" in ''|*[!0-9]*|0) echo "ADAPTER_TIMEOUT must be a positive number of seconds"; exit 64 ;; esac
