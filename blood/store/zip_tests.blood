@@ -1,0 +1,586 @@
+namespace store.zip
+
+fn folder(name: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("store-zip-$name")?
+}
+
+fn zerr_is(r: Result<Archive, Error>, kind: str, message: str) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.kind == kind && e.message == message }
+}
+
+fn put_err_is(r: Result<(), Error>, kind: str, message: str) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.kind == kind && e.message == message }
+}
+
+fn bytes_err_is(r: Result<Vec<u8>, Error>, kind: str, message: str) -> bool {
+    match r { .Ok(_) => false, .Err(e) => e.kind == kind && e.message == message }
+}
+
+fn zstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+fn zmode(path: str) -> u32 needs { std.sys.Fs } {
+    match zstat(path.clone()) {
+        .Some(st) => st.mode.to_u32() & 0o777,
+        .None => 0,
+    }
+}
+
+fn znlink(path: str) -> u64 needs { std.sys.Fs } {
+    match zstat(path.clone()) {
+        .Some(st) => st.nlink,
+        .None => 0,
+    }
+}
+
+fn zchmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+fn ztext(path: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(b) => match (try std.text.from_utf8_slice(b.view_of())) {
+            .Ok(s) => s.clone(),
+            .Err(_) => "bad-utf8".clone(),
+        },
+        .Err(_) => "missing".clone(),
+    }
+}
+
+fn zold(path: str) needs { std.sys.Fs, std.sys.Env } {
+    let a = new()
+    let _ = try a.put_text("a.txt", "viejo", .Stored)
+    let _ = try a.write(path)
+}
+
+fn zwrite_probe(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let a = new()
+    match (try a.put_text("a.txt", "nuevo", .Stored)) {
+        .Ok(_) => (),
+        .Err(e) => return "put:${e.kind}".clone(),
+    }
+    match (try a.write(path)) {
+        .Ok(_) => "OK".clone(),
+        .Err(e) => e.kind.clone(),
+    }
+}
+
+fn zentry(path: str) -> str needs { std.sys.Fs } {
+    match (try read(path)) {
+        .Ok(a) => match (try a.bytes("a.txt")) {
+            .Ok(b) => match (try std.text.from_utf8_slice(b.view_of())) {
+                .Ok(s) => s.clone(),
+                .Err(_) => "bad-utf8".clone(),
+            },
+            .Err(e) => "err:${e.kind}".clone(),
+        },
+        .Err(e) => "err:${e.kind}".clone(),
+    }
+}
+
+fn zextract_probe(dest: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let a = new()
+    match (try a.put_text("a.txt", "nuevo", .Stored)) {
+        .Ok(_) => (),
+        .Err(e) => return "put:${e.kind}".clone(),
+    }
+    match (try a.extract(dest)) {
+        .Ok(_) => "OK".clone(),
+        .Err(e) => e.kind.clone(),
+    }
+}
+
+test "Archive.write on an existing file keeps read-only files, links, modes and unwritable folders like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("write-existing")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let pydir = "$dir/py"
+        let bldir = "$dir/bl"
+        std.sys.Fs.make_dir_all(pydir.clone())?
+        std.sys.Fs.make_dir_all(bldir.clone())?
+        let script = r#"
+import os, stat, sys, zipfile
+base = sys.argv[1]
+os.makedirs(base, exist_ok=True)
+def old_zip(p):
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("a.txt", "viejo")
+def write_zip(p):
+    try:
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("a.txt", "nuevo")
+        return "OK"
+    except Exception as e:
+        return type(e).__name__
+def entry(p):
+    try:
+        with zipfile.ZipFile(p) as z:
+            return z.read("a.txt").decode()
+    except Exception as e:
+        return "err:" + type(e).__name__
+out = []
+p = os.path.join(base, "ro.zip")
+old_zip(p); os.chmod(p, 0o444)
+r = write_zip(p)
+out.append("readonly|%s|%s|%d" % (r, entry(p), stat.S_IMODE(os.stat(p).st_mode)))
+t = os.path.join(base, "sym_target.zip"); l = os.path.join(base, "sym_link.zip")
+old_zip(t); os.symlink(t, l); os.chmod(t, 0o640)
+r = write_zip(l)
+out.append("symlink|%s|%s|%s|%d" % (r, os.path.islink(l), entry(t), stat.S_IMODE(os.stat(t).st_mode)))
+h = os.path.join(base, "hard.zip"); h2 = os.path.join(base, "hard2.zip")
+old_zip(h); os.link(h, h2); os.chmod(h, 0o640)
+r = write_zip(h)
+out.append("hardlink|%s|%d|%s|%d" % (r, os.stat(h).st_nlink, entry(h2), stat.S_IMODE(os.stat(h).st_mode)))
+d = os.path.join(base, "dir"); os.makedirs(d)
+f = os.path.join(d, "f.zip")
+old_zip(f); os.chmod(f, 0o666); os.chmod(d, 0o555)
+try:
+    r = write_zip(f)
+finally:
+    os.chmod(d, 0o755)
+out.append("nowrite-dir|%s|%s|%d" % (r, entry(f), stat.S_IMODE(os.stat(f).st_mode)))
+print("\n".join(out))
+"#
+        kit.write_text("$dir/check.py", script)?
+        let py = kit.run(["python3", "$dir/check.py", pydir.clone()], 20)?
+        assert py.code == 0
+        let out = ""
+        let p = "$bldir/ro.zip"
+        zold(p)
+        zchmod(p, 0o444)?
+        let r = zwrite_probe(p)
+        out.push("readonly|${r}|${zentry(p)}|${zmode(p)}\n")
+        let t = "$bldir/sym_target.zip"
+        let l = "$bldir/sym_link.zip"
+        zold(t)
+        std.sys.Fs.symlink(t.clone(), l.clone())?
+        zchmod(t, 0o640)?
+        let r = zwrite_probe(l.clone())
+        let link_flag = if is_link(l.clone()) { "True" } else { "False" }
+        out.push("symlink|${r}|${link_flag}|${zentry(t)}|${zmode(t)}\n")
+        let h = "$bldir/hard.zip"
+        let h2 = "$bldir/hard2.zip"
+        zold(h)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(h.clone()), std.path.OsPath.from_str(h2.clone()))?
+        zchmod(h, 0o640)?
+        let r = zwrite_probe(h.clone())
+        out.push("hardlink|${r}|${znlink(h)}|${zentry(h2)}|${zmode(h)}\n")
+        let nd = "$bldir/dir"
+        std.sys.Fs.make_dir_all(nd.clone())?
+        let f = "$nd/f.zip"
+        zold(f)
+        zchmod(f, 0o666)?
+        zchmod(nd, 0o555)?
+        let r = zwrite_probe(f.clone())
+        zchmod(nd, 0o755)?
+        out.push("nowrite-dir|${r}|${zentry(f)}|${zmode(f)}\n")
+        if out != py.stdout {
+            std.sys.Stdio.eprintln("blood:\n${out}\npy:\n${py.stdout}")
+        }
+        assert out == py.stdout
+    }
+}
+
+test "extract writes existing files in place like CPython and refuses links before writing anything" {
+    provide { std.sys.Host } {
+        let tdir = folder("extract-existing")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let pydir = "$dir/py"
+        let bldir = "$dir/bl"
+        std.sys.Fs.make_dir_all(pydir.clone())?
+        std.sys.Fs.make_dir_all(bldir.clone())?
+        let script = r#"
+import os, stat, sys, zipfile
+base = sys.argv[1]
+os.makedirs(base, exist_ok=True)
+zp = os.path.join(base, "src.zip")
+with zipfile.ZipFile(zp, "w") as z:
+    z.writestr("a.txt", "nuevo")
+def content(p):
+    with open(p) as f:
+        return f.read()
+def extract(d):
+    try:
+        with zipfile.ZipFile(zp) as z:
+            z.extract("a.txt", d)
+        return "OK"
+    except Exception as e:
+        return type(e).__name__
+out = []
+d = os.path.join(base, "ro"); os.makedirs(d)
+f = os.path.join(d, "a.txt"); open(f, "w").write("viejo"); os.chmod(f, 0o444)
+r = extract(d)
+out.append("ro|%s|%s|%d" % (r, content(f), stat.S_IMODE(os.stat(f).st_mode)))
+d = os.path.join(base, "hard"); os.makedirs(d)
+f = os.path.join(d, "a.txt"); h = os.path.join(d, "h.txt")
+open(f, "w").write("viejo"); os.link(f, h); os.chmod(f, 0o640)
+r = extract(d)
+out.append("hard|%s|%s|%d|%d" % (r, content(h), os.stat(f).st_nlink, stat.S_IMODE(os.stat(f).st_mode)))
+d = os.path.join(base, "nowrite"); os.makedirs(d)
+f = os.path.join(d, "a.txt"); open(f, "w").write("viejo"); os.chmod(f, 0o666); os.chmod(d, 0o555)
+try:
+    r = extract(d)
+finally:
+    os.chmod(d, 0o755)
+out.append("nowrite-dir|%s|%s|%d" % (r, content(f), stat.S_IMODE(os.stat(f).st_mode)))
+print("\n".join(out))
+"#
+        kit.write_text("$dir/check.py", script)?
+        let py = kit.run(["python3", "$dir/check.py", pydir.clone()], 20)?
+        assert py.code == 0
+        let out = ""
+        let rd = "$bldir/ro"
+        std.sys.Fs.make_dir_all(rd.clone())?
+        let rf = "$rd/a.txt"
+        std.sys.Fs.write(rf.clone(), std.bytes.of_str("viejo"))?
+        zchmod(rf.clone(), 0o444)?
+        let r = zextract_probe(rd.clone())
+        out.push("ro|${r}|${ztext(rf.clone())}|${zmode(rf.clone())}\n")
+        let hd = "$bldir/hard"
+        std.sys.Fs.make_dir_all(hd.clone())?
+        let hf = "$hd/a.txt"
+        let hh = "$hd/h.txt"
+        std.sys.Fs.write(hf.clone(), std.bytes.of_str("viejo"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(hf.clone()), std.path.OsPath.from_str(hh.clone()))?
+        zchmod(hf.clone(), 0o640)?
+        let r = zextract_probe(hd.clone())
+        out.push("hard|${r}|${ztext(hh.clone())}|${znlink(hf.clone())}|${zmode(hf.clone())}\n")
+        let nd = "$bldir/nowrite"
+        std.sys.Fs.make_dir_all(nd.clone())?
+        let nf = "$nd/a.txt"
+        std.sys.Fs.write(nf.clone(), std.bytes.of_str("viejo"))?
+        zchmod(nf.clone(), 0o666)?
+        zchmod(nd.clone(), 0o555)?
+        let r = zextract_probe(nd.clone())
+        zchmod(nd.clone(), 0o755)?
+        out.push("nowrite-dir|${r}|${ztext(nf.clone())}|${zmode(nf.clone())}\n")
+        if out != py.stdout {
+            std.sys.Stdio.eprintln("blood:\n${out}\npy:\n${py.stdout}")
+        }
+        assert out == py.stdout
+        // A pre-existing link refuses the archive before anything is written.
+        let ld = "$bldir/linkdest"
+        std.sys.Fs.make_dir_all("$ld/real")?
+        std.sys.Fs.symlink("real".clone(), "$ld/rel_link".clone())?
+        let a = new()
+        a.put_text("ok.txt", "safe", .Stored)?
+        a.put_text("rel_link/x.txt", "evil", .Stored)?
+        let refused = try { a.extract(ld.clone())?; false } catch { Error { kind, .. } => kind == "ValueError" }
+        assert refused
+        assert !kit.exists("$ld/ok.txt")
+        assert !kit.exists("$ld/real/x.txt")
+    }
+}
+
+test "writes and reads in order with STORED and DEFLATED, accents, fixed dates, and CPython interop" {
+    provide { std.sys.Host } {
+        let tdir = folder("interop")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let out = "$dir/out.kra"
+        let a = new()
+        a.put_text("mimetype", "application/x-kra", .Stored)?
+        a.put_text("META-INF/manifest.xml", "<manifest/>", .Deflated)?
+        let blob: Vec<u8> = [0u8, 1u8, 255u8, 128u8, 10u8]
+        a.put("media/ñandú 🗺.bin", blob, .Deflated)?
+        assert a.names() == ["mimetype", "META-INF/manifest.xml", "media/ñandú 🗺.bin"]
+        assert a.method("mimetype") == .Some(Method.Stored)
+        assert a.method("META-INF/manifest.xml") == .Some(Method.Deflated)
+        assert a.has("media/ñandú 🗺.bin") && !a.has("nope")
+        assert a.bytes("mimetype")? == std.bytes.of_str("application/x-kra")
+        assert a.bytes("media/ñandú 🗺.bin")? == blob
+        let first = a.to_bytes()
+        let second = a.to_bytes()
+        assert first == second
+        a.write(out)?
+
+        let check = r#"
+import sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p) as z:
+    names = z.namelist()
+    assert names == ['mimetype', 'META-INF/manifest.xml', 'media/ñandú 🗺.bin'], names
+    assert z.getinfo('mimetype').compress_type == 0
+    assert z.getinfo('META-INF/manifest.xml').compress_type == 8
+    assert z.getinfo('media/ñandú 🗺.bin').compress_type == 8
+    for i in z.infolist():
+        assert i.date_time == (1980, 1, 1, 0, 0, 0), i.date_time
+        assert i.flag_bits & 0x800, i.flag_bits
+    assert z.read('mimetype') == b'application/x-kra'
+    assert z.read('media/ñandú 🗺.bin') == bytes([0, 1, 255, 128, 10])
+    assert z.testzip() is None
+print('ok')
+"#
+        let ran = kit.run(["python3", "-c", check, out], 20)?
+        assert ran.code == 0 && ran.stdout.trim() == "ok"
+
+        let from_py = "$dir/from-py.epub"
+        let make = r#"
+import sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p, 'w') as z:
+    zi = zipfile.ZipInfo('mimetype', date_time=(2024, 1, 1, 0, 0, 0))
+    zi.compress_type = 0
+    z.writestr(zi, 'application/x-kra')
+    z.writestr('content.xml', '<x/>', compress_type=8)
+    zi2 = zipfile.ZipInfo('dir/ñandú 🗺.txt', date_time=(2024, 1, 1, 0, 0, 0))
+    zi2.compress_type = 8
+    z.writestr(zi2, 'hola 🗺')
+print('ok')
+"#
+        let ran = kit.run(["python3", "-c", make, from_py.clone()], 20)?
+        assert ran.code == 0 && ran.stdout.trim() == "ok"
+        let b = read(from_py)?
+        assert b.names() == ["mimetype", "content.xml", "dir/ñandú 🗺.txt"]
+        assert b.method("mimetype") == .Some(Method.Stored)
+        assert b.method("content.xml") == .Some(Method.Deflated)
+        assert std.text.from_utf8_slice(b.bytes("dir/ñandú 🗺.txt")?)? == "hola 🗺"
+    }
+}
+
+test "extracts safe entries and rejects paths escaping the folder" {
+    provide { std.sys.Host } {
+        let tdir = folder("extract")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let good = "$dir/good"
+        let a = new()
+        a.put_text("mimetype", "application/x-kra", .Stored)?
+        a.put_text("dir/ñandú 🗺.txt", "hola", .Deflated)?
+        a.put("dir/", [], .Stored)?
+        a.extract(good)?
+        assert kit.is_file("$good/mimetype")
+        assert std.text.from_utf8_slice(std.sys.Fs.read("$good/dir/ñandú 🗺.txt")?)? == "hola"
+        assert kit.is_dir("$good/dir")
+
+        let bad = "$dir/bad"
+        let evil = new()
+        evil.put_text("ok.txt", "safe", .Stored)?
+        evil.put_text("../escape.txt", "evil", .Stored)?
+        let bad_out = "$dir/out"
+        let refused = try { evil.extract(bad_out)?; false } catch { Error { kind, message } => kind == "ValueError" && message == "Unsafe ZIP entry rejected: ../escape.txt" }
+        assert refused
+        assert !kit.exists("$dir/escape.txt")
+        assert !kit.exists("$bad_out/ok.txt")
+
+        let abs = new()
+        abs.put_text("/tmp/escape-abs.txt", "evil", .Stored)?
+        let refused = try { abs.extract("$dir/out2")?; false } catch { Error { kind, .. } => kind == "ValueError" }
+        assert refused
+        let win = new()
+        win.put_text("sub\\..\\..\\escape.txt", "evil", .Stored)?
+        let refused = try { win.extract("$dir/out3")?; false } catch { Error { kind, .. } => kind == "ValueError" }
+        assert refused
+        let drive = new()
+        drive.put_text("C:\\escape.txt", "evil", .Stored)?
+        let refused = try { drive.extract("$dir/out4")?; false } catch { Error { kind, .. } => kind == "ValueError" }
+        assert refused
+
+        let symlink_zip = "$dir/symlink.zip"
+        let make_link = r#"
+import sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p, 'w') as z:
+    zi = zipfile.ZipInfo('link')
+    zi.external_attr = (0o120777 << 16)
+    z.writestr(zi, '/etc/passwd')
+print('ok')
+"#
+        let ran = kit.run(["python3", "-c", make_link, symlink_zip.clone()], 20)?
+        assert ran.code == 0
+        let linked = read(symlink_zip)?
+        let refused = try { linked.extract("$dir/out5")?; false } catch { Error { kind, .. } => kind == "ValueError" }
+        assert refused
+    }
+}
+
+test "extract refuses a link already in the folder that leads outside, and keeps the limits it was read with" {
+    provide { std.sys.Host } {
+        let tdir = folder("links")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let outside = "$dir/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        let dest = "$dir/dest"
+        std.sys.Fs.make_dir_all(dest)?
+        // A link inside the folder that points outside it.
+        std.sys.Fs.symlink(outside, "$dest/link")?
+        let a = new()
+        a.put_text("link/pwned.txt", "evil", .Stored)?
+        let refused = try { a.extract(dest)?; "" } catch { Error { kind, message } => kind.clone() }
+        assert refused == "ValueError"
+        assert !kit.exists("$outside/pwned.txt")
+        // A link that stays inside the folder is refused too (never written through a link), both as
+        // a folder on the way of an entry and as the entry itself.
+        let dest2 = "$dir/dest2"
+        std.sys.Fs.make_dir_all("$dest2/real")?
+        std.sys.Fs.symlink("real", "$dest2/rel_link")?
+        std.sys.Fs.write("$dest2/real/f.txt", std.bytes.of_str("orig"))?
+        std.sys.Fs.symlink("real/f.txt", "$dest2/flink")?
+        let inside_wrong = new()
+        inside_wrong.put_text("rel_link/x.txt", "evil", .Stored)?
+        let refused = try { inside_wrong.extract(dest2)?; "" } catch { Error { kind, message } => kind.clone() }
+        assert refused == "ValueError"
+        assert !kit.exists("$dest2/real/x.txt")
+        let file_link = new()
+        file_link.put_text("flink", "evil", .Stored)?
+        let refused = try { file_link.extract(dest2)?; "" } catch { Error { kind, .. } => kind.clone() }
+        assert refused == "ValueError"
+        assert std.text.from_utf8_slice(std.sys.Fs.read("$dest2/real/f.txt")?)? == "orig"
+        // No link entries and no escapes: plain extraction works.
+        let b = new()
+        b.put_text("ok/file.txt", "fine", .Stored)?
+        b.extract("$dir/dest3")?
+        assert kit.is_file("$dir/dest3/ok/file.txt")
+
+        // The archive keeps the limits it was read with: a tight limit fails `bytes` too.
+        let zpath = "$dir/tight.zip"
+        let c = new()
+        c.put_text("big.txt", std.text.repeat("x", 200), .Deflated)?
+        c.put_text("small.txt", "hi", .Stored)?
+        c.write(zpath)?
+        let tight: Result<Archive, Error> = try read_with(zpath, Limits { max_entries: 10, max_archive_bytes: 1024, max_entry_bytes: 100, max_inflated_bytes: 100, max_inflate_bytes: 100 })
+        match tight {
+            .Ok(found) => {
+                let r: Result<Vec<u8>, Error> = try found.bytes("big.txt")
+                match r {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.kind == "LargeZipFile",
+                }
+            },
+            .Err(e) => assert e.kind == "LargeZipFile",
+        }
+        let loose = read_with(zpath, Limits { max_entries: 10, max_archive_bytes: 1024, max_entry_bytes: 1000, max_inflated_bytes: 1000, max_inflate_bytes: 1000 })?
+        assert loose.bytes("big.txt")?.len() == 200
+    }
+}
+
+test "limits are configurable, and a rewrite keeps entries but drops metadata" {
+    provide { std.sys.Host } {
+        let tdir = folder("limits")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/a.zip"
+        let a = new()
+        a.put_text("big.txt", std.text.repeat("x", 200), .Deflated)?
+        a.put_text("small.txt", "hi", .Stored)?
+        a.write(path)?
+
+        let small: Result<Archive, Error> = try read_with(path, Limits { max_entry_bytes: 10, max_inflated_bytes: 100, max_inflate_bytes: 100, ..Limits.default() })
+        match small {
+            .Ok(found) => { assert found.names().len() == 2 },
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message.contains("declares 200 bytes"),
+        }
+        let tight: Result<Archive, Error> = try read_with(path, Limits { max_entry_bytes: 10, max_inflated_bytes: 10, max_inflate_bytes: 10, max_archive_bytes: 1024, max_entries: 10 })
+        match tight {
+            .Ok(found) => {
+                let r: Result<Vec<u8>, Error> = try found.bytes("big.txt")
+                match r {
+                    .Ok(_) => assert false,
+                    .Err(e) => assert e.kind == "LargeZipFile",
+                }
+            },
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message.contains("declares 200 bytes"),
+        }
+        let again = read(path)?
+        assert again.names() == ["big.txt", "small.txt"]
+        let rewritten = new()
+        rewritten.put_text("small.txt", "hi", .Stored)?
+        rewritten.write("$dir/b.zip")?
+        let check = read("$dir/b.zip")?
+        assert check.names() == ["small.txt"]
+
+        // A real rewrite: read an archive made by CPython with a data descriptor, entry and archive
+        // comments, an extra field, ZIP64, a Unix mode and a date, write it back unchanged, and check
+        // what survives: entries, methods, payloads, `version_made_by` and `external_attrs` stay; the
+        // comments, extras and timestamps go.
+        let rich = r#"
+import io, struct, sys, zipfile
+class Unseekable(io.RawIOBase):
+    def __init__(self, f): self.f = f
+    def writable(self): return True
+    def write(self, b): return self.f.write(b)
+    def seekable(self): return False
+p = sys.argv[1]
+with open(p, 'wb') as raw:
+    z = zipfile.ZipFile(Unseekable(raw), 'w', zipfile.ZIP_DEFLATED)
+    zi = zipfile.ZipInfo('dir/file.txt', date_time=(2024, 5, 6, 7, 8, 10))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.comment = b'entry comment'
+    zi.extra = struct.pack('<HH', 0x5455, 5) + b'\x03\x01\x02\x03\x04'
+    zi.create_system = 3
+    zi.create_version = 20
+    zi.external_attr = 0o100755 << 16
+    z.writestr(zi, b'hello world' * 10)
+    with z.open('big64.txt', 'w', force_zip64=True) as f:
+        f.write(b'zip64 payload ' * 4)
+    z.comment = b'archive comment'
+    z.close()
+"#
+        kit.write_text("$dir/make_rich.py", rich)?
+        assert kit.run(["python3", "$dir/make_rich.py", "$dir/rich.zip"], 20)?.code == 0
+        let src_check = r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.comment == b'archive comment'
+    a, b = z.infolist()
+    assert a.flag_bits & 0x8 and a.comment == b'entry comment' and a.extra
+    assert a.create_system == 3 and a.create_version == 20
+    assert a.external_attr == 0o100755 << 16 and a.date_time == (2024, 5, 6, 7, 8, 10)
+    assert z.read(a.filename) == b'hello world' * 10
+    assert z.read(b.filename) == b'zip64 payload ' * 4
+print('ok')
+"#
+        let made = kit.run(["python3", "-c", src_check, "$dir/rich.zip"], 20)?
+        assert made.code == 0 && made.stdout.trim() == "ok"
+        let rich_a = read("$dir/rich.zip")?
+        assert rich_a.names() == ["dir/file.txt", "big64.txt"]
+        assert std.text.from_utf8_slice(rich_a.bytes("dir/file.txt")?)? == std.text.repeat("hello world", 10)
+        assert std.text.from_utf8_slice(rich_a.bytes("big64.txt")?)? == std.text.repeat("zip64 payload ", 4)
+        rich_a.write("$dir/rich-out.zip")?
+        let rewritten_check = r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.testzip() is None
+    assert z.comment == b''
+    a, b = z.infolist()
+    assert z.namelist() == ['dir/file.txt', 'big64.txt']
+    assert a.compress_type == b.compress_type == 8
+    assert a.comment == b'' and a.extra == b'' and b.comment == b'' and b.extra == b''
+    assert a.flag_bits == 0x800 and b.flag_bits == 0x800
+    assert a.date_time == (1980, 1, 1, 0, 0, 0) and b.date_time == (1980, 1, 1, 0, 0, 0)
+    assert a.create_system == 3 and a.create_version == 20 and a.external_attr == 0o100755 << 16
+    assert z.read(a.filename) == b'hello world' * 10
+    assert z.read(b.filename) == b'zip64 payload ' * 4
+print('ok')
+"#
+        let after = kit.run(["python3", "-c", rewritten_check, "$dir/rich-out.zip"], 20)?
+        assert after.code == 0 && after.stdout.trim() == "ok"
+    }
+}
+
+test "refuses corrupt archives and reports missing entries" {
+    provide { std.sys.Host } {
+        let tdir = folder("errors")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let bad = "$dir/bad.zip"
+        kit.write_text(bad, "not a zip file at all")?
+        let r: Result<Archive, Error> = try read(bad)
+        assert zerr_is(r, "BadZipFile", "File is not a zip file")
+        let a = new()
+        let r: Result<Vec<u8>, Error> = try a.bytes("missing.txt")
+        assert bytes_err_is(r, "KeyError", "There is no item named 'missing.txt' in the archive")
+        let dup = new()
+        let r: Result<(), Error> = try dup.put_text("", "x", .Stored)
+        assert put_err_is(r, "BadZipFile", "File is not a zip file")
+    }
+}

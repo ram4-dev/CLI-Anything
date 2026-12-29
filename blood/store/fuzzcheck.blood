@@ -1,0 +1,252 @@
+/// One JSON request per line for store/fuzz_store.py, one answer per line: compares the store layers with CPython.
+namespace store.fuzzcheck
+
+fn jerr(kind: str, message: str) -> str {
+    kit.dumps(kit.dict([("error", kit.texts([kind.clone(), message.clone()]))]))
+}
+
+fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    0
+}
+
+fn hex_val(b: u8) -> u8 {
+    let v: u8 = 0
+    if b >= '0' && b <= '9' { v = b - '0' }
+    else if b >= 'a' && b <= 'f' { v = b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { v = b - 'A' + 10 }
+    v
+}
+
+fn decode_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push(hex_val(s.byte(i)) * 16 + hex_val(s.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+fn hex_u64(x: u64, lower: bool) -> str {
+    let digits = if lower { "0123456789abcdef" } else { "0123456789ABCDEF" }
+    let out = ""
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let d = (x >> shift.to_u32()) & 15u64
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+fn encode_hex(data: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+fn dec_yaml(v: kit.Value) -> store.yaml.Value fails { store.yaml.Error } {
+    let t = v.at("t").as_text()
+    if t == "null" { return store.yaml.Value.Null }
+    if t == "bool" { return store.yaml.Value.Bool { value: v.at("v").truthy() } }
+    if t == "int" {
+        let digits = v.at("v").as_text()
+        let n: Option<i64> = try std.num.parse_i64(digits)
+        match n {
+            .Some(x) => return store.yaml.Value.Int { value: x },
+            .None => return store.yaml.Value.Big { digits },
+        }
+    }
+    if t == "float" {
+        let bits_text = v.at("v").as_text()
+        if bits_text == "nan" { return store.yaml.Value.Float { value: std.f64.NAN } }
+        let bits = std.num.parse_u64_radix(bits_text, 16) ?? 0
+        return store.yaml.Value.Float { value: std.f64.from_bits(bits) }
+    }
+    if t == "str" { return store.yaml.Value.Str { value: v.at("v").as_text() } }
+    if t == "date" { return store.yaml.Value.Date { text: v.at("v").as_text() } }
+    if t == "datetime" { return store.yaml.Value.DateTime { text: v.at("v").as_text() } }
+    if t == "list" {
+        let items: Vec<store.yaml.Value> = []
+        for item in v.at("v").items() { items.push(dec_yaml(item)?) }
+        return store.yaml.Value.List { items }
+    }
+    if t == "map" {
+        let entries: Vec<(store.yaml.Value, store.yaml.Value)> = []
+        for pair in v.at("v").items() {
+            entries.push((dec_yaml(pair.item(0))?, dec_yaml(pair.item(1))?))
+        }
+        return store.yaml.Value.Map { entries }
+    }
+    fail store.yaml.Error { kind: "DecodeError", message: "bad tagged value: $t" }
+}
+
+fn enc_yaml(v: store.yaml.Value) -> kit.Value {
+    match v {
+        .Null => kit.dict([("t", kit.text("null"))]),
+        .Bool { value } => kit.dict([("t", kit.text("bool")), ("v", kit.boolean(value))]),
+        .Int { value } => kit.dict([("t", kit.text("int")), ("v", kit.text("$value"))]),
+        .Big { digits } => kit.dict([("t", kit.text("int")), ("v", kit.text(digits))]),
+        .Float { value } => {
+            let bits = if std.f64.is_nan(value) { "nan".clone() } else { hex_u64(value.to_bits(), true) }
+            kit.dict([("t", kit.text("float")), ("v", kit.text(bits))])
+        },
+        .Str { value } => kit.dict([("t", kit.text("str")), ("v", kit.text(value))]),
+        .Date { text } => kit.dict([("t", kit.text("date")), ("v", kit.text(text))]),
+        .DateTime { text } => kit.dict([("t", kit.text("datetime")), ("v", kit.text(text))]),
+        .List { items } => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(enc_yaml(item.clone())) }
+            kit.dict([("t", kit.text("list")), ("v", kit.list(move out))])
+        },
+        .Map { entries } => {
+            let out: Vec<kit.Value> = []
+            for pair in entries {
+                out.push(kit.list([enc_yaml(pair.0.clone()), enc_yaml(pair.1.clone())]))
+            }
+            kit.dict([("t", kit.text("map")), ("v", kit.list(move out))])
+        },
+    }
+}
+
+fn run_sqlite(mut db: store.sqlite.Db, ops: Vec<kit.Value>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let results: Vec<kit.Value> = []
+    for i in 0..ops.len() {
+        let op = ops[i].clone()
+        let kind = op.at("kind").as_text()
+        if kind == "commit" || kind == "rollback" || kind == "begin" {
+            let r: Result<(), store.sqlite.Error> = if kind == "commit" { try db.commit() }
+                else if kind == "rollback" { try db.rollback() }
+                else { try db.begin() }
+            match r {
+                .Ok(_) => results.push(kit.dict([("ok", kit.boolean(true))])),
+                .Err(e) => results.push(kit.dict([("error", kit.texts([e.kind, e.message]))])),
+            }
+            continue
+        }
+        let sql = op.at("sql").as_text()
+        let params = op.at("params").items()
+        let r: Result<store.sqlite.Exec, store.sqlite.Error> = try db.execute(sql, params)
+        match r {
+            .Ok(exec) => {
+                let rows: Vec<kit.Value> = []
+                for row in exec.rows { rows.push(kit.Value.Dict { dict: row.clone() }) }
+                results.push(kit.dict([
+                    ("rows", kit.list(move rows)),
+                    ("changes", kit.int(exec.changes)),
+                    ("last", kit.int(exec.last_insert_rowid)),
+                ]))
+            },
+            .Err(e) => results.push(kit.dict([("error", kit.texts([e.kind, e.message]))])),
+        }
+    }
+    kit.dumps(kit.dict([("results", kit.list(move results))]))
+}
+
+fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let q = kit.loads(line) ?? kit.Value.Null
+    let op = q.at("op").as_text()
+    if op == "sqlite" {
+        let path = q.at("path").as_text()
+        let mode = q.at("mode").as_text()
+        let ops = q.at("ops").items()
+        if mode == "ro" {
+            let db = store.sqlite.open(path) catch { e => return jerr(e.kind, e.message) }
+            defer store.sqlite.Db.close(move db)
+            return run_sqlite(mut db, ops)
+        }
+        if mode == "immutable" {
+            let db = store.sqlite.open_immutable(path) catch { e => return jerr(e.kind, e.message) }
+            defer store.sqlite.Db.close(move db)
+            return run_sqlite(mut db, ops)
+        }
+        let db = store.sqlite.open_rw(path) catch { e => return jerr(e.kind, e.message) }
+        defer store.sqlite.Db.close(move db)
+        return run_sqlite(mut db, ops)
+    }
+    if op == "yaml_load" {
+        let r = store.yaml.load(q.at("text").as_text()) catch { e => return jerr(e.kind, e.message) }
+        return kit.dumps(enc_yaml(r))
+    }
+    if op == "yaml_dump" {
+        let v = dec_yaml(q.at("value")) catch { e => return jerr(e.kind, e.message) }
+        let opts = q.at("opts")
+        let dump_opts = store.yaml.Dump {
+            sort_keys: opts.at("sort_keys").truthy(),
+            allow_unicode: opts.at("allow_unicode").truthy(),
+            width: opts.at("width").as_i64().to_u64(),
+        }
+        let text = store.yaml.dump(v, dump_opts) catch { e => return jerr(e.kind, e.message) }
+        return kit.dumps(kit.dict([("text", kit.text(text))]))
+    }
+    if op == "toml_parse" {
+        let v = store.toml.parse(q.at("text").as_text()) catch { e => return jerr(e.kind, e.message) }
+        return kit.dumps(v)
+    }
+    if op == "toml_set" {
+        let text = q.at("text").as_text()
+        let path = q.at("path").as_text()
+        let mode = q.at("mode").as_text()
+        let r: Result<str, store.toml.Error> = if mode == "string" { try store.toml.set_string(text, path, q.at("value").as_text()) }
+            else if mode == "int" { try store.toml.set_int(text, path, q.at("value").as_i64()) }
+            else if mode == "bool" { try store.toml.set_bool(text, path, q.at("value").truthy()) }
+            else if mode == "float" { try store.toml.set_float(text, path, q.at("value").as_f64()) }
+            else { try store.toml.set_value(text, path, q.at("value").as_text()) }
+        match r {
+            .Ok(out) => return kit.dumps(kit.dict([("text", kit.text(out))])),
+            .Err(e) => return jerr(e.kind, e.message),
+        }
+    }
+    if op == "zip_read" {
+        let a = store.zip.read(q.at("path").as_text()) catch { e => return jerr(e.kind, e.message) }
+        let names = a.names()
+        let infos = a.infos()
+        let out: Vec<kit.Value> = []
+        for i in 0..names.len() {
+            let data = a.bytes(names[i].clone()) catch { e => return jerr(e.kind, e.message) }
+            let method = match infos[i].method { .Stored => "stored", .Deflated => "deflated" }
+            out.push(kit.dict([("name", kit.text(names[i].clone())), ("method", kit.text(method)), ("data", kit.text(encode_hex(data)))]))
+        }
+        return kit.dumps(kit.dict([("entries", kit.list(move out))]))
+    }
+    if op == "zip_create" {
+        let a = store.zip.new()
+        let entries = q.at("entries").items()
+        for i in 0..entries.len() {
+            let e = entries[i].clone()
+            let name = e.at("name").as_text()
+            let data = decode_hex(e.at("data").as_text())
+            let method = if e.at("method").as_text() == "stored" { store.zip.Method.Stored } else { store.zip.Method.Deflated }
+            a.put(name, data, method) catch { er => return jerr(er.kind, er.message) }
+        }
+        a.write(q.at("path").as_text()) catch { er => return jerr(er.kind, er.message) }
+        return kit.dumps(kit.dict([("ok", kit.boolean(true))]))
+    }
+    if op == "zip_extract" {
+        let a = store.zip.read(q.at("path").as_text()) catch { e => return jerr(e.kind, e.message) }
+        a.extract(q.at("dir").as_text()) catch { e => return jerr(e.kind, e.message) }
+        return kit.dumps(kit.dict([("ok", kit.boolean(true))]))
+    }
+    jerr("ValueError", "unknown op: $op")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    try {
+        let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?.view_of())
+        let out = ""
+        for line in input.split("\n") {
+            if !line.is_empty() {
+                out.push(answer(line))
+                out.push("\n")
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
