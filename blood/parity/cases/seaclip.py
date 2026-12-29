@@ -151,6 +151,8 @@ GROUPS = [
         ["--url", "http://127.0.0.1:1", "scheduler", "add", "--name", "n", "--cron", "c"],
         ["--url", "http://127.0.0.1:1", "scheduler", "sync", "s"],
         ["--json", "--url", "http://127.0.0.1:1", "activity", "list"],
+        ["--json", "--url", "http://[::1]:1", "issue", "list"],
+        ["--url", "http://[::1]:1", "server", "health"],
     ]),
     ("issue and pipeline walk", [
         ("call", reset),
@@ -252,6 +254,8 @@ GROUPS = [
     ]),
     ("query strings and request bodies", [
         *both(*M("echo"), "issue", "list", "--status", "backlog", "--priority", "ñ 🗺️", "--search", "a b&c=d/e", "--limit", "2"),
+        *both(*M("echo"), "issue", "list", "--limit", "99999999999999999999"),
+        *both(*M("echo"), "issue", "list", "--limit", "-99999999999999999999"),
         *both(*M("echo"), "server", "health"),
         *both(*M("echobody"), "issue", "create", "--title", "ñ 🗺️ \"q\"", "--description", "l1\nl2", "--priority", "high"),
         *both(*M("echobody"), "issue", "move", "iss ñ/1", "--column", "done 🗺️"),
@@ -300,6 +304,8 @@ GROUPS = [
         ["--json", "--url", P, "activity", "list", "--limit", "0"],
         ["--json", "--url", P, "activity", "list", "--limit", "-1"],
         ["--json", "--url", P, "activity", "list", "--limit", "100"],
+        *both("--url", P, "activity", "list", "--limit", "99999999999999999999"),
+        *both("--url", P, "activity", "list", "--limit", "-99999999999999999999"),
         ["--url", P, "activity", "list", "--limit", "2"],
         ("stdin", "texto que se ignora\n"),
         ["--json", "--url", P, "agent", "list"],

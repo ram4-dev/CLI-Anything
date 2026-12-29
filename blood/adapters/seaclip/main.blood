@@ -226,7 +226,7 @@ fn split_base(base: str) -> (str, str, str, str) {
     let port = default_port.clone()
     if hostport.starts_with("[") {
         if (try hostport.find("]")) is .Ok(close) {
-            host = hostport[0..close + 1u64].clone()
+            host = hostport[1u64..close].clone()
             if close + 1u64 < hostport.len() && hostport.byte(close + 1u64) == ':' {
                 port = hostport[close + 2u64..hostport.len()].clone()
             }
@@ -409,9 +409,11 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             if !priority.is_empty() { d.set("priority", kit.text(priority)) }
             let search = inv.text("search")
             if !search.is_empty() { d.set("search", kit.text(search)) }
-            match inv.opt_int("limit") {
-                .Some(n) => if n != 0 { d.set("limit", kit.int(n)) },
-                .None => (),
+            // An integer outside i64 goes on the wire as its digits, as Python's requests encodes it.
+            match inv.args.at("limit") {
+                .Big { digits } => d.set("limit", kit.Value.Big { digits: digits.clone() }),
+                .Int { value } => if value != 0 { d.set("limit", kit.int(value)) },
+                _ => (),
             }
             let params = if d.is_empty() { kit.Value.Null } else { kit.Value.Dict { dict: d } }
             let issues = match (try api(base, "GET", "/api/issues", params, .Null)) {
@@ -576,6 +578,10 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             human(skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored))
         },
         "activity list" => {
+            // SQLite takes no integer outside i64; CPython's sqlite3 raises OverflowError before running it.
+            if inv.args.at("limit") is .Big(_) {
+                return err_out(kit.Fail { kind: "OverflowError", message: "Python int too large to convert to SQLite INTEGER" }, as_json, "Failed to list activity", colored)
+            }
             let limit = match inv.opt_int("limit") { .Some(n) => n, .None => 20 }
             let activities = match (try list_activity(limit)) {
                 .Ok(v) => v,
