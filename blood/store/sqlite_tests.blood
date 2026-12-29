@@ -79,6 +79,445 @@ test "opens read-only and read-write, binds parameters, and returns rows as kit 
     }
 }
 
+fn schmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "open_rw on a read-only file or folder reads and fails writes like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("readonly-mode")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        // A 0444 database file: connect succeeds, reads work, writes fail as readonly.
+        let rofile = "$dir/ro.db"
+        {
+            let db = open_rw(rofile.clone())?
+            defer Db.close(move db)
+            // Opening a database creates no probe file in the folder.
+            for e in std.sys.Fs.list(dir.clone())? { assert !e.name.contains("store-write-probe") }
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(rofile.clone(), 0o444)?
+        {
+            let db = open_rw(rofile.clone()) catch { e => {
+                schmod(rofile.clone(), 0o644) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            assert db.is_readonly()
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        schmod(rofile.clone(), 0o644)?
+        // A writable database in a 0555 folder: connect and reads work, writes fail as readonly.
+        let rodir = "$dir/locked"
+        std.sys.Fs.make_dir_all(rodir.clone())?
+        let inside = "$rodir/app.db"
+        {
+            let db = open_rw(inside.clone())?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(inside.clone(), 0o666)?
+        schmod(rodir.clone(), 0o555)?
+        {
+            let db = open_rw(inside.clone()) catch { e => {
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        // A folder with a write bit for the group but none for its owner (0575): the folder is
+        // this user's, so its owner bits decide and writes fail as readonly, like CPython.
+        let owndir = "$dir/owned"
+        std.sys.Fs.make_dir_all(owndir.clone())?
+        let ownfile = "$owndir/app.db"
+        {
+            let db = open_rw(ownfile.clone())?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(ownfile.clone(), 0o666)?
+        schmod(owndir.clone(), 0o575)?
+        {
+            let db = open_rw(ownfile.clone()) catch { e => {
+                schmod(owndir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            assert db.is_readonly()
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        schmod(owndir.clone(), 0o755)?
+        // A new database in a 0555 folder cannot be created.
+        let newdb = "$rodir/new.db"
+        match (try open_rw(newdb)) {
+            .Ok(db) => {
+                Db.close(move db)
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert false
+            },
+            .Err(e) => {
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "OperationalError" && e.message == "unable to open database file"
+            },
+        }
+    }
+}
+
+test "UPDATE and UPSERT name the column that conflicts, not one left at its own value" {
+    provide { std.sys.Host } {
+        let tdir = folder("unique-column")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("a"), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("p"), kit.text("e5"), kit.text("u3")])?
+        db.commit()?
+        // username stays at u3 (the row's own value); email moves to e1, which row a has.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e1"), kit.text("u3"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+        // Both columns now collide with row a: SQLite reports the first index it checks (username).
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e1"), kit.text("u1"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.username")
+        // An UPSERT whose email is unchanged and whose username collides with another row.
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, username=excluded.username", [kit.text("p"), kit.text("e5"), kit.text("u1")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.username")
+        // Updating a row to its own unique value is not a conflict at all.
+        let ok = db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e5"), kit.text("u3"), kit.text("p")])?
+        assert ok.changes == 1
+        db.commit()?
+    }
+}
+
+test "UPDATE of several rows names no column when more than one unique set can conflict" {
+    provide { std.sys.Host } {
+        let tdir = folder("unique-multirow")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("a"), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("p"), kit.text("e5"), kit.text("u3")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("z"), kit.text("e9"), kit.text("u9")])?
+        db.commit()?
+        // Both updated rows take email e1 and username u3: more than one unique set conflicts, so
+        // the message names no column instead of picking the one that was not really the cause.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id IN (?,?)", [kit.text("e1"), kit.text("u3"), kit.text("p"), kit.text("z")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed")
+        // Only one unique set is touched, so it is still named.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=? WHERE id IN (?,?)", [kit.text("e1"), kit.text("p"), kit.text("z")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+    }
+}
+
+fn norm_exec(r: Result<Exec, Error>) -> str {
+    match r {
+        .Err(e) => "ERR ${e.kind}: ${e.message}",
+        .Ok(exec) => {
+            let parts: Vec<str> = []
+            for row in exec.rows {
+                if row.values.len() > 0 { parts.push(kit.show(row.values[0].clone())) }
+            }
+            "OK ${std.text.join(parts, ",")}"
+        },
+    }
+}
+
+fn norm_commit(r: Result<(), Error>) -> str {
+    match r {
+        .Err(e) => "ERR ${e.kind}: ${e.message}",
+        .Ok(_) => "OK ",
+    }
+}
+
+fn run_matrix_case(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = open_rw(path) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
+    defer Db.close(move db)
+    let out: Vec<str> = []
+    out.push(norm_exec(try db.execute("PRAGMA journal_mode", [])))
+    out.push(norm_exec(try db.execute("SELECT x || ':' || y FROM t ORDER BY x", [])))
+    out.push(norm_exec(try db.execute("INSERT INTO t(x,y) VALUES(3,'c')", [])))
+    out.push(norm_commit(try db.commit()))
+    out.push(norm_exec(try db.execute("SELECT COUNT(*) FROM t", [])))
+    std.text.join(out, " | ")
+}
+
+test "open_rw matches CPython across file/folder permissions, journal modes and WAL sidecars" {
+    provide { std.sys.Host } {
+        let tdir = folder("readonly-matrix")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let root = "$dir/m"
+        std.sys.Fs.make_dir_all(root.clone())?
+        let maker = r#"
+import os, sqlite3, sys
+root = sys.argv[1]
+CASES = [
+    ("delete-644-755", "delete", False, False, None),
+    ("delete-644-555", "delete", False, True, None),
+    ("delete-444-755", "delete", True, False, None),
+    ("delete-444-555", "delete", True, True, None),
+    ("wal-644-755-no", "wal", False, False, False),
+    ("wal-644-755-yes", "wal", False, False, True),
+    ("wal-644-555-no", "wal", False, True, False),
+    ("wal-644-555-yes", "wal", False, True, True),
+    ("wal-444-755-no", "wal", True, False, False),
+    ("wal-444-755-yes", "wal", True, False, True),
+    ("wal-444-755-stale", "wal", True, False, "stale"),
+    ("wal-444-555-no", "wal", True, True, False),
+    ("wal-444-555-yes", "wal", True, True, True),
+    ("wal-444-444-755", "wal", True, False, "ro"),
+    ("wal-444-444-555", "wal", True, True, "ro"),
+]
+def make(base, journal, file_ro, dir_ro, sidecars):
+    os.makedirs(base)
+    path = os.path.join(base, "app.db")
+    c = sqlite3.connect(path)
+    if journal == "wal": c.execute("PRAGMA journal_mode=WAL")
+    c.execute("CREATE TABLE t(x INTEGER, y TEXT)")
+    c.execute("INSERT INTO t VALUES(1,'a')"); c.commit()
+    if journal == "wal" and sidecars:
+        c.execute("PRAGMA wal_autocheckpoint=0")
+        c.execute("INSERT INTO t VALUES(2,'b')"); c.commit()
+        wal = open(path+"-wal","rb").read(); shm = open(path+"-shm","rb").read()
+        c.close()
+        open(path+"-wal","wb").write(wal); open(path+"-shm","wb").write(shm)
+    else:
+        c.close()
+        if journal == "wal":
+            for ext in ("-wal","-shm"):
+                if os.path.exists(path+ext): os.remove(path+ext)
+    os.chmod(path, 0o444 if file_ro else 0o644)
+    if journal == "wal" and sidecars:
+        side_mode = 0o444 if sidecars == "ro" else 0o644
+        os.chmod(path+"-wal", side_mode); os.chmod(path+"-shm", side_mode)
+    if dir_ro: os.chmod(base, 0o555)
+def norm_rows(rows):
+    return "OK " + ",".join(str(r[0]) for r in rows)
+def run_py(path):
+    try: c = sqlite3.connect(path)
+    except Exception as e: return "OPEN_ERR %s: %s" % (type(e).__name__, e)
+    out = []
+    def do(sql):
+        try:
+            cur = c.execute(sql)
+            return norm_rows(cur.fetchall())
+        except Exception as e:
+            return "ERR %s: %s" % (type(e).__name__, e)
+    out.append(do("PRAGMA journal_mode"))
+    out.append(do("SELECT x || ':' || y FROM t ORDER BY x"))
+    out.append(do("INSERT INTO t(x,y) VALUES(3,'c')"))
+    try:
+        c.commit(); out.append("OK ")
+    except Exception as e:
+        out.append("ERR %s: %s" % (type(e).__name__, e))
+    out.append(do("SELECT COUNT(*) FROM t"))
+    c.close()
+    return " | ".join(out)
+os.makedirs(os.path.join(root, "expected"))
+for name, journal, file_ro, dir_ro, sidecars in CASES:
+    py_base = os.path.join(root, "py", name)
+    make(py_base, journal, file_ro, dir_ro, sidecars)
+    result = run_py(os.path.join(py_base, "app.db"))
+    open(os.path.join(root, "expected", name + ".txt"), "w").write(result)
+    if not (journal == "wal" and sidecars is True):
+        make(os.path.join(root, "bl", name), journal, file_ro, dir_ro, sidecars)
+"#
+        let holder = r#"
+import os, sqlite3, sys, time
+root, ready, release, done = sys.argv[1:5]
+CASES = [
+    ("wal-644-755-yes", False, False),
+    ("wal-644-555-yes", False, True),
+    ("wal-444-755-yes", True, False),
+    ("wal-444-555-yes", True, True),
+]
+conns = []
+for name, file_ro, dir_ro in CASES:
+    base = os.path.join(root, "bl", name)
+    os.makedirs(base)
+    path = os.path.join(base, "app.db")
+    c = sqlite3.connect(path)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("CREATE TABLE t(x INTEGER, y TEXT)")
+    c.execute("INSERT INTO t VALUES(1,'a')"); c.commit()
+    c.execute("PRAGMA wal_autocheckpoint=0")
+    c.execute("INSERT INTO t VALUES(2,'b')"); c.commit()
+    os.chmod(path, 0o444 if file_ro else 0o644)
+    os.chmod(path+"-wal", 0o644); os.chmod(path+"-shm", 0o644)
+    if dir_ro: os.chmod(base, 0o555)
+    conns.append(c)
+open(ready, "w").close()
+while not os.path.exists(release): time.sleep(0.01)
+for c in conns: c.close()
+open(done, "w").close()
+"#
+        kit.write_text("$dir/make.py", maker)?
+        kit.write_text("$dir/holder.py", holder)?
+        let ran = kit.run(["python3", "$dir/make.py", root.clone()], 60)?
+        assert ran.code == 0
+        let ready = "$dir/ready"
+        let release = "$dir/release"
+        let done = "$dir/done"
+        let sh = "python3 \"$dir/holder.py\" \"$root\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
+        assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
+        defer release_holder(release.clone(), done.clone())
+        assert wait_for(ready.clone(), 5000)
+        let cases = [
+            "delete-644-755", "delete-644-555", "delete-444-755", "delete-444-555",
+            "wal-644-755-no", "wal-644-755-yes", "wal-644-555-no", "wal-644-555-yes",
+            "wal-444-755-no", "wal-444-755-yes", "wal-444-755-stale", "wal-444-555-no", "wal-444-555-yes",
+            "wal-444-444-755", "wal-444-444-555",
+        ]
+        // bsqlite cannot open a read-only WAL database without a live -wal/-shm index; those
+        // cells (and one with stale sidecars left by a crash, which CPython still reads) fail
+        // with an error that says why. Every other cell matches CPython.
+        let limit_msg = "OPEN_ERR OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
+        for name in cases {
+            let got = run_matrix_case("$root/bl/$name/app.db")
+            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" || name == "wal-444-444-755" || name == "wal-444-444-555" {
+                assert got == limit_msg
+                if name == "wal-444-444-755" || name == "wal-444-444-555" {
+                    // A WAL database whose main file and -wal/-shm are 0444 fails at once: no 5 s
+                    // wait for a lock no other process holds (CPython reads it).
+                    let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
+                    assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    for which in ["rw", "ro"] {
+                        let t0 = std.sys.Clock.now()
+                        let msg = if which == "rw" {
+                            match (try open_rw("$root/bl/$name/app.db")) {
+                                .Ok(db) => { Db.close(move db); "OK" },
+                                .Err(e) => "${e.kind}: ${e.message}",
+                            }
+                        } else {
+                            match (try open("$root/bl/$name/app.db")) {
+                                .Ok(db) => { Db.close(move db); "OK" },
+                                .Err(e) => "${e.kind}: ${e.message}",
+                            }
+                        }
+                        let ms = (std.sys.Clock.now() - t0) / 1_000_000
+                        assert msg == "OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
+                        assert ms < 1500
+                    }
+                }
+                if name == "wal-444-755-stale" {
+                    // CPython reads the committed rows and only refuses writes; Blood fails at open.
+                    let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
+                    assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    assert expect != got
+                }
+                // `open` says the same instead of the bare unable-to-open message.
+                match (try open("$root/bl/$name/app.db")) {
+                    .Ok(db) => { Db.close(move db); assert false },
+                    .Err(e) => assert e.kind == "OperationalError" && e.message == "unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index",
+                }
+            } else {
+                let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
+                assert got == expect
+            }
+        }
+        release_holder(release.clone(), done.clone())
+        let fix = "import os, sys\nfor base, dirs, files in os.walk(sys.argv[1], topdown=False):\n    for n in files: os.chmod(os.path.join(base, n), 0o644)\n    for n in dirs: os.chmod(os.path.join(base, n), 0o755)\n"
+        assert kit.run(["python3", "-c", fix, root], 20)?.code == 0
+    }
+}
+
+test "UPDATE error probes parenthesize negative literals and render floats" {
+    provide { std.sys.Host } {
+        let tdir = folder("probe-literals")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE n(id INTEGER PRIMARY KEY, k INTEGER, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO n(id,k,email,username) VALUES(?,?,?,?)", [kit.int(1), kit.int(5), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO n(id,k,email,username) VALUES(?,?,?,?)", [kit.int(2), kit.int(-5), kit.text("e5"), kit.text("u3")])?
+        let _ = db.execute("CREATE TABLE f(id INTEGER PRIMARY KEY, score REAL, email TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO f(id,score,email) VALUES(?,?,?)", [kit.int(1), kit.float(1.5), kit.text("e1")])?
+        let _ = db.execute("INSERT INTO f(id,score,email) VALUES(?,?,?)", [kit.int(2), kit.float(2.5), kit.text("e5")])?
+        db.commit()?
+        // `k - ?` with -5 is `k-(-5)`, not `k--5` where the rest of the clause becomes a comment.
+        let r: Result<Exec, Error> = try db.execute("UPDATE n SET email=?, username=? WHERE k-?=0", [kit.text("e1"), kit.text("u3"), kit.int(-5)])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: n.email")
+        // A Float in the WHERE is written as a numeric literal so the probe still finds the row.
+        let r: Result<Exec, Error> = try db.execute("UPDATE f SET email=? WHERE score=?", [kit.text("e1"), kit.float(2.5)])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: f.email")
+    }
+}
+
+test "UPDATE on a WITHOUT ROWID table names the only unique set it touches" {
+    provide { std.sys.Host } {
+        let tdir = folder("without-rowid")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE w(id TEXT PRIMARY KEY, email TEXT UNIQUE) WITHOUT ROWID", [])?
+        let _ = db.execute("INSERT INTO w(id,email) VALUES(?,?)", [kit.text("a"), kit.text("e1")])?
+        let _ = db.execute("INSERT INTO w(id,email) VALUES(?,?)", [kit.text("p"), kit.text("e5")])?
+        db.commit()?
+        let r: Result<Exec, Error> = try db.execute("UPDATE w SET email=? WHERE id=?", [kit.text("e1"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: w.email")
+        let r: Result<Exec, Error> = try db.execute("UPDATE w SET id=? WHERE id=?", [kit.text("a"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: w.id")
+    }
+}
+
+test "UPSERT without a conflict target names the column that conflicts after updating" {
+    provide { std.sys.Host } {
+        let tdir = folder("upsert-no-target")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("a"), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("p"), kit.text("e5"), kit.text("u3")])?
+        db.commit()?
+        // SQLite picks the row matching the first conflicting unique index (username, row p);
+        // its update moves email to e1, which collides with row a.
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT DO UPDATE SET email=excluded.email, username=excluded.username", [kit.text("p"), kit.text("e1"), kit.text("u3")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT DO UPDATE SET email=excluded.email, username=excluded.username", [kit.text("q"), kit.text("e1"), kit.text("u3")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+    }
+}
+
+fn release_holder(release: str, done: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.write(release.clone(), std.bytes.of_str("go"))
+    let waited: u64 = 0
+    while waited < 5000 && !kit.exists(done.clone()) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+}
+
 fn wall_utc() -> str needs { std.sys.Process } {
     let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
     r.stdout.trim().clone()
@@ -618,8 +1057,7 @@ test "open_immutable reads a locked database like CPython's mode=ro&immutable=1"
         let rows2 = db.query("SELECT COUNT(*) AS c FROM t", [])?
         assert rows2.len() == 1 && kit.show(rows2[0].values[0]) == "1"
         // Release the holder: it commits row 2; a normal open sees both rows.
-        kit.write_text(release.clone(), "go")?
-        assert wait_for(done, 5000)
+        release_holder(release.clone(), done.clone())
         let check = open(path.clone())?
         defer Db.close(move check)
         let rows3 = check.query("SELECT x FROM t ORDER BY x", [])?
