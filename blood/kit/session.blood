@@ -18,7 +18,7 @@ pub fn load_session(dir: str) -> Value needs { std.sys.Fs } fails { Fail } {
 
 /// Replaces session.json whole: the poller, the viewer and the commands read it at any time.
 pub fn write_session(dir: str, v: Value) needs { std.sys.Fs } fails { Fail } {
-    std.sys.Fs.write_atomic("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
+    std.sys.write_text("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
 }
 
 /// Merges dicts recursively into `into`.

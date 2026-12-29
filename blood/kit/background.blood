@@ -8,6 +8,14 @@ const SIGTERM: i32 = 15
 /// `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere. Empty means its identity couldn't be read, so it isn't ours.
 pub struct Child { pid: u64, start: str }
 
+/// The four states of a session's poller record, decided in one place (`process_state`):
+/// - `Ours`: the record's pid is alive and its own marker (`process_start_pid` = pid, `process_start` = current start).
+/// - `Unmarked`: the record's pid is alive but has no own marker (missing, or a marker for another pid): busy, not
+///   signalled, warned on stop.
+/// - `Reused`: the record has our marker for its pid, but the process at that pid has another start time: nothing.
+/// - `Dead`: the record's pid isn't alive: nothing.
+pub enum ProcessState { Ours, Unmarked, Reused, Dead }
+
 /// The process id in `v`, when it can be one.
 pub fn process_id(v: Value) -> Option<u64> {
     let n: Option<Value> = try to_int(v)
@@ -90,7 +98,26 @@ pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs }
     false
 }
 
-/// The child described by a session record with `pid` and `process_start`, or Null when it doesn't carry them.
+/// Classifies a session's poller record into the four states above. The marker belongs to `process_start_pid`; a
+/// marker for another pid is no own marker.
+pub fn process_state(record: Value) -> ProcessState needs { std.sys.Process, std.sys.Fs } {
+    if !(record is .Dict(_)) { return .Dead }
+    let .Some(pid) = process_id(record.at("pid")) else { return .Dead }
+    if !alive(pid) { return .Dead }
+    let stored = record.at("process_start")
+    if !(stored is .Str(_)) { return .Unmarked }
+    let start = stored.as_text()
+    if start.is_empty() { return .Unmarked }
+    let .Some(marker_pid) = process_id(record.at("process_start_pid")) else { return .Unmarked }
+    if marker_pid != pid { return .Unmarked }
+    match start_of(pid) {
+        .Some(current) => if current == start { .Ours } else { .Reused },
+        .None => .Unmarked,
+    }
+}
+
+/// The child described by a session record with `pid` and its own `process_start`/`process_start_pid`, or Null when it
+/// doesn't carry them.
 pub fn child_of(record: Value) -> Option<Child> {
     if !(record is .Dict(_)) { return .None }
     let .Some(pid) = process_id(record.at("pid")) else { return .None }
@@ -98,6 +125,8 @@ pub fn child_of(record: Value) -> Option<Child> {
     if !(stored is .Str(_)) { return .None }
     let start = stored.as_text()
     if start.is_empty() { return .None }
+    let .Some(marker_pid) = process_id(record.at("process_start_pid")) else { return .None }
+    if marker_pid != pid { return .None }
     .Some(Child { pid, start })
 }
 

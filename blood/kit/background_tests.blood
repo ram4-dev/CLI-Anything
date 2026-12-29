@@ -71,9 +71,10 @@ test "a session record without process_start is not taken as ours" {
     provide { std.sys.Host } {
         let pid = int(std.sys.Process.pid().to_i64())
         let no_start = child_of(dict([("pid", pid.clone()), ("command", texts(["/bin/sleep", "30"]))]))
-        let wrong_start = child_of(dict([("pid", pid), ("process_start", text("not-this-start"))]))
+        let no_marker_pid = child_of(dict([("pid", pid.clone()), ("process_start", text("x"))]))
+        let wrong_start = child_of(dict([("pid", pid.clone()), ("process_start", text("not-this-start")), ("process_start_pid", pid)]))
         let wrong_is_ours = if wrong_start is .Some(c) { c.is_ours() } else { true }
-        assert no_start.is_none() && !wrong_is_ours
+        assert no_start.is_none() && no_marker_pid.is_none() && !wrong_is_ours
     }
 }
 

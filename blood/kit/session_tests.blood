@@ -24,6 +24,12 @@ fn session_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Ran
     dir
 }
 fn discard_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+fn session_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, mode)?
+}
+fn session_mode(path: str) -> u32 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.mode.to_u32() & 0o777 } else { 0 } }
 fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
 fn wait_file(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let waited: u64 = 0
@@ -88,9 +94,10 @@ test "two writers at once keep every update and every read sees whole JSON" {
         defer discard_tree(dir)
         write_session(dir, dict([("seed", text("x"))]))?
         let before = std.sys.Fs.stat("$dir/session.json")?.inode
+        session_chmod("$dir/session.json", 0o600)?
         update_session(dir, dict([("seed", text("x"))]))?
         let after = std.sys.Fs.stat("$dir/session.json")?.inode
-        let replaced = before != after
+        let replaced = before != after && session_mode("$dir/session.json") == 0o600
         let count: u64 = 12
         let ran = std.tasks.all_n(3, 3, { i => if i == 2 { read_reader(dir, 200) } else { update_writer(dir, if i == 0 { "a" } else { "b" }, count) } })
         let all = match ran { .Ok(xs) => xs.len() == 3 && xs[0] && xs[1] && xs[2], .Err(_) => false }

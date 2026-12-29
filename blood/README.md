@@ -13,6 +13,22 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 `fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0, using the fake `npx` of the parity suite so it never touches npm or the network; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
 
+### Background processes and live sessions
+`kit.process_state(record)` classifies the `poller` record of a live session in one place; `preview live status`,
+`preview live start` and `preview live stop` read it:
+
+| State | Record | `status` running | `live start` | `live stop` |
+|---|---|---|---|---|
+| `Ours` | `pid` alive; `process_start_pid` is that pid and `process_start` is its current start | `true` | doesn't launch | signals it |
+| `Unmarked` | `pid` alive without an own marker (missing, or a marker for another pid) | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
+| `Reused` | own marker for that pid, but the process at the pid has another start | `false` | launches a new one | leaves it, no warning |
+| `Dead` | `pid` not alive | `false` | launches a new one | nothing |
+
+The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat writes both together with `pid`.
+`kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
+around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
+`kit` use `std.sys.write_text`, which keeps the existing file's mode (and `save_project` also keeps links and mode).
+
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
 
 | where | Python | Blood |

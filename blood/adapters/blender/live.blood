@@ -30,16 +30,10 @@ fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.s
     if kit.is_file(kit.trajectory_path(dir)) { v.set("_trajectory_path", kit.text(kit.trajectory_path(dir))) }
     v
 }
-fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if kit.child_of(poller) is .Some(c) { c.running() } else { false }
-}
-/// Busy means ours, or alive without a start marker. A mismatched marker is not a poller.
-fn poller_busy(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if kit.child_of(poller) is .Some(c) { c.is_ours() } else { kit.record_alive(poller) }
-}
-fn poller_unverified(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
-    kit.child_of(poller).is_none() && kit.record_alive(poller)
-}
+fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Ours }
+/// Busy means ours, or alive without an own marker. A marker for another process (reused pid) is nothing.
+fn poller_busy(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Ours | .Unmarked }
+fn poller_unverified(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Unmarked }
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
@@ -173,8 +167,11 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let v = live_status(s, recipe, root)?
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
-    let ended = if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
-    let left_unverified = poller_unverified(poller)
+    let state = kit.process_state(poller)
+    let ended = if state is .Ours {
+        if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
+    } else { false }
+    let left_unverified = state is .Unmarked
     poller.set("running", kit.boolean(false))
     poller.set("stopped_at", now.clone())
     poller.set("last_exit_reason", kit.text("manual-stop"))
@@ -215,7 +212,7 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?
     let pid = kit.int(child.pid.to_i64())
-    kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone()))]))]))?
+    kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone())), ("process_start_pid", kit.int(child.pid.to_i64()))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])
 }
 fn spawn_viewer(dir: str, refresh: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
@@ -231,7 +228,8 @@ fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let v = kit.load_session(dir)?
     let now = kit.text(kit.now_utc())
     if !v.truthy() { return kit.lit(r#"{"action": "exit", "reason": "missing-session"}"#) }
-    let beat = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("last_heartbeat", now.clone()), ("process_start", kit.text(kit.self_start()))])
+    let my_pid = std.sys.Process.pid().to_u64()
+    let beat = kit.dict([("pid", kit.uint(my_pid)), ("running", kit.boolean(true)), ("last_heartbeat", now.clone()), ("process_start", kit.text(kit.self_start())), ("process_start_pid", kit.uint(my_pid))])
     for rule in [("status", "active", "session-status", "status"), ("live_mode", "poll", "live-mode", "mode")] {
         let found = kit.get(v, rule.0)?
         if found == kit.text(rule.1) { continue }

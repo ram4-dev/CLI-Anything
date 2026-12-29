@@ -21,25 +21,28 @@ test "a heartbeat from another pid writes its own pid and process start together
         let current = std.sys.Process.pid().to_u64()
         let pid_ok = poller.at("pid").as_i64() == current.to_i64()
         let start_ok = poller.at("process_start").as_text() == kit.self_start() && poller.at("process_start").as_text() != "old-start"
+        let marker_pid_ok = kit.process_id(poller.at("process_start_pid")) == .Some(current) && (kit.process_state(poller) is .Ours)
         let missing_project = action.at("action").as_text() == "idle"
         remove_dir(dir)
-        assert pid_ok && start_ok && missing_project
+        assert pid_ok && start_ok && marker_pid_ok && missing_project
     }
 }
 
-test "a live pid without process_start is busy but not ours; a mismatched start is nothing" {
+test "the four poller states" {
     provide { std.sys.Host } {
-        let pid = kit.uint(std.sys.Process.pid().to_u64())
+        let id = std.sys.Process.pid().to_u64()
+        let pid = kit.uint(id)
+        let dead_id = 2147483646
+        let ours = kit.dict([("pid", pid.clone()), ("process_start", kit.text(kit.start_of(id) ?? "")), ("process_start_pid", pid.clone())])
         let bare = kit.dict([("pid", pid.clone()), ("command", kit.texts(["/bin/true"]))])
-        let busy = poller_busy(bare)
-        let ours = poller_running(bare)
-        let unverifiable = kit.child_of(bare).is_none()
-        let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("command", kit.texts(["/bin/true"]))])
-        let stale_busy = poller_busy(stale)
-        let stale_ours = poller_running(stale)
-        let stale_known = kit.child_of(stale).is_some()
-        assert busy && !ours && unverifiable
-        assert !stale_busy && !stale_ours && stale_known
+        let other = kit.dict([("pid", pid.clone()), ("process_start", kit.text("another-start")), ("process_start_pid", kit.uint(id + 1))])
+        let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(id))])
+        let dead = kit.dict([("pid", kit.uint(dead_id)), ("process_start", kit.text("x")), ("process_start_pid", kit.uint(dead_id))])
+        assert kit.process_state(ours) is .Ours && poller_running(ours) && poller_busy(ours) && !poller_unverified(ours)
+        assert kit.process_state(bare) is .Unmarked && !poller_running(bare) && poller_busy(bare) && poller_unverified(bare)
+        assert kit.process_state(other) is .Unmarked && !poller_running(other) && poller_busy(other) && poller_unverified(other) && kit.child_of(other).is_none()
+        assert kit.process_state(stale) is .Reused && !poller_running(stale) && !poller_busy(stale) && !poller_unverified(stale) && kit.child_of(stale).is_some()
+        assert kit.process_state(dead) is .Dead && !poller_running(dead) && !poller_busy(dead) && !poller_unverified(dead)
     }
 }
 
@@ -88,7 +91,7 @@ test "stopping with a mismatched start leaves no false warning" {
         kit.make_dirs(dir)?
         kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
             ("status", kit.text("active")), ("live_mode", kit.text("poll")),
-            ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(false)), ("process_start", kit.text("not-this-start")), ("command", kit.texts(["foreign"]))]))]))?
+            ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(false)), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(std.sys.Process.pid().to_u64())), ("command", kit.texts(["foreign"]))]))]))?
         let stopped = live_stop(s, "quick", .Some(root.clone()))?
         let warned = stopped.has("warning")
         let not_terminated = !stopped.at("poller").at("terminated").truthy()

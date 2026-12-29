@@ -4,7 +4,7 @@
 Run with the isolated Python that has the harness in PYTHONPATH:
   tools/py.sh --pythonpath "$PWD/../blender/agent-harness" python parity/blender_live_cross.py
 """
-import glob, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+import concurrent.futures, glob, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOOD = ROOT / "dist" / "cli-anything-blender"
@@ -18,8 +18,8 @@ sessions = []
 temps = []
 failed = []
 
-def check(what, ok):
-    print(("✔" if ok else "✖"), what)
+def check(what, ok, detail=""):
+    print(("✔" if ok else "✖"), what, detail if not ok else "")
     if not ok: failed.append(what)
 
 def env_with(*paths):
@@ -37,13 +37,27 @@ def cli(cmd, *args, env=None, cwd=work):
         raise RuntimeError(f"{cmd} {args} exited {p.returncode}\n{p.stdout}\n{p.stderr}")
     return json.loads(p.stdout)
 
-def blood(env, *args, project=None):
+def ric(cmd, *args, env=None):
+    p = subprocess.run([str(x) for x in cmd] + list(args), cwd=work, env=env, capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout, p.stderr
+
+def blood_raw(env, *args, project=None):
     a = ["--json"] + (["--project", str(project)] if project else []) + list(args)
-    return cli([BLOOD], *a, env=env)
+    return ric([BLOOD], *a, env=env)
+
+def python_raw(env, *args, project=None):
+    a = ["--json"] + (["--project", str(project)] if project else []) + list(args)
+    return ric([sys.executable, "-m", "cli_anything.blender.blender_cli"], *a, env=env)
+
+def blood(env, *args, project=None):
+    rc, out, err = blood_raw(env, *args, project=project)
+    if rc != 0: raise RuntimeError(f"blood {args} exited {rc}\n{out}\n{err}")
+    return json.loads(out)
 
 def python_cli(env, *args, project=None):
-    a = ["--json"] + (["--project", str(project)] if project else []) + list(args)
-    return cli([sys.executable, "-m", "cli_anything.blender.blender_cli"], *a, env=env)
+    rc, out, err = python_raw(env, *args, project=project)
+    if rc != 0: raise RuntimeError(f"python {args} exited {rc}\n{out}\n{err}")
+    return json.loads(out)
 
 def read_session(session_dir):
     return json.loads((pathlib.Path(session_dir) / "session.json").read_text())
@@ -87,8 +101,9 @@ def forget_processes():
         try:
             poller = read_session(d).get("poller", {})
             pid = poller.get("pid")
+            stored_pid = poller.get("process_start_pid")
             stored = poller.get("process_start")
-            if pid and stored and alive(pid) and start_marker(pid) == stored:
+            if pid and stored_pid == pid and stored and alive(pid) and start_marker(pid) == stored:
                 os.kill(int(pid), signal.SIGKILL)
         except Exception:
             pass
@@ -96,6 +111,106 @@ def forget_processes():
         if c.poll() is None:
             c.kill()
             c.wait()
+
+def wait_no_pollers(session_dir, timeout=1.5):
+    end = time.time() + timeout
+    while time.time() < end:
+        if not pollers(session_dir):
+            return True
+        time.sleep(0.03)
+    return not pollers(session_dir)
+
+def turn_sequences(only_sample):
+    impls = ("python", "blood")
+    actions = ("start", "stop", "status")
+    all_seqs = [( (i1, a1), (i2, a2), (i3, a3) ) for i1 in impls for i2 in impls for i3 in impls
+                for a1 in actions for a2 in actions for a3 in actions]
+    if not only_sample:
+        return all_seqs
+    # Fixed sample in verify.sh; the full 216 run with --all-turns.
+    picks = [
+        (("blood","start"),("blood","stop"),("python","start")),
+        (("blood","start"),("blood","stop"),("python","start"))[:2] + (("blood","status"),),
+        (("blood","start"),("python","start"),("blood","stop")),
+        (("python","start"),("blood","status"),("blood","stop")),
+        (("python","start"),("blood","start"),("python","stop")),
+        (("blood","start"),("python","stop"),("python","start")),
+        (("python","start"),("python","stop"),("blood","start")),
+        (("blood","start"),("python","status"),("python","stop")),
+        (("blood","start"),("blood","stop"),("blood","start")),
+        (("python","start"),("blood","stop"),("blood","status")),
+        (("blood","start"),("python","start"),("python","status")),
+        (("blood","stop"),("python","start"),("blood","start")),
+    ]
+    return list(dict.fromkeys(picks))
+
+def run_turn_sequence(idx, seq):
+    env = env_with(FAKE)
+    root = box / f"turns-{idx}"
+    proj = work / "turns.json"
+    session_dir = None
+    problems = []
+    for step, (impl, action) in enumerate(seq):
+        if action == "start":
+            args = ["preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)]
+        elif action == "stop":
+            args = ["preview", "live", "stop", "--root-dir", str(root)]
+        else:
+            args = ["preview", "live", "status", "--root-dir", str(root)]
+        fn = python_raw if impl == "python" else blood_raw
+        rc, out, err = fn(env, *args, project=proj)
+        data = None
+        if rc == 0 and out.strip():
+            try: data = json.loads(out)
+            except Exception: problems.append(f"step {step} {impl} {action}: bad json")
+        if action == "start" and data and data.get("_session_dir"):
+            session_dir = data["_session_dir"]
+        if action == "start":
+            time.sleep(0.03)
+        if session_dir:
+            count = len(pollers(session_dir))
+            if count > 1:
+                problems.append(f"step {step} {impl} {action}: {count} pollers")
+            if action == "status" and rc == 0 and data is not None:
+                poller = read_session(session_dir).get("poller", {})
+                pid = poller.get("pid")
+                running = data.get("poller", {}).get("running") if isinstance(data.get("poller"), dict) else None
+                if impl == "python":
+                    expected = bool(pid and alive(pid))
+                else:
+                    running_ours = bool(pid and alive(pid) and poller.get("process_start_pid") == pid and poller.get("process_start") == start_marker(pid))
+                    expected = running_ours
+                if running is not expected:
+                    problems.append(f"step {step} {impl} status running={running} expected={expected}")
+    if session_dir:
+        last_stop = None
+        for i, (impl, action) in enumerate(seq):
+            if action == "stop": last_stop = i
+        start_after = last_stop is not None and any(a == "start" for _, a in seq[last_stop + 1:])
+        if last_stop is not None and not start_after:
+            if not wait_no_pollers(session_dir, 1.5):
+                problems.append("poller revived after last stop")
+            try:
+                if read_session(session_dir).get("status") != "stopped":
+                    problems.append("session not stopped after last stop")
+            except Exception:
+                problems.append("session missing after last stop")
+        # cleanup without direct signals: the harnesses' own stop
+        try:
+            blood(env, "preview", "live", "stop", "--root-dir", str(root), project=proj)
+        except Exception:
+            pass
+        time.sleep(0.1)
+        if pollers(session_dir):
+            try:
+                python_cli(env, "preview", "live", "stop", "--root-dir", str(root), project=proj)
+            except Exception:
+                pass
+            time.sleep(0.3)
+        if pollers(session_dir):
+            problems.append("leftover poller after cleanup")
+        shutil.rmtree(root, ignore_errors=True)
+    return problems
 
 try:
     fake_base = [FAKE]
@@ -160,7 +275,7 @@ try:
     foreign = subprocess.Popen(["/bin/sleep", "30"]); temps.append(foreign)
     sj = read_session(dst)
     sj["status"] = "active"; sj["live_mode"] = "poll"
-    sj["poller"] = {"pid": foreign.pid, "running": False, "spawned_at": "2026-01-01T00:00:00Z", "command": ["/bin/sleep", "30"], "log_path": str(pathlib.Path(dst) / "poller.log"), "process_start": "12345"}
+    sj["poller"] = {"pid": foreign.pid, "running": False, "spawned_at": "2026-01-01T00:00:00Z", "command": ["/bin/sleep", "30"], "log_path": str(pathlib.Path(dst) / "poller.log"), "process_start": "12345", "process_start_pid": foreign.pid}
     (pathlib.Path(dst) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
     stop_stale = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rst"), project=work / "stale.json")
     warned = "warning" in stop_stale
@@ -195,6 +310,32 @@ try:
         if pollers(d): race_ok = False; break
     check("12 simultaneous starts in 10 rounds leave one poller each", race_ok)
 
+    # Turning Blood -> stop -> Python start on the same project: one poller, Blood start doesn't add one,
+    # Blood stop warns and doesn't signal, and nothing comes back after the final stop.
+    env = env_with(FAKE)
+    blood(env, "scene", "new", "-n", "TURN", "-o", "turn.json")
+    root_t = box / "rturn"
+    turn0 = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root_t), project=work / "turn.json")
+    dturn = turn0["_session_dir"]; sessions.append(dturn)
+    turn_stop = blood(env, "preview", "live", "stop", "--root-dir", str(root_t), project=work / "turn.json")
+    time.sleep(0.3)
+    py_turn = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root_t), project=work / "turn.json")
+    st_turn = blood(env, "preview", "live", "status", "--root-dir", str(root_t), project=work / "turn.json")
+    count_turn = len(pollers(dturn))
+    again = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root_t), project=work / "turn.json")
+    time.sleep(0.3)
+    count_again = len(pollers(dturn))
+    stop_turn = blood(env, "preview", "live", "stop", "--root-dir", str(root_t), project=work / "turn.json")
+    time.sleep(0.7)
+    count_after = len(pollers(dturn))
+    st_after = blood(env, "preview", "live", "status", "--root-dir", str(root_t), project=work / "turn.json")
+    time.sleep(0.5)
+    count_later = len(pollers(dturn))
+    check("Blood start/stop then Python start: one poller, Blood start doesn't add one, stop warns and nothing revives",
+          turn_stop["poller"]["terminated"] is True and count_turn == 1 and st_turn["poller"]["running"] is False
+          and count_again == 1 and stop_turn["poller"]["terminated"] is False and "not signalled" in stop_turn.get("warning", "")
+          and count_after == 0 and count_later == 0 and st_after["status"] == "stopped")
+
     # P2: a Python-started poller counts as busy for Blood, isn't signalled, and Python keeps process_start.
     env = env_with(FAKE)
     python_cli(env, "scene", "new", "-n", "P2", "-o", "p2.json")
@@ -223,6 +364,22 @@ try:
     spk = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rk"), project=work / "keep.json")
     time.sleep(0.3)
     check("Python live push keeps Blood's process_start", before is not None and before == after and stk["poller"]["running"] is True and spk["poller"]["terminated"] is True and not pollers(dk))
+
+    # Three-step sequences turning Python and Blood over one project, with start, stop and status.
+    blood(env_with(FAKE), "scene", "new", "-n", "TURNS", "-o", "turns.json")
+    seqs = turn_sequences("--all-turns" not in sys.argv)
+    turn_bad = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {pool.submit(run_turn_sequence, i, seq): seq for i, seq in enumerate(seqs)}
+        for fut in concurrent.futures.as_completed(futs):
+            problems = fut.result()
+            if problems:
+                turn_bad.append((futs[fut], problems))
+    check(f"turn sequences ({len(seqs)}): at most one poller, true status, none revive after last stop", not turn_bad,
+          f"e.g. {turn_bad[:2]}" if turn_bad else "")
+    if turn_bad:
+        for seq, problems in turn_bad[:5]:
+            print("  ", seq, problems)
 finally:
     forget_processes()
     shutil.rmtree(box, ignore_errors=True)

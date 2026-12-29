@@ -271,6 +271,8 @@ pub fn history_item(m: Value, s: Step) -> Value {
 /// The session a step belongs to; Null members are left out.
 pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value.Null, project_name: Value = Value.Null, session_name: Value = Value.Null }
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
+/// Read-modify-write: callers that need serialization hold `lock_folder(session_dir)` around it (Blender's `publish`
+/// does; OpenScreen's capture and the Python harness don't).
 pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
     let t = load_for_append(session_dir)?
     let raw_steps = t.at("steps")
@@ -294,7 +296,7 @@ pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: 
     if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
     t.set("steps", list(move steps))
     let path = trajectory_path(session_dir)
-    std.sys.Fs.write_atomic(path, "${dumps(t, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
+    std.sys.write_text(path, "${dumps(t, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
     t.set("_trajectory_path", text(path))
     t.set("latest_step", step)
     t
