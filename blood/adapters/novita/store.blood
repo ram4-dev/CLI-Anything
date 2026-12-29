@@ -1,0 +1,59 @@
+/// The configuration and chat session files of novita, under the home folder, as Python keeps them.
+namespace novita
+
+fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+fn config_path() -> str needs { std.sys.Env } { "${home_dir()}/.config/cli-anything-novita/config.json" }
+fn session_path() -> str needs { std.sys.Env } { "${home_dir()}/.cli-anything-novita/session.json" }
+
+fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
+    kit.os_fail(std.sys.io(kind, path))
+}
+
+/// `load_config`: a missing, unreadable or broken file is `{}`; a file that isn't UTF-8 is Python's
+/// `UnicodeDecodeError`, which its `except` does not catch.
+fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = config_path()
+    if !kit.exists(path) { return kit.dict([]) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return kit.dict([]) }
+    let text = kit.decode_text(bytes)?
+    kit.loads(text) catch { kit.BadJson { .. } => kit.dict([]) }
+}
+
+/// `save_config`: JSON with indent 2, following links and refusing a read-only file, and the file is 0600
+/// before the key is written (Python writes it with the umask's mode and chmods it afterwards).
+fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = config_path()
+    let body = kit.dumps(cfg, .{ indent: 2 })
+    kit.make_dirs(kit.parent(path)) catch { e => fail kit.os_fail(e) }
+    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail io_fail(e.kind, path.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, path.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, path.clone()) }
+}
+
+/// `ChatSession.__init__`: a missing, unreadable or broken file is an empty session; a valid JSON that isn't
+/// an object raises Python's `AttributeError` when it asks for `messages`.
+fn load_session() -> (kit.Value, kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()
+    if !kit.exists(path) { return (kit.list([]), kit.list([])) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return (kit.list([]), kit.list([])) }
+    let text = kit.decode_text(bytes)?
+    let data = kit.loads(text) catch { kit.BadJson { .. } => return (kit.list([]), kit.list([])) }
+    let messages = kit.get(data, "messages", kit.list([]))?
+    let history = kit.get(data, "history", kit.list([]))?
+    (messages, history)
+}
+
+/// `_locked_save_json`: JSON with indent 2 and no trailing newline, through the existing file when there is
+/// one (so a read-only file or a link behaves as Python's `open("r+")`).
+fn save_session(messages: kit.Value, history: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()
+    let body = kit.dumps(kit.dict([("messages", messages.clone()), ("history", history.clone())]), .{ indent: 2 })
+    let there = kit.exists(path)
+    if !there { kit.make_dirs(kit.parent(path)) catch { e => fail kit.os_fail(e) } }
+    let how: std.sys.OpenHow = if there { .ReadWrite } else { .ReadWriteCreate }
+    let fd = std.sys.Fs.open(path, how) catch { e => fail io_fail(e.kind, path.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.truncate(fd, 0u64) catch { e => fail io_fail(e.kind, path.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, path.clone()) }
+}

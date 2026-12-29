@@ -1,0 +1,25 @@
+/// cli-anything-novita: chat, stream, session and config over Novita's OpenAI-compatible API.
+namespace novita
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
+    let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, js)? })
+    } catch {
+        kit.Fail { kind, message } => {
+            if uncaught {
+                .Ok(kit.Outcome.Done { err: "Traceback (most recent call last):\n${kit.python_class(kind)}: $message\n", code: 1 })
+            } else { .Err(kit.Fail { kind, message }) }
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

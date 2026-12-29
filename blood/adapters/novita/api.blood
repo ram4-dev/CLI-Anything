@@ -1,0 +1,72 @@
+/// novita_backend: the OpenAI-compatible endpoints and the key lookup order.
+namespace novita
+
+const DEFAULT_MODEL: str = "deepseek/deepseek-v3.2"
+const API_KEY_HELP: str = "Novita API key not found. Provide one via:\n  1. --api-key sk-xxx\n  2. export NOVITA_API_KEY=sk-xxx\n  3. cli-anything-novita config set api_key sk-xxx\nGet a key at https://novita.ai/settings/api-keys"
+
+/// NOVITA_API_BASE, read at start, with Python's `rstrip("/")`.
+fn api_base() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("NOVITA_API_BASE") { .Some(v) => v, .None => "https://api.novita.ai/openai".clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1u64].clone() }
+    base
+}
+
+/// `get_api_key`: the root `--api-key` when truthy, else a non-empty NOVITA_API_KEY, else the file's
+/// `api_key` (the config is only read when the first two are missing).
+fn api_key(root_key: kit.Value) -> Option<kit.Value> needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if root_key is .Str(s) && !s.is_empty() { return .Some(kit.text(s)) }
+    if std.sys.Env.var("NOVITA_API_KEY") is .Some(s) && !s.is_empty() { return .Some(kit.text(s)) }
+    let cfg = load_config()?
+    let v = kit.get(cfg, "api_key", kit.Value.Null)?
+    if v is .Null { .None } else { .Some(v) }
+}
+
+fn require_key(key: Option<kit.Value>) -> str fails { kit.Fail } {
+    match key {
+        .None => fail kit.runtime_error(API_KEY_HELP),
+        .Some(v) => if !v.truthy() { fail kit.runtime_error(API_KEY_HELP) } else { kit.show(v) },
+    }
+}
+
+/// `chat_completion`: one request. A request that fails before an answer and an answer that isn't JSON
+/// both come out as `Novita API error: ` (with, for a response, its first 500 characters).
+fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<i64>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+    let k = require_key(key)?
+    let body = kit.dict([("model", kit.text(model)), ("messages", messages.clone())])
+    if temperature is .Some(t) { body.set("temperature", kit.float(t)) }
+    if max_tokens is .Some(n) { body.set("max_tokens", kit.int(n)) }
+    let reply = net.send(net.Request {
+        method: "POST".clone(), url: "${api_base()}/chat/completions",
+        headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
+    }) catch { _ => fail kit.runtime_error("Novita API error: ") }
+    if !reply.ok() {
+        fail kit.runtime_error("Novita API error: ${kit.first_chars(reply.text, 500)}")
+    }
+    kit.loads(reply.text) catch { kit.BadJson { .. } => fail kit.runtime_error("Novita API error: ${kit.first_chars(reply.text, 500)}") }
+}
+
+/// `list_models`: the `data` list. An HTTP error is requests' `N Client Error: ... for url: ...`.
+fn list_models(key: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+    let k = require_key(key)?
+    let reply = net.send(net.Request {
+        method: "GET".clone(), url: "${api_base()}/models",
+        headers: [("Authorization", "Bearer $k")], timeout_ms: 30_000,
+    }) catch { e => fail kit.runtime_error("Failed to list models: ${net.Error.message(e)}") }
+    if !reply.ok() {
+        let _ = reply.raise_for_status() catch { e => fail kit.runtime_error("Failed to list models: ${e.message}") }
+    }
+    let data = kit.loads(reply.text) catch { kit.BadJson { message } => fail kit.runtime_error("Failed to list models: $message") }
+    kit.get(data, "data", kit.list([]))?
+}
+
+/// `choices[0]["message"]["content"]`: an empty `choices` gives `""`, as Python's `.get` chain does, and
+/// anything that is the wrong type raises the class and words Python's chain would.
+fn choice_content(result: kit.Value) -> kit.Value fails { kit.Fail } {
+    let choices = kit.get(result, "choices", kit.list([]))?
+    if choices.truthy() {
+        let first = kit.nth(choices, 0)?
+        let message = kit.get(first, "message", kit.dict([]))?
+        return kit.get(message, "content", kit.text(""))?
+    }
+    kit.text("")
+}
