@@ -23,7 +23,9 @@
 - Connection refused is reported with requests/urllib3's exact message (`HTTPConnectionPool(...): Max retries exceeded with url: ... (Caused by NewConnectionError(...))`), with errno 111 on Linux and 61 on macOS. Query parameters in the URL are encoded the way requests encodes them.
 - HTTP non-2xx and invalid JSON go through `net`'s `raise_for_status()` and `Reply.json()`, which give requests' messages (except the server reason phrase noted above).
 - The direct SQLite queries are the same SELECTs, parameters and orderings as Python; column types come back as Python's sqlite3 returns them (integers, text, NULL). A 30-second request timeout is set on every HTTP call.
-- Human output reproduces `ReplSkin` (colors only on a terminal without `NO_COLOR`/`CLI_ANYTHING_NO_COLOR`): success/error/info lines, status lines, `status_block` and the box-drawing table with 40-character cells.
+- Human output reproduces `ReplSkin` (colors only on a terminal without `NO_COLOR`/`CLI_ANYTHING_NO_COLOR`): success/error/info lines, status lines, `status_block` and the box-drawing table with 40-character cells, byte for byte on a terminal (the rule's color code comes before its two spaces, as `ReplSkin.table` does). Human text goes out with the terminal codes the server sent, as Python's `print()` does, also when stdout is not a terminal; `--json` goes through `click.echo`'s stripping rules like Python.
+- A `--limit` beyond 64 bits keeps its digits on the wire (`?limit=99999999999999999999`) and `activity list` fails with `Python int too large to convert to SQLite INTEGER`, as Python does; IPv6 hosts appear without brackets in connection errors (`host='::1'`, `port=1`).
+- Ctrl-C while a request waits for headers or a body prints `\nAborted!\n` on stderr and exits 1, with or without `--json`; when the parent left SIGINT ignored the request runs to the end, as Click does.
 - `activity list` in human mode looks up `timestamp`, `type`, `detail`/`message` while the query selects `event_type`, `summary`, `created_at`, so its table cells are empty, as in Python; `agent list` looks up `label` and `scheduler list` looks up `name`/`cron`, none of which are selected, so those columns are empty too. JSON has the real columns.
 - `SEACLIP_URL` / `--url` empty value falls back to the next source (`--url` then env then `http://127.0.0.1:5200`), trailing `/` stripped.
 - The interactive REPL is not ported.
@@ -33,7 +35,18 @@
 - The human tables print blanks for the columns the SELECTs don't return (above).
 - Errors from commands are caught and printed either as JSON on stdout or as the red cross line on stderr, with exit 1, exactly where Python catches `Exception`. Rendering errors after a successful call (for example a non-dict item in a list) are uncaught, as in Python.
 - The HTTP client sends form/JSON as the Python harness does even where the real server expects another format: against SeaClip-Lite's FastAPI routes the mutating commands get 422, as Python's do.
-- No timeout was added for SQLite lock waits beyond `store`'s 5 s busy timeout; Python's sqlite3 default is also 5 s.
+- `store` and Python do not treat every SQLite lock the same: with a write transaction open in another process on a database in the default journal mode, the port waits up to `store`'s 5 s busy timeout and can end in `database is locked`, where Python reads immediately. `store` does it; not changed here.
+- `SEACLIP_DB` pointing to a symlink (relative or absolute) fails with `unable to open database file`: `store` opens the path as given, and following the link is pending #101. The parity case (`sqlite databases`) compares both until then and fails on this one step.
+- Click's `auto_envvar_prefix="SEACLIP"` is not honored: the shared spec and parser (`tools/gen_spec.py`, `kit`) carry no automatic prefix, so `SEACLIP_AS_JSON`, `SEACLIP_VERSION`, `SEACLIP_ISSUE_LIST_LIMIT`, `SEACLIP_ISSUE_CREATE_TITLE`, `SEACLIP_PIPELINE_START_MODE` and the other `SEACLIP_*` variables Click derives from the command names are ignored. Pending in `kit` for every port; `SEACLIP_URL` and `SEACLIP_DB` are read by the harness itself and work.
+- A selected SQLite column holding a BLOB (any column can hold one) fails with `BLOB values are not supported in kit.Value (column '...')`, because `kit.Value` has no bytes; `store` reports it. Not fixed here.
+
+## Not fixed here (shared pieces are not touched)
+
+- Network error wording in shared `net`/`pkg/http`: a cut response (`malformed response: unexpected EOF...` instead of requests' `('Connection broken: IncompleteRead(...)', ...)`), a garbage status line (`malformed response: bad reply...` instead of `BadStatusLine(...)`), a server closing without answering (`connection closed...` instead of `RemoteDisconnected(...)`), an unresolvable host (`NewConnectionError(... cannot resolve ...)` instead of `NameResolutionError(...)`), a URL without a scheme (`invalid URL` instead of `No connection adapters were found for ...`), `ftp://` (`invalid URL: only http and https`), an out-of-range port (`invalid URL: bad port` instead of `Failed to parse: ...`), TLS against a plain HTTP server, and a server's own reason phrase (`Not Found` where Python prints the server's phrase). All are in `net`/`pkg/http`.
+- `store` reports a truncated database as `file is not a database` where SQLite says `database disk image is malformed`, and omits `with text` in `Could not decode to UTF-8 column 'name' with text '...'`.
+- Arguments that are not UTF-8 become U+FFFD instead of Python's surrogate escape (`'utf-8' codec can't encode character '\udcff' ...`), and a `SEACLIP_DB` that is not UTF-8 is read as unset, reporting the missing-variable message where Python reports `unable to open database file`.
+- A JSON response nested 10 000 levels crashes the shared `kit.loads` with SIGSEGV; Python exits 1. Shared code, already present on `origin/blood`.
+- Where Blood does better, kept and noted: a `#` or `?` in `SEACLIP_DB` is an ordinary path (Python treats it as a URI fragment/query and opens another, empty file); a FIFO as `SEACLIP_DB` fails at once with `unable to open database file` (Python blocks); a WAL database in a read-only folder opens read-only (Python fails).
 
 ## Tried on the real thing (code at 93374ef)
 
@@ -44,13 +57,13 @@ SeaClip-Lite from https://github.com/t4tarzan/seaclip-lite (commit 93e39a0) was 
 - `issue delete` of a missing id on the real server returns HTTP 200 with an empty body; both wrappers fail parsing it as JSON with the same `Expecting value: line 1 column 1 (char 0)` message. `pipeline status` on the real response (`stage`/`mode`/`waiting`/`status`) prints the same output in both (the Python harness looks for `current_stage`/`issue_id`, so those show `unknown`/`issue id`).
 - A server sleeping 35 s showed both report `HTTPConnectionPool(host='127.0.0.1', port=5301): Read timed out. (read timeout=30)` with exit 1.
 
-## Tried with the stand-in (code at 93374ef)
+## Tried with the stand-in (code at 93374ef; updated through 83f0c4f)
 
-`parity/fake_seaclip.py` is an HTTP server with state (issues, pipelines, schedules) and mode prefixes for 500/404, bad JSON, odd responses, echo of query/body and slowness; the case also generates SQLite databases (`seed.db`, `empty.db`, `notables.db`, `nocol.db`, a text file and a directory as `SEACLIP_DB`). `blood/parity/run.sh seaclip` passed 13/13 cases, 272 commands compared; `tools/py.sh python tools/io_test.py seaclip` passed 14 checks. A refused connection, missing file, directory, bad schema and unicode/emoji inputs are in those cases.
+`parity/fake_seaclip.py` is an HTTP server with state (issues, pipelines, schedules) and mode prefixes for 500/404, bad JSON, odd responses, echo of query/body, slowness, slow answers, terminal codes in answers and a response cut after 1 s; the case also generates SQLite databases (`seed.db`, `empty.db`, `notables.db`, `nocol.db`, a text file, a directory and two symlinks, relative and absolute, as `SEACLIP_DB`), runs human output on a pty to compare the colored bytes, and sends SIGINT to a waiting request (plain, `--json`, and with SIGINT ignored from the parent). At `83f0c4f`: 15 of 16 cases pass (280 commands compared), and `sqlite databases` fails only on the two symlink steps, pending #101; `tools/py.sh python tools/io_test.py seaclip` passed 14 checks. A refused connection (IPv4 and IPv6), missing file, directory, bad schema, request cut, bad terminal codes and unicode/emoji inputs are in those cases.
 
 ## Not tried
 
 - The interactive REPL, as ported intentionally.
 - macOS: the Linux build and tests only; the connection-refused errno is chosen at compile time for macOS but was not run there.
 - A connect timeout (only the 30 s read timeout above was measured) and TLS (the real server is plain HTTP).
-- SQLite BLOB values (no selected column in this harness can be one).
+- SQLite BLOB values: `store` refuses them (above), so they were not compared.
