@@ -19,9 +19,8 @@ fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail
     kit.loads(text) catch { kit.BadJson { .. } => kit.dict([]) }
 }
 
-/// `save_config`: JSON with indent 2, following links and refusing a read-only file. Replaces the file whole
-/// (a reader never sees half of it) and is 0600 from the moment it is created (Python writes it with the
-/// umask's mode and chmods it afterwards).
+/// `save_config`: JSON with indent 2, following links and refusing a read-only file. The config file is written
+/// whole (atomic replace, a reader never sees half) and is 0600 from creation.
 fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     save_private(config_path(), kit.dumps(cfg, .{ indent: 2 }))?
 }
