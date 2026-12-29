@@ -53,7 +53,7 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
 2. Write `main.blood`: hand `SPEC` and a `kit.Naming` (the root flag that asks for JSON, and how this harness names each class of error) to `kit.start`, which parses the command line, answers `--help` and `--describe`, runs the body, prints what it returns and reports what failed. Order matters: Click runs the root callback before it reads the subcommand, so `inv.ready()` stays inside the body, after it.
-3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind, and declare its `IO` (commands, environment and own write-failure cases). Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` carries a check that the difference is the one meant.
+3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind, and declare its `IO` (commands, environment and own write-failure cases). Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` carries a check that the difference is the one meant; `parity/cases/_checks.py` has ready ones for the interactive mode that isn't ported and for `--describe`.
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `adapters/NAME/NOTES.md`.
 
 ### A complete adapter

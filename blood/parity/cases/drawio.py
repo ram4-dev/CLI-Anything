@@ -1,4 +1,5 @@
 import atexit, json, pathlib, shutil, tempfile
+from _checks import interactive_not_ported
 IDS = [r"\b(?:v|e|diagram)_\d{15,}"]
 MASKS = [(r"session_\d{10}\b", "session_<NOW>"), (r'(timestamp"?: )\d{10}\.\d+', r"\1<NOW>"), (r"tmp[a-z0-9_]{8}\.drawio", "tmp<RANDOM>.drawio"), (r"/tmp/drawio-fakes-\w+", "<FAKES>")]
 
@@ -139,23 +140,13 @@ def not_a_program(python, blood):
     def unblood(step): return step[:2] + tuple(x.replace("Unknown error 8", "Exec format error") if isinstance(x, str) else x for x in step[2:])
     return [unblood(b) for b in bl] == pl and any("Unknown error 8" in x for b in bl for x in b[2:] if isinstance(x, str))
 
-def interactive_not_ported(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != 2 or len(bl) != 2 or pf != bf: return False
-    if [p[0] for p in pl] != [[], ["repl"]] or [b[0] for b in bl] != [[], ["repl"]]: return False
-    for p in pl:
-        if p[1] != 0 or "Goodbye!" not in p[2] or "cli-anything · Drawio" not in p[2] or p[3] != "Warning: Input is not a terminal (fd=0).\n": return False
-    refusal = "Error: interactive mode is not available in this build. Run 'cli-anything-drawio --help' for the commands.\n"
-    return bl[0][1:] == (2, "", refusal) \
-        and bl[1][1:] == (2, "", "Usage: cli-anything-drawio [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-drawio --help' for help.\n\nError: No such command 'repl'.\n")
-
 ACCEPTED = {
     "--project that isn't there": ("Python prints a traceback, even with --json", missing_project),
     "--project that is broken": ("Python prints a traceback, even with --json", broken_project),
     "one bad session record": ("Python lists nothing if one record is damaged", bad_session_record),
     "export without the app over another diagram": ("Python overwrites the other diagram", fallback_over_diagram),
     "an app that isn't a program": ("Blood hands it to sh, which fails with other words", not_a_program),
-    "interactive mode": ("not ported", interactive_not_ported),
+    "interactive mode": ("not ported", interactive_not_ported("cli-anything-drawio")),
 }
 
 IO = {"plain": ["export", "formats"], "json": ["--json", "export", "formats"], "bad": ["nope"]}
