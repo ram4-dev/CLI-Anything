@@ -1995,3 +1995,270 @@ test "reads WAL frames of a database another process holds open, respects its lo
         assert !alive(proc_id)
     }
 }
+
+fn sym_run(path: str, case_name: str, mode: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = if mode == "ro" {
+        open(path.clone()) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
+    } else {
+        open_rw(path.clone()) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
+    }
+    defer Db.close(move db)
+    let out: Vec<str> = []
+    if case_name == "broken" && mode == "rw" {
+        out.push(norm_exec(try db.execute("CREATE TABLE t(x INTEGER)", [])))
+        out.push(norm_exec(try db.execute("INSERT INTO t VALUES(9)", [])))
+        out.push(norm_commit(try db.commit()))
+        out.push(norm_exec(try db.execute("SELECT x FROM t ORDER BY x", [])))
+    } else {
+        out.push(norm_exec(try db.execute("SELECT x FROM t ORDER BY x", [])))
+        out.push(norm_exec(try db.execute("INSERT INTO t VALUES(9)", [])))
+        if mode == "rw" {
+            out.push(norm_commit(try db.commit()))
+            out.push(norm_exec(try db.execute("SELECT x FROM t ORDER BY x", [])))
+        }
+    }
+    std.text.join(out, " | ")
+}
+
+test "open and open_rw follow symlinks like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("symlinks")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let root = "$dir/r"
+        let maker = r#"
+import os, sqlite3, sys
+root = sys.argv[1]
+def build(base):
+    def mkdb(path, rows):
+        os.makedirs(os.path.dirname(path))
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE t(x INTEGER)")
+        for x in rows: c.execute("INSERT INTO t VALUES(?)", (x,))
+        c.commit(); c.close()
+    mkdb(base + "/rel/real/app.db", [1, 2])
+    os.makedirs(base + "/rel/links")
+    os.symlink("../real/app.db", base + "/rel/links/app.db")
+    mkdb(base + "/abs/real/app.db", [3, 4])
+    os.makedirs(base + "/abs/links")
+    os.symlink(os.path.abspath(base + "/abs/real/app.db"), base + "/abs/links/app.db")
+    mkdb(base + "/chain/real/app.db", [5])
+    os.makedirs(base + "/chain/links")
+    os.symlink("../real/app.db", base + "/chain/links/l2")
+    os.symlink("l2", base + "/chain/links/app.db")
+    os.makedirs(base + "/broken")
+    os.symlink("missing.db", base + "/broken/link.db")
+    os.makedirs(base + "/self")
+    os.symlink("self.db", base + "/self/self.db")
+    mkdb(base + "/perm/real/app.db", [7, 8])
+    os.makedirs(base + "/perm/links")
+    os.symlink("../real/app.db", base + "/perm/links/app.db")
+def py_run(path, case_name, mode):
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True) if mode == "ro" else sqlite3.connect(path)
+    except Exception as e:
+        return "OPEN_ERR %s: %s" % (type(e).__name__, e)
+    def q(sql):
+        try:
+            cur = c.execute(sql)
+            rows = cur.fetchall()
+            return "OK " + ",".join(str(r[0]) for r in rows)
+        except Exception as e:
+            return "ERR %s: %s" % (type(e).__name__, e)
+    def commit():
+        try:
+            c.commit(); return "OK "
+        except Exception as e:
+            return "ERR %s: %s" % (type(e).__name__, e)
+    ops = []
+    if case_name == "broken" and mode == "rw":
+        ops.append(q("CREATE TABLE t(x INTEGER)"))
+        ops.append(q("INSERT INTO t VALUES(9)"))
+        ops.append(commit())
+        ops.append(q("SELECT x FROM t ORDER BY x"))
+    else:
+        ops.append(q("SELECT x FROM t ORDER BY x"))
+        ops.append(q("INSERT INTO t VALUES(9)"))
+        if mode == "rw":
+            ops.append(commit())
+            ops.append(q("SELECT x FROM t ORDER BY x"))
+    c.close()
+    return " | ".join(ops)
+build(root + "/py")
+build(root + "/bl")
+for which in ["py", "bl"]:
+    os.chmod(root + "/" + which + "/perm/real", 0o555)
+os.makedirs(root + "/expected")
+cases = [
+    ("rel", "/rel/links/app.db"),
+    ("abs", "/abs/links/app.db"),
+    ("chain", "/chain/links/app.db"),
+    ("broken", "/broken/link.db"),
+    ("self", "/self/self.db"),
+    ("perm", "/perm/links/app.db"),
+]
+for case_name, suffix in cases:
+    for mode in ["ro", "rw"]:
+        path = root + "/py" + suffix
+        open(root + "/expected/" + case_name + "." + mode, "w").write(py_run(path, case_name, mode))
+"#
+        kit.write_text("$dir/make.py", maker)?
+        let ran = kit.run(["python3", "$dir/make.py", root.clone()], 60)?
+        assert ran.code == 0
+        let cases = [
+            ("rel", "$root/bl/rel/links/app.db"), ("abs", "$root/bl/abs/links/app.db"),
+            ("chain", "$root/bl/chain/links/app.db"), ("broken", "$root/bl/broken/link.db"),
+            ("self", "$root/bl/self/self.db"), ("perm", "$root/bl/perm/links/app.db"),
+        ]
+        let expected: Vec<str> = []
+        let got: Vec<str> = []
+        for c in cases {
+            for mode in ["ro", "rw"] {
+                expected.push(std.sys.Fs.read_text("$root/expected/${c.0}.${mode}")?)
+                got.push(sym_run(c.1.clone(), c.0.clone(), mode.clone()))
+            }
+        }
+        let broken_target = kit.is_file("$root/bl/broken/missing.db")
+        let broken_link = match (try std.sys.Fs.read_link("$root/bl/broken/link.db")) {
+            .Ok(v) => v == "missing.db",
+            .Err(_) => false,
+        }
+        schmod("$root/bl/perm/real", 0o755)?
+        schmod("$root/py/perm/real", 0o755)?
+        // Clean up before asserting: a failing assert skips defers.
+        for i in 0..expected.len() { assert got[i] == expected[i] }
+        assert broken_target
+        assert broken_link
+    }
+}
+
+fn read_rows_via(path: str, sql: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = open(path.clone()) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
+    defer Db.close(move db)
+    match (try db.execute(sql, [])) {
+        .Ok(exec) => {
+            let parts: Vec<str> = []
+            for row in exec.rows {
+                if row.values.len() > 0 { parts.push(kit.show(row.values[0].clone())) }
+            }
+            "OK ${std.text.join(parts, ",")}"
+        },
+        .Err(e) => "ERR ${e.kind}: ${e.message}",
+    }
+}
+
+fn write_row_via(path: str, timeout_ms: i64, val: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = open_rw_with_timeout(path.clone(), timeout_ms) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
+    defer Db.close(move db)
+    match (try db.execute("INSERT INTO t VALUES(?)", [kit.int(val)])) {
+        .Ok(_) => (),
+        .Err(e) => return "ERR ${e.kind}: ${e.message}",
+    }
+    match (try db.commit()) {
+        .Ok(_) => "OK".clone(),
+        .Err(e) => "ERR ${e.kind}: ${e.message}".clone(),
+    }
+}
+
+test "open and open_rw through a symlink share a live WAL with the real path" {
+    provide { std.sys.Host } {
+        let tdir = folder("sym-wal")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let realdir = "$dir/real"
+        let linkdir = "$dir/links"
+        std.sys.Fs.make_dir_all(realdir.clone())?
+        std.sys.Fs.make_dir_all(linkdir.clone())?
+        let real = "$realdir/app.db"
+        let link = "$linkdir/app.db"
+        std.sys.Fs.symlink("../real/app.db".clone(), link.clone())?
+        let holder = r#"
+import os, sqlite3, sys, time
+path, ready, release, done = sys.argv[1:5]
+c = sqlite3.connect(path)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("CREATE TABLE t(x INTEGER)")
+c.execute("INSERT INTO t VALUES(1)"); c.commit()
+c.execute("INSERT INTO t VALUES(2)"); c.commit()
+open(ready, "w").close()
+deadline = time.time() + 60
+while not os.path.exists(release) and time.time() < deadline: time.sleep(0.01)
+c.close()
+open(done, "w").close()
+"#
+        kit.write_text("$dir/holder.py", holder)?
+        let ready = "$dir/ready"
+        let release = "$dir/release"
+        let done = "$dir/done"
+        let sh = "python3 \"$dir/holder.py\" \"$real\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
+        assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
+        defer release_holder(release.clone(), done.clone())
+        if !wait_for(ready.clone(), 5000) { release_holder(release.clone(), done.clone()); assert false }
+        let real_sidecars = kit.is_file("$real-wal") && kit.is_file("$real-shm")
+        let no_link_sidecars = !kit.is_file("$link-wal") && !kit.is_file("$link-shm")
+        let ro_rows = read_rows_via(link.clone(), "SELECT x FROM t ORDER BY x")
+        let wrote = write_row_via(link.clone(), 5000, 3)
+        let after_write = read_rows_via(link.clone(), "SELECT x FROM t ORDER BY x")
+        let no_link_sidecars_after = !kit.is_file("$link-wal") && !kit.is_file("$link-shm")
+        release_holder(release.clone(), done.clone())
+        let holder_done = kit.exists(done.clone())
+        let direct = read_rows_via(real.clone(), "SELECT x FROM t ORDER BY x")
+        assert real_sidecars
+        assert no_link_sidecars && no_link_sidecars_after
+        assert ro_rows == "OK 1,2"
+        assert wrote == "OK"
+        assert after_write == "OK 1,2,3"
+        assert holder_done
+        assert direct == "OK 1,2,3"
+    }
+}
+
+test "open_rw through a symlink sees a writer on the direct path" {
+    provide { std.sys.Host } {
+        let tdir = folder("sym-direct-writer")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let realdir = "$dir/real"
+        let linkdir = "$dir/links"
+        std.sys.Fs.make_dir_all(realdir.clone())?
+        std.sys.Fs.make_dir_all(linkdir.clone())?
+        let real = "$realdir/app.db"
+        let link = "$linkdir/app.db"
+        std.sys.Fs.symlink("../real/app.db".clone(), link.clone())?
+        let writer = r#"
+import os, sqlite3, sys, time
+path, ready, release, done = sys.argv[1:5]
+c = sqlite3.connect(path, isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE t(x INTEGER)")
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO t VALUES(1)")
+open(ready, "w").close()
+deadline = time.time() + 60
+while not os.path.exists(release) and time.time() < deadline: time.sleep(0.01)
+c.execute("COMMIT")
+c.close()
+open(done, "w").close()
+"#
+        kit.write_text("$dir/writer.py", writer)?
+        let ready = "$dir/ready"
+        let release = "$dir/release"
+        let done = "$dir/done"
+        let sh = "python3 \"$dir/writer.py\" \"$real\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
+        assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
+        defer release_holder(release.clone(), done.clone())
+        if !wait_for(ready.clone(), 5000) { release_holder(release.clone(), done.clone()); assert false }
+        let locked = write_row_via(link.clone(), 200, 2)
+        release_holder(release.clone(), done.clone())
+        let writer_done = kit.exists(done.clone())
+        let wrote = write_row_via(link.clone(), 5000, 2)
+        let no_link_sidecars = !kit.is_file("$link-wal") && !kit.is_file("$link-shm")
+        let direct = read_rows_via(real.clone(), "SELECT x FROM t ORDER BY x")
+        assert writer_done
+        assert locked == "ERR OperationalError: database is locked"
+        assert wrote == "OK"
+        assert no_link_sidecars
+        assert direct == "OK 1,2"
+    }
+}
