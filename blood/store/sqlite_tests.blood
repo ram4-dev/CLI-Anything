@@ -401,7 +401,8 @@ for name, file_ro, dir_ro in CASES:
     if dir_ro: os.chmod(base, 0o555)
     conns.append(c)
 open(ready, "w").close()
-while not os.path.exists(release): time.sleep(0.01)
+deadline = time.time() + 60
+while not os.path.exists(release) and time.time() < deadline: time.sleep(0.01)
 for c in conns: c.close()
 open(done, "w").close()
 "#
