@@ -46,6 +46,11 @@ sys.stdout.buffer.write(payload("stdout"))
 sys.stdout.buffer.flush()
 sys.stderr.buffer.write(payload("stderr"))
 sys.stderr.buffer.flush()
+if FAKE.get("close_stdout"):
+    os.close(1)
+if "bg_stdout" in FAKE:
+    import subprocess
+    subprocess.Popen([sys.executable, "-c", f"import sys, time; time.sleep({float(FAKE['bg_stdout'])}); sys.stdout.write('fondo\\n'); sys.stdout.flush()"])
 if "marker" in FAKE:
     Path(FAKE["marker"]).write_text(str(os.getpid()))
 if "sleep" in FAKE:

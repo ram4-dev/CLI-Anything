@@ -319,6 +319,45 @@ Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive
 """
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', 'x']")
 CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', os.fsdecode(b'caf\\xe9.yaml')]")
+TERM_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+sig = int(sys.argv[1])
+marker = sys.argv[2]
+outname = sys.argv[3]
+proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path(marker).exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path(marker).read_text())
+os.kill(proc.pid, sig)
+try:
+    proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        break
+left = sorted(p.name for p in Path(os.environ["TMPDIR"]).glob("cli-anything-dify-*.err"))
+Path(outname).write_text(f"rc={proc.returncode}\nleft={left}\n")
+for name in (marker,):
+    try:
+        Path(name).unlink()
+    except FileNotFoundError:
+        pass
+"""
+TERM = TERM_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', os.fsdecode(b'caf\\xe9.yaml')]")
 CASES.append(("ctrl-c aborts and kills upstream", [("write", "ctrl.py", CTRL),
     fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py'),
     fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-normal"), ("sh", f'"{sys.executable}" ctrl.py clean-normal.txt')]))
@@ -334,6 +373,17 @@ CASES.append(("environment bytes reach upstream intact", [
     ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
     ["inspect", "module-normal"], ["inspect", "caf\udce9.yaml"],
     ("sh", f'"{sys.executable}" -c "from pathlib import Path; ls=Path(\'env-hex.txt\').read_text().splitlines(); assert len(ls)==4 and all(\'444946595f454e565f57454952443d636166e9\' in l and \'444946595f454e565fff4e414d453d76616c6f72\' in l for l in ls)"'),
+]))
+CASES.append(("ctrl-c aborts after stdout closes with raw arguments", [("write", "ctrl_raw_close.py", CTRL_RAW),
+    fake(sleep=30, ignore_sigint=True, close_stdout=True, marker="started"),
+    ("sh", f'"{sys.executable}" ctrl_raw_close.py closed.txt')]))
+CASES.append(("background process holding stdout open is awaited", [fake(bg_stdout=0.3), ["inspect", "fondo"]]))
+CASES.append(("terminate and hangup leave no stderr temp file with raw arguments", [
+    ("write", "term.py", TERM),
+    fake(sleep=30, marker="started-term"),
+    ("sh", f'"{sys.executable}" term.py 15 started-term term.txt'),
+    fake(sleep=30, marker="started-hup"),
+    ("sh", f'"{sys.executable}" term.py 1 started-hup hup.txt'),
 ]))
 CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
 CASES.append(("interactive", [[], ["repl"]]))
