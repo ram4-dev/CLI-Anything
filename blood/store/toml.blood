@@ -1,0 +1,242 @@
+/// TOML through `toml`: parse to kit values and change or delete a value without touching comments, spacing or
+/// line endings, the way tomlkit does.
+namespace store.toml
+
+/// A TOML failure with a `kind` ("TOMLDecodeError", "NotFound", "Conflict").
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+priv fn edit_error(e: toml.EditError) -> Error {
+    match e {
+        .Parse { error } => Error { kind: "TOMLDecodeError", message: "line ${error.line} column ${error.col}: ${error.msg}" },
+        .NotFound { path } => Error { kind: "NotFound", message: "key '$path' not found" },
+        .Conflict { path, msg } => Error { kind: "Conflict", message: "$msg at '$path'" },
+    }
+}
+
+priv fn parse_error(e: toml.Error) -> Error {
+    Error { kind: "TOMLDecodeError", message: "line ${e.line} column ${e.col}: ${e.msg}" }
+}
+
+priv fn to_value(v: toml.Value) -> kit.Value {
+    match v {
+        .Str { v } => kit.text(v.clone()),
+        .Int { v } => kit.int(v),
+        .Float { v } => kit.float(v),
+        .Bool { v } => kit.boolean(v),
+        .DateTime { raw, .. } => kit.text(raw.clone()),
+        .Array { items } => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(to_value(item.clone())) }
+            kit.list(move out)
+        },
+        .Table { entries } => {
+            let d = kit.Dict.new()
+            for e in entries { d.set(e.key.clone(), to_value(e.value.clone())) }
+            kit.Value.Dict { dict: move d }
+        },
+    }
+}
+
+priv fn same_name(a: str, b: str) -> bool { a == b }
+
+priv fn hex_lower(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i = width
+    while i > 0 {
+        i -= 1
+        let v = ((n >> (i * 4).to_u32()) & 15u32).to_u64()
+        out.push(digits[v..v + 1])
+    }
+    out
+}
+
+/// A TOML basic string with tomlkit's escapes (`\b \t \n \f \r \" \\` and lower-case `\u00xx` for
+/// control characters).
+pub fn encode_basic(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2)
+    out.push_byte(34)
+    for b in std.bytes.of_str(value) {
+        if b == 8 { out.push_str("\\b") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b < 0x20 || b == 0x7F {
+            out.push_str("\\u00")
+            out.push_str(hex_lower(b.to_u32(), 2))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() ?? ""
+}
+
+/// A TOML literal string, or None when the value can't be one (apostrophe, newline or a character
+/// TOML forbids in a literal string).
+pub fn encode_literal(value: str) -> Option<str> {
+    for b in std.bytes.of_str(value) {
+        if b == 39 || b < 0x20 || b == 0x7F {
+            if b != 9 { return .None }
+        }
+    }
+    let out = "'"
+    out.push(value.clone())
+    out.push("'")
+    .Some(out)
+}
+
+/// `tomlkit.parse`: tables are kit dicts in document order; date-times stay their source text.
+pub fn parse(text: str) -> kit.Value fails { Error } {
+    let v = toml.parse(text) catch { e => fail parse_error(e) }
+    to_value(v)
+}
+
+/// Replace the value at `path` with the TOML literal `raw_value`, keeping every other byte.
+pub fn set_value(text: str, path: str, raw_value: str) -> str fails { Error } {
+    toml.set_value(text, path, raw_value) catch { e => fail edit_error(e) }
+}
+
+/// Replace the value at `path` with a TOML string, keeping comments and layout. As tomlkit does, an item that
+/// was a literal string stays literal when the new value can be written that way; otherwise a basic string
+/// with tomlkit's escapes is written.
+pub fn set_string(text: str, path: str, value: str) -> str fails { Error } {
+    let segs = toml.parse_segments(path) catch { e => fail parse_error(e) }
+    let was_literal = literal_style_at(text, segs)
+    if was_literal {
+        if encode_literal(value) is .Some(raw) { return set_value(text, path, raw)? }
+    }
+    set_value(text, path, encode_basic(value))?
+
+}
+
+/// A single-line literal: the span starts with one quote and is not a triple-quoted multiline literal.
+priv fn single_line_literal(bytes: [u8], span: toml.Span) -> bool {
+    if span.start >= bytes.len() || span.end <= span.start { return false }
+    if bytes[span.start] != 39 { return false }
+    if span.start + 2 < span.end && bytes[span.start + 1] == 39 && bytes[span.start + 2] == 39 { return false }
+    true
+}
+
+/// Whether the scalar at `segs` in `text` is a single-quoted literal string (checked on the CST, so an
+/// apostrophe inside a basic string does not count).
+priv fn literal_style_at(text: str, segs: Vec<toml.PathSeg>) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let doc = toml.parse_cst_bytes_with(bytes.view_of(), .V1_1) catch { _ => return false }
+    let wanted: Vec<(str, Option<u64>)> = []
+    for seg in segs {
+        match seg {
+            .Key { name } => wanted.push((name.clone(), .None)),
+            .Index { index } => {
+                if !wanted.is_empty() {
+                    let last = wanted.len() - 1
+                    let n: u64 = if index < 0 { 0 } else { index.to_u64() }
+                    wanted[last] = (wanted[last].0.clone(), .Some(n))
+                }
+            },
+        }
+    }
+    if wanted.is_empty() { return false }
+    for sec in doc.sections {
+        let consumed = sec.addr.len()
+        if consumed > wanted.len() { continue }
+        let ok = true
+        for ai in 0..consumed {
+            let ap = sec.addr[ai]
+            if !same_name(ap.key, wanted[ai].0) { ok = false }
+            match ap.aot_index {
+                .Some(got) => match wanted[ai].1 { .Some(want) => if got != want { ok = false }, .None => ok = false },
+                .None => match wanted[ai].1 { .Some(_) => ok = false, .None => () },
+            }
+        }
+        if !ok { continue }
+        let remaining = wanted[consumed..wanted.len()].clone()
+        for item in sec.items {
+            match item {
+                .Entry { entry } => {
+                    let names: Vec<str> = []
+                    for k in entry.keys { names.push(k.name.clone()) }
+                    if names.len() > remaining.len() { continue }
+                    let same = true
+                    for j in 0..names.len() { if !same_name(names[j], remaining[j].0) { same = false } }
+                    if !same { continue }
+                    if names.len() == remaining.len() {
+                        match entry.value {
+                            .Scalar { span } => return single_line_literal(bytes, span),
+                            _ => return false,
+                        }
+                    }
+                    let after: Vec<(str, Option<u64>)> = remaining[names.len()..remaining.len()].to_vec()
+                    if descend_value(entry.value, after, bytes) is .Some(result) { return result }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+/// Follows `rest` into an inline table or array in the CST; gives whether the final scalar is single-quoted.
+priv fn descend_value(value: toml.CstValue, rest: Vec<(str, Option<u64>)>, bytes: [u8]) -> Option<bool> {
+    if rest.is_empty() {
+        match value {
+            .Scalar { span } => return .Some(single_line_literal(bytes, span)),
+            _ => return .None,
+        }
+    }
+    match value {
+        .InlineTable { table } => {
+            let next = rest[0].clone()
+            let after: Vec<(str, Option<u64>)> = rest[1..rest.len()].to_vec()
+            for e in table.entries {
+                let names: Vec<str> = []
+                for k in e.keys { names.push(k.name.clone()) }
+                if names.len() != 1 { continue }
+                if !same_name(names[0], next.0) { continue }
+                if after.is_empty() {
+                    match e.value {
+                        .Scalar { span } => return .Some(single_line_literal(bytes, span)),
+                        _ => return .None,
+                    }
+                }
+                return descend_value(e.value, after, bytes)
+            }
+            .None
+        },
+        .Array { arr } => {
+            let next = rest[0].clone()
+            let after: Vec<(str, Option<u64>)> = rest[1..rest.len()].to_vec()
+            let idx = next.1 ?? return .None
+            if idx >= arr.items.len() { return .None }
+            return descend_value(arr.items[idx].value, after, bytes)
+        },
+        _ => .None,
+    }
+}
+
+pub fn set_int(text: str, path: str, value: i64) -> str fails { Error } {
+    set_value(text, path, "$value")?
+}
+
+pub fn set_bool(text: str, path: str, value: bool) -> str fails { Error } {
+    set_value(text, path, if value { "true" } else { "false" })?
+}
+
+pub fn set_float(text: str, path: str, value: f64) -> str fails { Error } {
+    set_value(text, path, kit.float_repr(value))?
+}
+
+/// Remove `path`, keeping the comments on everything else.
+pub fn delete_path(text: str, path: str) -> str fails { Error } {
+    toml.delete_path(text, path) catch { e => fail edit_error(e) }
+}
+
+/// Canonical formatting, keeping comments (`toml.format`).
+pub fn format(text: str) -> str fails { Error } {
+    toml.format(text) catch { e => fail parse_error(e) }
+}

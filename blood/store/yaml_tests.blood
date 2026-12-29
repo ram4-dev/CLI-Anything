@@ -1,0 +1,198 @@
+namespace store.yaml
+
+fn s(x: str) -> Value { Value.Str { value: x.clone() } }
+fn i(x: i64) -> Value { Value.Int { value: x } }
+fn f(x: f64) -> Value { Value.Float { value: x } }
+fn b(x: bool) -> Value { Value.Bool { value: x } }
+fn list(xs: Vec<Value>) -> Value { Value.List { items: xs.clone() } }
+fn map(pairs: Vec<(Value, Value)>) -> Value { Value.Map { entries: pairs.clone() } }
+
+test "loads maps, lists, scalars, dates, booleans and tags" {
+    let v = load("a: yes\nb: null\nc: 2024-01-02\nd: 2024-01-02T03:04:05Z\ne: 1_000\nf: 0x10\ng: .inf\nh: 012\ni: ~\nj: true\nk: \"true\"\nl: 1.0\nm: 2024-01-02 03:04:05\n")?
+    let expected = map([
+        (s("a"), b(true)),
+        (s("b"), Value.Null),
+        (s("c"), Value.Date { text: "2024-01-02" }),
+        (s("d"), Value.DateTime { text: "2024-01-02 03:04:05+00:00" }),
+        (s("e"), i(1000)),
+        (s("f"), i(16)),
+        (s("g"), f(std.f64.INFINITY)),
+        (s("h"), i(10)),
+        (s("i"), Value.Null),
+        (s("j"), b(true)),
+        (s("k"), s("true")),
+        (s("l"), f(1.0)),
+        (s("m"), Value.DateTime { text: "2024-01-02 03:04:05" }),
+    ])
+    assert v == expected
+    assert load("items:\n- 1\n- two\n- [3, 4]\n")? == map([(s("items"), list([i(1), s("two"), list([i(3), i(4)])]))])
+    assert load("")? == Value.Null
+    assert load("# only a comment\n")? == Value.Null
+    assert load("2024-1-2")? == s("2024-1-2")
+    assert load("2024-01-02T03:04:05.123456789-05:30")? == Value.DateTime { text: "2024-01-02 03:04:05.123456-05:30" }
+    assert load("a: !!str 123\nb: !!int \"12\"\nc: !!float '1.5'\nd: !!bool yes\n")? == map([
+        (s("a"), s("123")), (s("b"), i(12)), (s("c"), f(1.5)), (s("d"), b(true)),
+    ])
+    assert load("a: &x [1, 2]\nb: *x\n")? == map([(s("a"), list([i(1), i(2)])), (s("b"), list([i(1), i(2)]))])
+    assert load("a: 1\na: 2\nb: 3\n")? == map([(s("a"), i(2)), (s("b"), i(3))])
+}
+
+test "dump writes block YAML with sorted keys, quoting and folding" {
+    assert dump(s("hello"))? == "hello\n...\n"
+    assert dump(s("true"))? == "'true'\n"
+    assert dump(s("2024-01-02"))? == "'2024-01-02'\n"
+    assert dump(s(""))? == "''\n"
+    assert dump(Value.Null)? == "null\n...\n"
+    assert dump(b(true))? == "true\n...\n"
+    assert dump(i(-5))? == "-5\n...\n"
+    assert dump(f(1.0))? == "1.0\n...\n"
+    assert dump(f(-0.0))? == "-0.0\n...\n"
+    assert dump(f(1e20))? == "1.0e+20\n...\n"
+    assert dump(f(1e-7))? == "1.0e-07\n...\n"
+    assert dump(f(std.f64.INFINITY))? == ".inf\n...\n"
+    assert dump(f(std.f64.NEG_INFINITY))? == "-.inf\n...\n"
+    assert dump(f(std.f64.NAN))? == ".nan\n...\n"
+    assert dump(Value.Date { text: "2024-01-02" })? == "2024-01-02\n...\n"
+    assert dump(Value.DateTime { text: "2024-01-02 03:04:05+00:00" })? == "2024-01-02 03:04:05+00:00\n...\n"
+    assert dump(list([i(1), i(2), i(3)]))? == "- 1\n- 2\n- 3\n"
+    assert dump(map([(s("b"), i(1)), (s("a"), i(2))]))? == "a: 2\nb: 1\n"
+    let opts = Dump { sort_keys: false }
+    assert dump(map([(s("b"), i(1)), (s("a"), i(2))]), opts)? == "b: 1\na: 2\n"
+    assert dump(map([(s("k"), list([i(1), i(2)])), (s("m"), map([(s("x"), i(1))]))]))? == "k:\n- 1\n- 2\nm:\n  x: 1\n"
+    assert dump(list([list([i(1), i(2)]), map([(s("a"), i(1))])]))? == "- - 1\n  - 2\n- a: 1\n"
+    assert dump(map([(s("a"), list([])), (s("b"), map([])), (s("c"), list([list([])])), (s("d"), map([(s("e"), map([]))]))]))? == "a: []\nb: {}\nc:\n- []\nd:\n  e: {}\n"
+    assert dump(s("ñandú 🗺"))? == "\"\\xF1and\\xFA \\U0001F5FA\"\n"
+    let uni = Dump { allow_unicode: true }
+    assert dump(s("ñandú 🗺"), uni)? == "ñandú 🗺\n...\n"
+    assert dump(map([(s("u"), s("ñandú 🗺"))]), uni)? == "u: ñandú 🗺\n"
+    assert dump(map([(s("k"), s("line1\nline2"))]), uni)? == "k: 'line1\n\n  line2'\n"
+    assert dump(map([(s(""), s("empty key"))]), uni)? == "? ''\n: empty key\n"
+    assert dump(map([(i(1), s("bool key"))]))? == "1: bool key\n"
+    assert dump(map([(s("long"), s("word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "))]), uni)? == "long: 'word word word word word word word word word word word word word word word\n  word word word word word word word word word word word word word word word '\n"
+}
+
+test "folds raw NEL, LS and PS, and keeps escapes unfolded" {
+    let ls = std.text.from_scalar(0x2028)
+    let ps = std.text.from_scalar(0x2029)
+    let nel = std.text.from_scalar(0x85)
+    let q = "'"
+    let dq = "\""
+    let bs = "\\"
+    assert load("${q}a${ls}  b${q}")? == s("a${ls}b")
+    assert load("${q}a${ps}  b${q}")? == s("a${ps}b")
+    assert load("${q}a${nel}  b${q}")? == s("a b")
+    assert load("${q}a${nel}${nel}  b${q}")? == s("a\nb")
+    assert load("${dq}a${ls}  b${dq}")? == s("a${ls}b")
+    assert load("${dq}a${nel}  b${dq}")? == s("a b")
+    assert load("${dq}a${bs}N  b${dq}")? == s("a${nel}  b")
+    assert load("${dq}a${bs}L  b${dq}")? == s("a${ls}  b")
+    assert load("a${nel}b")? == s("a b")
+    assert load("a${ls}  b")? == s("a${ls}b")
+    assert load("|\n  a${nel}  b\n")? == s("a\nb\n")
+    assert load("|\n  a${ls}  b\n")? == s("a${ls}b\n")
+    let nested = dump(map([(s("a"), s("x${ls}  y")), (s("b"), s("x${nel}  y"))]), Dump { allow_unicode: true })?
+    assert nested == "a: \"x\\L  y\"\nb: \"x\\N  y\"\n"
+    assert load(nested)? == map([(s("a"), s("x${ls}  y")), (s("b"), s("x${nel}  y"))])
+}
+
+test "float literals and long keys" {
+    assert load("-.5")? == s("-.5")
+    assert load("+.5")? == s("+.5")
+    assert load("-.5e+3")? == s("-.5e+3")
+    assert load("1.0e+31_000")? == s("1.0e+31_000")
+    assert load("1.0e+31")? == f(1.0e31)
+    assert dump(s("1.0e+31_000"))? == "1.0e+31_000\n...\n"
+    assert dump(map([(s("k"), s("1.0e+31_000"))]))? == "k: 1.0e+31_000\n"
+    assert load(".5")? == f(0.5)
+    assert load("-1.5")? == f(-1.5)
+    assert load("!!float 1")? == f(1.0)
+    assert load("!!float 1_0")? == f(10.0)
+    assert load("!!float -.5")? == f(-0.5)
+    let key122 = std.text.repeat("a", 122)
+    let key123 = std.text.repeat("a", 123)
+    assert dump(map([(s(key122), i(1))]))? == "${key122}: 1\n"
+    assert dump(map([(s(key123), i(1))]))? == "? ${key123}\n: 1\n"
+    let yaml_opts = Dump { allow_unicode: true }
+    let back = load(dump(map([(s(key123), i(1))]))?)?
+    assert back == map([(s(key123), i(1))])
+    // Multiline flow collections parse only when indented past the parent block, as the yaml package requires.
+    assert load("a: [ 1, 2 ]")? == map([(s("a"), list([i(1), i(2)]))])
+    let err = try { load("a: [\n 1\n]")?; false } catch { Error { kind, .. } => kind == "YAMLError" }
+    assert err
+    // A bare `=` is PyYAML's `value` tag, which its SafeLoader has no constructor for.
+    let eq = try { load("a: =")?; false } catch { Error { kind, message } => kind == "ConstructorError" && message.contains("value") }
+    assert eq
+    // As a mapping key, PyYAML re-tags `!!value` as `str` and reads it as "=".
+    assert load("=: 1")? == map([(s("="), i(1))])
+    assert load("? =\n: 2\n")? == map([(s("="), i(2))])
+    assert load("x:\n  =: 1\n")? == map([(s("x"), map([(s("="), i(1))]))])
+    assert load("- {= : 1}\n")? == list([map([(s("="), i(1))])])
+    // A repeated anchor is a ComposerError in PyYAML.
+    let dup = try { load("a: &x 1\nb: &x 2")?; false } catch { Error { kind, message } => kind == "ComposerError" && message.contains("duplicate anchor 'x'") }
+    assert dup
+}
+
+test "alias expansion has a node limit and names it clearly" {
+    let doc = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..8 {
+        doc.push("a${i}: &a${i} [")
+        for j in 0..10 {
+            if j > 0 { doc.push(", ") }
+            doc.push("*a${i - 1}")
+        }
+        doc.push("]\n")
+    }
+    let limited = try { load(doc)?; false } catch { Error { kind, message } => kind == "YAMLError" && message.contains("alias expansion exceeds") }
+    assert limited
+    assert load("a: &x [1, 2]\nb: *x\n")? == map([(s("a"), list([i(1), i(2)])), (s("b"), list([i(1), i(2)]))])
+}
+
+test "a large document without aliases is not counted against alias expansion" {
+    // 7000 maps with 15 nodes each: over 100,000 nodes, but none come from an alias.
+    let doc = ""
+    for i in 0..7000 {
+        doc.push("- {a: 1, b: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}\n")
+    }
+    let v = load(doc)?
+    match v {
+        .List { items } => assert items.len() == 7000,
+        _ => assert false,
+    }
+}
+
+test "integer and float keys compare exactly, like Python's dict" {
+    // 2^53 and 2^53+1 are different ints even though both round to the same f64.
+    let v = load("9007199254740993: a\n9007199254740992: b\n")?
+    assert v == map([(i(9007199254740993), s("a")), (i(9007199254740992), s("b"))])
+    let v = load("9007199254740993: a\n9007199254740992.0: b\n")?
+    assert v == map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))])
+    let v = load("9007199254740992.0: a\n9007199254740993: b\n")?
+    assert v == map([(f(9007199254740992.0), s("a")), (i(9007199254740993), s("b"))])
+    // Python equality: -0.0 == 0, True == 1 == 1.0 (first key position, last value).
+    assert load("-0.0: a\n0: b\n")? == map([(f(-0.0), s("b"))])
+    assert load("1: a\n1.0: b\ntrue: c\n")? == map([(i(1), s("c"))])
+    // Big ints compare exactly with floats: 10**20 == 1.0e+20, 10**25 != 1.0e+25.
+    assert load("100000000000000000000: a\n1.0e+20: b\n")? == map([(Value.Big { digits: "100000000000000000000" }, s("b"))])
+    let v = load("100000000000000000000: a\n1.0e+25: b\n")?
+    assert v == map([(Value.Big { digits: "100000000000000000000" }, s("a")), (f(1.0e25), s("b"))])
+    // Sorting for dump compares ints with floats exactly too (float 2^53 before int 2^53+1).
+    assert dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))? == "9007199254740992.0: b\n9007199254740993: a\n"
+    // Booleans and negative ints sort against floats in both input orders.
+    assert dump(map([(f(1.0e20), Value.Null), (b(false), i(1))]))? == "false: 1\n1.0e+20: null\n"
+    assert dump(map([(b(false), i(1)), (f(1.0e20), Value.Null)]))? == "false: 1\n1.0e+20: null\n"
+    assert dump(map([(f(1.5), Value.Null), (i(-2), i(1))]))? == "-2: 1\n1.5: null\n"
+    assert dump(map([(i(-2), i(1)), (f(1.5), Value.Null)]))? == "-2: 1\n1.5: null\n"
+    let back = load(dump(map([(i(9007199254740993), s("a")), (f(9007199254740992.0), s("b"))]))?)?
+    assert back == map([(f(9007199254740992.0), s("b")), (i(9007199254740993), s("a"))])
+}
+
+test "converts to and from kit values" {
+    let v = load("a: 1\nb: ['x', null]\nc: 2024-01-02\n")?
+    let k = Value.to_kit(v)
+    assert k.at("a") == kit.int(1)
+    assert k.at("c") == kit.text("2024-01-02")
+    let back = Value.from_kit(k)
+    assert back == Value.from_kit(k)
+    let text = dump(Value.from_kit(kit.dict([("x", kit.list([kit.int(1), kit.text("ñ")]))])), Dump { allow_unicode: true })?
+    assert text == "x:\n- 1\n- ñ\n"
+}

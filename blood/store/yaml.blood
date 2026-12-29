@@ -1,0 +1,416 @@
+/// YAML through the `yaml` package with PyYAML's SafeLoader rules: `load` reads what `yaml.safe_load` reads and
+/// `dump` writes what `yaml.safe_dump` writes, including dates, date-times and YAML 1.1 booleans.
+namespace store.yaml
+
+@derive(std.Eq)
+pub enum Value {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Big { digits: str },
+    Str { value: str },
+    Date { text: str },
+    DateTime { text: str },
+    List { items: Vec<Value> },
+    Map { entries: Vec<(Value, Value)> },
+}
+
+/// A YAML failure with a `kind` ("YAMLError", "ValueError", "ConstructorError", "TypeError"...).
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+/// Maximum number of nodes `load` builds while expanding aliases. PyYAML shares the anchored objects
+/// instead of expanding them; this layer copies them into a tree, so alias bombs are stopped here
+/// with a clear error instead of growing without bound (like the ZIP limits).
+pub const MAX_EXPANDED_NODES: u64 = 100_000;
+
+@derive(Copy)
+pub struct Dump {
+    pub sort_keys: bool = true,
+    pub allow_unicode: bool = false,
+    pub width: u64 = 80,
+}
+
+priv fn yaml_error(e: yaml.Error) -> Error {
+    Error { kind: "YAMLError", message: "line ${e.line} column ${e.col}: ${e.msg}" }
+}
+
+priv fn check_collection_tag(tag: Option<str>, want: str) -> () fails { Error } {
+    if tag is .Some(full) {
+        if full == "!" { return }
+        let prefix = "tag:yaml.org,2002:"
+        if full.starts_with(prefix) && full[prefix.len()..full.len()] == want { return }
+        fail Error { kind: "ConstructorError", message: "could not determine a constructor for the tag '$full'" }
+    }
+}
+
+/// What Python's `==` sees for a `bool` or `int`: an exact i64.
+priv fn int_key(v: Value) -> Option<i64> {
+    match v {
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// The i64 a float equals exactly: finite, no fraction, inside i64. Python's `int == float` is exact,
+/// so 9007199254740993 does not equal 9007199254740992.0 (they only look equal in f64).
+priv fn float_exact_i64(f: f64) -> Option<i64> {
+    if !std.f64.is_finite(f) { return .None }
+    if std.f64.trunc(f) != f { return .None }
+    if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { return .None }
+    .Some(std.f64.to_i64(f))
+}
+
+priv fn key_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Date { text: x }, .Date { text: y }) => x == y,
+        (.DateTime { text: x }, .DateTime { text: y }) => x == y,
+        (.Big { digits: x }, .Big { digits: y }) => x == y,
+        (.Float { value: x }, .Float { value: y }) => return x == y,
+        _ => {
+            // int/bool against int/bool: exact integers.
+            match (int_key(a), int_key(b)) {
+                (.Some(x), .Some(y)) => return x == y,
+                _ => (),
+            }
+            // int/bool against float: equal only when the float is that exact integer.
+            match (int_key(a), b) {
+                (.Some(x), .Float { value: f }) => return float_exact_i64(f) is .Some(z) && x == z,
+                _ => (),
+            }
+            match (a, int_key(b)) {
+                (.Float { value: f }, .Some(y)) => return float_exact_i64(f) is .Some(z) && y == z,
+                _ => (),
+            }
+            // Big against Float: Python compares the float exactly with the big integer.
+            match (a, b) {
+                (.Big { digits }, .Float { value: f }) => {
+                    if std.f64.is_nan(f) { return false }
+                    let n = std.bigint.BigInt.parse(digits) catch { _ => return false }
+                    return bigint_float_cmp(n, f) == Ordering.Equal
+                },
+                (.Float { value: f }, .Big { digits: d }) => {
+                    if std.f64.is_nan(f) { return false }
+                    let n = std.bigint.BigInt.parse(d.clone()) catch { _ => return false }
+                    return bigint_float_cmp(n, f) == Ordering.Equal
+                },
+                _ => (),
+            }
+            false
+        },
+    }
+}
+
+/// Compares an exact i64 with a float the way Python does: exactly, not through f64. NaN compares
+/// Equal here (neither less nor greater), as the caller only needs a sort order.
+priv fn cmp_int_float(n: i64, f: f64) -> Ordering {
+    if std.f64.is_nan(f) { return Ordering.Equal }
+    if f > 0.0 && std.f64.is_infinite(f) { return Ordering.Less }
+    if f < 0.0 && std.f64.is_infinite(f) { return Ordering.Greater }
+    let t = std.f64.trunc(f)
+    if t >= 9223372036854775808.0 { return Ordering.Less }
+    if t < -9223372036854775808.0 { return Ordering.Greater }
+    let ti: i64 = std.f64.to_i64(t)
+    if n < ti { return Ordering.Less }
+    if n > ti { return Ordering.Greater }
+    if f > t { return Ordering.Less }
+    if f < t { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn bigint_cmp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Ordering {
+    let d = std.bigint.BigInt.sub(a.clone(), b.clone())
+    if std.bigint.BigInt.is_zero(d) { return Ordering.Equal }
+    if std.bigint.BigInt.is_neg(d) { return Ordering.Less }
+    Ordering.Greater
+}
+
+/// The exact big integer a Bool, Int or Big holds; None for Float and other kinds.
+priv fn integer_bigint(v: Value) -> Option<std.bigint.BigInt> {
+    match v {
+        .Bool { value } => .Some(std.bigint.BigInt.from_i64(if value { 1 } else { 0 })),
+        .Int { value } => .Some(std.bigint.BigInt.from_i64(value)),
+        .Big { digits } => .Some(std.bigint.BigInt.parse(digits) catch { _ => return .None }),
+        _ => .None,
+    }
+}
+
+/// Compares an exact big integer with a float exactly the way Python does. NaN compares Equal here.
+priv fn bigint_float_cmp(n: std.bigint.BigInt, f: f64) -> Ordering {
+    if std.f64.is_nan(f) { return Ordering.Equal }
+    if std.f64.is_infinite(f) { return if f > 0.0 { Ordering.Less } else { Ordering.Greater } }
+    let bits: u64 = f.to_bits()
+    let neg_f = (bits >> 63u32) != 0u64
+    let exp_raw: u64 = (bits >> 52u32) & 0x7ffu64
+    let frac: u64 = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_raw == 0u64 { frac } else { frac | 4503599627370496u64 }
+    if m == 0u64 {
+        return bigint_cmp(n.clone(), std.bigint.BigInt.zero())
+    }
+    let neg_n = std.bigint.BigInt.is_neg(n)
+    if neg_n != neg_f {
+        return if neg_n { Ordering.Less } else { Ordering.Greater }
+    }
+    let mag_n = if neg_n { std.bigint.BigInt.abs(n) } else { n }
+    let e: i64 = if exp_raw == 0u64 { -1074i64 } else { exp_raw.to_i64() - 1075i64 }
+    let mag_cmp: Ordering = if e >= 0i64 {
+        let target = std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e.to_u64())
+        bigint_cmp(mag_n, target)
+    } else if std.bigint.BigInt.bit_len(mag_n) > 53u64 {
+        // e < 0 means |f| < 2^53, so a bigger magnitude is strictly greater; no huge shift.
+        Ordering.Greater
+    } else {
+        let lhs = std.bigint.BigInt.shl(mag_n, (-e).to_u64())
+        bigint_cmp(lhs, std.bigint.BigInt.from_u64(m))
+    }
+    if neg_n {
+        match mag_cmp { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+    } else {
+        mag_cmp
+    }
+}
+
+/// The exact integer value of a finite float, when it is integral (so it equals an Int/Big key).
+priv fn float_integral_bigint(f: f64) -> Option<std.bigint.BigInt> {
+    if !std.f64.is_finite(f) { return .None }
+    if f == 0.0 { return .Some(std.bigint.BigInt.zero()) }
+    let bits: u64 = f.to_bits()
+    let neg = (bits >> 63u32) != 0u64
+    let exp_raw: u64 = (bits >> 52u32) & 0x7ffu64
+    let frac: u64 = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_raw == 0u64 { frac } else { frac | 4503599627370496u64 }
+    let e: i64 = if exp_raw == 0u64 { -1074i64 } else { exp_raw.to_i64() - 1075i64 }
+    let mag: std.bigint.BigInt = if e >= 0i64 {
+        std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(m), e.to_u64())
+    } else {
+        let sh: u64 = (-e).to_u64()
+        if sh >= 64u64 { return .None }
+        let mask = (1u64 << sh.to_u32()) - 1u64
+        if (m & mask) != 0u64 { return .None }
+        std.bigint.BigInt.from_u64(m >> sh.to_u32())
+    }
+    .Some(if neg { std.bigint.BigInt.neg(mag) } else { mag })
+}
+
+/// A bucket string equal exactly for keys that `key_equal` considers equal (numbers share one decimal
+/// integer form; integral floats equal Int/Big; -0.0 equals 0; NaN is never equal and handled apart).
+priv fn key_bucket(v: Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "i:1".clone() } else { "i:0".clone() },
+        .Int { value } => "i:$value".clone(),
+        .Big { digits } => match (try std.bigint.BigInt.parse(digits.clone())) {
+            .Ok(bi) => "i:${std.bigint.BigInt.to_str(bi)}".clone(),
+            .Err(_) => "big:$digits".clone(),
+        },
+        .Float { value } => {
+            if std.f64.is_nan(value) { return "f:nan".clone() }
+            if std.f64.is_infinite(value) { return if value > 0.0 { "f:inf".clone() } else { "f:-inf".clone() } }
+            match float_integral_bigint(value) {
+                .Some(bi) => "i:${std.bigint.BigInt.to_str(bi)}".clone(),
+                .None => "f:${value.to_bits()}".clone(),
+            }
+        },
+        .Str { value } => "s:$value".clone(),
+        .Date { text } => "d:$text".clone(),
+        .DateTime { text } => "t:$text".clone(),
+        .List { .. } => "list".clone(),
+        .Map { .. } => "map".clone(),
+    }
+}
+
+priv fn put_entry(mut entries: Vec<(Value, Value)>, mut index: Map<str, u64>, key: Value, value: Value) {
+    let nan = match key {
+        .Float { value: f } => std.f64.is_nan(f),
+        _ => false,
+    }
+    if !nan {
+        let bucket = key_bucket(key.clone())
+        match index.lookup(bucket.clone()) {
+            .Some(i) => {
+                if i < entries.len() && key_equal(entries[i].0.clone(), key.clone()) {
+                    entries[i] = (entries[i].0.clone(), value.clone())
+                    return
+                }
+            },
+            .None => {
+                let i = entries.len()
+                entries.push((key.clone(), value.clone()))
+                index.insert(bucket, i)
+                return
+            },
+        }
+    }
+    entries.push((key.clone(), value.clone()))
+}
+
+priv fn hashable(k: Value) -> () fails { Error } {
+    match k {
+        .List { .. } => fail Error { kind: "TypeError", message: "unhashable type: 'list'" },
+        .Map { .. } => fail Error { kind: "TypeError", message: "unhashable type: 'dict'" },
+        _ => (),
+    }
+}
+
+priv fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: u64) -> Value fails { Error } {
+    build_key(doc, id, depth, false, false, mut budget)?
+}
+
+/// Builds a node. As PyYAML's `flatten_mapping` does, a mapping key tagged `!!value` (a bare `=`) is
+/// re-tagged `!!str` and loaded as the string "="; as a value it still fails.
+priv fn build_key(doc: yaml.Doc, id: yaml.NodeId, depth: u64, as_key: bool, counting: bool, mut budget: u64) -> Value fails { Error } {
+    if depth > 256 { fail Error { kind: "RecursionError", message: "maximum recursion depth exceeded" } }
+    let is_alias = doc.kind(id) is .Alias
+    let resolved = if is_alias {
+        match doc.resolve(id) {
+            .Some(r) => r,
+            .None => fail Error { kind: "ConstructorError", message: "found undefined alias" },
+        }
+    } else { id }
+    let under_alias = counting || is_alias
+    if under_alias {
+        if budget == 0 {
+            fail Error { kind: "YAMLError", message: "YAML alias expansion exceeds the limit of ${MAX_EXPANDED_NODES} nodes" }
+        }
+        budget -= 1
+    }
+    let tag_opt: Option<str> = match doc.tag(resolved) {
+        .Some(tb) => .Some(std.text.from_utf8_lossy(tb)),
+        .None => .None,
+    }
+    match doc.kind(resolved) {
+        .Scalar => {
+            let style = doc.scalar_style(resolved)
+            let text = doc.as_str(resolved) ?? ""
+            if as_key && style is yaml.ScalarStyle.Plain && (tag_opt is .None || tag_opt is .Some(full) && full == "tag:yaml.org,2002:value") {
+                let is_val_tag = tag_opt is .Some(full) && full == "tag:yaml.org,2002:value"
+                if is_val_tag || plain_tag(text) == "value" {
+                    return Value.Str { value: text.clone() }
+                }
+            }
+            parse_scalar(text, style, tag_opt)?
+        },
+        .Seq => {
+            check_collection_tag(tag_opt, "seq")?
+            let items: Vec<Value> = []
+            let count = doc.child_count(resolved)
+            for i in 0..count {
+                if doc.at(resolved, i) is .Some(child) { items.push(build_key(doc, child, depth + 1, false, under_alias, mut budget)?) }
+            }
+            Value.List { items }
+        },
+        .Map => {
+            check_collection_tag(tag_opt, "map")?
+            let entries: Vec<(Value, Value)> = []
+            let index: Map<str, u64> = Map.new()
+            let pairs = doc.child_count(resolved) / 2
+            for i in 0..pairs {
+                let .Some(knode) = doc.at(resolved, i * 2) else { continue }
+                let .Some(vnode) = doc.at(resolved, i * 2 + 1) else { continue }
+                let key = build_key(doc, knode, depth + 1, true, under_alias, mut budget)?
+                hashable(key)?
+                let value = build_key(doc, vnode, depth + 1, false, under_alias, mut budget)?
+                put_entry(mut entries, mut index, key, value)
+            }
+            Value.Map { entries }
+        },
+        _ => fail Error { kind: "ConstructorError", message: "unexpected node" },
+    }
+}
+
+/// PyYAML's composer refuses a second anchor with the same name in one document (`ComposerError`);
+/// the `yaml` package accepts it, so check the anchors here.
+priv fn check_anchors(doc: yaml.Doc) -> () fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..doc.node_count() {
+        match doc.anchor(yaml.NodeId { idx: i.to_u32() }) {
+            .Some(bytes) => {
+                let name = std.text.from_utf8_lossy(bytes)
+                for seen in names {
+                    if seen == name {
+                        fail Error { kind: "ComposerError", message: "found duplicate anchor '$name'; first occurrence" }
+                    }
+                }
+                names.push(name)
+            },
+            .None => (),
+        }
+    }
+}
+
+/// What `yaml.safe_load` returns for a single document (empty input is Null).
+pub fn load(text: str) -> Value fails { Error } {
+    let prepared = preprocess(text)
+    let doc = yaml.parse(prepared) catch { e => fail yaml_error(e) }
+    if doc.doc_count() > 1 {
+        fail Error { kind: "ComposerError", message: "expected a single document in the stream" }
+    }
+    let .Some(root) = doc.root_id() else { return Value.Null }
+    check_anchors(doc)?
+    let budget = MAX_EXPANDED_NODES
+    build(doc, root, 0, mut budget)?
+}
+
+pub fn Value.to_kit(v: Value) -> kit.Value {
+    match v {
+        .Null => kit.Value.Null,
+        .Bool { value } => kit.boolean(value),
+        .Int { value } => kit.int(value),
+        .Float { value } => kit.float(value),
+        .Big { digits } => kit.Value.Big { digits: digits.clone() },
+        .Str { value } => kit.text(value.clone()),
+        .Date { text } => kit.text(text.clone()),
+        .DateTime { text } => kit.text(text.clone()),
+        .List { items } => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(Value.to_kit(item.clone())) }
+            kit.list(move out)
+        },
+        .Map { entries } => {
+            let d = kit.Dict.new()
+            for pair in entries {
+                let k = match pair.0 {
+                    .Str { value } => value.clone(),
+                    .Int { value } => "$value",
+                    .Big { digits } => digits.clone(),
+                    .Bool { value } => if value { "true" } else { "false" },
+                    .Float { value } => kit.float_repr(value),
+                    .Date { text } => text.clone(),
+                    .DateTime { text } => text.clone(),
+                    .Null => "null".clone(),
+                    _ => "",
+                }
+                d.set(k, Value.to_kit(pair.1.clone()))
+            }
+            kit.Value.Dict { dict: move d }
+        },
+    }
+}
+
+pub fn Value.from_kit(v: kit.Value) -> Value {
+    match v {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool { value },
+        .Int { value } => Value.Int { value },
+        .Float { value } => Value.Float { value },
+        .Big { digits } => Value.Big { digits: digits.clone() },
+        .Str { value } => Value.Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = []
+            for item in items { out.push(Value.from_kit(item.clone())) }
+            Value.List { items: out }
+        },
+        .Dict { dict } => {
+            let entries: Vec<(Value, Value)> = []
+            for i in 0..dict.len() {
+                entries.push((Value.Str { value: dict.keys[i].clone() }, Value.from_kit(dict.values[i].clone())))
+            }
+            Value.Map { entries }
+        },
+    }
+}
