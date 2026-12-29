@@ -18,6 +18,7 @@ IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(
 MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"),
     # Blood records the poller's process start time; the value changes per run, the key is accepted separately.
     (r'("process_start":\s*)"[^"]*"', r'\1"<START>"'), (r'(\bprocess_start: )[^\n]*', r'\1<START>'),
+    (r'("process_start_pid":\s*)\d+', r'\1<PID>'), (r'(\bprocess_start_pid: )\d+', r'\1<PID>'),
     (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
 
 GROUPS = {"scene": "new open save info profiles json", "object": "add remove duplicate transform set list get", "material": "create assign set list get",
@@ -160,12 +161,13 @@ def speed_saved(python, blood):
     return was == (24, 30) and p == b and pl[:2] == bl[:2] and bl[2][2] == pl[2][2].replace('"old_fps": 24', '"old_fps": 30') and bl[3][2] == pl[3][2].replace("fps: 24", "fps: 30")
 def strip_extra_start(text):
     removed = 0
-    text, n = re.subn(r'(?m)^[ \t]*process_start: <START>\n?', '', text)
+    text, n = re.subn(r'(?m)^[ \t]*(?:process_start: <START>|process_start_pid: <PID>)\n?', '', text)
     removed += n
-    text, n = re.subn(r'\n[ \t]*"process_start":\s*"<START>",', '', text)
-    removed += n
-    text, n = re.subn(r',\n[ \t]*"process_start":\s*"<START>"', '', text)
-    removed += n
+    for field, value in (("process_start", '"<START>"'), ("process_start_pid", "<PID>")):
+        text, n = re.subn(r'\n[ \t]*"' + field + r'":\s*' + re.escape(value) + r',', '', text)
+        removed += n
+        text, n = re.subn(r',\n[ \t]*"' + field + r'":\s*' + re.escape(value), '', text)
+        removed += n
     return text, removed
 
 def only_extra_start(python, blood):
@@ -187,7 +189,7 @@ def only_extra_start(python, blood):
         removed += br
     return removed > 0
 
-EXTRA_START = ("Blood records the poller's process start time (process_start); Python doesn't", only_extra_start)
+EXTRA_START = ("Blood records the poller's process start (process_start, process_start_pid); Python doesn't", only_extra_start)
 ACCEPTED = {
     "speed is saved": ("Python answers that the speed changed but never saves it", speed_saved),
     "quotes in names": ("Python pastes names raw: a quote breaks the script or runs code", as_python(raw_names)),
