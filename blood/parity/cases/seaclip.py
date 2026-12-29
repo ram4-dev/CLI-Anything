@@ -80,6 +80,30 @@ with open(out_file, "wb") as f:
     f.write(b"rc=%d\n" % rc + b"".join(chunks) + b"\n--err--\n" + err)
 """
 
+# Sends SIGINT while the CLI waits for a 1 s response, with the disposition it inherits from its parent.
+CTRL_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+out_file, mode = sys.argv[1], sys.argv[2]
+def pre():
+    if mode == "ignore":
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+args = ["./run-cli.sh", "--url", sys.argv[3], *sys.argv[4:]]
+proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=pre)
+time.sleep(0.3)
+t0 = time.time()
+os.kill(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=10)
+    dt = time.time() - t0
+except subprocess.TimeoutExpired:
+    proc.kill()
+    out, err = proc.communicate()
+    dt = None
+Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + f"aborted_fast={dt is not None and dt < 0.7}\n")
+"""
+
 GROUPS = [
     ("--help", [[g, "--help"] for g in ("issue", "agent", "pipeline", "scheduler", "activity", "server")]
         + [[g, c, "--help"] for g, c in (("issue", "list"), ("issue", "create"), ("issue", "move"), ("issue", "status"),
@@ -216,6 +240,15 @@ GROUPS = [
         ("sh", 'python3 tty_run.py ansi.out --url "' + P + '/ansi" server health'),
         ("sh", 'python3 tty_run.py ansi-table.out --url "' + P + '/ansi" issue list'),
         ("sh", 'python3 tty_run.py error.out --url http://127.0.0.1:1 server health'),
+    ]),
+    ("ctrl-c aborts a waiting request", [
+        ("write", "run-cli.sh", RUN_CLI),
+        ("sh", "chmod +x run-cli.sh"),
+        ("write", "ctrl.py", CTRL_SRC),
+        ("sh", f'"{sys.executable}" ctrl.py plain.txt default "{P}/slow" server health'),
+        ("sh", f'"{sys.executable}" ctrl.py json.txt default "{P}/slow" --json server health'),
+        ("sh", f'"{sys.executable}" ctrl.py ignored.txt ignore "{P}/slow" server health'),
+        ("sh", f'"{sys.executable}" ctrl.py ignored-json.txt ignore "{P}/slow" --json server health'),
     ]),
     ("query strings and request bodies", [
         *both(*M("echo"), "issue", "list", "--status", "backlog", "--priority", "ñ 🗺️", "--search", "a b&c=d/e", "--limit", "2"),

@@ -13,7 +13,7 @@ def reset():
 
 MODES = {"err500", "status404", "badjson", "badjson2", "emptyjson", "healthlist", "badtype",
          "baditem", "echo", "echobody", "creatednoid", "pipemissing", "pipestring", "slowness",
-         "odd", "empty", "ansi"}
+         "odd", "empty", "ansi", "slow"}
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -27,7 +27,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.wfile.write(b)
+        except BrokenPipeError:
+            pass
 
     def read_body(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
@@ -50,6 +53,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send_body(200, STATE)
         if mode == "slowness":
             time.sleep(0.12)
+        if mode == "slow":
+            time.sleep(1.0)
         if mode == "err500":
             return self.send_body(500, "boom", "text/plain", raw=True)
         if mode == "status404":

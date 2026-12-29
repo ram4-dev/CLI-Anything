@@ -132,12 +132,17 @@ fn human_err(text: str) -> kit.Outcome needs { std.sys.Stdio } {
     kit.Outcome.Done { code: 1 }
 }
 
-fn err_out(message: str, as_json: bool, what: str, colored: bool) -> kit.Outcome needs { std.sys.Stdio } {
+/// Click catches KeyboardInterrupt before any command's `except Exception`, so a Ctrl-C while a request
+/// waits prints `\nAborted!\n` on stderr and leaves 1, with or without --json.
+fn aborted() -> kit.Outcome { kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+
+fn err_out(e: kit.Fail, as_json: bool, what: str, colored: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if e.kind == "Aborted" { return aborted() }
     if as_json {
-        let d = kit.dict([("error", kit.text(message))])
+        let d = kit.dict([("error", kit.text(e.message))])
         kit.Outcome.Done { out: "${kit.dumps(d)}\n", code: 1 }
     } else {
-        human_err(skin_error("$what: $message", colored))
+        human_err(skin_error("$what: ${e.message}", colored))
     }
 }
 
@@ -261,12 +266,69 @@ fn transport_fail(e: net.Error, base: str, path: str, params: kit.Value) -> kit.
     }
 }
 
-fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    let reply = match (try net.send(net.Request {
-        method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
-    })) {
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// Whether the parent left SIGINT ignored: then Python installs no handler and runs to the end.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
+    std.sys.ProcSys.signal(std.os.SIGINT, old)
+    old == std.sys.SIG_IGN
+}
+
+/// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving `Aborted`.
+fn send_interruptible(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } {
+    if sigint_ignored() {
+        let req = net.Request {
+            method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
+        }
+        return try { .Ok(net.send(req)?) } catch { e => .Err(transport_fail(e, base, path, params)) }
+    }
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let out: Result<net.Reply, kit.Fail> = scope {
+        let done = std.sync.WaitFlag.new()
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let req = net.Request {
+            method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
+        }
+        let task = fork {
+            let reply: Result<net.Reply, kit.Fail> = try {
+                .Ok(net.send(req)?)
+            } catch {
+                e => .Err(transport_fail(e, base, path, params)),
+            }
+            done.notify_all()
+            reply
+        }
+        let aborted = false
+        while !done.is_set() {
+            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+            if got is .Some(_) { aborted = true; break }
+            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
+            if waited is .Some(_) { aborted = true; break }
+        }
+        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
+        if aborted { tok.cancel() }
+        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
+        done.close()
+        if aborted {
+            .Err(kit.Fail { kind: "Aborted", message: "" })
+        } else {
+            match joined {
+                .Ok(r) => r,
+                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
+            }
+        }
+    }
+    close_watch(move watch)
+    out
+}
+
+fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } fails { kit.Fail } {
+    let reply = match send_interruptible(base, method, path, params, body) {
         .Ok(r) => r,
-        .Err(e) => fail transport_fail(e, base, path, params),
+        .Err(e) => fail e,
     }
     match (try reply.raise_for_status()) {
         .Ok(_) => (),
@@ -322,13 +384,13 @@ fn text_at(v: kit.Value, key: str, fallback: str) -> str fails { kit.Fail } {
     kit.show(kit.get(v, key, kit.text(fallback))?)
 }
 
-fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { kit.Fail } {
+fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } fails { kit.Fail } {
     let base = base_url_of(inv)
     match inv.path {
         "server health" => {
             let result = match (try api(base, "GET", "/health", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Health check failed", colored),
+                .Err(e) => return err_out(e, as_json, "Health check failed", colored),
             }
             if as_json { return json_out(result) }
             let out = skin_success("SeaClip-Lite backend is healthy", colored)
@@ -354,7 +416,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let params = if d.is_empty() { kit.Value.Null } else { kit.Value.Dict { dict: d } }
             let issues = match (try api(base, "GET", "/api/issues", params, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to list issues", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to list issues", colored),
             }
             if as_json { return json_out(issues) }
             if !issues.truthy() { return human(skin_info("No issues found.", colored)) }
@@ -376,7 +438,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let body = kit.dict([("title", kit.text(title.clone())), ("description", kit.text(description)), ("priority", kit.text(priority))])
             let result = match (try api(base, "POST", "/api/issues", .Null, body)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to create issue", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to create issue", colored),
             }
             if as_json { return json_out(result) }
             let id = kit.show(kit.get(result, "id", kit.text("unknown"))?)
@@ -388,7 +450,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let body = kit.dict([("column", kit.text(column.clone()))])
             let result = match (try api(base, "POST", "/api/issues/$issue_id/move", .Null, body)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to move issue", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to move issue", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Issue ${kit.first_chars(issue_id, 8)} moved to $column", colored))
@@ -399,7 +461,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let body = kit.dict([("status", kit.text(new_status.clone()))])
             let result = match (try api(base, "POST", "/api/issues/$issue_id/status", .Null, body)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to update status", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to update status", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Issue ${kit.first_chars(issue_id, 8)} status set to $new_status", colored))
@@ -408,7 +470,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let issue_id = inv.text("issue_id")
             let result = match (try api(base, "DELETE", "/api/issues/$issue_id", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to delete issue", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to delete issue", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Issue ${kit.first_chars(issue_id, 8)} deleted", colored))
@@ -416,7 +478,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
         "agent list" => {
             let agents = match (try list_agents()) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to list agents", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to list agents", colored),
             }
             if as_json { return json_out(agents) }
             if !agents.truthy() { return human(skin_info("No agents found.", colored)) }
@@ -432,7 +494,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let body = kit.dict([("mode", kit.text(mode.clone()))])
             let result = match (try api(base, "POST", "/api/pipeline/$issue_id/start", .Null, body)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to start pipeline", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to start pipeline", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Pipeline started for ${kit.first_chars(issue_id, 8)} (mode: $mode)", colored))
@@ -441,7 +503,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let issue_id = inv.text("issue_id")
             let result = match (try api(base, "GET", "/api/pipeline/$issue_id/status", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to get pipeline status", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to get pipeline status", colored),
             }
             if as_json { return json_out(result) }
             let iid = kit.first_chars(kit.show(kit.get(result, "issue_id", kit.text(issue_id.clone()))?), 8)
@@ -455,7 +517,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let issue_id = inv.text("issue_id")
             let result = match (try api(base, "POST", "/api/pipeline/$issue_id/resume", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to resume pipeline", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to resume pipeline", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Pipeline resumed for ${kit.first_chars(issue_id, 8)}", colored))
@@ -464,7 +526,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let issue_id = inv.text("issue_id")
             let result = match (try api(base, "POST", "/api/pipeline/$issue_id/stop", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to stop pipeline", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to stop pipeline", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Pipeline stopped for ${kit.first_chars(issue_id, 8)}", colored))
@@ -472,7 +534,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
         "scheduler list" => {
             let schedules = match (try list_schedules()) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to list schedules", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to list schedules", colored),
             }
             if as_json { return json_out(schedules) }
             if !schedules.truthy() { return human(skin_info("No schedules configured.", colored)) }
@@ -499,7 +561,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             }
             let result = match (try api(base, "POST", "/api/scheduler/add", .Null, kit.Value.Dict { dict: d })) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to add schedule", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to add schedule", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Schedule '$name' added", colored))
@@ -508,7 +570,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let schedule_id = inv.text("schedule_id")
             let result = match (try api(base, "POST", "/api/scheduler/$schedule_id/sync", .Null, .Null)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to sync schedule", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to sync schedule", colored),
             }
             if as_json { return json_out(result) }
             human(skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored))
@@ -517,7 +579,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let limit = match inv.opt_int("limit") { .Some(n) => n, .None => 20 }
             let activities = match (try list_activity(limit)) {
                 .Ok(v) => v,
-                .Err(e) => return err_out(e.message, as_json, "Failed to list activity", colored),
+                .Err(e) => return err_out(e, as_json, "Failed to list activity", colored),
             }
             if as_json { return json_out(activities) }
             if !activities.truthy() { return human(skin_info("No activity found.", colored)) }
@@ -536,7 +598,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
     }
 }
 
-fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } {
     if inv.root.at("version").truthy() {
         return .Ok(kit.Outcome.Done { out: "cli-anything-seaclip, version $VERSION\n" })
     }
@@ -550,7 +612,7 @@ fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> ne
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, as_json) })
     }
 }
