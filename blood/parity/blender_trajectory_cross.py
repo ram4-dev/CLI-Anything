@@ -107,9 +107,10 @@ try:
         sess, _ = base[impl]
         session = json.loads(json.dumps(base_session[impl]))
         # give stop a real live process with a start marker
-        child = subprocess.Popen(["/bin/sleep", "30"])
+        command = [sys.executable, "-c", "import time; time.sleep(30)", "preview", "live", "monitor", "--session-dir", str(sess)]
+        child = subprocess.Popen(command)
         children.append(child)
-        session["poller"] = {"pid": child.pid, "running": True, "spawned_at": "2026-01-01T00:00:00Z", "command": ["/bin/sleep", "30"], "log_path": str(sess / "poller.log"), "process_start": marker(child.pid), "process_start_pid": child.pid}
+        session["poller"] = {"pid": child.pid, "running": True, "spawned_at": "2026-01-01T00:00:00Z", "command": command, "log_path": str(sess / "poller.log"), "process_start": marker(child.pid), "process_start_pid": child.pid}
         (sess / "session.json").write_text(json.dumps(session, indent=2) + "\n")
         tp = sess / "trajectory.json"
         if content is None:
