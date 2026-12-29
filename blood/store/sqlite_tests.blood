@@ -235,6 +235,32 @@ test "UPDATE of several rows names no column when more than one unique set can c
     }
 }
 
+test "UNIQUE with a NOCASE index on a BINARY column or a partial index names no column" {
+    provide { std.sys.Host } {
+        let tdir = folder("unique-collation-partial")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        // Both a (BINARY UNIQUE) and b (NOCASE unique index on a BINARY column) collide; the
+        // probe cannot tell which index SQLite reported, so it must name none.
+        let _ = db.execute("CREATE TABLE n(a TEXT UNIQUE, b TEXT)", [])?
+        let _ = db.execute("CREATE UNIQUE INDEX nb ON n(b COLLATE NOCASE)", [])?
+        let _ = db.execute("INSERT INTO n VALUES('x','A')", [])?
+        db.commit()?
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO n VALUES('x','a')", [])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed")
+        // A partial unique index does not apply to these rows, but the BINARY probe would match
+        // it and name b instead of the real conflict on a.
+        let _ = db.execute("CREATE TABLE p(a TEXT UNIQUE, b TEXT)", [])?
+        let _ = db.execute("CREATE UNIQUE INDEX pb ON p(b) WHERE a = 'z'", [])?
+        let _ = db.execute("INSERT INTO p VALUES('1','x')", [])?
+        db.commit()?
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO p VALUES('1','x')", [])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed")
+    }
+}
+
 fn norm_exec(r: Result<Exec, Error>) -> str {
     match r {
         .Err(e) => "ERR ${e.kind}: ${e.message}",
