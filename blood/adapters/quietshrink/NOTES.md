@@ -9,7 +9,7 @@
 | `compress --replace` when `<input>.quietshrink_backup` exists | — | refuses with `Error: Backup file already exists: <path>. It may be the only copy of the original; remove it first or compress without --replace.` and exit 1, also with `--overwrite`; the backup is checked with `lstat`, so any entry counts |
 | `compress` to the input file itself | — | refuses always, also with `--replace` or `--overwrite`: `Error: Output file is the same as the input file: <path>. Choose a different output path.` |
 | two `compress` runs on the same input at once | — | the wrapper holds an exclusive `flock` on the input from before its checks until the script finishes; the second exits 1 with `Error: Another compress is running on the input file: <path>. Wait for it to finish and try again.` Where locking is unavailable the run goes on unchecked |
-| `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script. `--help` keeps the generated text, so `--overwrite` is not listed there; it appears in `--describe` and in the error message |
+| `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script. `--help` keeps the generated text, so `--overwrite` is not listed there (nor is the option in the usage line); it appears in `--describe` and in the error message |
 | `probe`'s ffprobe child | `argv[0]` is the bare `"ffprobe"` | `argv[0]` is the path found on PATH; a script sees the same resolved `$0` on both sides (the kernel passes the script path) and ffprobe doesn't print a binary's `argv[0]` |
 
 `compress` and `doctor` pass the path found by `which` on both sides, so their children get the same `argv[0]`.
@@ -100,12 +100,21 @@ tiny and transparent) gave identical stdout, stderr and exit code in Python and 
 hevc, with the same ffprobe output and sizes (28370 and 30118 bytes; the tiny clip grew because of hardware HEVC
 overhead).
 
-Not tried: the real upstream bash `quietshrink` script (not installed; parity uses `parity/fake_quietshrink.py` and
-the real check above used the temporary stand-in), real screen recordings, and Linux against real
-`quietshrink`/`ffprobe`/`ffmpeg` (where `hevc_videotoolbox` does not exist and `doctor` reports it absent). The
-parity cases run the fake programs only, never an installed program, and use a temporary `HOME` and `TMPDIR`.
+Not tried: real screen recordings, and macOS with real `ffmpeg`/`ffprobe` since the first check. The parity
+cases run the fake programs only, never an installed program, and use a temporary `HOME` and `TMPDIR`.
 
 At commit `24e5cf45deacce4266ad8b726c7e6a7319c51ecf` on Linux x86-64, the output guards (existing output, same
 input by path, link or hard link, `--overwrite`), the Ctrl-C/output-closed/0.25 s grace behavior, the SIGTERM and
 SIGHUP temp-file cleanup and the broken-`ffprobe` lookup were checked only against `parity/fake_quietshrink.py` in
-the parity cases; the real thing was not retried after these changes.
+the parity cases.
+
+At commit `8b267158da630206cf0493ec45255532feb6b21d` on Linux x86-64 (`ffmpeg` 8.0.1 with `libx265`), the real
+upstream bash `quietshrink` script (`achiya-automation/quietshrink` at `61ec389`) ran in temporary folders with
+their own `HOME` and `TMPDIR` on a 1 s 160x90 clip, with `/usr/bin/ffmpeg` behind a wrapper that lists the macOS
+encoder name and swaps it for `libx265`. Blood, plain and `--json`: an existing given output, an existing default
+`<input>.quietshrink.mov` and an existing `<input>.quietshrink_backup` are refused with exit 1 and the message,
+and the file and the input keep their bytes (hashes before and after); `--overwrite` writes a different output
+(hevc/aac) and leaves the input; an output that is a link to the input is refused; `--replace` on a free name
+rewrites the input once and leaves no backup; of two runs at once over the same input, the second exits 1 with
+the message while the first finishes with exit 0. The same cells were run through the Python harness for comparison; the parity cases still run the
+fake programs only.
