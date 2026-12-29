@@ -48,6 +48,8 @@ tools/py.sh --pythonpath "../NAME/agent-harness" python tools/gen_spec.py ...  #
 
 Pilot results: [PILOT.md](PILOT.md).
 
+`tools/tmpdir.py` picks the folder for temporary files: `$TMPDIR` when set, else `/tmp` if it has room and isn't a tmpfs, else `~/.cache/cli-anything-blood/tmp`; `verify.sh` exports it as `TMPDIR`.
+
 Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md) and each `adapters/NAME/NOTES.md`.
 
 ## Porting a harness

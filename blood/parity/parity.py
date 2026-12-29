@@ -22,6 +22,7 @@ from py_iso import ensure
 _extra = HERE.parent / "adapters" / sys.argv[1] / "requirements.txt" if len(sys.argv) > 1 else None
 ensure(_extra if _extra and _extra.exists() else None)
 from entry import entry
+from tmpdir import mkdtemp
 COMMON = [(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?", "<TIME>")]
 # Known and accepted: the interactive mode is not ported, so the root help differs.
 def drop_repl(s): return re.sub(r"\n\n\n+", "\n\n", "\n".join(l for l in s.split("\n") if not l.startswith("  repl ") and "REPL" not in l))
@@ -39,7 +40,7 @@ def main():
     # Start Python like the installed command: a console script (its entry point) in a temp bin folder, so
     # sys.path[0] is that folder and not the case's working folder, and the harness sits where an editable
     # install puts it (after the standard paths); see console_script below.
-    install_root = pathlib.Path(tempfile.mkdtemp(prefix="parity-install-"))
+    install_root = pathlib.Path(mkdtemp("parity-install-"))
     atexit.register(shutil.rmtree, install_root, True)
     boot = install_root / "boot"; boot.mkdir()
     bindir = install_root / "bin"; bindir.mkdir()
@@ -60,7 +61,7 @@ def main():
         nonlocal failed, steps
         title, script = case; seen = {}; said = []
         for impl, cmd in impls.items():
-            box = pathlib.Path(tempfile.mkdtemp(prefix="parity-", dir="/tmp")).resolve(); work = box / "work"; home = box / "home"; work.mkdir(); home.mkdir()
+            box = pathlib.Path(mkdtemp("parity-")).resolve(); work = box / "work"; home = box / "home"; work.mkdir(); home.mkdir()
             env = {"PATH": getattr(m, "PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"), "HOME": str(home), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80",
                    "PYTHONPATH": str(boot) if impl == "python" else "", "PYTHONDONTWRITEBYTECODE": "1", **getattr(m, "ENV", {})}
             ids = {}

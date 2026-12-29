@@ -1,7 +1,8 @@
 """Every argument goes to `npx intelwatch`, which here is parity/fake_intelwatch.py, found as `npx` in PATH."""
 import atexit, json, pathlib, shutil, sys, tempfile
+from tmpdir import mkdtemp
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-intelwatch-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-intelwatch-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_intelwatch.py"
 (BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')

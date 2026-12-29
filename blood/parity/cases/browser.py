@@ -1,7 +1,8 @@
 """Every command against parity/fake_domshell.py, found as `npx`. $HOME/wire.log holds what each version sent to it."""
 import atexit, json, os, pathlib, re, shutil, sys, tempfile
+from tmpdir import mkdtemp
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-npx-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-npx-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_domshell.py"
 (BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n'); (BIN / "npx").chmod(0o755)

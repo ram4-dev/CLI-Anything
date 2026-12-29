@@ -1,9 +1,10 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
 import atexit, json, pathlib, shutil, sys, tempfile
+from tmpdir import mkdtemp
 from _checks import answers_describe, interactive_not_ported
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-pm2-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-pm2-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_pm2.py"
 (BIN / "pm2").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')

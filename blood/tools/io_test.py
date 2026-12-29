@@ -12,9 +12,10 @@ Reads each adapter's declaration from parity/cases/NAME.py, so adding an adapter
 Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
 plus a usage error on stderr. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
-import atexit, importlib.util, os, pathlib, shutil, subprocess, sys, tempfile
+import importlib.util, os, pathlib, shutil, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
+from tmpdir import mkdtemp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
@@ -62,7 +63,7 @@ def load(name):
     return io, None
 
 def generic(name, binary, io):
-    box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-"))
+    box = pathlib.Path(mkdtemp("io_test-"))
     try:
         env_extra = io.get("env")
         for what, args in (("plain", io.get("plain")), ("--json", io.get("json"))):
@@ -89,7 +90,7 @@ def own(name, binary, io):
     for c in io.get("own") or []:
         out_mode, err_mode = c.get("out", "pipe"), c.get("err", "pipe")
         if not FULL.exists() and "full" in (out_mode, err_mode): continue
-        box = pathlib.Path(tempfile.mkdtemp(prefix="io_test-"))
+        box = pathlib.Path(mkdtemp("io_test-"))
         try:
             rc, text = run_in(binary, c["args"], str(box), out=out_mode, err=err_mode, env_extra=c.get("env"))
             expect(name, c["name"], rc, c["exit"], text)

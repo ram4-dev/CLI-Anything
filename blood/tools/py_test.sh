@@ -12,7 +12,8 @@
 #     (store/fuzz_store.py and its requirements.txt) needs to be run, without giving up the isolation.
 # The plain `uv run` that tools/py.sh replaced fails every one of these checks.
 set -euo pipefail; cd "$(dirname "$0")/.."; root="$PWD"
-box="$(mktemp -d /tmp/py-test.XXXXXX)"; trap 'rm -rf "$box"' EXIT
+tmp_base="$(python3 "$root/tools/tmpdir.py" 2>/dev/null || echo "${TMPDIR:-/tmp}")"
+box="$(mktemp -d "$tmp_base/py-test.XXXXXX")"; trap 'rm -rf "$box"' EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
 uv venv -q --no-project --python 3.12 --system-site-packages "$box/leaky"
 printf 'VALUE = 1\n' > "$(ls -d "$box"/leaky/lib/python*/site-packages | head -1)/cli_anything_shadow.py"

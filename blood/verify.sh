@@ -3,6 +3,8 @@
 # of them when something shared changed. BASE (default origin/blood) is what it compares with.
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
 set -euo pipefail; cd "$(dirname "$0")"; . ./env.sh
+# Keep temporary files out of a small or quota-limited /tmp unless TMPDIR is already set.
+if [ -z "${TMPDIR:-}" ]; then tmp_base="$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || true)"; [ -n "$tmp_base" ] && export TMPDIR="$tmp_base"; fi
 if [ $# -eq 0 ]; then
   base="$(git merge-base HEAD "${BASE:-origin/blood}")"; changed="$(git diff --name-only "$base" -- . ; git ls-files --others --exclude-standard -- .)"
   if printf '%s\n' "$changed" | grep -qE '^blood/(kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
