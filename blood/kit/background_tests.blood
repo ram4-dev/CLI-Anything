@@ -109,6 +109,11 @@ test "a command line naming this session is a poller; another folder or a simila
         defer { quiet_stop(extra) }
         std.sys.Clock.sleep(std.time.millis(150))
         let ours_when_ok = is_poller_for(exact.pid, mine)
+        let stale_exact = dict([("pid", uint(exact.pid)), ("process_start", text("old-start")), ("process_start_pid", uint(exact.pid)), ("command", texts(["old"]))])
+        let stale_prefix = dict([("pid", uint(prefix.pid)), ("process_start", text("old-start")), ("process_start_pid", uint(prefix.pid)), ("command", texts(["old"]))])
+        let reused_is_poller = process_state(stale_exact, mine) is .Ours
+        let reused_other = process_state(stale_exact, other) is .Reused
+        let reused_fewer_args = process_state(stale_prefix, mine) is .Reused
         let other_folder = is_poller_for(sibling.pid, mine)
         let fewer_args = is_poller_for(prefix.pid, mine)
         let extra_arg = is_poller_for(extra.pid, mine)
@@ -119,7 +124,8 @@ test "a command line naming this session is a poller; another folder or a simila
         let other_alive = Child.alive(sibling)
         let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
         let ours_gone = Child.wait_gone(exact, 2000)
-        assert ours_when_ok && !other_folder && !fewer_args && !extra_arg && !only_prefix_text
+        assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args
+        assert !other_folder && !fewer_args && !extra_arg && !only_prefix_text
         assert !stopped_other && !stopped_extra && !stopped_prefix && other_alive
         assert ours_stopped && ours_gone
     }

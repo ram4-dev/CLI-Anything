@@ -169,8 +169,12 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
     let state = kit.process_state(poller, place)
     let ended = if state is .Ours {
-        if kit.child_of(poller) is .Some(c) { c.stop()? } else {
-            // Unmarked but its command line names this session's folder: stop it, reading the line again before the signal.
+        let marked = if kit.child_of(poller) is .Some(c) { c.is_ours() } else { false }
+        if marked {
+            if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
+        } else {
+            // Ours by its command line (Python, an older binary, or a reused pid with a stale marker): stop it, reading
+            // the line again before the signal.
             if kit.process_id(poller.at("pid")) is .Some(pid) { kit.stop_poller_for(pid, place)? } else { false }
         }
     } else { false }

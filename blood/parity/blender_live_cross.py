@@ -411,6 +411,24 @@ try:
           and count_again == 1 and stop_turn["poller"]["terminated"] is True and "warning" not in stop_turn
           and count_after == 0 and count_later == 0 and st_after["status"] == "stopped")
 
+    # A stale marker with a poller-like command line for this session is ours by its command line: status sees it
+    # and stop terminates it without a warning.
+    env = env_with(FAKE)
+    blood(env, "scene", "new", "-n", "STALEPOLL", "-o", "stalepoll.json")
+    sp_start = blood(env, "preview", "live", "start", "--mode", "manual", "--root-dir", str(box / "rstalepoll"), project=work / "stalepoll.json")
+    dsp = sp_start["_session_dir"]; sessions.append(dsp)
+    stale_poller = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "preview", "live", "monitor", "--session-dir", dsp]); temps.append(stale_poller)
+    time.sleep(0.15)
+    sjsp = read_session(dsp)
+    sjsp["status"] = "active"; sjsp["live_mode"] = "poll"
+    sjsp["poller"] = {"pid": stale_poller.pid, "running": False, "command": ["foreign"], "process_start": "12345", "process_start_pid": stale_poller.pid}
+    (pathlib.Path(dsp) / "session.json").write_text(json.dumps(sjsp, indent=2) + "\n")
+    st_sp = blood(env, "preview", "live", "status", "--root-dir", str(box / "rstalepoll"), project=work / "stalepoll.json")
+    stop_sp = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rstalepoll"), project=work / "stalepoll.json")
+    time.sleep(0.2)
+    check("a stale start marker with a command line naming this session is ours and is stopped",
+          st_sp["poller"]["running"] is True and stop_sp["poller"]["terminated"] is True and "warning" not in stop_sp and not alive(stale_poller.pid))
+
     # P2: a Python-started poller counts as busy for Blood, isn't signalled, and Python keeps process_start.
     env = env_with(FAKE)
     python_cli(env, "scene", "new", "-n", "P2", "-o", "p2.json")

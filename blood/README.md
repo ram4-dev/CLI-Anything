@@ -22,7 +22,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 |---|---|---|---|---|
 | `Ours` | `pid` alive and either its own marker (`process_start_pid` is that pid and `process_start` is its current start) or full command line ending `preview live monitor --session-dir <this folder>` | `true` | doesn't launch | signals it (checks command line again right before) |
 | `Unmarked` | `pid` alive without an own marker and not a poller of this session | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
-| `Reused` | own marker for that pid, but the process at the pid has another start | `false` | launches a new one | leaves it, no warning |
+| `Reused` | own marker for that pid, but the process at the pid has another start and its command line doesn't name this folder | `false` | launches a new one | leaves it, no warning |
 | `Dead` | `pid` not alive | `false` | launches a new one | nothing |
 
 The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat writes both together with `pid`.
