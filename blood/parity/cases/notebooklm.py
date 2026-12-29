@@ -271,6 +271,38 @@ except FileNotFoundError:
 """
 TERM = TERM_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['auth', 'status']")
 
+SLOW_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+seen = b""
+fd = proc.stdout.fileno()
+while len(seen) < 200:
+    b = os.read(fd, 1)
+    if not b: break
+    seen += b
+    time.sleep(0.001)
+os.killpg(proc.pid, signal.SIGINT)
+while True:
+    chunk = os.read(fd, 65536)
+    if not chunk: break
+    seen += chunk
+err = proc.stderr.read()
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    rc = proc.wait()
+Path(outname).write_text(f"rc={rc}\nhead={seen[:20]!r}\nerr={err.decode('utf8','replace')!r}\nsome={len(seen) > 200}\n")
+"""
+SLOW = SLOW_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['chat', 'history']")
+HUGE = "x" * 500000
+CASES.append(("ctrl-c while printing a large output to a slow reader", [
+    ("write", "slow.py", SLOW),
+    fake(stdout=HUGE), ("sh", f'"{sys.executable}" slow.py slow.txt'),
+]))
 CASES.append(("slow, big, closed stdout and signal exit", [
     fake(sleep=0.2, stdout="lento ñ\n"), ["auth", "status"],
     fake(stdout="".join(f"linea {i} ñ 🗺️\n" for i in range(200))), ["chat", "history"],
