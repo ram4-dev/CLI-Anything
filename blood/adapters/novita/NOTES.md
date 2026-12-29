@@ -4,7 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
-| `config set` (the file holding the API key) | opens the file with the umask's mode, writes the JSON, then `chmod(0o600)` | writes the file whole (atomic replace, a reader never sees half) and it is 0600 from the moment it is created; still follows links and refuses a read-only file |
+| `config set` (the file holding the API key) | writes the JSON in place | writes the file whole (atomic replace, a reader never sees half) and it is 0600 from the moment it is created; still follows links and refuses a read-only file |
 | saving `session.json` | truncates the file in place under a lock | replaces the file whole, still refusing a read-only file and keeping a link's target in place |
 | `--describe` as the only argument | does not exist: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 | no subcommand, `repl` | opens the interactive REPL | refuses with exit 2 and one line on stderr (`kit.no_repl`); `repl` is not a command (checked in `ACCEPTED`) |
@@ -57,7 +57,7 @@
   before printing anything, so a write to the session file that fails leaves no answer on stdout.
 - Streamed chunks with no `choices`, `choices: []`, a non-string truthy `content`, or invalid JSON lines follow
   Python: invalid JSON lines are skipped, the others raise (already printed chunks stay on stdout).
-- `session.json` is still created with the process umask (Python never chmods it).
+- `session.json` is still created with the process umask.
 - The harness launches no programs: there is no PATH lookup, child environment, Ctrl-C forwarding or cut-output
   case to compare.
 
