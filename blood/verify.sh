@@ -2,7 +2,11 @@
 # verify.sh [NAME...]  everything a change must pass. Without names: the adapters changed since the base branch, or all
 # of them when something shared changed. BASE (default origin/blood) is what it compares with.
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
-# ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name.
+# ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name. The adapter runs
+# in its own process group: on a timeout, after 10 s, the whole group is killed, and its temporary folder (TMPDIR /
+# verify-adapter-NAME-*) is removed. A worker killed with kill -9 is noticed by the parent, which still kills what is
+# left of its group and removes its folder; if verify.sh itself is killed with kill -9, nothing can: the processes
+# and folders of its adapters stay.
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"; cd "$(dirname "$0")"; . ./env.sh
 mode="${1:-}"
@@ -10,9 +14,12 @@ mode="${1:-}"
 if [ -z "${TMPDIR:-}" ]; then tmp_base="$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || true)"; [ -n "$tmp_base" ] && export TMPDIR="$tmp_base"; fi
 
 run_adapter() {
-  n="$1"; section="dist/$n.verify.log"; f=0
+  n="$2"; inner="$3"; adir="$4"; section="dist/$n.verify.log"; f=0
   mkdir -p dist
   : > "$section"
+  # All temporary files of this adapter go in its own folder, which the parent made and removes once the worker is
+  # gone (also after a timeout or kill -9).
+  export TMPDIR="$adir"
   if ! ./build.sh "$n" >> "$section" 2>&1; then echo 1 > "dist/$n.fail"; return; fi
   cp "adapters/$n/spec.blood" "dist/$n.spec"
   if tools/spec.sh "$n" >> "$section" 2>&1; then
@@ -23,7 +30,7 @@ run_adapter() {
   grep -vE '^✔' "dist/$n.log" >> "$section" || true
   echo "$f" > "dist/$n.fail"
 }
-if [ "$mode" = "__adapter" ]; then inner="$3"; run_adapter "$2"; exit 0; fi
+if [ "$mode" = "__adapter" ]; then run_adapter "$@"; exit 0; fi
 if [ "$mode" = "__names" ]; then shift; fi
 
 # BASE may not exist (a push that creates the branch, a force-push): then there is no base to diff
@@ -109,18 +116,43 @@ ADAPTER_TIMEOUT="${ADAPTER_TIMEOUT:-1800}"
 case "$ADAPTER_TIMEOUT" in ''|*[!0-9]*|0) echo "ADAPTER_TIMEOUT must be a positive number of seconds"; exit 64 ;; esac
 
 for n in "$@"; do [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }; done
+# One adapter at a time per slot, each in its own process group; when it passes ADAPTER_TIMEOUT the whole group gets
+# TERM and 10 s later KILL (exit 124 in dist/NAME.status). After the worker is gone, whatever is left of its group is
+# killed too, and its temporary folder is removed. Works the same with or without timeout(1).
+run_watched() {
+  n="$1"
+  local adir; adir="$(mktemp -d "$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || echo "${TMPDIR:-/tmp}")/verify-adapter-$n-XXXXXX")"
+  set -m
+  "$BASH" "$self" __adapter "$n" "$inner" "$adir" &
+  local pid=$!
+  set +m
+  local deadline=$(( $(date +%s) + ADAPTER_TIMEOUT )) rc=0 timedout=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      timedout=1
+      kill -TERM -- "-$pid" 2>/dev/null || true
+      local grace=$(( $(date +%s) + 10 ))
+      while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$grace" ]; do sleep 0.2; done
+      kill -KILL -- "-$pid" 2>/dev/null || true
+      break
+    fi
+    sleep 0.2
+  done
+  [ "$timedout" = 1 ] || wait "$pid" || rc=$?
+  # What is left of the group (children of a killed worker, a hung parity): TERM, a moment, KILL. Not our own group.
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    local i=0; while kill -0 -- "-$pid" 2>/dev/null && [ "$i" -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  case "$adir" in */verify-adapter-*) [ -n "$adir" ] && rm -rf "$adir" ;; esac
+  if [ "$timedout" = 1 ]; then echo 124 > "dist/$n.status"; else echo "$rc" > "dist/$n.status"; fi
+}
 for n in "$@"; do
   while [ "$(jobs -pr | wc -l)" -ge "$outer" ]; do sleep 0.2; done
   rm -f "dist/$n.fail" "dist/$n.status"
-  (
-    rc=0
-    if command -v timeout >/dev/null 2>&1; then
-      timeout -k 10 "$ADAPTER_TIMEOUT" "$BASH" "$self" __adapter "$n" "$inner" || rc=$?
-    else
-      perl -e 'alarm shift; exec @ARGV or exit 127' "$ADAPTER_TIMEOUT" "$BASH" "$self" __adapter "$n" "$inner" || rc=$?
-    fi
-    echo "$rc" > "dist/$n.status"
-  ) &
+  run_watched "$n" &
 done
 wait || true
 for n in "$@"; do
