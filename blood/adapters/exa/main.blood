@@ -193,25 +193,71 @@ fn json_body_error(reply: net.Reply) -> str {
     "Expected a JSON response but received a non-JSON body (status ${reply.status}): $shown"
 }
 
-fn url_host_port(url: str) -> (str, str) {
-    let rest = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { url.clone() }
-    let hostport = match (try rest.split_once("/")) {
+/// The pieces requests shows in a connection error, from the assembled URL without its userinfo.
+fn message_url(full: str) -> (str, str, str, str) {
+    let url = net.requote_uri(full)
+    let sep = url.find("://") ?? 0u64
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let rest = if sep + 3u64 <= url.len() { url[sep + 3u64..url.len()].clone() } else { "" }
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rb.len].clone()
+    let hostport = match (try authority.rsplit_once("@")) {
+        .Ok(p) => p.after.clone(),
+        .Err(_) => authority.clone(),
+    }
+    let host_raw: str = ""
+    let port_raw: str = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len - 1u64
+        host_raw = hostport[1u64..close].clone()
+        let after = hostport[close + 1u64..hostport.len].clone()
+        if after.starts_with(":") { port_raw = after[1u64..after.len].clone() }
+    } else {
+        match (try hostport.split_once(":")) {
+            .Ok(p) => { host_raw = p.before.clone(); port_raw = p.after.clone() }
+            .Err(_) => host_raw = hostport.clone(),
+        }
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let port = if port_raw.is_empty() { default_port.clone() } else {
+        let digits: [u8] = port_raw
+        let trimmed: u64 = 0u64
+        while trimmed + 1u64 < digits.len && digits[trimmed] == '0' { trimmed += 1u64 }
+        port_raw[trimmed..port_raw.len].clone()
+    }
+    let before_frag = match (try tail.split_once("#")) {
         .Ok(p) => p.before.clone(),
-        .Err(_) => rest.clone(),
+        .Err(_) => tail.clone(),
     }
-    let https = url.starts_with("https://")
-    match (try hostport.rsplit_once(":")) {
+    let (path_part, query_part): (str, str) = match (try before_frag.split_once("?")) {
         .Ok(p) => (p.before.clone(), p.after.clone()),
-        .Err(_) => (hostport.clone(), if https { "443".clone() } else { "80".clone() }),
+        .Err(_) => (before_frag.clone(), "".clone()),
     }
+    let path = if path_part.is_empty() { "/".clone() } else { path_part.clone() }
+    let target = if query_part.is_empty() { path } else { "$path?$query_part" }
+    (scheme, host, port, target)
 }
 
 fn connect_message(base: str, endpoint: str, detail: str) -> str {
-    let https = base.starts_with("https://")
-    let kind = if https { "HTTPS" } else { "HTTP" }
-    let (host, port) = url_host_port(base)
-    let reason = if detail.contains("refused") || detail.contains("Refused") { "[Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused" } else { detail }
-    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $endpoint (Caused by NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $reason\"))"
+    let (scheme, host, port, target) = message_url("$base$endpoint")
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    let cause: str = if detail.contains("refused") || detail.contains("Refused") {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: [Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused\")"
+    } else if detail.contains("cannot resolve") {
+        let reason = if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }
+        "NameResolutionError(\"${kind}Connection(host='$host', port=$port): Failed to resolve '$host' ($reason)\")"
+    } else {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $detail\")"
+    }
+    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
 }
 
 fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {

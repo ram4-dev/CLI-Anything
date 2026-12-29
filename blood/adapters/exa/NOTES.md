@@ -14,7 +14,7 @@ snake_case, the nine result fields kept when not None, `cost_dollars` as the Pyt
 |---|---|---|
 | no subcommand or `repl` | opens the interactive REPL | refused with `kit.no_repl`: one line on stderr, nothing on stdout, exit 2 |
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
-| a transport or URL error the `requests` library words itself | e.g. `Invalid URL 'notaurl/search': No scheme supplied...`, `No connection adapters were found for 'ftp://x/search'`, `Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'key\nline'`, `'latin-1' codec can't encode...` | the same class and exit code with the network layer's own words (`invalid URL`, `invalid URL: only http and https`, `invalid header`); a connection refused gives `requests`' full message |
+| a transport or URL error the `requests` library words itself | e.g. `Invalid URL 'notaurl/search': No scheme supplied...`, `No connection adapters were found for 'ftp://x/search'`, `Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'key\nline'`, `'latin-1' codec can't encode...` | the same class and exit code with the network layer's own words (`invalid URL`, `invalid URL: only http and https`, `invalid header`); connection failures use `requests`' wording for host, port and url (no userinfo; a DNS failure gives `NameResolutionError`), except that an IPv6 literal keeps the network layer's cause since it does not dial IPv6 |
 | `EXA_API_KEY` with non-Latin-1 text | encoded as Latin-1 into the header (`ñ` goes as byte 0xF1); an emoji fails with `UnicodeEncodeError` | sent as UTF-8 (`ñ` goes as two bytes); no client-side refusal |
 
 ### Error names

@@ -42,10 +42,34 @@ CASES = [
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
+    ("connection errors with credentials and base paths", [
+        ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1"}), *both("search", "q"), *both("server", "status"),
+        ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1/api/v2"}), *both("search", "q"),
+        ("env", {"EXA_BASE_URL": "http://127.0.0.1:1/api/v2"}), *both("contents", "https://x"),
+        ("env", {"EXA_BASE_URL": "http://127.0.0.1:1?a=b"}), *both("search", "q"),
+        ("env", {"EXA_BASE_URL": "HTTP://127.0.0.1:1"}), *both("search", "q"),
+    ]),
+    ("connection error with unresolvable host", [
+        ("env", {"EXA_BASE_URL": "http://user:s3cret@nonexistent.invalid"}), *both("search", "q"), *both("server", "status"),
+    ]),
+    ("connection error ipv6", [("env", {"EXA_BASE_URL": "http://[::1]:1"}), ["search", "q"]]),
     ("stdin ignored", [("stdin", "hola ñ\n"), ["--json", "search", "q"], ("stdin", None), ["contents", "https://a"]]),
     ("interactive mode", [[], ["--json"], ["repl"], ["--json", "repl"]]),
     ("--describe", [["--describe"]]),
 ]
+
+def ipv6_connection_wording(python, blood):
+    """Blood's shared HTTP client does not dial IPv6; host, port and url match, only the cause differs."""
+    (pl, _), (bl, _) = python, blood
+    if len(pl) != len(bl) or len(pl) != 1: return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    if pa != ba or pc != 1 or bc != 1 or po != bo or po != "": return False
+    head = "Error: Unexpected error: HTTPConnectionPool(host='::1', port=1): Max retries exceeded with url: /search (Caused by NewConnectionError(\"HTTPConnection(host='::1', port=1): Failed to establish a new connection: "
+    tail = "\"))\n"
+    exp_py = head + "[Errno 111] Connection refused" + tail
+    exp_mac = head + "[Errno 61] Connection refused" + tail
+    exp_bl = head + "address family not supported: ::1" + tail
+    return pe in (exp_py, exp_mac) and be == exp_bl
 
 def integer_range_wording(python, blood):
     """Only the shared kit's word differs: Click says 'integer range' for a non-integer in an IntRange option."""
@@ -58,6 +82,7 @@ def integer_range_wording(python, blood):
 
 ACCEPTED = {
     "non-integer range wording": ("shared kit/click.blood says 'is not a valid integer' where Click says 'integer range'", integer_range_wording),
+    "connection error ipv6": ("Blood's shared HTTP client does not dial IPv6: host, port and url match Python, only the inner cause says address family not supported instead of Connection refused", ipv6_connection_wording),
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-exa")),
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option", answers_describe("cli-anything-exa", ["contents", "search", "server status"])),
 }
