@@ -1,0 +1,378 @@
+/// cli-anything-exa: web search and page contents over Exa's REST API, speaking the same requests as exa-py 2.31.0.
+namespace exa
+
+const DEFAULT_BASE: str = "https://api.exa.ai"
+const MISSING_KEY: str = "EXA_API_KEY environment variable is not set.\nGet a free key at https://dashboard.exa.ai/api-keys"
+
+fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Python `" ".join(s.split())`.
+fn collapse_ws(s: str) -> str {
+    let out = ""
+    let started = false
+    let pending = false
+    for c in s.chars() {
+        if is_space(c) { if started { pending = true }; continue }
+        if pending { out.push(" "); pending = false }
+        std.text.push_scalar(mut out, c)
+        started = true
+    }
+    out
+}
+
+fn is_upper(c: std.text.Char) -> bool { c >= 65 && c <= 90 }
+fn is_lower(c: std.text.Char) -> bool { c >= 97 && c <= 122 }
+fn is_digit(c: std.text.Char) -> bool { c >= 48 && c <= 57 }
+
+/// exa-py's `camel_to_snake`: `re.sub("(.)([A-Z][a-z]+)", ...)` then `re.sub("([a-z0-9])([A-Z])", ...)`.
+fn camel_to_snake(s: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() { chars.push(c) }
+    let out = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if is_upper(c) && i > 0 {
+            let prev = chars[i - 1]
+            let next_lower = i + 1 < chars.len() && is_lower(chars[i + 1])
+            if is_lower(prev) || is_digit(prev) || next_lower { out.push("_") }
+        }
+        std.text.push_scalar(mut out, if is_upper(c) { std.text.lower_char(c) } else { c })
+    }
+    out
+}
+
+/// exa-py's `to_snake_case`: recurses into dict values only.
+fn to_snake(move v: kit.Value) -> kit.Value {
+    if v is .Dict(d) {
+        let out = kit.Dict.new()
+        for i in 0..d.len() {
+            let name = camel_to_snake(d.keys[i])
+            let item = d.values[i].clone()
+            if item is .Dict(_) { out.set(name, to_snake(item.clone())) } else { out.set(name, item.clone()) }
+        }
+        return kit.Value.Dict { dict: out }
+    }
+    v
+}
+
+fn parse_cost(data: kit.Value) -> Option<str> fails { kit.Fail } {
+    let raw = data.at("costDollars")
+    if !raw.truthy() { return .None }
+    if !(raw is .Dict(_)) { fail kit.no_attribute(raw, "get") }
+    if !raw.has("total") || raw.at("total") is .Null { return .None }
+    let total = raw.at("total")
+    let search = raw.at("search")
+    let contents = raw.at("contents")
+    .Some("CostDollars(total=${kit.repr(total)}, search=${kit.repr(search)}, contents=${kit.repr(contents)})")
+}
+
+/// exa-py's SearchResponse parsing plus the harness's `_response_to_dict`.
+fn response_to_dict(data: kit.Value) -> kit.Value fails { kit.Fail } {
+    let raw_results = kit.member(data, "results")?
+    let all = kit.each(raw_results)?
+    let results: Vec<kit.Value> = []
+    for raw in all {
+        if !(raw is .Dict(_)) { fail kit.no_attribute(raw, "items") }
+        let snake = to_snake(raw.clone())
+        let item = kit.Dict.new()
+        let fields: Vec<str> = ["title", "url", "id", "published_date", "author", "text", "highlights", "highlight_scores", "summary"]
+        for name in fields {
+            let val = if snake.has(name) { snake.at(name) } else { kit.Value.Null }
+            if !(val is .Null) { item.set(name, val) }
+        }
+        results.push(kit.Value.Dict { dict: item })
+    }
+    let out = kit.Dict.new()
+    out.set("results", kit.list(results))
+    let cost = parse_cost(data)?
+    match cost {
+        .Some(c) => out.set("cost_dollars", kit.text(c)),
+        .None => {}
+    }
+    kit.Value.Dict { dict: out }
+}
+
+fn first_chars(s: str, n: u64) -> str { kit.first_chars(s, n) }
+
+/// `_print_results` of the Python harness.
+fn print_results(data: kit.Value) -> str {
+    let results = data.at("results").items()
+    if results.is_empty() { return "No results returned.\n" }
+    let out = "${std.text.repeat("─", 72)}\n"
+    let n: i64 = 0
+    for r in results {
+        n += 1
+        let num = "$n"
+        let title_val = r.at("title")
+        let title = if title_val.truthy() { kit.show(title_val) } else { "(no title)" }
+        let url = if r.has("url") { kit.show(r.at("url")) } else { "" }
+        let date_val = if r.has("published_date") { r.at("published_date") } else { kit.Value.Null }
+        let author_val = if r.has("author") { r.at("author") } else { kit.Value.Null }
+        let date = if date_val is .Str(s) { first_chars(s, 10) } else if date_val.truthy() { kit.show(date_val) } else { "" }
+        let author = if author_val.truthy() { kit.show(author_val) } else { "" }
+        out.push(if num.len() < 2 { " $num" } else { num })
+        out.push(". $title\n")
+        out.push("    $url\n")
+        let meta: Vec<str> = []
+        if !date.is_empty() { meta.push(date) }
+        if !author.is_empty() { meta.push("by $author") }
+        if !meta.is_empty() { out.push("    ${std.text.join(meta, " · ")}\n") }
+        let highlights = r.at("highlights")
+        if highlights.truthy() {
+            for h in highlights.items() {
+                out.push("    › ${kit.strip(kit.show(h))}\n")
+            }
+        } else if r.at("summary").truthy() {
+            out.push("    ${kit.strip(kit.show(r.at("summary")))}\n")
+        } else if r.at("text").truthy() {
+            let text_val = r.at("text")
+            let raw_text = if text_val is .Str(s) { s.clone() } else { kit.show(text_val) }
+            let snippet = kit.strip(first_chars(raw_text, 300).replace("\n", " "))
+            out.push("    $snippet…\n")
+        }
+        out.push("\n")
+    }
+    let cost = data.at("cost_dollars")
+    if cost.truthy() {
+        out.push("Cost: $")
+        out.push(kit.show(cost))
+        out.push("\n")
+    }
+    out.push("${std.text.repeat("─", 72)}\n")
+    out
+}
+
+fn pretty(data: kit.Value) -> str {
+    match data {
+        .Dict(_) => {
+            if data.has("results") { return print_results(data) }
+            if data.has("ok") {
+                let ok = data.at("ok").truthy()
+                let status = if ok { "OK" } else { "ERROR" }
+                let message = if data.has("message") { kit.show(data.at("message")) } else { "" }
+                return "[$status] $message\n"
+            }
+            let out = ""
+            if data is .Dict(d) {
+                for i in 0..d.len() { out.push("${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+            }
+            out
+        },
+        .List(_) => {
+            let out = ""
+            for item in data.items() { out.push(pretty(item)) }
+            out
+        },
+        _ => "${kit.show(data)}\n",
+    }
+}
+
+fn base_url() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("EXA_BASE_URL") ?? ""
+    let trimmed = kit.strip(raw)
+    let url = if trimmed.is_empty() { DEFAULT_BASE.clone() } else { trimmed }
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end].clone()
+}
+
+fn api_key() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let key = kit.strip(std.sys.Env.var("EXA_API_KEY") ?? "")
+    if key.is_empty() { fail kit.Fail { kind: "RuntimeError", message: MISSING_KEY.clone() } }
+    key
+}
+
+fn json_body_error(reply: net.Reply) -> str {
+    let body = collapse_ws(reply.text)
+    if body.is_empty() {
+        return "Expected a JSON response but received an empty body (status ${reply.status})."
+    }
+    let shown = if body.char_count() > 500 { "${first_chars(body, 500)}…" } else { body }
+    "Expected a JSON response but received a non-JSON body (status ${reply.status}): $shown"
+}
+
+fn url_host_port(url: str) -> (str, str) {
+    let rest = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { url.clone() }
+    let hostport = match (try rest.split_once("/")) {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => rest.clone(),
+    }
+    let https = url.starts_with("https://")
+    match (try hostport.rsplit_once(":")) {
+        .Ok(p) => (p.before.clone(), p.after.clone()),
+        .Err(_) => (hostport.clone(), if https { "443".clone() } else { "80".clone() }),
+    }
+}
+
+fn connect_message(base: str, endpoint: str, detail: str) -> str {
+    let https = base.starts_with("https://")
+    let kind = if https { "HTTPS" } else { "HTTP" }
+    let (host, port) = url_host_port(base)
+    let reason = if detail.contains("refused") || detail.contains("Refused") { "[Errno 61] Connection refused" } else { detail }
+    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $endpoint (Caused by NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $reason\"))"
+}
+
+fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let reply = net.send(net.Request {
+        method: "POST".clone(),
+        url: "$base$endpoint",
+        headers: [
+            ("x-api-key", key.clone()),
+            ("User-Agent", "cli-anything".clone()),
+            ("Content-Type", "application/json".clone()),
+            ("x-exa-integration", "cli-anything".clone()),
+        ],
+        body: .Some(kit.dumps(body)),
+        timeout_ms: 600_000,
+    }) catch {
+        net.Error.Connect { detail } => fail kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) },
+        net.Error.Timeout => fail kit.Fail { kind: "Timeout", message: "timed out" },
+        net.Error.Other { detail } => fail kit.Fail { kind: "RequestException", message: detail },
+    }
+    if reply.status >= 400 {
+        fail kit.Fail { kind: "ValueError", message: "Request failed with status code ${reply.status}: ${reply.text}" }
+    }
+    kit.loads(reply.text) catch { kit.BadJson { .. } => fail kit.Fail { kind: "ValueError", message: json_body_error(reply) } }
+}
+
+fn contents_map(content_mode: str, freshness: str) -> Option<kit.Value> {
+    if content_mode == "none" { return .None }
+    let d = kit.Dict.new()
+    if content_mode == "text" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    else if content_mode == "highlights" { d.set("highlights", kit.dict([("maxCharacters", kit.int(4_000))])) }
+    else if content_mode == "summary" { d.set("summary", kit.boolean(true)) }
+    if freshness == "always" { d.set("maxAgeHours", kit.int(0)) }
+    else if freshness == "never" { d.set("maxAgeHours", kit.int(-1)) }
+    .Some(kit.Value.Dict { dict: d })
+}
+
+fn api_category(slug: str) -> str {
+    match slug {
+        "research-paper" => "research paper".clone(),
+        "personal-site" => "personal site".clone(),
+        "financial-report" => "financial report".clone(),
+        _ => slug.clone(),
+    }
+}
+
+fn search_body(inv: kit.Invocation) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("query", kit.text(inv.text("query")))
+    let explicit = contents_map(inv.text("content_mode"), inv.text("freshness"))
+    match explicit {
+        .Some(c) => d.set("contents", c.clone()),
+        .None => {}
+    }
+    d.set("numResults", kit.int(inv.int("num_results")))
+    let include = inv.texts("include_domains")
+    if !include.is_empty() { d.set("includeDomains", kit.texts(include)) }
+    let exclude = inv.texts("exclude_domains")
+    if !exclude.is_empty() { d.set("excludeDomains", kit.texts(exclude)) }
+    let start = inv.text("start_date")
+    if !start.is_empty() { d.set("startPublishedDate", kit.text(start)) }
+    let end = inv.text("end_date")
+    if !end.is_empty() { d.set("endPublishedDate", kit.text(end)) }
+    d.set("type", kit.text(inv.text("search_type")))
+    let category = inv.text("category")
+    if !category.is_empty() { d.set("category", kit.text(api_category(category))) }
+    let location = inv.text("location")
+    if !location.is_empty() { d.set("userLocation", kit.text(location)) }
+    // When no contents were asked for (content none), exa-py fills in its text default at the end.
+    if explicit is .None { d.set("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])) }
+    kit.Value.Dict { dict: d }
+}
+
+fn contents_body(inv: kit.Invocation) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("urls", kit.texts(inv.texts("urls")))
+    let mode = inv.text("content_mode")
+    let freshness = inv.text("freshness")
+    if mode == "text" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    else if mode == "highlights" { d.set("highlights", kit.dict([("maxCharacters", kit.int(4_000))])) }
+    else if mode == "summary" { d.set("summary", kit.boolean(true)) }
+    if freshness == "always" { d.set("maxAgeHours", kit.int(0)) }
+    else if freshness == "never" { d.set("maxAgeHours", kit.int(-1)) }
+    // exa-py's get_contents adds the default text option when neither text nor summary was asked for.
+    if mode == "highlights" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    kit.Value.Dict { dict: d }
+}
+
+fn out_value(v: kit.Value, js: bool) -> str {
+    if js { kit.render(v, "", true) } else { pretty(v) }
+}
+
+/// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env } {
+    let trimmed = kit.strip(std.sys.Env.var("EXA_API_KEY") ?? "")
+    let ok = false
+    let message = ""
+    if trimmed.is_empty() {
+        message = MISSING_KEY.clone()
+    } else {
+        let base = base_url()
+        let body = kit.dict([
+            ("query", kit.text("test")),
+            ("numResults", kit.int(1)),
+            ("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])),
+        ])
+        try {
+            let _ = api(base, trimmed, "/search", body)?
+            ok = true
+            message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
+        } catch {
+            kit.Fail { kind, message: detail } => {
+                message = if kind == "RuntimeError" { detail } else { "Exa API error: $detail" }
+            },
+        }
+    }
+    let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
+    kit.Outcome.Done { out: out_value(result, js), code: if ok { 0 } else { 1 } }
+}
+
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env } fails { kit.Fail } {
+    match inv.path {
+        "server status" => status(inv, js),
+        "search" => {
+            let key = api_key()?
+            let base = base_url()
+            let raw = api(base, key, "/search", search_body(inv))?
+            let data = response_to_dict(raw)?
+            kit.Outcome.Done { out: out_value(data, js) }
+        },
+        "contents" => {
+            let key = api_key()?
+            let base = base_url()
+            let raw = api(base, key, "/contents", contents_body(inv))?
+            let data = response_to_dict(raw)?
+            kit.Outcome.Done { out: out_value(data, js) }
+        },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+/// `_handle_errors` of the Python harness: RuntimeError prints its message directly, anything else says
+/// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json.
+fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome {
+    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
+    if js { return kit.Outcome.Done { out: "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n", code: 1 } }
+    kit.Outcome.Done { err: "Error: $msg\n", code: 1 }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let result = try { run(inv, js)? } catch {
+        e => error_outcome(e, js),
+    }
+    .Ok(result)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        }
+    }
+}
