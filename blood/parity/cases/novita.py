@@ -423,6 +423,13 @@ CASES = [
         stream("-p", "otra", "--model", "ssedone"),
         sess("status"),
     ]),
+    ("session clear broken files", [
+        home_file(".cli-anything-novita/session.json", "[1]"),
+        sess("clear"), sessj("clear"),
+        ("sh", "printf '\377\376' > ../home/.cli-anything-novita/session.json"),
+        sess("clear"), sessj("clear"),
+        sess("status"),
+    ]),
     ("session write-only file", [
         home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": "viejo"}], "history": []}'),
         ("sh", "chmod 200 ../home/.cli-anything-novita/session.json"),
@@ -500,6 +507,12 @@ CASES = [
         sess("history"), sess("history", "--limit", "2"),
         home_file(".cli-anything-novita/session.json", '{"messages": [1], "history": []}'),
         chat("-p", "x", "--model", "echo"), sess("status"),
+    ]),
+    ("non-finite saved message", [
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": 1e400}], "history": []}'),
+        chat("-p", "x", "--model", "echo"), chatj("-p", "x", "--model", "echo"),
+        stream("-p", "x", "--model", "echostream"), streamj("-p", "x", "--model", "echostream"),
+        sess("status"),
     ]),
     ("big numbers and floats", [
         chat("-p", "x", "--model", "bigint"),

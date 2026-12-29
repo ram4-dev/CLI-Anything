@@ -28,6 +28,26 @@ fn require_key(key: Option<kit.Value>) -> str fails { kit.Fail } {
     }
 }
 
+/// The first non-finite float in a value, which Python's `json.dumps(..., allow_nan=False)` refuses.
+fn first_non_finite(v: kit.Value) -> Option<f64> {
+    match v {
+        .Float(x) => if !std.f64.is_finite(x) { .Some(x) } else { .None },
+        .List(items) => {
+            for item in items {
+                if first_non_finite(item) is .Some(x) { return .Some(x) }
+            }
+            .None
+        },
+        .Dict(d) => {
+            for i in 0..d.len() {
+                if first_non_finite(d.values[i]) is .Some(x) { return .Some(x) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 /// `chat_completion`: one request. A request that fails before an answer and an answer that isn't JSON
 /// both come out as `Novita API error: ` (with, for a response, its first 500 characters).
 fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
@@ -38,6 +58,7 @@ fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temp
         body.set("temperature", kit.float(t))
     }
     if max_tokens is .Some(n) { body.set("max_tokens", n.clone()) }
+    if first_non_finite(body) is .Some(_) { fail kit.runtime_error("Novita API error: ") }
     let reply = net.send(net.Request {
         method: "POST".clone(), url: "${api_base()}/chat/completions",
         headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,

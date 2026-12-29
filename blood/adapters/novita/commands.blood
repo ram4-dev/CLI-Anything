@@ -166,6 +166,7 @@ fn do_session_status(js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { 
 }
 
 fn do_session_clear(js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let _ = load_session()?
     save_session(kit.list([]), kit.list([]), gate)?
     render(kit.dict([("cleared", kit.boolean(true))]), "Session cleared", js)
 }
@@ -232,6 +233,9 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     }
     if opt_int_value(inv, "max_tokens") is .Some(n) { body.set("max_tokens", n) }
     let k = require_key(key)?
+    if first_non_finite(body) is .Some(x) {
+        fail kit.runtime_error("Streaming Novita API error: Out of range float values are not JSON compliant: ${kit.float_repr(x)}")
+    }
     let url = "${api_base()}/chat/completions"
     let full = ""
     let stream_fail: Option<kit.Fail> = .None
