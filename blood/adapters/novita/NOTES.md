@@ -5,7 +5,8 @@
 | Command | Python | Blood |
 |---|---|---|
 | `config set` (the file holding the API key) | writes the JSON in place | writes the file whole (atomic replace, a reader never sees half) and it is 0600 from the moment it is created; still follows links and refuses a read-only file |
-| saving `session.json` | truncates the file in place under a lock | replaces the file whole, still refusing a read-only file and keeping a link's target in place |
+| saving `session.json` | truncates the file in place under a lock | replaces the file whole, still refusing a read-only file and keeping a symbolic link's target in place |
+| Ctrl-C while saving `session.json` or the config file | stops in place and can leave the file damaged | finishes the save (no temporary file is left behind), then prints `Aborted!` and exits 1 |
 | `--describe` as the only argument | does not exist: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 | no subcommand, `repl` | opens the interactive REPL | refuses with exit 2 and one line on stderr (`kit.no_repl`); `repl` is not a command (checked in `ACCEPTED`) |
 
@@ -25,12 +26,29 @@
 - A stream cut off mid-way leaves the chunks that already arrived on stdout, with Blood's own
   `Streaming Novita API error: ...` text instead of requests' error text.
 - `HTTP(S)_PROXY` is ignored by `net`: behind a proxy Python reaches the server and Blood does not.
+- An API key with characters outside latin-1: Blood sends it (UTF-8); Python fails with `'latin-1' codec can't
+  encode ...`. A `` in the key: Blood refuses it with `invalid header` (`Failed to list models: invalid header`
+  in `models`, `Streaming Novita API error: invalid header` in `stream`, and the generic `Novita API error: ` in
+  `chat`/`test`), while Python sends it. A CRLF in the key is refused by both, with `invalid header` in Blood and
+  requests' long `Invalid leading whitespace, reserved character(s), or return character(s) in header value: ...`
+  sentence in Python.
+- `NOVITA_API_BASE` empty or without an http/https scheme, in `stream` and `models`: Blood says `invalid URL` (or
+  `invalid URL: only http and https`), while Python prints requests' sentence (`Invalid URL '...': No scheme
+  supplied...` or `No connection adapters were found for '...'`). In `chat` and `test` both report
+  `Novita API error: `.
 
 ### Known differences not fixed here
 
 - With `HOME` unset, Blood uses `/.config/...` and `/.cli-anything-novita/...` instead of the account's home
   directory (it does not look it up in passwd), so it does not find the key there and `config set` can fail with
-  `PermissionError`. A trailing slash in `HOME` is normalized as Python does (parity case `home trailing slash`).
+  `PermissionError`. A trailing slash in `HOME` is normalized as Python does (parity case `home trailing slash`),
+  but an inner `//` or a `./` component stays in `config path` and `session status` (`HOME=/x//y`, `HOME=/x/./`);
+  Python removes them.
+- Hard links: Blood replaces `session.json` and the config file whole, so another hard link to the old file keeps
+  the old content; Python writes in place and the other name sees the new content.
+- If `~/.config/cli-anything-novita` is a file, Blood's `FileExistsError` names `.../config.json` while Python's
+  names the folder; if `~/.cli-anything-novita` is a file, Blood raises `FileExistsError` naming the folder and
+  Python `NotADirectoryError` naming `session.json`.
 - Creating the config folder for the first time with two processes at once (for example `config set` and `chat`)
   can make one of them fail with `FileExistsError` from the shared `kit.make_dirs`; the other run writes the
   files correctly and no data is lost. The fix is tracked in issue #4.
@@ -89,11 +107,18 @@ under the temporary `HOME` (permissions, read-only files, links, broken and non-
 a file). The config file's mode (0600) is checked by the parity case with `stat` on a new file, on a previous
 0644 file and through a link. Other parity cases cover a non-finite `--temperature` (nan, inf, 1e400) refused
 before any request, `--max-tokens` outside 64 bits sent with its exact digits, an unwritable-but-readable session
-file left untouched, a trailing slash in `HOME`, and Ctrl-C during `chat` and `stream` (`Aborted!`, exit 1, no
-session saved).
+file left untouched, a trailing slash in `HOME`, Ctrl-C during `chat` and `stream` (`Aborted!`, exit 1, no
+session saved), Ctrl-C with SIGINT already ignored at start (the answer is returned and saved), Ctrl-C in `test`
+and `models` (`Aborted!`, exit 1), Ctrl-C while saving `session.json` and the config file (the save finishes,
+no temporary file is left, then `Aborted!` and exit 1), `session clear` over `[1]` or non-UTF-8 failing without
+touching the file, and a saved `1e400` message refused before any request.
+
+The streamed body is read in chunks of up to 64 KiB and the SIGINT watcher waits in 10 ms slices (`Poll.wait`),
+checked on Linux.
 
 Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
-novita` (36 cases, all green; `--describe` and the interactive mode under `ACCEPTED`).
+novita` (42 cases, all green; `--describe`, the interactive mode and the two Ctrl-C-during-save cases under
+`ACCEPTED`).
 
 Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
 novita` (30 cases, all green) and `tools/py.sh python blood/tools/io_test.py novita`; `blood/verify.sh novita`
