@@ -59,6 +59,9 @@ CTRL_STREAM = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", 
 IGN_SRC = CTRL_SRC.replace("preexec_fn=default_sigint", "preexec_fn=ignore_sigint").replace("time.sleep(0.3)", "time.sleep(0.1)").replace("timeout=5", "timeout=10").replace("def default_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_DFL)", "def ignore_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_IGN)")
 IGN_CHAT = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'chat', '-p', 'hola', '--model', 'delay:__TOKEN__']")
 IGN_STREAM = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'stream', '-p', 'hola', '--model', 'delaystream:__TOKEN__']")
+CTRL_ENV_SRC = CTRL_SRC.replace("preexec_fn=default_sigint)", "preexec_fn=default_sigint, env={**os.environ, 'NOVITA_API_KEY': __KEY__})")
+CTRL_TEST = CTRL_ENV_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__KEY__", "'sk-test'").replace("__ARGS__", "['test', '--model', 'slow:__TOKEN__']")
+CTRL_MODELS = CTRL_ENV_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__KEY__", "'slowmodels:' + token").replace("model = next(a for a in args if token in a)", "model = 'slowmodels:' + token").replace("__ARGS__", "['models']")
 SAVE_CUT_SRC = r"""import json, os, signal, subprocess, sys, time
 from pathlib import Path
 def default_sigint():
@@ -95,11 +98,49 @@ except subprocess.TimeoutExpired:
 Path(__RESULT__).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """
 SAVE_CUT = SAVE_CUT_SRC.replace("__RUN__", repr(str(RUN))).replace("__SIZE__", "12000000").replace("__RESULT__", repr("save-cut.txt"))
+CONFIG_CUT_SRC = r"""import json, os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+home = Path(os.environ["HOME"])
+d = home / ".config" / "cli-anything-novita"
+d.mkdir(parents=True, exist_ok=True)
+config = d / "config.json"
+config.write_text(json.dumps({"pad": "y" * __SIZE__}))
+initial = config.stat().st_size
+proc = subprocess.Popen([__RUN__, "config", "set", "api_key", "sk-new"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 20
+sent = False
+while time.time() < deadline and proc.poll() is None:
+    hit = any(name.startswith(".config.json.blood-tmp-") for name in os.listdir(d))
+    try:
+        if config.stat().st_size != initial:
+            hit = True
+    except OSError:
+        hit = True
+    if hit:
+        os.killpg(proc.pid, signal.SIGINT)
+        sent = True
+        break
+if not sent:
+    raise SystemExit("could not catch the save window")
+try:
+    out, err = proc.communicate(timeout=15)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+Path(__RESULT__).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+"""
+CONFIG_CUT = CONFIG_CUT_SRC.replace("__RUN__", repr(str(RUN))).replace("__SIZE__", "12000000").replace("__RESULT__", repr("config-cut.txt"))
 def check_save_cut(python, blood):
     def files_of(seen):
         return seen[1]
     bf = files_of(blood)
     if any(".blood-tmp-" in name for name in bf):
+        return False
+    result = next((bf[name] for name in bf if name.endswith("/save-cut.txt")), "")
+    if "rc=1" not in result or "Aborted!" not in result:
         return False
     key = next((name for name in bf if name.endswith("/home/.cli-anything-novita/session.json")), None)
     if key is None:
@@ -113,6 +154,25 @@ def check_save_cut(python, blood):
         return False
     pf = files_of(python)
     pkey = next((name for name in pf if name.endswith("/home/.cli-anything-novita/session.json")), None)
+    return pkey is None or pf.get(pkey) != bf.get(key)
+def check_save_config(python, blood):
+    bf = blood[1]
+    if any(".blood-tmp-" in name for name in bf):
+        return False
+    result = next((bf[name] for name in bf if name.endswith("/config-cut.txt")), "")
+    if "rc=1" not in result or "Aborted!" not in result:
+        return False
+    key = next((name for name in bf if name.endswith("/home/.config/cli-anything-novita/config.json")), None)
+    if key is None:
+        return False
+    try:
+        data = json.loads(bf[key])
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("api_key") != "sk-new":
+        return False
+    pf = python[1]
+    pkey = next((name for name in pf if name.endswith("/home/.config/cli-anything-novita/config.json")), None)
     return pkey is None or pf.get(pkey) != bf.get(key)
 
 K = ["--api-key", "sk-test"]
@@ -470,9 +530,19 @@ CASES = [
         ("write", "ign_stream.py", IGN_STREAM),
         ("sh", f'"{sys.executable}" ign_stream.py ignstream.txt'),
     ]),
+    ("ctrl-c aborts test and models", [
+        ("write", "ctrl_test.py", CTRL_TEST),
+        ("sh", f'"{sys.executable}" ctrl_test.py ctrltest.txt'),
+        ("write", "ctrl_models.py", CTRL_MODELS),
+        ("sh", f'"{sys.executable}" ctrl_models.py ctrlmodels.txt'),
+    ]),
     ("ctrl-c while saving a session", [
         ("write", "save_cut.py", SAVE_CUT),
         ("sh", f'"{sys.executable}" save_cut.py'),
+    ]),
+    ("ctrl-c while saving config", [
+        ("write", "config_cut.py", CONFIG_CUT),
+        ("sh", f'"{sys.executable}" config_cut.py'),
     ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),
@@ -485,6 +555,7 @@ ACCEPTED = {
     ])),
     "interactive mode": ("the interactive mode is not ported", interactive_not_ported("cli-anything-novita")),
     "ctrl-c while saving a session": ("Blood finishes the save and leaves no temporary file", check_save_cut),
+    "ctrl-c while saving config": ("Blood finishes the save and leaves no temporary file", check_save_config),
 }
 
 IO = {

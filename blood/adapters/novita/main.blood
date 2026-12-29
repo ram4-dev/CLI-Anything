@@ -1,7 +1,7 @@
 /// cli-anything-novita: chat, stream, session and config over Novita's OpenAI-compatible API.
 namespace novita
 
-/// Installs a watcher for SIGINT while a request runs: Click prints "Aborted!" and exits 1, as Python does.
+/// The command inside the common startup: what to print, or the failure the harness reports.
 fn serve_command(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
     let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
@@ -29,10 +29,10 @@ fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
     false
 }
 
+/// Watches SIGINT for every command: Click prints "Aborted!" and exits 1, as Python does.
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let gate = std.sync.Mutex.new(0u8)
-    if inv.path != "chat" && inv.path != "stream" { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r }
     if sigint_ignored() { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r }
     let stop = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)

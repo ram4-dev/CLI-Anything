@@ -53,6 +53,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, '{"data": {"id": 1}}')
         if key == "listitem":
             return self.reply(200, '{"data": ["x"]}')
+        if key.startswith("slowmodels:"):
+            mark(key, 1)
+            try:
+                time.sleep(30)
+            except OSError:
+                pass
+            finally:
+                mark(key, -1)
+            return
         items = [
             {"id": f"key={key}", "name": "A"},
             {"name": "B"},
