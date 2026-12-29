@@ -3,6 +3,10 @@
 
 Run with the isolated Python that has the harness in PYTHONPATH:
   tools/py.sh --pythonpath "$PWD/../blender/agent-harness" python parity/blender_live_cross.py
+
+A SIGKILL of this script (for example its memory or time cap) skips its cleanup: the `blender-live-cross-*`
+folder under TMPDIR (or the system temp folder) stays, and any poller it started may keep running. A SIGTERM
+cleans both. The script does not sweep folders left by earlier runs.
 """
 import concurrent.futures, glob, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
