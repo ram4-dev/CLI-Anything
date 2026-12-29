@@ -211,3 +211,60 @@ test "the poller text check matches the folder and refuses what it can't tell ap
         assert is_poller_text("$base$broken", broken) == false
     }
 }
+
+test "the poller text understands the escaped forms ps prints with strvis" {
+    provide { std.sys.Host } {
+        let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
+        let marker = " preview live monitor --session-dir "
+        let tilde = "Mís Proyéctos"
+        let enye = "Diseño"
+        let emoji = "Emoji 😀 ok"
+        let tabbed = "Mis\tProyectos"
+        let broken = "Mis\nProyectos"
+        let spaced = "Mis Proyectos"
+        let doubled = "Mis  Proyectos"
+        let quoted = "Mis \"Pro'yectos\""
+        assert vis_escape_bytes(tilde) == "MM-CM--s ProyM-CM-)ctos"
+        assert vis_escape_bytes(enye) == "DiseM-CM-1o"
+        assert vis_escape_bytes(emoji) == "Emoji M-pM^_M^XM^@ ok"
+        assert vis_escape_utf8(tilde) == tilde
+        assert vis_escape_utf8(enye) == enye
+        assert vis_escape_utf8(emoji) == emoji
+        assert vis_escape_bytes(tabbed) == "Mis\\011Proyectos" && vis_escape_utf8(tabbed) == "Mis\\011Proyectos"
+        assert vis_escape_bytes(broken) == "Mis\\012Proyectos" && vis_escape_utf8(broken) == "Mis\\012Proyectos"
+        assert vis_escape_bytes(spaced) == spaced && vis_escape_utf8(doubled) == doubled
+        assert vis_escape_bytes(quoted) == quoted && vis_escape_utf8(quoted) == quoted
+        // Raw text and the escaped forms, including the short \t and \n spelling.
+        assert poller_text_matches("$base$spaced", spaced)
+        assert poller_text_matches("$base$doubled", doubled)
+        assert poller_text_matches("$base$quoted", quoted)
+        assert poller_text_matches("$base$tilde", tilde)
+        assert poller_text_matches("$base${vis_escape_bytes(tilde)}", tilde)
+        assert poller_text_matches("$base$enye", enye)
+        assert poller_text_matches("$base${vis_escape_bytes(enye)}", enye)
+        assert poller_text_matches("$base$emoji", emoji)
+        assert poller_text_matches("$base${vis_escape_bytes(emoji)}", emoji)
+        assert poller_text_matches("$base$tabbed", tabbed)
+        assert poller_text_matches("$base${vis_escape_utf8(tabbed)}", tabbed)
+        assert poller_text_matches("${base}Mis\\tProyectos", tabbed)
+        assert poller_text_matches("$base${vis_escape_utf8(broken)}", broken)
+        assert poller_text_matches("${base}Mis\\nProyectos", broken)
+        // Raw line breaks aren't printed by ps and aren't matched, as before.
+        assert !poller_text_matches("$base$broken", broken)
+        // Similar folders and shorter or longer texts don't match.
+        assert !poller_text_matches("$base${spaced}x", spaced)
+        assert !poller_text_matches("$base/x/$spaced", spaced)
+        assert !poller_text_matches("$base$spaced x", spaced)
+        assert !poller_text_matches("$base$tilde", enye)
+        assert !poller_text_matches("$base${vis_escape_bytes(tilde)}", enye)
+        assert !poller_text_matches("$base$tilde", spaced)
+        assert !poller_text_matches("$base", spaced)
+        assert !poller_text_matches("$base", "")
+        assert !poller_text_matches("$base $spaced", " $spaced")
+        assert !poller_text_matches("$base$spaced ", "$spaced ")
+        // is_poller_text sees the same table through the filesystem-aware entry point.
+        assert is_poller_text("$base${vis_escape_bytes(tilde)}", tilde)
+        assert is_poller_text("$base${vis_escape_utf8(broken)}", broken)
+        assert !is_poller_text("$base${vis_escape_bytes(tilde)}", enye)
+    }
+}

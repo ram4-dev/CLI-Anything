@@ -29,6 +29,7 @@ The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat
 The command-line check compares the options exactly and the session folder as a resolved folder, so a poller whose argv
 went through a link (a `.cli-anything` or `<root-dir>/blender` link, for example) is still this session's poller, and a
 valid marker copied with the session folder doesn't claim another session's poller.
+On macOS `ps` joins the arguments with spaces and prints them through `strvis(VIS_TAB|VIS_NL|VIS_NOSLASH)`; it is asked for a UTF-8 locale, and the folder is compared with its raw text and its escaped forms (`M-C`, `\011`, `\012`, and the short `\t`/`\n`). A folder that begins or ends with a space, or whose escaped text is itself another existing folder that resolves elsewhere, can't be told apart and gets no signal.
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. `kit.write_new` (on
 `std.sys.AtomicFile`) replaces a regular file whole keeping its mode, and `save_project` does the same after making

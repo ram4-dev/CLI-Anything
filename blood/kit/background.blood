@@ -141,21 +141,120 @@ fn same_session_dir(pid: u64, dir: str, actual: str) -> bool needs { std.sys.Fs 
     dir == actual
 }
 
+/// Adds the three octal digits of `c` after a backslash, as `strvis` prints a tab or a newline.
+fn push_octal(mut out: str, c: u32) {
+    out.push("\\")
+    out.push(std.text.from_scalar(0x30 + ((c >> 6) & 3)))
+    out.push(std.text.from_scalar(0x30 + ((c >> 3) & 7)))
+    out.push(std.text.from_scalar(0x30 + (c & 7)))
+}
+
+/// Adds `^X`, or `^?` for DEL.
+fn push_control(mut out: str, c: u32) {
+    out.push("^")
+    if c == 0x7f { out.push("?") } else { out.push(std.text.from_scalar(c + 0x40)) }
+}
+
+fn vis_escape_bytes_mode(s: str, short: bool) -> str {
+    let out = ""
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i).to_u32()
+        if c == 9 || c == 10 {
+            if short { out.push(if c == 9 { "\\t" } else { "\\n" }) } else { push_octal(mut out, c) }
+        } else if c == 0x20 || (c >= 0x21 && c <= 0x7e) {
+            out.push(std.text.from_scalar(c))
+        } else if c >= 0x80 {
+            let low = c & 0x7f
+            out.push("M")
+            if low < 0x20 || low == 0x7f { push_control(mut out, low) } else { out.push("-"); out.push(std.text.from_scalar(low)) }
+        } else {
+            push_control(mut out, c)
+        }
+    }
+    out
+}
+
+fn vis_escape_utf8_mode(s: str, short: bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9 || c == 10 {
+            if short { out.push(if c == 9 { "\\t" } else { "\\n" }) } else { push_octal(mut out, c) }
+        } else if c < 0x20 || c == 0x7f {
+            push_control(mut out, c)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with the C locale: Apple's `ps` prints its `command=` column this
+/// way when the locale isn't UTF-8. Printable ASCII (space and backslash included) stays as is, a tab and a newline
+/// become `\011` and `\012`, another control byte becomes `^X` (or `^?` for DEL), and every non-ASCII byte is
+/// shown as `M-` followed by its low seven bits (`M-C`, `M^_` for a control byte).
+pub fn vis_escape_bytes(s: str) -> str { vis_escape_bytes_mode(s, false) }
+
+/// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with a UTF-8 locale: printable non-ASCII characters stay as they
+/// are; a tab and a newline still become `\011` and `\012`, and an ASCII control byte becomes `^X` or `^?`.
+pub fn vis_escape_utf8(s: str) -> str { vis_escape_utf8_mode(s, false) }
+
+/// The same text with tab and newline as the two-character sequences `\t` and `\n` (a form some `strvis` builds
+/// produce); only the check for a poller accepts it besides the octal form, it isn't what Apple's `ps` prints.
+fn vis_escape_short(s: str, utf8: bool) -> str {
+    if utf8 { vis_escape_utf8_mode(s, true) } else { vis_escape_bytes_mode(s, true) }
+}
+
+/// Whether `line` ends in `preview live monitor --session-dir` followed by `shown`, with a command before it and no
+/// leading or trailing space in the folder (spaces can't be told apart from the joins `ps` makes). A folder with a
+/// line break or carriage return isn't matched as raw text: `ps` never prints those unescaped.
+fn poller_tail_matches(line: str, dir: str, shown: str) -> bool {
+    if dir.is_empty() { return false }
+    if dir.starts_with(" ") || dir.ends_with(" ") { return false }
+    if shown.contains("\n") || shown.contains("\r") { return false }
+    let marker = " preview live monitor --session-dir "
+    let tail = "$marker$shown"
+    if !line.ends_with(tail) { return false }
+    let head = line[0..line.len() - tail.len()].clone()
+    !head.is_empty() && !head.ends_with(" ")
+}
+
+/// Pure check of a `ps` command line against the session folder: the raw folder, or its `strvis` form with a UTF-8
+/// locale or the C locale, or the short `\t`/`\n` spelling. `is_poller_text` adds the resolved-path check and
+/// refuses an escaped match when the literal escaped text is itself another existing folder.
+pub fn poller_text_matches(line: str, dir: str) -> bool {
+    if poller_tail_matches(line, dir, dir) { return true }
+    for shown in [vis_escape_utf8(dir), vis_escape_bytes(dir), vis_escape_short(dir, true), vis_escape_short(dir, false)] {
+        if shown != dir && poller_tail_matches(line, dir, shown) { return true }
+    }
+    false
+}
+
 /// Whether a command line read from `ps` (macOS joins its arguments with spaces) ends in
-/// `preview live monitor --session-dir <dir>`. The joined text can't tell a folder with a line break, or one beginning
-/// or ending with a space, from other arguments, so those are never matched and get no signal. A folder that is
-/// another spelling of `dir` (a link, `.`, `..`, a trailing slash) is matched when both resolve; the working folder
-/// of the process isn't in `ps`, so a relative folder is only matched by its exact text.
+/// `preview live monitor --session-dir <dir>`. `ps` prints the command with `strvis(VIS_TAB|VIS_NL|VIS_NOSLASH)`:
+/// the folder is compared as its raw text and as the escaped forms (`M-C`, `\011`, `\012`, and the short `\t`/`\n`),
+/// so a folder with non-ASCII letters, a tab or a line break is matched when only its true name exists. A folder that
+/// begins or ends with a space, or whose escaped text is also an existing folder that resolves elsewhere, can't be
+/// told apart and gets no signal. A folder that is another spelling of `dir` (a link, `.`, `..`, a trailing slash) is
+/// matched when both resolve; the working folder of the process isn't in `ps`, so a relative folder is only matched
+/// by its exact text.
 pub fn is_poller_text(line: str, dir: str) -> bool needs { std.sys.Fs } {
     if dir.is_empty() { return false }
-    let marker = " preview live monitor --session-dir "
-    let tail = "$marker$dir"
-    if line.ends_with(tail) {
-        let head = line[0..line.len() - tail.len()].clone()
-        if head.is_empty() || head.ends_with(" ") { return false }
-        if dir.contains("\n") || dir.contains("\r") || dir.starts_with(" ") || dir.ends_with(" ") { return false }
-        return true
+    if poller_tail_matches(line, dir, dir) { return true }
+    let shown: Vec<str> = [vis_escape_utf8(dir), vis_escape_bytes(dir), vis_escape_short(dir, true), vis_escape_short(dir, false)]
+    for candidate in shown {
+        if candidate != dir && poller_tail_matches(line, dir, candidate) {
+            if exists(candidate) {
+                if !exists(dir) { return false }
+                let mine: Option<str> = try std.sys.Fs.resolve(dir)
+                let theirs: Option<str> = try std.sys.Fs.resolve(candidate)
+                let same = match mine { .Some(a) => match theirs { .Some(b) => a == b, .None => false }, .None => false }
+                if !same { return false }
+            }
+            return true
+        }
     }
+    let marker = " preview live monitor --session-dir "
     let at = line.rfind(marker) catch { _ => return false }
     let head = line[0..at].clone()
     if head.is_empty() || head.ends_with(" ") { return false }
@@ -184,7 +283,7 @@ pub fn is_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Fs, std.sys.Pro
         return same_session_dir(pid, dir, args[n - 1])
     }
     if std.os.windows() { return false }
-    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return false }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=en_US.UTF-8", "LANG=en_US.UTF-8"]) catch { _ => return false }
     if ran.code != 0 { return false }
     let line = ran.stdout.trim()
     if line.is_empty() { return false }
