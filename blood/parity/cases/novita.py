@@ -1,11 +1,59 @@
 """Every command of novita against parity/fake_novita.py, plus config/session files, broken files, write
 failures and the interactive mode that isn't ported."""
+import atexit, pathlib, shutil, sys
+from tmpdir import mkdtemp
 from _server import start
 from _checks import answers_describe, interactive_not_ported
 
 PORT = start("fake_novita.py")
 BASE = f"http://127.0.0.1:{PORT}/openai/"
 ENV = {"NOVITA_API_BASE": BASE}
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-novita"
+BIN = pathlib.Path(mkdtemp("fake-novita-"))
+atexit.register(shutil.rmtree, BIN, True)
+RUN = BIN / "run-novita"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-novita'; from cli_anything.novita.novita_cli import main; sys.exit(main())" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+CTRL_SRC = r"""import os, signal, subprocess, sys, time, urllib.parse, urllib.request, uuid
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+token = uuid.uuid4().hex
+args = [a.replace("__TOKEN__", token) for a in __ARGS__]
+model = next(a for a in args if token in a)
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+started = False
+while time.time() < deadline:
+    try:
+        url = __ACTIVE__ + "?model=" + urllib.parse.quote(model)
+        with urllib.request.urlopen(url, timeout=1) as r:
+            if r.read().strip() == b"1":
+                started = True
+                break
+    except Exception:
+        pass
+    time.sleep(0.02)
+time.sleep(0.3)
+os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+Path(outname).write_text(f"started={started}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+"""
+ACTIVE_URL = BASE.rstrip("/") + "/active"
+CTRL_CHAT = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'chat', '-p', 'hola', '--model', 'slow:__TOKEN__']")
+CTRL_STREAM = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'stream', '-p', 'hola', '--model', 'slowstream:__TOKEN__']")
 K = ["--api-key", "sk-test"]
 J = ["--json", *K]
 
@@ -332,6 +380,12 @@ CASES = [
         ("env", {"NOVITA_API_KEY": "sk"}), ["test"], ["--json", "test"],
         ("env", {"NOVITA_API_BASE": "ftp://127.0.0.1:1/openai"}), chat("-p", "x"), ["--json", "chat", "-p", "x"],
         ("env", {"NOVITA_API_BASE": ""}), chat("-p", "x"), ["--json", "chat", "-p", "x"],
+    ]),
+    ("ctrl-c aborts a chat and a stream", [
+        ("write", "ctrl_chat.py", CTRL_CHAT),
+        ("sh", f'"{sys.executable}" ctrl_chat.py chat.txt'),
+        ("write", "ctrl_stream.py", CTRL_STREAM),
+        ("sh", f'"{sys.executable}" ctrl_stream.py stream.txt'),
     ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),

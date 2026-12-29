@@ -1,8 +1,8 @@
 /// cli-anything-novita: chat, stream, session and config over Novita's OpenAI-compatible API.
 namespace novita
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+/// Installs a watcher for SIGINT while a request runs: Click prints "Aborted!" and exits 1, as Python does.
+fn serve_command(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
     let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
     try {
@@ -16,6 +16,47 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
         std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
     }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.tasks.Tasks } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if inv.path != "chat" && inv.path != "stream" { return serve_command(inv, js) }
+    let stop = std.sync.Atomic.new(false)
+    let ready = std.sync.Atomic.new(false)
+    let watch = std.sys.Signals.open([.Int]) catch { _ => return serve_command(inv, js) }
+    let raw: i32 = match std.sys.Signals.poll_fd(watch) { .Some(f) => f.raw_fd(), .None => -1i32 }
+    let result = scope {
+        let watcher = fork {
+            if raw >= 0 {
+                try {
+                    let poll = std.sys.Poll.open()?
+                    let token = std.sys.Token { raw: 1u64 }
+                    std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+                    ready.store(true, std.sync.Ordering.Release)
+                    let events: Vec<std.sys.PollEvent> = []
+                    while !stop.load(std.sync.Ordering.Acquire) {
+                        let n = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000))?
+                        if n > 0u64 {
+                            let _ = try kit.echo_err("\nAborted!\n")
+                            std.sys.Process.exit(1)
+                        }
+                    }
+                    let _ = try std.sys.Poll.deregister(mut poll, raw)
+                    let _ = try std.sys.Poll.close(mut poll)
+                } catch { _ => ready.store(true, std.sync.Ordering.Release) }
+            } else {
+                ready.store(true, std.sync.Ordering.Release)
+                while !stop.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+            }
+        }
+        while !ready.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+        let result = serve_command(inv, js)
+        stop.store(true, std.sync.Ordering.Release)
+        watcher.join_ok()
+        result
+    }
+    let _ = try std.sys.Signals.close(move watch)
+    result
 }
 
 pub fn main() -> u8 {

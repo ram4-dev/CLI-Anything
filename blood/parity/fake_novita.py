@@ -1,9 +1,17 @@
 """A deterministic stand-in for Novita's OpenAI-compatible API, so both implementations see the same answers
 and the same requests (the real service is never called). The behavior is chosen by the fake API key or the
 model name in the request, so the server keeps no state and cases can run at once."""
-import http.server, json, sys
+import http.server, json, sys, threading, time, urllib.parse
 
 PREFIX = "/openai"
+ACTIVE = {}
+LOCK = threading.Lock()
+
+def mark(model, delta):
+    with LOCK: ACTIVE[model] = ACTIVE.get(model, 0) + delta
+
+def active(model):
+    with LOCK: return ACTIVE.get(model, 0)
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -14,13 +22,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
-        self.wfile.write(b)
+        try: self.wfile.write(b)
+        except OSError: pass
 
     def auth_key(self):
         a = self.headers.get("Authorization", "")
         return a[len("Bearer "):] if a.startswith("Bearer ") else None
 
     def do_GET(self):
+        if self.path.startswith(PREFIX + "/active"):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            model = (q.get("model") or [""])[0]
+            return self.reply(200, str(active(model)), "text/plain; charset=utf-8")
         if self.path != PREFIX + "/models":
             return self.reply(404, "not found", "text/plain; charset=utf-8")
         key = self.auth_key()
@@ -68,6 +81,16 @@ class H(http.server.BaseHTTPRequestHandler):
         if key == "http500":
             return self.reply(500, "boom " + "ñ🗺️" * 300)
         model = body.get("model")
+        if isinstance(model, str) and model.startswith("slow:"):
+            mark(model, 1)
+            try:
+                time.sleep(30)
+                self.reply(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "tarde"}}]}))
+            except OSError:
+                pass
+            finally:
+                mark(model, -1)
+            return
         if model == "missing":
             return self.reply(404, '{"error": "model not found"}')
         if model == "nondict":
@@ -121,6 +144,20 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def stream(self, model, body, key):
         kind = "text/event-stream; charset=utf-8"
+        if isinstance(model, str) and model.startswith("slowstream:"):
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+                mark(model, 1)
+                time.sleep(30)
+            except OSError:
+                pass
+            finally:
+                mark(model, -1)
+            return
         if model == "sseempty":
             return self.reply(200, 'data: {"choices": []}\n\n', kind)
         if model == "ssemidempty":
