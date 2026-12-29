@@ -301,6 +301,22 @@ fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs {
     }
 }
 
+/// An exclusive `flock` on the input file, held from before the guard checks until the bash script finishes, so a
+/// second compress on the same input refuses instead of both writing it.
+struct InputLock { fd: Option<std.os.Fd> }
+
+fn unlock_input(move lock: InputLock) needs { std.sys.Fs } {
+    let fd = lock.fd
+    match fd { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
+}
+/// Returns the lock and whether another run already holds it. An input that can't be opened is left to the script.
+fn lock_input(input: str) -> (InputLock, bool) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(input, .Read) catch { _ => return (InputLock { fd: .None }, false) }
+    let busy = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { e => e.kind is .WouldBlock }
+    if busy { std.sys.Fs.close_quiet(move fd); return (InputLock { fd: .None }, true) }
+    (InputLock { fd: .Some(fd) }, false)
+}
+
 fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
     let bash_cli = find_bash_cli()?
     let quality = inv.text("quality")
@@ -310,6 +326,11 @@ fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, 
     let replace = inv.flag("replace")
     let given_out: Option<str> = match inv.opt_text("output_path") { .Some(p) => .Some(posix_path(p)), .None => .None }
     let actual = script_output(input.clone(), given_out.clone(), replace)
+    let (held, busy) = lock_input(input.clone())
+    defer unlock_input(move held)
+    if busy {
+        fail kit.Fail { kind: "FileExistsError", message: "Another compress is running on the input file: ${kit.abspath(input.clone())}. Wait for it to finish and try again." }
+    }
     output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
     let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
     if replace { args.push("--replace") }

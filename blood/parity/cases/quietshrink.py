@@ -361,6 +361,23 @@ assert (work / "in.mov").read_text() == "in\n" and (work / "hard.mov").read_text
 r = run("compress", "guard/in.mov", "guard/new.mov")
 assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
 """.replace("__BLOOD__", repr(str(BLOOD)))
+CONCURRENT_SRC = r"""import os, pathlib, subprocess, sys, time
+RUN = __RUN__
+slow = pathlib.Path("slow"); slow.mkdir(exist_ok=True)
+shim = slow / "quietshrink"
+shim.chmod(0o755)
+env = dict(os.environ); env["PATH"] = f"{slow.resolve()}:" + env["PATH"]
+p1 = subprocess.Popen([RUN, "compress", "in.mov", "out.mov", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+deadline = time.time() + 10
+while not pathlib.Path("started").exists() and time.time() < deadline:
+    time.sleep(0.02)
+p2 = subprocess.run([RUN, "compress", "in.mov", "out.mov", "--json"], capture_output=True, text=True, env=env, timeout=30)
+o1, e1 = p1.communicate(timeout=30)
+pathlib.Path("started").unlink()
+pathlib.Path("result.txt").write_text(f"first rc={p1.returncode} out={o1!r} err={e1!r}\nsecond rc={p2.returncode} out={p2.stdout!r} err={p2.stderr!r}\n")
+"""
+SHIM_SRC = "#!" + sys.executable + "\nimport time, pathlib\npathlib.Path('started').write_text('1')\ntime.sleep(2)\nprint('{\"ok\": 1}')\n"
+CONCURRENT = CONCURRENT_SRC.replace("__RUN__", repr(str(RUN)))
 USAGE_OVERWRITE = ("Usage: cli-anything-quietshrink compress [OPTIONS] INPUT_PATH [OUTPUT_PATH]\n"
                    "Try 'cli-anything-quietshrink compress --help' for help.\n\n"
                    "Error: No such option: --overwrite\n")
@@ -520,6 +537,14 @@ CASES.append(("compress refuses to write over its input", [
     ("sh", f'"{sys.executable}" guard_same.py'),
 ]))
 
+CASES.append(("two compress runs on the same input", [
+    ("write", "in.mov", "x\n"),
+    ("write", "slow/quietshrink", SHIM_SRC),
+    ("write", "slow/report.py", "pass\n"),
+    ("write", "concurrent.py", CONCURRENT),
+    ("sh", f'"{sys.executable}" concurrent.py'),
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []
@@ -594,6 +619,16 @@ def refuses_backup(python, blood):
         and py[4] == fake_plain(QS_ARGS + ["--replace", "dir/in.mov"]) and bb[4] == existing_backup("dir/in.mov.quietshrink_backup") \
         and py[5] == fake_plain(QS_ARGS + ["--replace", "in.mov", "new.mov"]) and bb[5] == existing_backup("in.mov.quietshrink_backup")
 
+def two_runs(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf.keys() != bf.keys(): return False
+    p = pf.get("<WORK>/result.txt", "").splitlines()
+    b = bf.get("<WORK>/result.txt", "").splitlines()
+    ok = 'out=\'{\\n  "ok": 1\\n}\\n\' err=\'\''
+    return len(p) == 2 and len(b) == 2 and p[0] == "first rc=0 " + ok and b[0] == "first rc=0 " + ok \
+        and p[1] == "second rc=0 " + ok \
+        and b[1] == "second rc=1 out='' err='Error: Another compress is running on the input file: <WORK>/in.mov. Wait for it to finish and try again.\\n'"
+
 def refuses_input(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 13 or len(bl) != 13 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
@@ -617,6 +652,7 @@ ACCEPTED = {
     "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite is given, also with --replace", refuses_existing),
     "compress refuses an existing backup when --replace would use it": ("Blood refuses --replace when <input>.quietshrink_backup exists", refuses_backup),
     "compress refuses to write over its input": ("Blood refuses an output that is the input file itself", refuses_input),
+    "two compress runs on the same input": ("Blood refuses a second compress on the same input while one is running", two_runs),
 }
 
 IO = {
