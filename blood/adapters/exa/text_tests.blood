@@ -1,0 +1,18 @@
+namespace exa
+
+test "camel_to_snake lowercases non-ASCII characters like Python" {
+    assert camel_to_snake("ÉTest") == "é_test"
+    assert camel_to_snake("Ñ") == "ñ"
+    assert camel_to_snake("élanVital") == "élan_vital"
+}
+
+test "blank EXA_BASE_URL selects the default API URL without a request" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("EXA_BASE_URL", "")
+        assert base_url() == "https://api.exa.ai"
+        std.sys.Env.Test.set("EXA_BASE_URL", "   \t\n ")
+        assert base_url() == "https://api.exa.ai"
+        std.sys.Env.Test.set("EXA_BASE_URL", " http://127.0.0.1:9/ ")
+        assert base_url() == "http://127.0.0.1:9"
+    }
+}

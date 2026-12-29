@@ -65,6 +65,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {"error": "bad key"})
         if headers.get("x-api-key") == "warnkey":
             return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
+        if headers.get("x-api-key") == "topkey":
+            return self.reply(200, [])
         special = body.get("query") if self.path == "/search" else (body.get("urls") or [""])[0] if self.path == "/contents" else ""
         if isinstance(special, str) and special.startswith("slow:"):
             open(special[5:], "w").write("1")
@@ -102,6 +104,22 @@ class H(http.server.BaseHTTPRequestHandler):
         if special == "warnbad": return self.reply(200, {"results": [], "warnings": "abc"})
         if special == "warnobj": return self.reply(200, {"results": [], "warnings": {"code": "A", "path": "/a", "message": "x"}})
         if special == "warnitem": return self.reply(200, {"results": [], "warnings": [1, None, {"code": "A", "path": "/a", "message": "x"}]})
+        if special == "toplist": return self.reply(200, [])
+        if special == "topstr": return self.reply(200, "hi")
+        if special == "topnull": return self.reply(200, None)
+        if special == "topnum": return self.reply(200, 5)
+        if special == "statuses_str": return self.reply(200, {"results": [], "statuses": "abc"})
+        if special == "statuses_int": return self.reply(200, {"results": [], "statuses": 5})
+        if special == "statuses_item": return self.reply(200, {"results": [], "statuses": [1]})
+        if special == "statuses_none": return self.reply(200, {"results": [], "statuses": None})
+        if special == "statuses_ok": return self.reply(200, {"results": [], "statuses": [{"id": "x", "status": "ok"}]})
+        if special == "ents_str": return self.reply(200, {"results": [{"url": "u", "entities": "abc"}]})
+        if special == "ents_int": return self.reply(200, {"results": [{"url": "u", "entities": 5}]})
+        if special == "ents_item": return self.reply(200, {"results": [{"url": "u", "entities": [1]}]})
+        if special == "ents_bad": return self.reply(200, {"results": [{"url": "u", "entities": [{"type": "company", "id": "1"}]}]})
+        if special == "ents_ok": return self.reply(200, {"results": [{"url": "u", "entities": [{"id": "1", "type": "company", "version": 1}]}]})
+        if special == "hl_str": return self.reply(200, {"results": [{"url": "u", "highlights": "abc"}]})
+        if special == "hl_obj": return self.reply(200, {"results": [{"url": "u", "highlights": {"a": "b"}}]})
         if special == "odd": return self.reply(200, ODD)
         if special == "multi": return self.reply(200, MULTI)
         if special == "long":

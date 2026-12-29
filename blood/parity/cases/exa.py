@@ -85,6 +85,12 @@ CASES = [
     ("search warnings", [step for q in ("warn", "warn2", "warnbad", "warnobj", "warnitem") for step in both("search", q)]
         + both("contents", "warn")),
     ("server status warnings", [("env", {"EXA_API_KEY": "warnkey"}), *both("server", "status")]),
+    ("non-utf8 api key", [("env", {"EXA_API_KEY": "key\udcff"}), *both("search", "q"), *both("server", "status")]),
+    ("malformed response shapes", [step for q in ("toplist", "topstr", "topnull", "topnum", "ents_str", "ents_int", "ents_item",
+        "ents_bad", "ents_ok", "hl_str", "hl_obj") for step in both("search", q)]
+        + [step for u in ("toplist", "topstr", "statuses_str", "statuses_int", "statuses_item", "statuses_none", "statuses_ok",
+        "ents_str", "ents_item") for step in both("contents", u)]),
+    ("server status top-level list", [("env", {"EXA_API_KEY": "topkey"}), *both("server", "status")]),
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
