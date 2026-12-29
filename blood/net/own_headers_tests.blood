@@ -1,0 +1,201 @@
+namespace net
+
+/// Two local servers on 127.0.0.1, each with its own port: /echo answers with the headers it got, /hop/<base64url>
+/// redirects to the URL encoded there, /file answers a small text body.
+const SERVER: str = r#"import base64, http.server, json, sys
+ready = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def log_message(self, *a): pass
+    def reply(self, code, body=b"", headers=()):
+        self.send_response(code)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body: self.wfile.write(body)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/hop/"):
+            enc = path[len("/hop/"):]
+            enc += "=" * (-len(enc) % 4)
+            return self.reply(302, b"", [("Location", base64.urlsafe_b64decode(enc).decode())])
+        if path == "/file":
+            return self.reply(200, b"file body\n", [("Content-Type", "text/plain")])
+        hs = {k.lower(): v for k, v in self.headers.items()}
+        body = json.dumps({"headers": hs}, sort_keys=True).encode()
+        self.reply(200, body, [("Content-Type", "application/json")])
+    do_POST = do_GET
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(ready, "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+"#
+
+@derive(Copy)
+struct Local {
+    pid: u64,
+    port: u16,
+}
+
+fn folder(name: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.test.TempDir.with_prefix("net-own-$name")?
+}
+
+fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => fallback.clone() }
+}
+
+/// Starts a local server and waits until it says which port it got.
+fn start(dir: str, tag: str) -> Local needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    kit.write_text("$dir/server.py", SERVER)?
+    let ready = "$dir/$tag.port"
+    let line = "python3 \"$dir/server.py\" \"$ready\" >/dev/null 2>&1 < /dev/null & echo $!"
+    let ran = kit.run(["/bin/sh", "-c", line], 10)?
+    let pid: u64 = std.num.parse_u64(ran.stdout.trim()) ?? 0
+    let port: u16 = 0
+    let waited: u64 = 0
+    while waited < 10_000 {
+        let text = read_or(ready.clone(), "")
+        if !text.is_empty() { port = (std.num.parse_u64(text.trim()) ?? 0).to_u16(); break }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+    Local { pid, port }
+}
+
+/// Stops the server we started, by its own process number only, and waits for it to go. A server already gone
+/// (or one whose number was reused by nothing of ours: we only ever signal the child we started) is left alone.
+fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    let r: Option<()> = try std.sys.Process.kill(pid, 0)
+    r.is_some()
+}
+
+fn stop(s: Local) needs { std.sys.Process, std.sys.Clock } {
+    if s.pid == 0u64 { return }
+    if !alive(s.pid) { return }
+    std.sys.Process.kill(s.pid, 15) catch { _ => () }
+    let waited: u64 = 0
+    while waited < 5_000 {
+        if !alive(s.pid) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
+    }
+    std.sys.Process.kill(s.pid, std.sys.SIGKILL) catch { _ => () }
+}
+
+/// `from` that answers 302 to `to`.
+fn hop(from: str, to: str) -> str {
+    let bytes: [u8] = to
+    "$from/hop/${std.enc.base64_str(bytes, .UrlNoPad)}"
+}
+
+/// The value `name` the server answered it got, or "(gone)".
+fn seen(reply: Reply, name: str) -> str {
+    let v = kit.loads(reply.text) catch { kit.BadJson { .. } => kit.Value.Null }
+    let headers = v.at("headers")
+    if headers.has(name) { headers.at(name).as_text() } else { "(gone)" }
+}
+
+/// What each way of asking saw, with both servers stopped and the folder gone before anything is asserted.
+struct Saw {
+    same: str,
+    same_other: str,
+    port: str,
+    port_other: str,
+    name: str,
+    back: str,
+    plain: str,
+    auth_other: str,
+    auth_same: str,
+    stream_same: str,
+    stream_port: str,
+    dl_same: str,
+    dl_port: str,
+    plain_file: str,
+}
+
+fn probe() -> Saw needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } fails { Error, std.sys.IoError } {
+    let tdir = folder("servers")?
+    defer std.test.TempDir.close_quiet(move tdir)
+    let dir = std.test.TempDir.path(tdir)
+    let a = start(dir, "a")?
+    defer stop(a)
+    let b = start(dir, "b")?
+    defer stop(b)
+    let base_a = "http://127.0.0.1:${a.port}"
+    let base_b = "http://127.0.0.1:${b.port}"
+    let named_a = "http://localhost:${a.port}"
+    let owned: Vec<str> = ["X-API-KEY"]
+    let keyed: Vec<(str, str)> = [("x-api-key", "k1")]
+    let both: Vec<(str, str)> = [("x-api-key", "k1"), ("X-Other", "o")]
+    let same_url = hop(base_a, "/echo")
+    let port_url = hop(base_a, "$base_b/echo")
+    let name_url = hop(base_a, "$named_a/echo")
+    let back_url = hop(base_a, hop(base_b, "$base_a/echo"))
+
+    // Same server: a relative hop stays on the same origin and keeps the header.
+    let same = send(Request { method: "GET", url: same_url.clone(), headers: both.clone(), own_headers: owned.clone() })?
+    // Another port: the named header goes; a header not named follows every hop as before.
+    let port = send(Request { method: "GET", url: port_url.clone(), headers: both.clone(), own_headers: owned.clone() })?
+    // Another name for the same port is also another server.
+    let name = send(Request { method: "GET", url: name_url.clone(), headers: keyed.clone(), own_headers: owned.clone() })?
+    // Several hops A -> B -> A: once dropped at B it does not come back at A.
+    let back = send(Request { method: "GET", url: back_url.clone(), headers: keyed.clone(), own_headers: owned.clone() })?
+    // Without the list, nothing changes: the header follows every hop.
+    let plain = send(Request { method: "GET", url: port_url.clone(), headers: keyed.clone() })?
+    // Authorization keeps the rule it always had, list or no list.
+    let bearer: Vec<(str, str)> = [("Authorization", "Bearer t")]
+    let auth_other = send(Request { method: "GET", url: port_url.clone(), headers: bearer.clone(), own_headers: owned.clone() })?
+    let auth_same = send(Request { method: "GET", url: same_url.clone(), headers: bearer.clone() })?
+
+    // Line by line: same server keeps it, another port drops it.
+    let lines_same: Vec<str> = []
+    let _ = stream_lines(Request { method: "GET", url: same_url.clone(), headers: keyed.clone(), own_headers: owned.clone() }, { line => { lines_same.push(line.clone()); true } })?
+    let lines_port: Vec<str> = []
+    let _ = stream_lines(Request { method: "GET", url: port_url.clone(), headers: keyed.clone(), own_headers: owned.clone() }, { line => { lines_port.push(line.clone()); true } })?
+
+    // To a file: same server keeps it, another port drops it.
+    let file_same = "$dir/same.json"
+    let file_port = "$dir/port.json"
+    let _ = download(Request { method: "GET", url: same_url.clone(), headers: keyed.clone(), own_headers: owned.clone() }, file_same)?
+    let _ = download(Request { method: "GET", url: port_url.clone(), headers: keyed.clone(), own_headers: owned.clone() }, file_port)?
+    let dl_same_text = read_or(file_same, "")
+    let dl_port_text = read_or(file_port, "")
+    let plain_file = send(Request { method: "GET", url: "$base_b/file" })?
+
+    Saw {
+        same: seen(same, "x-api-key"),
+        same_other: seen(same, "x-other"),
+        port: seen(port, "x-api-key"),
+        port_other: seen(port, "x-other"),
+        name: seen(name, "x-api-key"),
+        back: seen(back, "x-api-key"),
+        plain: seen(plain, "x-api-key"),
+        auth_other: seen(auth_other, "authorization"),
+        auth_same: seen(auth_same, "authorization"),
+        stream_same: std.text.join(lines_same, "\n"),
+        stream_port: std.text.join(lines_port, "\n"),
+        dl_same: if dl_same_text.contains("\"x-api-key\": \"k1\"") { "k1" } else { "(gone)" },
+        dl_port: if dl_port_text.contains("\"x-api-key\"") { "k1" } else { "(gone)" },
+        plain_file: plain_file.text.clone(),
+    }
+}
+
+test "own_headers: the list keeps a header on the same server and drops it on another port, another name and later hops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let s = probe()?
+        assert s.same == "k1"
+        assert s.same_other == "o"
+        assert s.port == "(gone)"
+        assert s.port_other == "o"
+        assert s.name == "(gone)"
+        assert s.back == "(gone)"
+        assert s.plain == "k1"
+        assert s.auth_other == "(gone)"
+        assert s.auth_same == "Bearer t"
+        assert s.stream_same.contains("\"x-api-key\": \"k1\"")
+        assert !s.stream_port.contains("x-api-key")
+        assert s.dl_same == "k1"
+        assert s.dl_port == "(gone)"
+        assert s.plain_file == "file body\n"
+    }
+}
