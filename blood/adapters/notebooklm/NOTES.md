@@ -8,8 +8,7 @@
 | `--describe` | exit 2, `No such option: --describe` | answers Blood's own description, like every adapter; accepted in parity |
 
 Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
-but skips empty segments (Python's `shutil.which` treats them as `.`) and has no `CS_PATH` fallback when `PATH` is
-unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
+and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
 says the command is not found; a lone surrogate in session JSON (from a `\udcXX` escape, where Python keeps it and
 passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root `--notebook` are not preserved in
 `session.json`. Raw non-UTF-8 bytes given on the command line (arguments and subcommand `--notebook`) do reach the
