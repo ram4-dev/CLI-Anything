@@ -1,0 +1,71 @@
+# notebooklm
+
+## Different from Python on purpose
+
+| Command | Python | Blood |
+|---|---|---|
+| no arguments or `repl` | prints the placeholder banner (two lines, exit 0) | refuses like every port (`kit.no_repl`, exit 2); there is no `repl` command (the generated spec drops it); accepted in parity |
+| `--describe` | exit 2, `No such option: --describe` | answers Blood's own description, like every adapter; accepted in parity |
+
+Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
+but skips empty segments (Python's `shutil.which` treats them as `.`) and has no `CS_PATH` fallback when `PATH` is
+unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
+says the command is not found; a lone surrogate in session JSON (from a `\udcXX` escape, where Python keeps it and
+passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root `--notebook` are not preserved in
+`session.json`. Raw non-UTF-8 bytes given on the command line (arguments and subcommand `--notebook`) do reach the
+wrapped program unchanged.
+
+### Error names
+
+- JSON flag: `--json` (root option `use_json`).
+- In JSON: `handle_error` catches every exception of a command and prints `{"error": str(exc), "type": type(exc).__name__}`
+  on stdout, exit 1; Blood uses `kit.Naming { keep_all: true }`, so each class keeps its own name.
+- On stderr (no `--json`): `Error: <message>` for every caught exception.
+- Unknown class in Blood: none (all classes are reported by name, like Python's `type(exc).__name__`).
+- In Python: the same for command errors. A failure in the root callback (for example saving the session for root
+  `--notebook`) is uncaught: Python prints a traceback; Blood prints `Traceback (most recent call last):` and the class
+  and message on stderr, without Python's frames (same last line and exit 1).
+
+## Environment, temp file and Ctrl-C
+
+- The child is launched through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, inside the adapter.
+  Non-UTF-8 environment values and names reach the program byte for byte (parity case `stdin and environment`), and
+  non-UTF-8 arguments are restored from `std.os.args_bytes()` (parity case `raw arguments reach the program`).
+- The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed
+  (empty, bad format), a missing interpreter and a permissions refusal are reported with Python's class and words
+  (parity case `program missing or not runnable`). It never runs a program installed on the machine or uses the
+  person's HOME in its tests.
+- stdout is a pipe and stderr goes to a temp file created `0600` with `O_EXCL` in `TMPDIR` (falling back to `/tmp`),
+  unlinked as soon as the child starts and read through the parent's descriptor. SIGTERM/SIGHUP leave no
+  `cli-anything-notebooklm-*.err` file (parity case `terminate and hangup leave no stderr temp file`).
+- As `subprocess.run(capture_output=True, text=True)`, the child inherits stdin, stdout is waited to EOF (a background
+  process holding it open is awaited), and both streams are decoded as UTF-8 after stdout first; a cut or invalid
+  byte is the command's `UnicodeDecodeError` with Python's words (parity case `broken output encoding`).
+- Ctrl-C: a watcher on SIGINT aborts the child at once, as Python's `subprocess.run` kills it when KeyboardInterrupt
+  interrupts `communicate`, and prints `\nAborted!\n` on stderr with exit 1 (parity cases `ctrl-c aborts and kills
+  the program`, `ctrl-c with raw arguments`, `ctrl-c after stdout closes`).
+
+## Defects kept for compatibility
+
+- The wrapper never invents output: every upstream failure is `RuntimeError(sanitize_error(stderr or stdout))`, exit 1,
+  and the message is not stripped (trailing newlines stay). On success stderr is dropped and stdout is stripped.
+- `sanitize_error` copies the three Python regexes exactly, including the Windows pattern that only matches doubled
+  backslashes, then replaces every remaining `storage_state.json`.
+- `--json` for a command that doesn't support it (auth login, notebook summary) fails with
+  `JSON output is not supported for command: ...` before looking for `notebooklm`; the session is still opened for
+  notebook summary because `resolve_notebook_id` is evaluated first.
+- A session file that holds valid JSON which is not an object crashes with `AttributeError` (command) or
+  `TypeError` (root `--notebook`), as in Python; broken JSON silently falls back to `{"active_notebook": null}`.
+- No timeout on the wrapped program: if it never exits, both versions wait forever.
+- The supported-JSON list, `-n` before `--json`, the command word order and the session file format (`indent=2`,
+  `ensure_ascii=True`, no trailing newline) are the Python harness's.
+
+## Tried on the real thing
+
+`notebooklm-py` 0.8.7 was installed in a temporary venv with its own `HOME` and nothing fetched or logged in:
+`auth check`, `--json auth check`, `--json auth status`, `source list` and `chat history` gave byte-identical
+stdout, stderr, exit code (1, unauthenticated) and files with the Python wrapper, including the sanitized storage
+path in the error and JSON error envelope. Nothing that needs a Google session or network (login, notebooks,
+sources, chat, artifacts, sharing) was tried on the real CLI; those are covered against `parity/fake_notebooklm.py`
+(all commands, environment bytes, raw arguments, stdin, signals, Ctrl-C, invalid output). No real NotebookLM
+account, key or profile was touched.
