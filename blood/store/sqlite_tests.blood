@@ -293,6 +293,8 @@ CASES = [
     ("wal-444-555-yes", "wal", True, True, True),
     ("wal-444-444-755", "wal", True, False, "ro"),
     ("wal-444-444-555", "wal", True, True, "ro"),
+    ("wal-644-444-755", "wal", False, False, "ro"),
+    ("wal-644-444-555", "wal", False, True, "ro"),
 ]
 def make(base, journal, file_ro, dir_ro, sidecars):
     os.makedirs(base)
@@ -393,6 +395,7 @@ open(done, "w").close()
             "wal-644-755-no", "wal-644-755-yes", "wal-644-555-no", "wal-644-555-yes",
             "wal-444-755-no", "wal-444-755-yes", "wal-444-755-stale", "wal-444-555-no", "wal-444-555-yes",
             "wal-444-444-755", "wal-444-444-555",
+            "wal-644-444-755", "wal-644-444-555",
         ]
         // bsqlite cannot open a read-only WAL database without a live -wal/-shm index; those
         // cells (and one with stale sidecars left by a crash, which CPython still reads) fail
@@ -400,13 +403,16 @@ open(done, "w").close()
         let limit_msg = "OPEN_ERR OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
         for name in cases {
             let got = run_matrix_case("$root/bl/$name/app.db")
-            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" || name == "wal-444-444-755" || name == "wal-444-444-555" {
+            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" || name == "wal-444-444-755" || name == "wal-444-444-555" || name == "wal-644-444-755" || name == "wal-644-444-555" {
                 assert got == limit_msg
-                if name == "wal-444-444-755" || name == "wal-444-444-555" {
-                    // A WAL database whose main file and -wal/-shm are 0444 fails at once: no 5 s
-                    // wait for a lock no other process holds (CPython reads it).
+                if name == "wal-444-444-755" || name == "wal-444-444-555" || name == "wal-644-444-755" || name == "wal-644-444-555" {
+                    // A WAL database with 0444 -wal/-shm fails at once: no 5 s wait for a lock no
+                    // other process holds (CPython reads it).
                     let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
-                    assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    assert expect != got
+                    if name == "wal-444-444-755" || name == "wal-444-444-555" {
+                        assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    }
                     for which in ["rw", "ro"] {
                         let t0 = std.sys.Clock.now()
                         let msg = if which == "rw" {

@@ -231,8 +231,16 @@ priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs 
 /// is not a writer another process holds, so it must not wait the busy timeout; a writable WAL
 /// database (or one with a live writable pair) that is busy keeps waiting as before.
 priv fn wal_index_not_writable(path: str) -> bool needs { std.sys.Fs } {
-    header_is_wal(path) && !existing_file_writable(path)
-        && !(existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm"))
+    if !header_is_wal(path) { return false }
+    let wal_path = "${path}-wal"
+    let shm_path = "${path}-shm"
+    if existing_file_writable(wal_path.clone()) && existing_file_writable(shm_path.clone()) {
+        return false
+    }
+    // A writable main file can create a missing pair, but not replace an existing sidecar that
+    // cannot be written: bsqlite reports a busy lock there instead of an I/O error.
+    if !existing_file_writable(path.clone()) { return true }
+    kit.is_file(wal_path) || kit.is_file(shm_path)
 }
 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
