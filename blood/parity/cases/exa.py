@@ -1,9 +1,21 @@
-import atexit, pathlib, shutil, sys
+import atexit, pathlib, shutil, socket, subprocess, sys, time
 from _server import start
 from _checks import answers_describe, interactive_not_ported
 from tmpdir import mkdtemp
 PORT = start("fake_exa.py")
 BASE = f"http://127.0.0.1:{PORT}"
+FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_exa.py"
+def start_with(*args):
+    """Another stand-in for Exa's REST API on its own port, with extra arguments."""
+    with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    p = subprocess.Popen([sys.executable, str(FAKE), str(port), *map(str, args)])
+    atexit.register(p.kill)
+    for _ in range(200):
+        try: socket.create_connection(("127.0.0.1", port), 0.1).close(); return port
+        except OSError: time.sleep(0.03)
+    raise RuntimeError("server did not start")
+OTHER = start_with()
+REDIR = start_with("307", f"{BASE}/requirekey")
 BIN = pathlib.Path(mkdtemp("exa-ctrl-"))
 atexit.register(shutil.rmtree, BIN, True)
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-exa"
@@ -96,6 +108,20 @@ CASES = [
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
+    ("key kept on a same-server redirect", [
+        *both("search", "same302"), *both("search", "same307"),
+        *both("contents", "same302"), *both("contents", "same307"),
+    ]),
+    ("the key goes only to the requested server", [
+        *both("search", f"hop302:http://127.0.0.1:{OTHER}/keyecho"),
+        *both("search", f"hop307:http://127.0.0.1:{OTHER}/keyecho"),
+        *both("search", f"hop302:http://127.0.0.1:{OTHER}/requirekey"),
+        *both("search", f"hop307:http://127.0.0.1:{OTHER}/requirekey"),
+        *both("contents", f"hop302:http://127.0.0.1:{OTHER}/keyecho"),
+        *both("contents", f"hop307:http://127.0.0.1:{OTHER}/keyecho"),
+        ("env", {"EXA_BASE_URL": f"http://127.0.0.1:{REDIR}"}), *both("server", "status"),
+        ("env", {"EXA_BASE_URL": BASE}),
+    ]),
     ("ctrl-c aborts slow responses", [
         ("write", "ctrl.py", CTRL),
         ("sh", f'"{sys.executable}" ctrl.py plain.txt search'),
@@ -140,8 +166,39 @@ def integer_range_wording(python, blood):
         if be != pe.replace(" is not a valid integer range.", " is not a valid integer."): return False
     return True
 
+def key_only_to_requested_server(python, blood):
+    """Python's requests resends x-api-key on any redirect; Blood sends the key only to the requested server
+    (`net.Request.own_headers`). On the same-server redirect both match. On the hops to another port Python gets
+    200 with the key echoed and Blood gets the reply without it (a 401 from the stand-in's /requirekey, or the
+    keyecho page with no key); every other part of the output and the exit codes are unchanged."""
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 14 or len(bl) != 14: return False
+    reason = 'Request failed with status code 401: {"error": "missing key"}'
+    json_reason = reason.replace('"', '\\"')
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if i in (0, 1, 2, 3, 8, 9, 10, 11):  # keyecho after a cross-port 302 or 307
+            if (pc, bc, pe, be) != (0, 0, "", ""): return False
+            if "key=testkey" not in po or bo != po.replace("key=testkey", "key=None"): return False
+        elif i in (4, 6):  # search .../requirekey plain
+            if pc != 0 or pe != "" or "key=testkey" not in po: return False
+            if bc != 1 or bo != "" or be != f"Error: Unexpected error: {reason}\n": return False
+        elif i in (5, 7):  # the same search with --json
+            if pc != 0 or pe != "" or "key=testkey" not in po: return False
+            if bc != 1 or bo != f'{{"error": "Unexpected error: {json_reason}"}}\n' or be != "": return False
+        elif i == 12:  # server status plain after a cross-port redirect
+            if pc != 0 or po != "[OK] API key valid — Exa reachable (note: uses 1 search credit)\n" or pe != "": return False
+            if bc != 1 or bo != f"[ERROR] Exa API error: {reason}\n" or be != "": return False
+        elif i == 13:  # server status --json
+            if pc != 0 or '"ok": true' not in po or pe != "": return False
+            if bc != 1 or bo != f'{{\n  "ok": false,\n  "message": "Exa API error: {json_reason}"\n}}\n' or be != "": return False
+        else:
+            return False
+    return True
+
 ACCEPTED = {
     "non-integer range wording": ("shared kit/click.blood says 'is not a valid integer' where Click says 'integer range'", integer_range_wording),
+    "the key goes only to the requested server": ("the key is sent only to the requested server", key_only_to_requested_server),
     "connection error ipv6": ("Blood's shared HTTP client does not dial IPv6: host, port and url match Python, only the inner cause says address family not supported instead of Connection refused", ipv6_connection_wording),
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-exa")),
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option", answers_describe("cli-anything-exa", ["contents", "search", "server status"])),

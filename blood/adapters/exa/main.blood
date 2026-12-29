@@ -417,6 +417,7 @@ fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Re
                     ],
                     body: .Some(payload.clone()),
                     timeout_ms: 600_000,
+                    own_headers: ["x-api-key".clone()],
                 })?)
             } catch {
                 net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),

@@ -1,5 +1,11 @@
-"""A deterministic stand-in for Exa's REST API: answers from the request and echoes what it received."""
+"""A deterministic stand-in for Exa's REST API: answers from the request and echoes what it received.
+
+With `--redirect STATUS TARGET` every request answers that redirect to TARGET, so a client can be sent to
+another stand-in on a second port.
+"""
 import http.server, json, sys, time
+
+REDIRECT = None
 
 def echo_results(body, headers, path, raw):
     summary = {
@@ -46,6 +52,11 @@ MULTI = {
     ],
 }
 
+def key_echo(method, headers, raw):
+    """A compact answer that shows whether the request carried the key, the integration header and a body."""
+    return {"results": [{"title": "key=" + str(headers.get("x-api-key")), "url": "https://example.com/echo", "id": "echo-1",
+        "text": json.dumps({"method": method, "x-exa-integration": headers.get("x-exa-integration"), "content-type": headers.get("content-type"), "body": raw.decode("utf8", "replace")}, ensure_ascii=False, sort_keys=True)}]}
+
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def reply(self, code, raw, kind="application/json"):
@@ -55,12 +66,23 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
+    def redirect(self, status, location):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def do_GET(self):
+        self.serve("GET")
     def do_POST(self):
+        self.serve("POST")
+    def serve(self, method):
         n = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(n) if n else b""
         try: body = json.loads(raw) if raw else {}
         except Exception: body = {"raw": raw.decode("utf8", "replace")}
         headers = {k.lower(): v for k, v in self.headers.items()}
+        if REDIRECT is not None:
+            return self.redirect(REDIRECT[0], REDIRECT[1])
         if headers.get("x-api-key") == "badkey":
             return self.reply(401, {"error": "bad key"})
         if headers.get("x-api-key") == "warnkey":
@@ -68,6 +90,15 @@ class H(http.server.BaseHTTPRequestHandler):
         if headers.get("x-api-key") == "topkey":
             return self.reply(200, [])
         special = body.get("query") if self.path == "/search" else (body.get("urls") or [""])[0] if self.path == "/contents" else ""
+        if self.path == "/requirekey":
+            if headers.get("x-api-key") == "testkey": return self.reply(200, key_echo(method, headers, raw))
+            return self.reply(401, {"error": "missing key"})
+        if self.path == "/keyecho":
+            return self.reply(200, key_echo(method, headers, raw))
+        if isinstance(special, str) and (special.startswith("hop302:") or special.startswith("hop307:")):
+            return self.redirect(302 if special.startswith("hop302:") else 307, special[7:])
+        if special in ("same302", "same307"):
+            return self.redirect(302 if special == "same302" else 307, "/keyecho")
         if isinstance(special, str) and special.startswith("slow:"):
             open(special[5:], "w").write("1")
             time.sleep(10)
@@ -129,4 +160,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.reply(404, {"error": "nope"})
 
 if __name__ == "__main__":
+    args = sys.argv[2:]
+    if args:
+        status = int(args[0]); target = args[1]
+        REDIRECT = (status, target)
     http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
