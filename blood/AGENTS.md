@@ -101,12 +101,21 @@ Rules that go with it:
 
 ## Done means
 1. Every command and option works, with and without `--json`, except the interactive mode.
-2. `parity/cases/NAME.py` covers every command, its errors, multi-step work on one project, and odd input: accents, emoji, negative numbers, empty strings, missing files, broken project files, the app or server absent, slow or answering nonsense.
+2. `parity/cases/NAME.py` covers every command, its errors, multi-step work on one project, and odd input: accents, emoji, negative numbers, empty strings, missing files, broken project files, the app or server absent, slow or answering nonsense, and declares its `IO` (commands, environment and own write-failure cases).
 3. `blood/verify.sh NAME` ends with `ALL GREEN`. CI runs it on Linux for each PR and on macOS once a day; on a Mac, run it yourself and say so.
 4. `NOTES.md` is honest. Real application here: try it, on test data of your own. Not here: say so.
 5. No process, server or temporary file of yours is left behind.
 
-**Never hide a mismatch.** Mask only what changes between two runs of the same program. `ACCEPTED` is for a defect of Python's that you fix on purpose, with a `check` of the exact difference, or for something impossible. Losing data, running code from a file and overwriting without asking are fixed, not copied; the rest is copied and listed.
+**Never hide a mismatch.** Mask only what changes between two runs of the same program. `ACCEPTED` is for a defect of Python's that you fix on purpose, with a `check` of the exact difference, or for something impossible (`parity/cases/_checks.py` has ready checks for the unported interactive mode and `--describe`). Losing data, running code from a file and overwriting without asking are fixed, not copied; the rest is copied and listed.
+
+## What the first ports taught
+- Order of work: the first command end to end with its case, then the other commands, the errors, the real program, and the notes.
+- A harness that launches a program: inherit stdin, act on Ctrl-C like Python without leaving the child running, pass arguments and environment that aren't UTF-8 untouched, and look for modules or programs only where they are installed.
+- Saving over an existing file respects read-only, links and permissions.
+- An empty argument never means "all" in anything that deletes, stops or flushes.
+- In Blood tests, a failing `assert` skips the `defer`s: clean up before asserting.
+- Signals only by process number, and only your own.
+- When something shared is missing: if it fits in your adapter, put it there; otherwise it is the one exception to "touches no shared file" in the issue: prove it with a small test, keep the fix minimal in its own commit, and say so first in the PR.
 
 ## Limits
 - No real accounts, keys, profiles or data of a person. Harnesses for online services are tested against a stand-in, never the service.
