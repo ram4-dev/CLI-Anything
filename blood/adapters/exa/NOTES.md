@@ -73,10 +73,12 @@ started, it is not watched and the request runs to its answer.
   speaks only TLS 1.3). The default `https://api.exa.ai` base URL was checked without sending a request (unit test).
 - `EXA_API_KEY` containing a newline, an emoji or a tab: Python's wording differs or it refuses (see above); only
   the Latin-1 key `ñ`, spaces and invalid UTF-8 bytes (`key\udcff`) were compared on the wire.
+- Redirects and a start with SIGINT ignored: compared against the stand-in on two local ports (302 and 307 to the
+  same server and to another port, also from `server status`), never against the real API.
 
 ## Tried on the real thing
 
-Compared with the Python harness at commit `a4256bd`, the last change to the adapter code; later commits changed only notes and the Ctrl-C test helper.
+Compared with the Python harness at commit `a4256bd`, the last change to its code.
 
 Only against `parity/fake_exa.py` (a Python stand-in speaking the API's JSON), a closed local port and a reserved
 unresolvable name (`nonexistent.invalid`): every command with and without `--json` matches the Python harness
