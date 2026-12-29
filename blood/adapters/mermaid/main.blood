@@ -1,0 +1,37 @@
+/// cli-anything-mermaid: Mermaid Live Editor state files and renderer share URLs.
+namespace mermaid
+
+const SAMPLES: Vec<(str, str)> = [
+    ("flowchart", "flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Run test]\n  B -->|No| D[Fix input]\n"),
+    ("sequence", "sequenceDiagram\n  participant U as User\n  participant C as CLI\n  U->>C: Run command\n  C-->>U: JSON result\n"),
+    ("er", "erDiagram\n  USER ||--o{ ORDER : places\n  USER {\n    int id\n    string email\n  }\n  ORDER {\n    int id\n    decimal total\n  }\n"),
+]
+
+fn samples() -> kit.Value {
+    let d = kit.Dict.new()
+    for s in SAMPLES { d.set(s.0.clone(), kit.text(s.1.clone())) }
+    kit.Value.Dict { dict: move d }
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "project samples" => kit.render(samples(), "Available samples", js),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, js)? })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, kit.Naming { json_flag: "json_mode", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
