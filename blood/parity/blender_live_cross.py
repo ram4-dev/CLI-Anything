@@ -382,6 +382,44 @@ def wait_process_gone(path_marker, timeout=8):
         time.sleep(0.05)
     return False
 
+def vis_escape_ps_text(text):
+    out = []
+    for b in text.encode("utf-8"):
+        if b == 9:
+            out.append("\\011")
+        elif b == 10:
+            out.append("\\012")
+        elif b == 0x20 or 0x21 <= b <= 0x7e:
+            out.append(chr(b))
+        elif b >= 0x80:
+            low = b & 0x7f
+            out.append("M")
+            if low < 0x20 or low == 0x7f:
+                out.append("^" + ("?" if low == 0x7f else chr(low + 0x40)))
+            else:
+                out.append("-" + chr(low))
+        else:
+            out.append("^" + ("?" if b == 0x7f else chr(b + 0x40)))
+    return "".join(out)
+
+def macos_ambiguous(folder):
+    # Documented in NOTES.md: on macOS ps joins arguments with spaces and prints them through strvis.
+    # A folder beginning/ending with a space, or whose escaped spelling is another existing folder,
+    # gets no signal and stop returns terminated:false with a warning.
+    if sys.platform != "darwin":
+        return False
+    if folder.startswith(" ") or folder.endswith(" "):
+        return True
+    escaped = vis_escape_ps_text(folder)
+    if escaped == folder:
+        return False
+    try:
+        if os.path.exists(escaped):
+            return os.path.realpath(escaped) != os.path.realpath(folder)
+    except OSError:
+        pass
+    return False
+
 def symlink_case(job):
     idx, placement, kind, variant = job
     base = box / f"sym-{idx}"
@@ -770,14 +808,22 @@ try:
         started = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *root_args, project=project)
         d = started["_session_dir"]; sessions.append(d)
         pid = read_session(d)["poller"]["pid"]
+        documented_macos = sys.platform == "darwin" and (name.startswith(" ") or name.endswith(" ") or macos_ambiguous(d))
         obj = json.loads(project.read_text()); obj["name"] = f"ODD{idx} changed"; project.write_text(json.dumps(obj))
         deadline = time.time() + 12
         while not marker.exists() and time.time() < deadline:
             time.sleep(0.02)
         rendered = marker.exists()
         stopped = blood(env, "preview", "live", "stop", *root_args, project=project)
-        stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
-        gone = not alive(pid)
+        if documented_macos:
+            stopped_ok = stopped["poller"]["terminated"] is False and "warning" in stopped
+            end = time.time() + 8
+            while alive(pid) and time.time() < end:
+                time.sleep(0.05)
+            gone = not alive(pid)
+        else:
+            stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
+            gone = not alive(pid)
         end = time.time() + 8
         while time.time() < end:
             ps_out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
