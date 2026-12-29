@@ -13,14 +13,17 @@ CASES = [
         ["search", "q", "--type", "bogus"], ["search", "q", "--content", "bogus"], ["search", "q", "--freshness", "bogus"],
         ["search", "q", "--category", "bogus"], ["search", "q", "-n", "0"], ["search", "q", "-n", "101"], ["search", "q", "--num-results"], ["search", "q", "--include-domains"],
         ["search", "--jsn", "q"], ["search", "q", "-zq"], ["contents", "u", "--content"], ["contents", "u", "--freshness", "bogus"],
-        ["contents", "u", "--content", "none"], ["--json", "nope"], ["--jsn", "search", "q"]]),
+        ["contents", "u", "--content", "none"], ["--json", "nope"], ["--jsn", "search", "q"],
+        ["search", "q", "--json"], ["contents", "u", "--json"], ["search", "q", "--json=true"], ["search", "q", "-n", "-5"],
+        ["search", "q", "--num-results", "-5"], ["-n", "5", "search", "q"]]),
     ("non-integer range wording", [["search", "q", "-n", "x"], ["search", "q", "--num-results", "1.5"]]),
-    ("search basic", both("search", "q") + both("search", "q", "--type", "DEEP") + both("search", "q", "-n", "3")
-        + both("search", "hola ñ 🗺️") + both("search", "")),
+    ("search basic", both("search", "q") + [step for t in ("auto", "fast", "instant", "deep", "deep-reasoning", "DEEP") for step in both("search", "q", "--type", t)]
+        + both("search", "q", "-n", "3") + both("search", "q", "--num-results", "1") + both("search", "q", "-n", "100")
+        + both("search", "hola ñ 🗺️") + both("search", "") + both("search", "-ñ 🗺️")),
     ("search contents and freshness", [step for m in ("highlights", "text", "summary", "none") for step in both("search", "q", "--content", m)]
         + [step for f in ("smart", "always", "never") for step in both("search", "q", "--freshness", f)]
         + [step for m in ("highlights", "text", "summary") for step in both("search", "q", "--content", m, "--freshness", "never")]),
-    ("search filters", both("search", "q", "--category", "research-paper") + both("search", "q", "--category", "company")
+    ("search filters", [step for c in ("company", "people", "research-paper", "news", "personal-site", "financial-report") for step in both("search", "q", "--category", c)]
         + both("search", "q", "--include-domains", "a.com", "--include-domains", "b.com", "--exclude-domains", "c.com")
         + both("search", "q", "--from", "2024-01-01", "--to", "2024-02-01", "--location", "US")
         + both("search", "q", "--include-domains", "") + both("search", "q", "--location", "")),
@@ -38,8 +41,9 @@ CASES = [
         + [step for u in ("http500", "badjson", "emptybody", "noresults", "resultnum") for step in both("contents", u)]),
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
+    ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
     ("stdin ignored", [("stdin", "hola ñ\n"), ["--json", "search", "q"], ("stdin", None), ["contents", "https://a"]]),
-    ("interactive mode", [[], ["--json"], ["repl"]]),
+    ("interactive mode", [[], ["--json"], ["repl"], ["--json", "repl"]]),
     ("--describe", [["--describe"]]),
 ]
 

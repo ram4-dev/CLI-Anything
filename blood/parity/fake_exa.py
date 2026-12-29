@@ -1,9 +1,10 @@
 """A deterministic stand-in for Exa's REST API: answers from the request and echoes what it received."""
 import http.server, json, sys
 
-def echo_results(body, headers, path):
+def echo_results(body, headers, path, raw):
     summary = {
         "path": path,
+        "raw_body": raw,
         "body": body,
         "x-api-key": headers.get("x-api-key"),
         "x-exa-integration": headers.get("x-exa-integration"),
@@ -83,7 +84,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if special == "long":
             return self.reply(200, {"results": [{"title": "Long", "url": "https://long", "text": ("línea\n" * 100) + "\x1b[31mfin\x1b[0m"}]})
         if self.path in ("/search", "/contents"):
-            return self.reply(200, echo_results(body, headers, self.path))
+            return self.reply(200, echo_results(body, headers, self.path, raw.decode("utf8", "replace")))
         self.reply(404, {"error": "nope"})
 
 if __name__ == "__main__":

@@ -210,7 +210,7 @@ fn connect_message(base: str, endpoint: str, detail: str) -> str {
     let https = base.starts_with("https://")
     let kind = if https { "HTTPS" } else { "HTTP" }
     let (host, port) = url_host_port(base)
-    let reason = if detail.contains("refused") || detail.contains("Refused") { "[Errno 61] Connection refused" } else { detail }
+    let reason = if detail.contains("refused") || detail.contains("Refused") { "[Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused" } else { detail }
     "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $endpoint (Caused by NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $reason\"))"
 }
 
