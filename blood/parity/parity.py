@@ -33,6 +33,8 @@ def load(name):
 def main():
     a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("-j", type=int, default=1); a.add_argument("--time", action="store_true"); a = a.parse_args()
     m = load(a.name); mod, start = entry(a.name)
+    bad = [t for t, v in getattr(m, "ACCEPTED", {}).items() if not (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str) and callable(v[1]))]
+    if bad: sys.exit(f"ACCEPTED in parity/cases/{a.name}.py must be (reason, check) with a callable check, not just text: {', '.join(map(repr, bad))}")
     impls = {
         "python": [sys.executable, "-c", f"import sys; sys.argv[0]='cli-anything-{a.name}'; from {mod} import {start} as start; start()"],
         "blood": [str(HERE.parent / "dist" / f"cli-anything-{a.name}")],

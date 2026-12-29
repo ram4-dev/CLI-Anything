@@ -1,4 +1,4 @@
-import atexit, pathlib, shutil, tempfile
+import atexit, json, pathlib, shutil, tempfile
 IDS = [r"\b(?:v|e|diagram)_\d{15,}"]
 MASKS = [(r"session_\d{10}\b", "session_<NOW>"), (r'(timestamp"?: )\d{10}\.\d+', r"\1<NOW>"), (r"tmp[a-z0-9_]{8}\.drawio", "tmp<RANDOM>.drawio"), (r"/tmp/drawio-fakes-\w+", "<FAKES>")]
 
@@ -88,13 +88,74 @@ CASES = [
     ("an app that isn't a program", [("write", "d.drawio", ONE), not_program, *p("export", "render", "z.png")]),
     ("interactive mode", [[], ["repl"]]),
 ]
+def only_steps(python, blood, changed, n, files_same=True):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != n or len(bl) != n or (files_same and pf != bf): return False
+    return all(a[0] == b[0] and (i in changed or a == b) for i, (a, b) in enumerate(zip(pl, bl)))
+
+NOT_FOUND = "Project file not found: <WORK>/no.drawio"
+def missing_project(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if not only_steps(python, blood, {0, 1}, 4): return False
+    return pl[0][1:] == (1, "", f"CRASH FileNotFoundError: {NOT_FOUND}\n") and bl[0][1:] == (1, "", f"Error: {NOT_FOUND}\n") \
+        and pl[1][1:] == (1, "", f"CRASH FileNotFoundError: {NOT_FOUND}\n") \
+        and bl[1][1:] == (1, '{"error": "%s", "type": "file_not_found"}\n' % NOT_FOUND, "")
+
+def broken_project(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if not only_steps(python, blood, {0, 1}, 2): return False
+    msg = "not well-formed (invalid token): line 1, column 0"
+    return pl[0][1:] == (1, "", f"CRASH xml.etree.ElementTree.ParseError: {msg}\n") and bl[0][1:] == (1, "", f"Unexpected error: {msg}\n") \
+        and pl[1][1:] == (1, "", f"CRASH xml.etree.ElementTree.ParseError: {msg}\n") \
+        and bl[1][1:] == (1, '{"error": "%s", "type": "unexpected"}\n' % msg, "")
+
+def bad_session_record(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if not only_steps(python, blood, {0, 1}, 2): return False
+    return pl[0][1:] == (1, "", "Unexpected error: 'list' object has no attribute 'get'\n") \
+        and bl[0][1:] == (0, "Sessions (1):\n[0]\n  timestamp: 1\n", "") \
+        and pl[1][1:] == (1, '{"error": "\'list\' object has no attribute \'get\'", "type": "unexpected"}\n', "") \
+        and bl[1][1:] == (0, '[\n  {\n    "timestamp": 1\n  }\n]\n', "")
+
+def fallback_over_diagram(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if not only_steps(python, blood, {0, 1}, 2, files_same=False): return False
+    hint = "draw.io desktop app is not installed. Install it with:\n  macOS:   brew install --cask drawio\n  Linux:   snap install drawio\n  Windows: winget install JGraph.Draw"
+    expected = {"action": "export_fallback", "drawio_file": "<WORK>/other.drawio", "target_output": "other.png", "target_format": "png",
+                "note": "draw.io CLI not found. Open the .drawio file in draw.io to export manually.", "install_hint": hint}
+    plain = "Exported to: <WORK>/other.drawio\naction: export_fallback\ndrawio_file: <WORK>/other.drawio\ntarget_output: other.png\ntarget_format: png\n" \
+            f"note: {expected['note']}\ninstall_hint: {hint}\n"
+    if pl[0][1:] != (0, plain, "") or bl[0][1:] != (1, "", "Error: Output file already exists: <WORK>/other.drawio. Use --overwrite to replace.\n"): return False
+    if pl[1][1:] != (0, json.dumps(expected, indent=2, ensure_ascii=False) + "\n", "") \
+        or bl[1][1:] != (1, '{"error": "Output file already exists: <WORK>/other.drawio. Use --overwrite to replace.", "type": "file_exists"}\n', ""): return False
+    if pf.keys() != bf.keys() or pf["<WORK>/d.drawio"] != bf["<WORK>/d.drawio"] or "<!-- made by hand -->" not in bf["<WORK>/d.drawio"] or bf["<WORK>/other.drawio"] != "<mxfile/>": return False
+    pother = pf["<WORK>/other.drawio"]
+    if not (pother.startswith("<?xml version='1.0' encoding='utf-8'?>\n<mxfile") and 'name="Página 1 &amp; más"' in pother and "<mxGraphModel" in pother): return False
+    return {k: v for k, v in pf.items() if k != "<WORK>/other.drawio"} == {k: v for k, v in bf.items() if k != "<WORK>/other.drawio"}
+
+def not_a_program(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2 or pf != bf or any(a[0] != b[0] for a, b in zip(pl, bl)): return False
+    def unblood(step): return step[:2] + tuple(x.replace("Unknown error 8", "Exec format error") if isinstance(x, str) else x for x in step[2:])
+    return [unblood(b) for b in bl] == pl and any("Unknown error 8" in x for b in bl for x in b[2:] if isinstance(x, str))
+
+def interactive_not_ported(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2 or pf != bf: return False
+    if [p[0] for p in pl] != [[], ["repl"]] or [b[0] for b in bl] != [[], ["repl"]]: return False
+    for p in pl:
+        if p[1] != 0 or "Goodbye!" not in p[2] or "cli-anything · Drawio" not in p[2] or p[3] != "Warning: Input is not a terminal (fd=0).\n": return False
+    refusal = "Error: interactive mode is not available in this build. Run 'cli-anything-drawio --help' for the commands.\n"
+    return bl[0][1:] == (2, "", refusal) \
+        and bl[1][1:] == (2, "", "Usage: cli-anything-drawio [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-drawio --help' for help.\n\nError: No such command 'repl'.\n")
+
 ACCEPTED = {
-    "--project that isn't there": "Python prints a traceback, even with --json",
-    "--project that is broken": "Python prints a traceback, even with --json",
-    "one bad session record": "Python lists nothing if one record is damaged",
-    "export without the app over another diagram": "Python overwrites the other diagram",
-    "an app that isn't a program": "Blood hands it to sh, which fails with other words",
-    "interactive mode": "not ported",
+    "--project that isn't there": ("Python prints a traceback, even with --json", missing_project),
+    "--project that is broken": ("Python prints a traceback, even with --json", broken_project),
+    "one bad session record": ("Python lists nothing if one record is damaged", bad_session_record),
+    "export without the app over another diagram": ("Python overwrites the other diagram", fallback_over_diagram),
+    "an app that isn't a program": ("Blood hands it to sh, which fails with other words", not_a_program),
+    "interactive mode": ("not ported", interactive_not_ported),
 }
 
 IO = {"plain": ["export", "formats"], "json": ["--json", "export", "formats"], "bad": ["nope"]}

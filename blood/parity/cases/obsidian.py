@@ -17,6 +17,27 @@ CASES = [
     ("note open", [RESET, H + ["--json", "note", "open", "Atlas/Plan.md"], H + ["note", "active"], H + ["vault", "read", "Inicio.md"], H + ["note", "open", "no.md"], H + ["note", "open", "a#b.md"]]),
     ("odd paths", [RESET, H + ["vault", "create", "Nota #1.md", "-c", "1"], H + ["vault", "list"], H + ["vault", "read", "../commands/"]]),
 ]
-ACCEPTED = {"note open": "Python overwrites the active note with the path; Blood opens the note", "odd paths": "Python truncates at '#' and lets '..' out of /vault/"}
+def note_open(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 5 or len(bl) != 5 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
+    if pl[0] != bl[0] or pl[2] != bl[2]: return False
+    if pl[1][1:] != (0, "hola\n", "") or bl[1][1:] != (0, "p\n", ""): return False
+    not_found = 'Error: Obsidian API error 404 on GET /vault/no.md: {\n  "message": "Not Found"\n}\n'
+    return pl[3][1:] == (0, "Opened: no.md\nstatus: ok\n", "") and bl[3][1:] == (1, "", not_found) \
+        and pl[4][1:] == (0, "Opened: a#b.md\nstatus: ok\n", "") \
+        and bl[4][1:] == (1, "", "Error: Obsidian can't open a note with '#' in its name: a#b.md\n")
+
+def odd_paths(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 3 or len(bl) != 3 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
+    if pl[0] != bl[0]: return False
+    (pexit, pout, perr), (bexit, bout, berr) = pl[1][1:], bl[1][1:]
+    if (pexit, pout, perr) != (bexit, bout.replace("Nota #1.md", "Nota "), berr) or "Nota #1.md" not in bout: return False
+    return pl[2][1:] == (0, "\n", "") and bl[2][1:] == (1, "", "Error: Invalid path: ../commands/\n")
+
+ACCEPTED = {
+    "note open": ("Python overwrites the active note with the path; Blood opens the note", note_open),
+    "odd paths": ("Python truncates at '#' and lets '..' out of /vault/", odd_paths),
+}
 
 IO = {"plain": ["session", "status"], "json": ["--json", "session", "status"], "bad": ["nope"]}
