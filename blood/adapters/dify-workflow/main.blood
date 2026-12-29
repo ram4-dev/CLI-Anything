@@ -1,0 +1,252 @@
+/// cli-anything-dify-workflow: forwards commands to the upstream dify-workflow CLI.
+///
+/// Same behavior as the Python wrapper, including dropping upstream stderr when it succeeds; see NOTES.md.
+namespace dify_workflow
+
+const VERSION: str = "0.1.0"
+const MISSING: str = "dify-workflow command not found. Install the upstream project first with:\n  python -m pip install \"dify-ai-workflow-tools @ git+https://github.com/Akabane71/dify-workflow-cli.git@main\"\nIf you later publish to PyPI, a normal pip install is also fine."
+
+/// Python's `str.rstrip()` for the whitespace `str.strip()` takes off.
+fn is_space(c: std.text.Char) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn rstrip(s: str) -> str {
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let width = std.text.from_scalar(c).len()
+        if !is_space(c) { to = at + width }
+        at += width
+    }
+    if to == 0 { "" } else { s[0..to].clone() }
+}
+
+/// Runs Python with a search path that keeps only installed modules, here and in `PYTHONPATH`
+/// (`clean_pythonpath`). Works on Python older than 3.11, which has no `-P`.
+const PY_FIND: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import importlib.util; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"
+const PY_RUN: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import runpy; runpy._run_module_as_main('dify_workflow.cli', alter_argv=True)"
+
+fn is_cwd(path: str, cwd: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    st.dev == cwd.dev && st.inode == cwd.inode
+}
+
+/// `PYTHONPATH` for the child Python, keeping only installed module locations.
+fn clean_pythonpath() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = std.sys.Env.var("PYTHONPATH") ?? ""
+    if raw.is_empty() { return .None }
+    let cwd = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(".")) catch { _ => return .None }
+    let kept: Vec<str> = []
+    for part in raw.split(":") {
+        if part.is_empty() || is_cwd(part, cwd) { continue }
+        kept.push(part.clone())
+    }
+    if kept.is_empty() { .None } else { .Some(std.text.join(kept, ":")) }
+}
+
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
+}
+
+fn python_env_map() -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
+    let clean = clean_pythonpath()
+    let env = std.sys.Env.snapshot()
+    if clean is .Some(p) {
+        env.set("PYTHONPATH", p) catch { _ => std.sys.EnvMap.empty() }
+    } else {
+        env.unset("PYTHONPATH")
+    }
+}
+
+/// Looks for the `dify_workflow` module among the installed ones in one Python.
+fn python_has_module(py: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = [encode(py), encode("-S"), encode("-c"), encode(PY_FIND)]
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(python_env_map())
+    let outs = std.sys.run_bytes_batch([cmd], 1) catch { _ => return false }
+    for out in outs {
+        if out.spawn is .Some(_) { return false }
+        return match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+    }
+    false
+}
+
+/// `python3` on PATH, then `python` if `python3` has no module.
+fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if kit.which("python3") is .Some(py) { if python_has_module(py) { return .Some(py) } }
+    if kit.which("python") is .Some(py) { if python_has_module(py) { return .Some(py) } }
+    .None
+}
+
+/// `require_dify_workflow_command`: the upstream program, or Python with its module.
+fn upstream() -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    if kit.which("dify-workflow") is .Some(path) { return ([path], false) }
+    if python_with_module() is .Some(py) { return ([py, "-S", "-c", PY_RUN], true) }
+    fail kit.runtime_error(MISSING)
+}
+
+/// What both run paths do with the upstream result: print stdout, or report the failure.
+fn finish(status: std.sys.Exit, stdout: str, stderr: str) -> kit.Outcome fails { kit.Fail } {
+    let ok = match status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let said = kit.strip(if stderr.is_empty() { stdout } else { stderr })
+        if said.is_empty() { fail kit.runtime_error("dify-workflow exited with a non-zero status") }
+        fail kit.runtime_error(said)
+    }
+    let printed = rstrip(stdout)
+    // Python's `_emit` prints stdout and drops what upstream wrote on stderr when it succeeds.
+    kit.Outcome.Done { out: if printed.is_empty() { "" } else { "$printed\n" } }
+}
+
+fn aborted() -> kit.Outcome { kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+    got is .Some(.Int)
+}
+
+fn child_exited(pid: u32) -> bool needs { std.sys.ProcSys } {
+    let got = std.sys.peek_child_exit(pid.to_i32()) catch { _ => return true }
+    got is .Some(_)
+}
+
+fn grace_raw(pid: u32) needs { std.sys.ProcSys, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 250_000_000
+    while std.sys.Clock.now() < until {
+        if child_exited(pid) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+/// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`, plus Ctrl-C,
+/// with the child environment taken from `Env.snapshot()`.
+fn run_child(move argv: Vec<std.bytes.Bytes>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(if py_module { python_env_map() } else { std.sys.Env.snapshot() })
+    let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); discard(err_path); fail kit.os_fail(e) } }
+    discard(err_path)
+    let pid = std.sys.ReadPipeChild.pid(child)
+    let stdout = std.bytes.Bytes.new()
+    let done = false
+    let stopped = false
+    while !done && !stopped {
+        if interrupted(watch) { stopped = true; break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut stdout, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); std.sys.Fs.close_quiet(move err_fd); close_watch(move watch); fail kit.os_fail(e) }
+        if timed { continue }
+        if n == 0 { done = true }
+    }
+    // stdout reached EOF; wait for the child without blocking signals (it may close stdout and stay alive).
+    let exited = false
+    while done && !stopped && !exited {
+        if interrupted(watch) { stopped = true; break }
+        if child_exited(pid) { exited = true } else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+    }
+    if !stopped && interrupted(watch) { stopped = true }
+    if stopped {
+        grace_raw(pid)
+        std.sys.ReadPipeChild.abort(move child)
+        std.sys.Fs.close_quiet(move err_fd)
+        close_watch(move watch)
+        return aborted()
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { std.sys.Fs.close_quiet(move err_fd); close_watch(move watch); fail kit.os_fail(e) } }
+    let err_buf = std.sys.Fs.read_regular_bounded_fd(err_fd, std.sys.MAX_FILE_LEN) catch { _ => std.bytes.Bytes.new() }
+    std.sys.Fs.close_quiet(move err_fd)
+    close_watch(move watch)
+    finish(status, std.text.from_utf8_lossy(stdout.view_of()), std.text.from_utf8_lossy(err_buf.view_of()))?
+}
+
+fn valid_utf8(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+/// The upstream argv with the original OS bytes of every argument; only bare `--` tokens dropped by Click differ.
+fn forward_bytes(base: Vec<str>, logical: Vec<str>) -> Vec<std.bytes.Bytes> needs { std.sys.Env } {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in base { out.push(encode(p)) }
+    let raw = std.os.args_bytes()
+    let at: u64 = 0
+    for b in move raw {
+        if at >= logical.len() { break }
+        let d = std.text.from_utf8_lossy(b.view_of())
+        if d == "--" && logical[at] != "--" { continue }
+        if d == logical[at] { out.push(b); at += 1 }
+    }
+    for i in at..logical.len() { out.push(encode(logical[i])) }
+    out
+}
+
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// A private temp file for stderr, opened for reading and writing and kept for reading after it is unlinked; falls back to /tmp when TMPDIR has no usable folder.
+fn private_temp_file() -> (str, std.os.Fd) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let name = "cli-anything-dify-${pid}-${nonce}.err"
+    let first = "${std.sys.temp_dir()}/$name"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .ReadWriteCreateNew, 0o600) catch {
+        _ => {
+            let second = "/tmp/$name"
+            let fallback = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(second), .ReadWriteCreateNew, 0o600)?
+            return (second, fallback)
+        }
+    }
+    (first, made)
+}
+
+/// Runs the upstream CLI for this command and its forwarded arguments.
+fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, kit.Exit } {
+    if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
+    let (base, py_module) = upstream()?
+    let logical: Vec<str> = []
+    for word in inv.path.split(" ") { logical.push(word.clone()) }
+    for a in inv.rest { logical.push(a.clone()) }
+    let raw = std.os.args_bytes()
+    let invalid = false
+    for b in raw { if !valid_utf8(b) { invalid = true } }
+    if invalid {
+        let argv = forward_bytes(base, logical)
+        return run_child(move argv, py_module)?
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    for p in base { argv.push(encode(p)) }
+    for w in logical { argv.push(encode(w)) }
+    run_child(move argv, py_module)?
+}
+
+/// The run inside the common startup: the version, then the command.
+fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-dify-workflow, version $VERSION\n" }) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(run(inv)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        kit.start(SPEC, kit.Naming { json_flag: "", renames: [("RuntimeError", "runtime_error")], traceback: true }, { (inv: kit.Invocation, _js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv) })
+    }
+}
