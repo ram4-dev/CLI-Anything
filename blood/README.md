@@ -29,10 +29,15 @@ The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat
 The command-line check compares the options exactly and the session folder as a resolved folder, so a poller whose argv
 went through a link (a `.cli-anything` or `<root-dir>/blender` link, for example) is still this session's poller.
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
-around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
-`kit` use `kit.write_new` (on `std.sys.AtomicFile`), which keeps the existing file's mode; `session.json` and
-trajectories use it. A link is written through: the file it points at is replaced whole and the link stays (a broken
-link creates the file it points at, as Python's `open` does). `save_project` also keeps links and mode.
+around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. `kit.write_new` (on
+`std.sys.AtomicFile`) replaces a regular file whole keeping its mode, and `save_project` does the same after making
+the parent folders; `session.json`, trajectories and project saves use them. Both follow Python's `open(path, "w")`:
+a read-only file is refused with `PermissionError` (directly or through a link), a folder is `IsADirectoryError`, a
+link loop is `ELOOP`, and the file is left untouched when it fails. A link is written through and stays (a broken
+link creates the file it points at, as Python's `open` does). When the folder won't take a new file (a writable file
+in a read-only folder) or the target isn't a regular file, `write_new` writes in place instead of replacing whole,
+which is not atomic but succeeds as Python does. A file with no read permission but write permission (0200) is
+replaced like Python's `open` does. New files get mode 0666 narrowed by the umask.
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.
