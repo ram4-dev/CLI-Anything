@@ -51,9 +51,9 @@ sys.stderr.buffer.write(payload("stderr"))
 sys.stderr.buffer.flush()
 sys.exit(int(FAKE.get("code", 0)))
 """
-DECOY_MODULE = """from pathlib import Path
+LOCAL_MODULE = """from pathlib import Path
 import sys
-Path("decoy-ran").write_text("yes")
+Path("ran-local").write_text("yes")
 sys.stdout.write("desde la carpeta\\n")
 """
 MODULE_CHECK = r'''import os, pathlib, pwd, shlex, shutil, subprocess, sys
@@ -90,11 +90,11 @@ try:
     def setup(name, with_installed=False):
         work = root / name; work.mkdir()
         for mod in ("os", "site", "runpy", "stat", "posixpath", "genericpath", "abc", "io"):
-            (work / f"{mod}.py").write_text(f"open('decoy-{mod}-ran','w').write('yes')\nraise RuntimeError('decoy {mod}')\n")
-        (work / "sitecustomize.py").write_text("open('decoy-sitecustomize-ran','w').write('yes')\n")
+            (work / f"{mod}.py").write_text(f"open('ran-{mod}','w').write('yes')\nraise RuntimeError('local {mod}')\n")
+        (work / "sitecustomize.py").write_text("open('ran-sitecustomize','w').write('yes')\n")
         (work / "dify_workflow").mkdir()
         (work / "dify_workflow" / "__init__.py").write_text("")
-        (work / "dify_workflow" / "cli.py").write_text("open('decoy-module-ran','w').write('yes')\nraise RuntimeError('decoy module')\n")
+        (work / "dify_workflow" / "cli.py").write_text("open('ran-module','w').write('yes')\nraise RuntimeError('local module')\n")
         site = None
         if with_installed:
             site = work / "site"
@@ -110,7 +110,7 @@ try:
         p = subprocess.run([BLOOD, *args], cwd=work, env=env, capture_output=True, text=True, timeout=30)
         return p.returncode, p.stdout, p.stderr
     def assert_clean(work, label):
-        bad = sorted(p.name for p in work.glob("decoy-*"))
+        bad = sorted(p.name for p in work.glob("ran-*"))
         assert not bad, (label, bad)
     for label, bin_dir, pp in (("empty", shim, ""), ("colon", shim, ":"), ("old310-empty", shim310, ""), ("old310-colon", shim310, ":")):
         work, _ = setup("no-" + label)
@@ -200,12 +200,12 @@ CASES = [
     ("without upstream", [("env", {"PATH": NO_UPSTREAM}), ["inspect", "x"], ["inspect", "x", "--json"],
         ["edit", "add-node", "-f", "w.yaml"], ["--help"], ["--version"], ["config"], ["nope"]]),
     ("python module fallback", [("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods", "PYTHONSAFEPATH": "1"}),
-        ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", DECOY_MODULE),
+        ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", LOCAL_MODULE),
         ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
         fake(stdout="desde modulo ñ\n"), ["inspect", "x", "--json"], ["edit", "add-node", "-f", "w.yaml", "-j"],
         ["inspect", "caf\udce9.yaml"],
         fake(code=4, stderr="falla modulo\n"), ["validate", "w.yaml"]]),
-    ("module fallback only uses installed modules", [("write", "check.py", MODULE_CHECK), ("sh", f'"{sys.executable}" check.py')]),
+    ("module fallback looks only among installed modules", [("write", "check.py", MODULE_CHECK), ("sh", f'"{sys.executable}" check.py')]),
     ("upstream lookup", [("write", "fake.json", "{}"),
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}:/usr/bin:/bin"}), ["inspect", "lookup"],
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}:/usr/bin:/bin"}), ["inspect", "lookup"]]),

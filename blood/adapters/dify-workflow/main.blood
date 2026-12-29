@@ -22,9 +22,8 @@ fn rstrip(s: str) -> str {
     if to == 0 { "" } else { s[0..to].clone() }
 }
 
-/// Python's `sys.path` without the working folder or empty entries (including the `-c` slot). The working
-/// folder is also left out of `PYTHONPATH` in the child (`clean_pythonpath`). Works on Python older than 3.11,
-/// which has no `-P`.
+/// Runs Python with a search path that keeps only installed modules, here and in `PYTHONPATH`
+/// (`clean_pythonpath`). Works on Python older than 3.11, which has no `-P`.
 const PY_FIND: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import importlib.util; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"
 const PY_RUN: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import runpy; runpy._run_module_as_main('dify_workflow.cli', alter_argv=True)"
 
@@ -33,7 +32,7 @@ fn is_cwd(path: str, cwd: std.sys.Stat) -> bool needs { std.sys.Fs } {
     st.dev == cwd.dev && st.inode == cwd.inode
 }
 
-/// `PYTHONPATH` without empty entries or entries that are the working folder.
+/// `PYTHONPATH` for the child Python, keeping only installed module locations.
 fn clean_pythonpath() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let raw = std.sys.Env.var("PYTHONPATH") ?? ""
     if raw.is_empty() { return .None }
@@ -67,7 +66,7 @@ fn python_env_map() -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// `importlib.util.find_spec("dify_workflow") is not None` in one Python, installed modules only.
+/// Looks for the `dify_workflow` module among the installed ones in one Python.
 fn python_has_module(py: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(py)
     std.sys.arg(mut cmd, "-S")

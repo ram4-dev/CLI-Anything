@@ -4,7 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
-| upstream found as a Python module | asks the interpreter running the wrapper | asks `python3` on PATH whether `dify_workflow` is installed, then `python` if `python3` has no module; lookup and execution only use installed modules; otherwise the same install guidance |
+| upstream found as a Python module | asks the interpreter running the wrapper | asks `python3` on PATH whether `dify_workflow` is installed, then `python` if `python3` has no module; the module is looked up only among the installed ones; otherwise the same install guidance |
 
 ### Error names
 
