@@ -288,6 +288,7 @@ CASES = [
     ("wal-644-555-yes", "wal", False, True, True),
     ("wal-444-755-no", "wal", True, False, False),
     ("wal-444-755-yes", "wal", True, False, True),
+    ("wal-444-755-stale", "wal", True, False, "stale"),
     ("wal-444-555-no", "wal", True, True, False),
     ("wal-444-555-yes", "wal", True, True, True),
 ]
@@ -341,7 +342,7 @@ for name, journal, file_ro, dir_ro, sidecars in CASES:
     make(py_base, journal, file_ro, dir_ro, sidecars)
     result = run_py(os.path.join(py_base, "app.db"))
     open(os.path.join(root, "expected", name + ".txt"), "w").write(result)
-    if not (journal == "wal" and sidecars):
+    if not (journal == "wal" and sidecars is True):
         make(os.path.join(root, "bl", name), journal, file_ro, dir_ro, sidecars)
 "#
         let holder = r#"
@@ -387,15 +388,22 @@ open(done, "w").close()
         let cases = [
             "delete-644-755", "delete-644-555", "delete-444-755", "delete-444-555",
             "wal-644-755-no", "wal-644-755-yes", "wal-644-555-no", "wal-644-555-yes",
-            "wal-444-755-no", "wal-444-755-yes", "wal-444-555-no", "wal-444-555-yes",
+            "wal-444-755-no", "wal-444-755-yes", "wal-444-755-stale", "wal-444-555-no", "wal-444-555-yes",
         ]
         // bsqlite cannot open a read-only WAL database without a live -wal/-shm index; those
-        // two cells fail with an error that says why. Every other cell matches CPython.
+        // cells (and one with stale sidecars left by a crash, which CPython still reads) fail
+        // with an error that says why. Every other cell matches CPython.
         let limit_msg = "OPEN_ERR OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
         for name in cases {
             let got = run_matrix_case("$root/bl/$name/app.db")
-            if name == "wal-444-755-no" || name == "wal-444-555-no" {
+            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" {
                 assert got == limit_msg
+                if name == "wal-444-755-stale" {
+                    // CPython reads the committed rows and only refuses writes; Blood fails at open.
+                    let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
+                    assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    assert expect != got
+                }
                 // `open` says the same instead of the bare unable-to-open message.
                 match (try open("$root/bl/$name/app.db")) {
                     .Ok(db) => { Db.close(move db); assert false },
