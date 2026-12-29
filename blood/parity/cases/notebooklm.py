@@ -1,7 +1,7 @@
 """Every command against parity/fake_notebooklm.py, found as notebooklm on PATH.
 $HOME/wire.log holds the arguments each version sent to it, and $HOME/.cli-anything-notebooklm/session.json is
 compared as a file, so parity.py checks both the output and what was forwarded and saved."""
-import atexit, json, pathlib, shutil, sys
+import atexit, base64, json, pathlib, shutil, sys
 from tmpdir import mkdtemp
 from _checks import answers_describe
 
@@ -41,6 +41,14 @@ NOEXEC.mkdir()
 def fake(**kwargs):
     return ("write", "fake.json", json.dumps(kwargs))
 
+def session_step(text):
+    b64 = base64.b64encode(text.encode()).decode()
+    code = ("import base64, os, pathlib; "
+            "p = pathlib.Path(os.environ['HOME']) / '.cli-anything-notebooklm' / 'session.json'; "
+            "p.parent.mkdir(parents=True, exist_ok=True); "
+            f"p.write_bytes(base64.b64decode('{b64}'))")
+    return ("sh", f'"{sys.executable}" -c "{code}"')
+
 def jfake(**kwargs):
     payload = {"title": "Cuaderno ñ 🗺️", "count": 2, "items": ["a", "b"], "ok": True}
     return fake(stdout="  resultado ñ 🗺️  \n", stdout_json=json.dumps(payload), **kwargs)
@@ -76,7 +84,7 @@ CASES.append(("help and usage", [
 for title, argv, json_ok, has_nb in COMMANDS:
     steps = [jfake()]
     if has_nb:
-        steps += [("write", ".cli-anything-notebooklm/session.json", json.dumps({"active_notebook": "nb-active"}))]
+        steps += [session_step(json.dumps({"active_notebook": "nb-active"}))]
     steps.append(argv)
     steps.append(["--json", *argv])
     if not json_ok:
@@ -101,16 +109,16 @@ CASES.append(("options and notebook ids", [
 ]))
 CASES.append(("session file states", [
     jfake(),
-    ("write", ".cli-anything-notebooklm/session.json", "{"), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", ""), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": null, "otro": 1}'), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": ""}'), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": 5}'), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": 5}'), ["--json", "source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '[]'), ["source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '[]'), ["--json", "source", "list"],
-    ("write", ".cli-anything-notebooklm/session.json", '[]'), ["--notebook", "x", "auth", "status"],
-    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": "a"}'), ["--notebook", "b", "share", "status"],
+    session_step("{"), ["source", "list"],
+    session_step(""), ["source", "list"],
+    session_step('{"active_notebook": null, "otro": 1}'), ["source", "list"],
+    session_step('{"active_notebook": ""}'), ["source", "list"],
+    session_step('{"active_notebook": 5}'), ["source", "list"],
+    session_step('{"active_notebook": 5}'), ["--json", "source", "list"],
+    session_step('[]'), ["source", "list"],
+    session_step('[]'), ["--json", "source", "list"],
+    session_step('[]'), ["--notebook", "x", "auth", "status"],
+    session_step('{"active_notebook": "a"}'), ["--notebook", "b", "share", "status"],
 ]))
 CASES.append(("errors from the program", [
     fake(stderr="aviso: algo ñ 🗺️\n", code=5), ["auth", "status"],
