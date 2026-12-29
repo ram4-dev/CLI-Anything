@@ -23,6 +23,9 @@ pub linear struct Db {
     priv path: str,
     priv immutable: bool,
     priv synthetic_savepoint: Option<str>,
+    /// A WAL database in a folder that takes no new files and has no writable -wal/-shm pair:
+    /// CPython's first statements fail as readonly, so this connection does the same.
+    priv blocked_readonly: bool,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -130,10 +133,11 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
             },
             .Err(e) => {
-                if !(e is .Busy) { fail open_error_at(path, e, false) }
+                if !(e is .Busy) { fail open_failure(path, e, false) }
+                if wal_index_not_writable(path.clone()) { fail wal_readonly_error() }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },
@@ -182,16 +186,64 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let image = if data.len() == 0 { empty_db_image() } else { data }
     let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
-    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, blocked_readonly: false }
+}
+
+/// Whether the folder of `path` may take a new file, decided from its `stat` permission bits
+/// without FFI and without creating anything there: the write and search bits (`0o300`) of the
+/// class POSIX applies, the owner's for this user's folder. `Stat` carries no owner id without
+/// FFI, so a folder of another user is judged by its owner bits too (read-only when it grants
+/// write only to group or other), and a layer tracking no POSIX bits (`mode == 0`) is writable.
+priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs } {
+    let parent = kit.parent(path)
+    let dir = if parent.is_empty() { ".".clone() } else { parent }
+    let st = std.sys.Fs.stat(dir) catch { _ => return false }
+    if st.kind != .Dir { return false }
+    if st.mode == 0u16 { return true }
+    (st.mode & 0o300u16) == 0o300u16
+}
+
+/// Whether an existing file can be opened for writing right now, without creating or changing it.
+priv fn existing_file_writable(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .WriteOnly)) {
+        .Ok(fd) => { std.sys.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+priv const WAL_READONLY_MESSAGE: str = "unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
+
+/// bsqlite cannot open a WAL database whose main file is read-only when no live -wal/-shm index
+/// exists; CPython can. Say why instead of a bare "unable to open database file".
+priv fn wal_readonly_error() -> Error {
+    Error { kind: "OperationalError", message: WAL_READONLY_MESSAGE }
+}
+
+priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs { std.sys.Fs } {
+    if e is .Io && kit.is_file(path) && header_is_wal(path) && !existing_file_writable(path) {
+        return wal_readonly_error()
+    }
+    open_error_at(path, e, opening)
+}
+
+/// A WAL database whose main file cannot be written and that has no live writable `-wal`/`-shm`
+/// pair: `bsqlite` reports a busy lock while it tries to rebuild the index it cannot write. That
+/// is not a writer another process holds, so it must not wait the busy timeout; a writable WAL
+/// database (or one with a live writable pair) that is busy keeps waiting as before.
+priv fn wal_index_not_writable(path: str) -> bool needs { std.sys.Fs } {
+    header_is_wal(path) && !existing_file_writable(path)
+        && !(existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm"))
 }
 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
+/// A database file that is read-only, or lives in a folder that cannot take its journal, opens
+/// read-only instead: reads work and the first write fails as a readonly database, like CPython.
 pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let timeout = clamp_timeout(timeout_ms)
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -208,19 +260,48 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
             .Ok(fd) => std.sys.close_quiet(move fd),
             .Err(_) => (),
         }
+        if !kit.exists(path) {
+            fail Error { kind: "OperationalError", message: "unable to open database file" }
+        }
     }
+    let wal = header_is_wal(path.clone())
+    let dir_ok = dir_takes_new_files(path.clone())
+    // With WAL, an existing writable -wal/-shm pair is enough to write even in a folder that takes
+    // no new files, as in CPython.
+    let sidecars_ok = wal && existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm")
+    let read_only = if wal { !dir_ok && !sidecars_ok } else { kit.is_file(path) && !dir_ok }
+    let blocked = wal && !dir_ok && !sidecars_ok && existing_file_writable(path.clone())
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
         let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
-        let attempt = try bsqlite.Database.open_rw(path)
+        let attempt = if read_only {
+            try bsqlite.Database.open(path)
+        } else {
+            try bsqlite.Database.open_rw(path)
+        }
         release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
             },
             .Err(e) => {
-                if !(e is .Busy) { fail open_error_at(path, e, true) }
+                // A readable database that cannot be opened for writing (a 0444 file) opens
+                // read-only as SQLite does: reads work and the first write fails as readonly.
+                if !read_only && e is .Io && kit.is_file(path) {
+                    let attempt_ro = try bsqlite.Database.open(path)
+                    match attempt_ro {
+                        .Ok(inner) => {
+                            inner.set_busy_timeout(std.time.millis(timeout))
+                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
+                        },
+                        .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) } else if wal_index_not_writable(path.clone()) { fail wal_readonly_error() },
+                    }
+                } else if !(e is .Busy) {
+                    fail open_failure(path, e, true)
+                } else if wal_index_not_writable(path.clone()) {
+                    fail wal_readonly_error()
+                }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },
@@ -372,6 +453,18 @@ priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
         out.push(move d)
     }
     out
+}
+
+/// Whether the database header says WAL mode (write/read format version 2).
+priv fn header_is_wal(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
+    defer std.sys.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = std.sys.Fs.read_at(fd, 0, 20, mut buf) catch { _ => return false }
+    if n < 20 { return false }
+    let b = buf.view_of()
+    if b.len() < 20 { return false }
+    b[18] == 2u8 && b[19] == 2u8
 }
 
 /// A short jittered nap before retrying a busy statement: 1 to 4 ms for the first tries, then
@@ -547,6 +640,9 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     stamp_clock(mut db.inner)
     let toks = lex(sql)
     let first = first_word(toks)
+    if db.blocked_readonly && !(first == "BEGIN" || first == "COMMIT" || first == "END" || first == "ROLLBACK") {
+        fail Error { kind: "OperationalError", message: "attempt to write a readonly database" }
+    }
     let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
     let plan = plan_params(toks.clone())
     if plan.required != params.len() {
