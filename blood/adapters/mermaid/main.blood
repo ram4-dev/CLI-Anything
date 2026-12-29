@@ -1,6 +1,9 @@
 /// cli-anything-mermaid: Mermaid Live Editor state files and renderer share URLs.
 namespace mermaid
 
+const RENDER_DEFAULT: str = "https://mermaid.ink"
+const LIVE_DEFAULT: str = "https://mermaid.live"
+
 const SAMPLES: Vec<(str, str)> = [
     ("flowchart", "flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Run test]\n  B -->|No| D[Fix input]\n"),
     ("sequence", "sequenceDiagram\n  participant U as User\n  participant C as CLI\n  U->>C: Run command\n  C-->>U: JSON result\n"),
@@ -13,25 +16,303 @@ fn samples() -> kit.Value {
     kit.Value.Dict { dict: move d }
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str fails { kit.Fail, kit.Exit } {
+fn is_sample(name: str) -> bool { for s in SAMPLES { if s.0 == name { return true } }; false }
+fn sample_code(name: str) -> str { for s in SAMPLES { if s.0 == name { return s.1.clone() } }; "" }
+
+/// `len(text.splitlines())`, counting Python's line breaks.
+fn lines_of(text: str) -> i64 {
+    let n: i64 = 0
+    let prev_cr = false
+    for c in text.chars() {
+        if c == '\r' { n += 1; prev_cr = true; continue }
+        if c == '\n' { if !prev_cr { n += 1 }; prev_cr = false; continue }
+        if prev_cr { prev_cr = false }
+        if c == 0x0b || c == 0x0c || c == 0x1c || c == 0x1d || c == 0x1e || c == 0x85 || c == 0x2028 || c == 0x2029 { n += 1 }
+    }
+    n
+}
+
+fn no_project() -> kit.Fail { kit.runtime_error("No project is open") }
+
+/// The session of one run: the project state, its path, and the undo/redo stacks.
+struct Session {
+    state: Option<kit.Value> = .None,
+    path: Option<str> = .None,
+    modified: bool = false,
+    undo: Vec<kit.Value> = [],
+    redo: Vec<kit.Value> = [],
+}
+
+fn Session.is_open(s: Session) -> bool { s.state is .Some(_) }
+
+fn Session.new_project(mut s: Session, sample: str, theme: str) fails { kit.Fail } {
+    if !is_sample(sample) { fail kit.value_error("Unknown sample: $sample") }
+    let mermaid = kit.dumps(kit.dict([("theme", kit.text(theme))]), .{ indent: 2 })
+    let st = kit.dict([
+        ("code", kit.text(sample_code(sample))), ("mermaid", kit.text(mermaid)), ("updateDiagram", kit.boolean(true)),
+        ("rough", kit.boolean(false)), ("panZoom", kit.boolean(true)), ("grid", kit.boolean(true)),
+    ])
+    s.state = .Some(move st)
+    s.path = .None
+    s.modified = true
+    s.undo.clear()
+    s.redo.clear()
+}
+
+fn Session.open_project(mut s: Session, path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Project not found: $path") }
+    let text = kit.read_text(path)?
+    let parsed = kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    s.state = .Some(move parsed)
+    s.path = .Some(kit.abspath(path))
+    s.modified = false
+    s.undo.clear()
+    s.redo.clear()
+}
+
+fn Session.save_project(mut s: Session, path: Option<str>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let .Some(state) = s.state else { fail no_project() }
+    let given = match path { .Some(p) => p.clone(), .None => "" }
+    let from_path = match s.path { .Some(p) => p.clone(), .None => "" }
+    let target = kit.abspath(if !given.is_empty() { given.clone() } else if !from_path.is_empty() { from_path.clone() } else { "diagram.mermaid.json" })
+    let body = kit.dumps(state, .{ indent: 2 })
+    kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, target)) }
+    s.path = .Some(target)
+    s.modified = false
+}
+
+fn Session.set_code(mut s: Session, code: str) fails { kit.Fail } {
+    let .Some(st) = s.state else { fail no_project() }
+    s.undo.push(st.clone())
+    s.redo.clear()
+    let state = st.clone()
+    kit.put(mut state, "code", kit.text(code))?
+    kit.put(mut state, "updateDiagram", kit.boolean(true))?
+    s.state = .Some(move state)
+    s.modified = true
+}
+
+fn Session.undo(mut s: Session) -> bool {
+    let .Some(st) = s.state.clone() else { return false }
+    if s.undo.is_empty() { return false }
+    s.redo.push(st)
+    let prev = s.undo[s.undo.len() - 1u64].clone()
+    let _ = (s.undo.pop()) ?? .Null
+    s.state = .Some(move prev)
+    s.modified = true
+    true
+}
+
+fn Session.redo(mut s: Session) -> bool {
+    let .Some(st) = s.state.clone() else { return false }
+    if s.redo.is_empty() { return false }
+    s.undo.push(st)
+    let next = s.redo[s.redo.len() - 1u64].clone()
+    let _ = (s.redo.pop()) ?? .Null
+    s.state = .Some(move next)
+    s.modified = true
+    true
+}
+
+fn Session.status(s: Session) -> kit.Value {
+    kit.dict([
+        ("project_open", kit.boolean(s.is_open())), ("project_path", kit.opt_text(s.path)), ("modified", kit.boolean(s.modified)),
+        ("undo_depth", kit.uint(s.undo.len())), ("redo_depth", kit.uint(s.redo.len())),
+    ])
+}
+
+// ── Backend: state serialization, URLs ──────────────────────────────────────
+
+fn rstrip_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let raw = match std.sys.Env.var(name) { .Some(v) => v.clone(), .None => fallback.clone() }
+    rstrip_slash(raw)
+}
+
+/// `serialize_state`: compact JSON, zlib level 9, URL-safe base64 without padding, prefixed `pako:`.
+fn serialize_state(state: kit.Value) -> str {
+    let payload = std.bytes.of_str(kit.dumps(state, .{ tight: true }))
+    let compressed = std.compress.deflate.deflate_zlib_level(payload, 9u8)
+    let encoded = std.enc.base64_str(compressed, .UrlNoPad)
+    "pako:$encoded"
+}
+
+fn render_url(base: str, serialized: str, fmt: str) -> str fails { kit.Fail } {
+    if fmt == "svg" { return "$base/svg/$serialized" }
+    if fmt == "png" { return "$base/img/$serialized?type=png" }
+    fail kit.value_error("Unsupported format: $fmt")
+}
+
+fn live_url(base: str, serialized: str, mode: str) -> str fails { kit.Fail } {
+    if mode == "edit" || mode == "view" { return "$base/$mode#$serialized" }
+    fail kit.value_error("Unsupported share mode: $mode")
+}
+
+// ── Output ──────────────────────────────────────────────────────────────────
+
+fn emit(data: kit.Value, message: str, js: bool) -> str {
+    if js { return "${kit.dumps(data, .{ indent: 2 })}\n" }
+    let out = ""
+    if !message.is_empty() { out.push("$message\n") }
+    if data is .Dict(d) {
+        for i in 0..d.len() { out.push("${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+    } else { out.push("${kit.show(data)}\n") }
+    out
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────
+
+fn click_error(message: str) -> kit.Exit { kit.Exit { code: 1, err: "Error: $message\n" } }
+
+fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } fails { kit.Fail, kit.Exit } {
     match inv.path {
-        "project samples" => kit.render(samples(), "Available samples", js),
+        "project new" => {
+            let sample = inv.text("sample")
+            let theme = inv.text("theme")
+            s.new_project(sample.clone(), theme.clone())?
+            let result = kit.dict([("action", kit.text("new_project")), ("sample", kit.text(sample)), ("theme", kit.text(theme)), ("line_count", kit.int(lines_of(sample_code(inv.text("sample")))))])
+            if !inv.text("output_path").is_empty() {
+                s.save_project(.Some(inv.text("output_path")))?
+                let target = match s.path { .Some(p) => p.clone(), .None => "" }
+                result.set("path", kit.text(target))
+            }
+            emit(result, "Created Mermaid project", js)
+        },
+        "project open" => {
+            let path = inv.text("path")
+            s.open_project(path)?
+            let code = ""
+            if s.state is .Some(st) { code = st.at("code").as_text() }
+            let result = kit.dict([("action", kit.text("open_project")), ("path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(code)))])
+            emit(result, "Opened Mermaid project", js)
+        },
+        "project save" => {
+            let given: Option<str> = if inv.given.contains("path") { inv.opt_text("path") } else { Option<str>.None }
+            s.save_project(given)?
+            let result = kit.dict([("action", kit.text("save_project")), ("path", kit.opt_text(s.path))])
+            emit(result, "Saved Mermaid project", js)
+        },
+        "project info" => {
+            let .Some(st) = s.state else { fail no_project() }
+            let code = kit.member(st.clone(), "code")?
+            let mermaid = kit.member(st.clone(), "mermaid")?
+            let result = kit.dict([
+                ("project_path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(kit.show(code)))), ("theme_json", mermaid), ("modified", kit.boolean(s.modified)),
+            ])
+            emit(result, "Project info", js)
+        },
+        "project samples" => emit(samples(), "Available samples", js),
+        "diagram set" => {
+            if !s.is_open() { fail kit.runtime_error("No project is open") }
+            let text = inv.opt_text("text")
+            let file = inv.opt_text("file_path")
+            let has_text = if text is .Some(t) { !t.is_empty() } else { false }
+            let has_file = if file is .Some(f) { !f.is_empty() } else { false }
+            if has_text == has_file { fail click_error("Provide exactly one of --text or --file") }
+            let body = ""
+            if file is .Some(f) { body = kit.read_text(f)? }
+            if text is .Some(t) { body = t.clone() }
+            s.set_code(body.clone())?
+            let result = kit.dict([("action", kit.text("set_diagram")), ("line_count", kit.int(lines_of(body)))])
+            emit(result, "Updated Mermaid source", js)
+        },
+        "diagram show" => {
+            let .Some(st) = s.state else { fail no_project() }
+            let code = kit.member(st, "code")?
+            let result = kit.dict([("action", kit.text("show_diagram")), ("code", code.clone())])
+            if js { emit(result, "", true) } else { "${kit.show(code)}\n" }
+        },
+        "export render" => {
+            let output = inv.text("output_path")
+            let fmt = inv.text("fmt")
+            let overwrite = inv.flag("overwrite")
+            let .Some(st) = s.state else { fail no_project() }
+            if kit.exists(output) && !overwrite { fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $output" } }
+            let serialized = serialize_state(st)
+            let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)
+            let url = render_url(base, serialized, fmt.clone())?
+            let reply = net.send(net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }) catch {
+                net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error $detail>" },
+                net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
+                net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: detail },
+            }
+            if reply.status >= 400u16 {
+                fail kit.Fail { kind: "urllib.error.HTTPError", message: "HTTP Error ${reply.status}: ${net.status_phrase(reply.status)}" }
+            }
+            let target = kit.abspath(output)
+            let parent = kit.parent(target)
+            if !parent.is_empty() { kit.make_dirs(parent) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) } }
+            let data = reply.body.clone()
+            std.sys.Fs.write(target.clone(), data) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, output)) }
+            let result = kit.dict([
+                ("output", kit.text(target)), ("format", kit.text(fmt)), ("method", kit.text("mermaid-renderer")),
+                ("file_size", kit.int(kit.file_size(output))), ("url", kit.text(url)), ("action", kit.text("render")),
+            ])
+            emit(result, "Rendered output", js)
+        },
+        "export share" => {
+            let mode = inv.text("mode")
+            let .Some(st) = s.state else { fail no_project() }
+            let serialized = serialize_state(st)
+            let base = base_of("MERMAID_LIVE_URL", LIVE_DEFAULT)
+            let url = live_url(base, serialized, mode)?
+            let result = kit.dict([("action", kit.text("share")), ("mode", kit.text(mode)), ("url", kit.text(url))])
+            emit(result, "Generated share URL", js)
+        },
+        "session status" => emit(s.status(), "Session status", js),
+        "session undo" => {
+            let ok = s.undo()
+            let result = kit.dict([("action", kit.text("undo")), ("success", kit.boolean(ok))])
+            emit(result, if ok { "Undo complete" } else { "Nothing to undo" }, js)
+        },
+        "session redo" => {
+            let ok = s.redo()
+            let result = kit.dict([("action", kit.text("redo")), ("success", kit.boolean(ok))])
+            emit(result, if ok { "Redo complete" } else { "Nothing to redo" }, js)
+        },
         _ => fail kit.no_repl(inv.prog),
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    try {
-        .Ok(kit.Outcome.Done { out: run(inv, js)? })
-    } catch {
-        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
-        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+fn naming() -> kit.Naming { kit.Naming { json_flag: "json_mode", traceback: true } }
+
+/// The root callback opens `--project`, the command runs, then `--dry-run`-less runs save a modified project.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    let given = inv.root.at("project_path").as_text()
+    let dry_run = inv.root.at("dry_run").truthy()
+    let s = Session { state: .None, path: .None, modified: false, undo: [], redo: [] }
+    let root: Option<kit.Fail> = .None
+    if !given.is_empty() {
+        try { s.open_project(given.clone())? } catch { kit.Fail { kind, message } => { root = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
     }
+    if root is .Some(e) { return .Err(e) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let said = ""
+    let wrong: Option<kit.Fail> = .None
+    let leaving: Option<kit.Exit> = .None
+    try {
+        said = run(inv, js, mut s)?
+    } catch {
+        kit.Fail { kind, message } => { wrong = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) },
+        kit.Exit { code, out, err } => { leaving = .Some(kit.Exit { code, out: out.clone(), err: err.clone() }) },
+    }
+    if leaving is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
+    let unsaved: Option<kit.Fail> = .None
+    if !dry_run && !given.is_empty() && s.is_open() && s.modified {
+        try { s.save_project(.None)? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
+    }
+    let failure: Option<kit.Fail> = if unsaved is .Some(e) { unsaved } else { wrong }
+    if failure is .Some(e) { return .Err(e) }
+    .Ok(kit.Outcome.Done { out: said })
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        kit.start(SPEC, kit.Naming { json_flag: "json_mode", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }
