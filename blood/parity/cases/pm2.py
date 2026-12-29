@@ -237,50 +237,34 @@ ACCEPTED = {
 # never started.
 EXTRA_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 
-def installed_pm2():
-    """The pm2 files in EXTRA_DIRS this machine can run, looked up without starting them: real path -> path."""
-    found = {}
-    for d in EXTRA_DIRS:
-        cand = f"{d}/pm2"
-        try:
-            st = os.stat(cand)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(cand, os.X_OK):
-            found[os.path.realpath(cand)] = cand
-    return found
-
-def runnable(cand):
-    """What the harness takes for a pm2 it can run: a file (or link to one), not a folder, whose execute bit it can use."""
+def runnable(path):
+    """What the harness takes for a pm2 it can run: a non-folder whose execute bit this user can use."""
     try:
-        st = os.stat(cand)
+        st = os.stat(path)
     except OSError:
         return False
-    return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(cand, os.X_OK)
+    return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(path, os.X_OK)
 
 def reaches_installed(steps, installed):
-    """The installed pm2 a command of this case would find, or None. The search is the one both sides do: the extra
-    folders PATH doesn't name come first, then PATH's own folders (an empty entry is no folder), and the first pm2
-    that can run answers, this file's stand-ins included."""
+    """The installed pm2 a command of this case would find before this file's stand-ins, or None. The search is the
+    one both sides do: PATH with the extra folders it doesn't name added in front, empty entries skipped, and the
+    first runnable pm2 answers. When in doubt, the case is taken out."""
     path = PATH
     for step in steps:
-        if not step: continue
-        if step[0] == "env":
-            if "PATH" in step[1]: path = step[1]["PATH"]
-            continue
-        if isinstance(step[0], str) and step[0] in ("write", "call", "sh"): continue   # no command of the harness
-        aug = path
-        for d in EXTRA_DIRS:
-            if d not in aug: aug = f"{d}:{aug}"
-        for d in aug.split(":"):
-            if d == "": continue   # skipped here, or the working folder for Python; never an install folder
-            cand = f"{d}/pm2"
-            real = os.path.realpath(cand)
-            if real in installed: return installed[real]
-            if str(BIN) + "/" in cand and runnable(cand): return None   # a stand-in of this file answers first
+        if step and step[0] == "env": path = step[1].get("PATH", path)
+    for d in EXTRA_DIRS:
+        if d not in path: path = f"{d}:{path}"
+    for d in path.split(":"):
+        if not d: continue
+        cand = f"{d}/pm2"
+        if not runnable(cand): continue
+        real = os.path.realpath(cand)
+        if real in installed: return installed[real]
+        if cand.startswith(f"{BIN}/"): return None   # a stand-in of this file answers first
+        return cand
     return None
 
-installed = installed_pm2()
+installed = {os.path.realpath(f"{d}/pm2"): f"{d}/pm2" for d in EXTRA_DIRS if runnable(f"{d}/pm2")}
 for title, steps in list(CASES):
     hit = reaches_installed(steps, installed) if installed else None
     if hit:
