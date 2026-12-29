@@ -28,7 +28,8 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat writes both together with `pid`.
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
-`kit` use `std.sys.write_text`, which keeps the existing file's mode (and `save_project` also keeps links and mode).
+`kit` use `kit.write_new` (on `std.sys.AtomicFile`), which keeps the existing file's mode; `session.json` and
+trajectories use it, and `save_project` also keeps links and mode.
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.
