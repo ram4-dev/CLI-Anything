@@ -41,7 +41,15 @@ test "terminal codes are dropped like click does" {
     assert strip_ansi("\x1b[?1ha", "0123456789;") == "\x1b[?1ha"
 }
 
-test "lower case like str.lower" { assert lower("ÑİΣ") == "ñi\u{307}ς" }
+test "lower and casefold match CPython 3.12's Unicode 15.0" {
+    assert lower("ÑİΣ") == "ñi\u{307}ς"
+    // CPython 3.12 leaves characters that Unicode 16 made cased alone; std.text.lower doesn't.
+    assert lower("ɤΣ\u{10d50}") == "ɤς\u{10d50}"
+    assert lower("\u{1c89}") == "\u{1c89}"
+    assert lower("AͅΣ") == "aͅς" && lower("1ͅΣ") == "1ͅσ" && lower("AΣͅB") == "aσͅb"
+    assert casefold("ßẞΣİ") == "ssssσi\u{307}"
+    assert ascii_lower("İNF ñ") == "İnf ñ"
+}
 
 test "numbers read like Python" {
     for s in ["", "1+", "++1", "1__0", "_1", "1_", "0x1", "1.0"] { assert parse_int(s).is_none() }

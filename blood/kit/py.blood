@@ -1,0 +1,781 @@
+/// Python's rules for values whose type nobody checked. A project file edited by hand can hold anything, and the
+/// harness then answers with the text of the exception, so these fail with the same class and words as CPython:
+/// `d["k"]`, `d.get("k")`, `len(x)`, `for x in v`, `a < b`, `a / b`, `int(x)`, `float(x)`.
+namespace kit
+
+pub fn type_name(v: Value) -> str {
+    match v { .Null => "NoneType", .Bool(_) => "bool", .Int(_) | .Big(_) => "int", .Float(_) => "float", .Str(_) => "str", .List(_) => "list", .Dict(_) => "dict" }
+}
+pub fn type_error(message: str) -> Fail { Fail { kind: "TypeError", message: message.clone() } }
+pub fn no_attribute(v: Value, name: str) -> Fail { Fail { kind: "AttributeError", message: "'${type_name(v)}' object has no attribute '$name'" } }
+pub fn key_error(key: str) -> Fail { Fail { kind: "KeyError", message: str_repr(key) } }
+pub fn is_number(v: Value) -> bool { v is .Int(_) | .Big(_) | .Float(_) | .Bool(_) }
+/// A constant written as JSON.
+pub fn lit(json: str) -> Value { loads(json) ?? .Null }
+
+// ── Truthiness and iteration ─────────────────────────────────────────────────
+
+/// `a or b`
+pub fn or_value(a: Value, b: Value) -> Value { if a.truthy() { a.clone() } else { b.clone() } }
+/// `str(v).lower() in ("true", "1", "yes")`, the way the harnesses read a flag from a file.
+pub fn is_true(v: Value) -> bool { let s = lower(show(v)); s == "true" || s == "1" || s == "yes" }
+/// `list(v)`: a dict gives its keys and a string its characters.
+pub fn each(v: Value) -> Vec<Value> fails { Fail } {
+    match v {
+        .List(items) => items.clone(),
+        .Dict(d) => d.keys.map({ k => text(k) }),
+        .Str(s) => { let out: Vec<Value> = []; for c in s.chars() { out.push(text(std.text.from_scalar(c))) }; out },
+        _ => fail type_error("'${type_name(v)}' object is not iterable"),
+    }
+}
+/// `len(v)`
+pub fn size(v: Value) -> u64 fails { Fail } {
+    if v is .List(_) | .Dict(_) | .Str(_) { v.len() } else { fail type_error("object of type '${type_name(v)}' has no len()") }
+}
+/// What `d.get(key)` says of a key that can't be one: `hash(v)` in Python, which takes every type of a value.
+pub fn hashable(v: Value) fails { Fail } { if v is .List(_) | .Dict(_) { fail type_error("unhashable type: '${type_name(v)}'") } }
+
+// ── Indexing ─────────────────────────────────────────────────────────────────
+
+/// `v.get(key, other)`
+pub fn get(v: Value, key: str, other: Value = Value.Null) -> Value fails { Fail } {
+    if !(v is .Dict(_)) { fail no_attribute(v, "get") }
+    if v.has(key) { v.at(key) } else { other.clone() }
+}
+/// `v[key]`
+pub fn member(v: Value, key: str) -> Value fails { Fail } {
+    match v {
+        .Dict(d) => { if !d.has(key) { fail key_error(key) }; v.at(key) },
+        .List(_) => fail type_error("list indices must be integers or slices, not str"),
+        .Str(_) => fail type_error("string indices must be integers, not 'str'"),
+        _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
+    }
+}
+/// `v[i]` for a whole number `i`: a negative `i` counts from the end, as in Python (`v[-1]`).
+pub fn nth(v: Value, i: i64) -> Value fails { Fail } {
+    match v {
+        .List(items) => {
+            let len = items.len().to_i64()
+            let at = if i < 0 { len + i } else { i }
+            if at >= 0 && at < len { items[at.to_u64()].clone() } else { fail index_error("list index out of range") }
+        },
+        .Str(_) => {
+            let all = each(v)?
+            let len = all.len().to_i64()
+            let at = if i < 0 { len + i } else { i }
+            if at >= 0 && at < len { all[at.to_u64()].clone() } else { fail index_error("string index out of range") }
+        },
+        .Dict(_) => fail Fail { kind: "KeyError", message: "$i" },
+        _ => fail type_error("'${type_name(v)}' object is not subscriptable"),
+    }
+}
+/// `v[key] = value`
+pub fn put(mut v: Value, key: str, move value: Value) fails { Fail } {
+    if v is .List(_) { fail type_error("list indices must be integers or slices, not str") }
+    if !(v is .Dict(_)) { fail type_error("'${type_name(v)}' object does not support item assignment") }
+    v.set(key, move value)
+}
+/// `v[key].append(item)`
+pub fn append(mut v: Value, key: str, move item: Value) fails { Fail } {
+    let items = member(v, key)?
+    if !(items is .List(_)) { fail no_attribute(items, "append") }
+    items.push(move item)
+    v.set(key, move items)
+}
+/// Puts `item` back at `v[key][i]`, where it was read from.
+pub fn put_item(mut v: Value, key: str, i: u64, item: Value) { v.edit(key) { mut items => items.edit_item(i) { mut x => x = item.clone() } } }
+/// `key in v`: in a dict its keys, in a string its substrings, in a list its items.
+pub fn contains(v: Value, key: str) -> bool fails { Fail } {
+    match v {
+        .Dict(d) => d.has(key),
+        .Str(s) => s.contains(key),
+        .List(items) => items.any({ x => x is .Str(s) && s == key }),
+        _ => fail type_error("argument of type '${type_name(v)}' is not iterable"),
+    }
+}
+
+// ── Numbers ──────────────────────────────────────────────────────────────────
+
+fn is_int(v: Value) -> bool { v is .Int(_) | .Big(_) | .Bool(_) }
+/// The canonical decimal text of an int-like value: no leading zeros, "-0" is "0".
+fn int_digits(v: Value) -> str {
+    match v {
+        .Int(n) => "$n",
+        .Bool(b) => if b { "1" } else { "0" },
+        .Big(d) => { let s = d.clone(); return canonical_int(s) },
+        _ => "0",
+    }
+}
+fn canonical_int(d: str) -> str {
+    let neg = d.starts_with("-")
+    let body = if neg { d[1..d.len()].clone() } else { d.clone() }
+    let from: u64 = 0
+    while from + 1 < body.len() && body.byte(from) == '0' { from += 1 }
+    let digits = body[from..body.len()].clone()
+    if digits == "0" { return "0" }
+    if neg { "-$digits" } else { digits }
+}
+/// Orders two canonical decimal integers: -1, 0 or 1.
+fn cmp_decimal(a: str, b: str) -> i64 {
+    if a == b { return 0 }
+    let na = a.starts_with("-")
+    let nb = b.starts_with("-")
+    if na != nb { return if na { -1 } else { 1 } }
+    let da = if na { a[1..a.len()].clone() } else { a.clone() }
+    let db = if nb { b[1..b.len()].clone() } else { b.clone() }
+    let c = if da.len() != db.len() { if da.len() < db.len() { -1 } else { 1 } } else { match std.text.cmp(da, db) { .Less => -1, .Greater => 1, .Equal => 0 } }
+    let c: i64 = c
+    if na { -c } else { c }
+}
+fn big_of(digits: str) -> std.bigint.BigInt { std.bigint.BigInt.parse(digits) ?? std.bigint.BigInt.zero() }
+fn big_abs(v: Value) -> std.bigint.BigInt {
+    let d = int_digits(v)
+    if d.starts_with("-") { big_of(d[1..d.len()].clone()) } else { big_of(d) }
+}
+
+/// The bits of a finite float as `mantissa * 2^exponent`, with the mantissa a whole number.
+fn float_parts(x: f64) -> (i64, i64, bool) {
+    let bits = std.f64.to_bits(x)
+    let neg = (bits >> 63) == 1
+    let expf = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = (bits & 0xfffffffffffff).to_i64()
+    if expf == 0 { (frac, -1074, neg) } else { (frac + (1i64 << 52), expf - 1075, neg) }
+}
+fn is_negative_float(x: f64) -> bool { (std.f64.to_bits(x) >> 63) == 1 }
+
+/// `int` against `float`, exactly: -1, 0 or 1; None when the float is NaN.
+fn cmp_int_float(iv: Value, x: f64) -> Option<i64> {
+    if std.f64.is_nan(x) { return .None }
+    let sign = int_digits(iv).starts_with("-")
+    let zero = int_digits(iv) == "0" || int_digits(iv) == "-0"
+    if std.f64.is_infinite(x) { if zero || !sign { return .Some(if x > 0.0 { -1 } else { 1 }) }; return .Some(if x > 0.0 { -1 } else { 1 }) }
+    let (m, e, neg_x) = float_parts(x)
+    let x_zero = m == 0
+    if zero && x_zero { return .Some(0) }
+    if zero { return .Some(if neg_x { 1 } else { -1 }) }
+    if x_zero { return .Some(if sign { -1 } else { 1 }) }
+    if sign != neg_x { return .Some(if sign { -1 } else { 1 }) }
+    let mag_i = big_abs(iv)
+    let mag_f = std.bigint.BigInt.from_i64(m)
+    if e >= 0 { mag_f = std.bigint.BigInt.shl(mag_f.clone(), e.to_u64()) } else { mag_i = std.bigint.BigInt.shl(mag_i.clone(), (-e).to_u64()) }
+    let c: i64 = if mag_i.clone() < mag_f.clone() { -1 } else if mag_i == mag_f { 0 } else { 1 }
+    .Some(if sign { -c } else { c })
+}
+
+/// `a == b`: 0, 0.0 and False are equal, inside lists and dicts too.
+/// A NaN is unequal to everything, itself included; but CPython's `json` hands out one NaN object for every NaN,
+/// and `[nan] == [nan]` compares items by identity first, so two lists with a NaN from JSON are equal there.
+/// Inside lists and dicts, NaN matches NaN, as it does in CPython's `json`.
+pub fn equal(a: Value, b: Value) -> bool { same(a, b, false) }
+/// The comparison Python makes of two items of a list or dict.
+fn same(a: Value, b: Value, inside: bool) -> bool {
+    if is_int(a) && is_int(b) { return cmp_decimal(int_digits(a), int_digits(b)) == 0 }
+    if is_number(a) && is_number(b) {
+        if a is .Float(x) && b is .Float(y) { return x == y || (inside && std.f64.is_nan(x) && std.f64.is_nan(y)) }
+        if a is .Float(x) { return cmp_int_float(b, x) is .Some(c) && c == 0 }
+        if b is .Float(y) { return cmp_int_float(a, y) is .Some(c) && c == 0 }
+        return false
+    }
+    if a is .List(xs) { if b is .List(ys) {
+        if xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !same(xs[i], ys[i], true) { return false } }
+        return true
+    } }
+    if a is .Dict(d) { if b is .Dict(e) {
+        if d.len() != e.len() { return false }
+        for i in 0..d.len() { if !e.has(d.keys[i]) || !same(d.values[i], b.at(d.keys[i]), true) { return false } }
+        return true
+    } }
+    a == b
+}
+
+/// `a < b`
+pub fn less(a: Value, b: Value) -> bool fails { Fail } { order(a, b, "<")? }
+/// `a > b`
+pub fn more(a: Value, b: Value) -> bool fails { Fail } { order(a, b, ">")? }
+
+/// The order `sign` asks: "<" or ">", with the message naming the operator and the sides as written.
+fn order(a: Value, b: Value, sign: str) -> bool fails { Fail } {
+    let down = sign == "<"
+    if is_int(a) && is_int(b) { let c = cmp_decimal(int_digits(a), int_digits(b)); return if down { c < 0 } else { c > 0 } }
+    if is_number(a) && is_number(b) {
+        let c: i64 = if a is .Float(x) && b is .Float(y) {
+            if std.f64.is_nan(x) || std.f64.is_nan(y) { return false }
+            if x < y { -1 } else if x > y { 1 } else { 0 }
+        } else if a is .Float(x) { if std.f64.is_nan(x) { 0 } else { match cmp_int_float(b, x) { .Some(k) => -k, .None => 0 } } }
+        else if b is .Float(y) { match cmp_int_float(a, y) { .Some(k) => k, .None => 0 } }
+        else { 0 }
+        return if down { c < 0 } else { c > 0 }
+    }
+    if a is .Str(x) && b is .Str(y) { return (std.text.cmp(x, y) is .Less) == down && x != y }
+    if a is .List(xs) { if b is .List(ys) {
+        for i in 0..std.num.min(xs.len(), ys.len()) { if !same(xs[i], ys[i], true) { return order(xs[i], ys[i], sign)? } }
+        return if down { xs.len() < ys.len() } else { xs.len() > ys.len() }
+    } }
+    fail type_error("'$sign' not supported between instances of '${type_name(a)}' and '${type_name(b)}'")
+}
+/// `sorted(items, key=...)`: CPython 3.12's timsort over the keys, in the same order of comparisons, so the
+/// TypeError of keys of mixed types names the same two types as Python does. It is the powersort of
+/// `list_sort_impl` (`count_run`, `binarysort`, `gallop_left`, `gallop_right`, `merge_lo`, `merge_hi`, `merge_at`,
+/// `powerloop`), with positions as signed offsets into `order` the way the C pointers move, and without the
+/// faster compares Python keeps for homogeneous keys: one `less` call per compare.
+pub fn sorted_by(items: Vec<Value>, keys: Vec<Value>) -> Vec<Value> fails { Fail } {
+    let s = Sorter { keys: keys.clone(), order: [] }
+    for i in 0..keys.len() { s.order.push(i) }
+    s.sort()?
+    s.order.map({ i => items[i].clone() })
+}
+
+priv struct Sorter { keys: Vec<Value>, order: Vec<u64>, min_gallop: i64 = 7 }
+priv struct Pending { base: i64, len: i64, power: i64 = 0 }
+
+/// `keys[order[i]] < keys[order[j]]`
+fn Sorter.lt(s: Sorter, i: i64, j: i64) -> bool fails { Fail } { less(s.keys[s.order[i.to_u64()]], s.keys[s.order[j.to_u64()]])? }
+/// `a < b` for a key and a key of `order`.
+fn key_lt(k: Value, other: Value) -> bool fails { Fail } { less(k, other)? }
+
+fn Sorter.sort(mut s: Sorter) -> () fails { Fail } {
+    let n = s.order.len().to_i64()
+    if n < 2 { return }
+    let pending: Vec<Pending> = []
+    let mr = minrun(n)
+    let lo: i64 = 0
+    let rem = n
+    while rem > 0 {
+        let (run, desc) = count_run(s, lo, lo + rem)?
+        let cnt = run
+        if desc { reverse(mut s, lo, cnt) }
+        if cnt < mr {
+            let force = if rem <= mr { rem } else { mr }
+            binarysort(mut s, lo, lo + force, lo + cnt)?
+            cnt = force
+        }
+        if !pending.is_empty() {
+            let last = pending[pending.len() - 1]
+            let power = powerloop(last.base, last.len, cnt, n)
+            while pending.len() > 1 && pending[pending.len() - 2].power > power {
+                merge_at(mut s, mut pending, pending.len() - 2)?
+            }
+            pending[pending.len() - 1].power = power
+        }
+        pending.push(Pending { base: lo, len: cnt, power: 0 })
+        lo += cnt
+        rem -= cnt
+    }
+    while pending.len() > 1 {
+        let i = pending.len() - 2
+        if i > 0 && pending[i - 1].len < pending[i + 1].len { i -= 1 }
+        merge_at(mut s, mut pending, i)?
+    }
+}
+
+/// Reverses `order[from..from + n]`.
+fn reverse(mut s: Sorter, from: i64, n: i64) {
+    let i: i64 = 0
+    let j = n - 1
+    while i < j { std.Vec.swap(mut s.order, (from + i).to_u64(), (from + j).to_u64()); i += 1; j -= 1 }
+}
+
+/// `merge_compute_minrun`
+fn minrun(n: i64) -> i64 {
+    let k = n
+    let r: i64 = 0
+    while k >= 64 { r |= k & 1; k >>= 1 }
+    k + r
+}
+
+/// `powerloop`: the depth of the merge of `n1` and `n2` from `s1` in a list of `n`.
+fn powerloop(s1: i64, n1: i64, n2: i64, n: i64) -> i64 {
+    let result: i64 = 0
+    let a = 2 * s1 + n1
+    let b = a + n1 + n2
+    while true {
+        result += 1
+        if a >= n { a -= n; b -= n }
+        else if b >= n { break }
+        a <<= 1
+        b <<= 1
+    }
+    result
+}
+
+/// `count_run` over `order[lo..hi]`: the length of the run and whether it is strictly descending.
+fn count_run(s: Sorter, lo: i64, hi: i64) -> (i64, bool) fails { Fail } {
+    let at = lo + 1
+    if at >= hi { return (1, false) }
+    let n: i64 = 2
+    if s.lt(at, at - 1)? {
+        at += 1
+        while at < hi {
+            if s.lt(at, at - 1)? { at += 1; n += 1 } else { break }
+        }
+        return (n, true)
+    }
+    at += 1
+    while at < hi {
+        if s.lt(at, at - 1)? { break }
+        at += 1
+        n += 1
+    }
+    (n, false)
+}
+
+/// `binarysort` over `order[lo..hi]`, where `order[lo..start]` is sorted already.
+fn binarysort(mut s: Sorter, lo: i64, hi: i64, start: i64) -> () fails { Fail } {
+    let at = if lo == start { start + 1 } else { start }
+    while at < hi {
+        let pivot = s.order[at.to_u64()]
+        let l = lo
+        let r = at
+        loop {
+            let p = l + ((r - l) >> 1)
+            if key_lt(s.keys[pivot], s.keys[s.order[p.to_u64()]])? { r = p } else { l = p + 1 }
+            if l >= r { break }
+        }
+        let q = at
+        while q > l { s.order[q.to_u64()] = s.order[(q - 1).to_u64()].clone(); q -= 1 }
+        s.order[l.to_u64()] = pivot
+        at += 1
+    }
+}
+
+/// `gallop_left`: where `key` belongs in the sorted `at[base..base + n]` (positions in `order`), to the left of
+/// equal keys. The comparisons are CPython's, in its order: `x = keys[at[i]]`. `keys` and `at` are views: no copies.
+fn gallop_left(keys: [Value], at: [u64], key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
+    let lastofs: i64 = 0
+    let ofs: i64 = 1
+    if key_lt(keys[at[(base + hint).to_u64()]], key)? {
+        // a[hint] < key: gallop right while a[hint + ofs] < key
+        let maxofs = n - hint
+        while ofs < maxofs {
+            if key_lt(keys[at[(base + hint + ofs).to_u64()]], key)? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
+        }
+        if ofs > maxofs { ofs = maxofs }
+        lastofs += hint
+        ofs += hint
+    } else {
+        // key <= a[hint]: gallop left while a[hint - ofs] >= key
+        let maxofs = hint + 1
+        while ofs < maxofs {
+            if key_lt(keys[at[(base + hint - ofs).to_u64()]], key)? { break }
+            lastofs = ofs
+            ofs = (ofs << 1) + 1
+        }
+        if ofs > maxofs { ofs = maxofs }
+        let k = lastofs
+        lastofs = hint - ofs
+        ofs = hint - k
+    }
+    lastofs += 1
+    while lastofs < ofs {
+        let m = lastofs + ((ofs - lastofs) >> 1)
+        if key_lt(keys[at[(base + m).to_u64()]], key)? { lastofs = m + 1 } else { ofs = m }
+    }
+    ofs
+}
+
+/// `gallop_right`: the same, to the right of equal keys.
+fn gallop_right(keys: [Value], at: [u64], key: Value, base: i64, n: i64, hint: i64) -> i64 fails { Fail } {
+    let lastofs: i64 = 0
+    let ofs: i64 = 1
+    if key_lt(key, keys[at[(base + hint).to_u64()]])? {
+        // key < a[hint]: gallop left while key < a[hint - ofs]
+        let maxofs = hint + 1
+        while ofs < maxofs {
+            if key_lt(key, keys[at[(base + hint - ofs).to_u64()]])? { lastofs = ofs; ofs = (ofs << 1) + 1 } else { break }
+        }
+        if ofs > maxofs { ofs = maxofs }
+        let k = lastofs
+        lastofs = hint - ofs
+        ofs = hint - k
+    } else {
+        // a[hint] <= key: gallop right while a[hint + ofs] <= key
+        let maxofs = n - hint
+        while ofs < maxofs {
+            if key_lt(key, keys[at[(base + hint + ofs).to_u64()]])? { break }
+            lastofs = ofs
+            ofs = (ofs << 1) + 1
+        }
+        if ofs > maxofs { ofs = maxofs }
+        lastofs += hint
+        ofs += hint
+    }
+    lastofs += 1
+    while lastofs < ofs {
+        let m = lastofs + ((ofs - lastofs) >> 1)
+        if key_lt(key, keys[at[(base + m).to_u64()]])? { ofs = m } else { lastofs = m + 1 }
+    }
+    ofs
+}
+
+/// `merge_at`: merges the runs `pending[i]` and `pending[i + 1]` of `order`.
+fn merge_at(mut s: Sorter, mut pending: Vec<Pending>, i: u64) -> () fails { Fail } {
+    let na = pending[i].len
+    let nb = pending[i + 1].len
+    let base1 = pending[i].base
+    let base2 = pending[i + 1].base
+    pending[i].len = na + nb
+    if pending.len() >= 3 && i == pending.len() - 3 { pending[i + 1] = pending[i + 2].clone() }
+    let _ = pending.pop() ?? Pending { base: 0, len: 0 }
+    let k = gallop_right(s.keys.view_of(), s.order.view_of(), s.keys[s.order[base2.to_u64()]], base1, na, 0)?
+    base1 += k
+    na -= k
+    if na == 0 { return }
+    let keep = gallop_left(s.keys.view_of(), s.order.view_of(), s.keys[s.order[(base1 + na - 1).to_u64()]], base2, nb, nb - 1)?
+    if keep <= 0 { return }
+    if na <= keep { merge_lo(mut s, base1, na, base2, keep)? } else { merge_hi(mut s, base1, na, base2, keep)? }
+}
+
+/// `merge_lo`: merges `order[base1..base1 + na]` with `order[base2..base2 + nb]`, `na <= nb`, from the front.
+fn merge_lo(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fails { Fail } {
+    let tmp = s.order.slice(base1.to_u64(), (base1 + na0).to_u64())
+    let dest = base1
+    let ip: i64 = 0
+    let jp = base2
+    let nb = nb0
+    let na = na0
+    s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1
+    if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
+    if na == 1 { rest_a(mut s, dest, jp, nb); s.order[(dest + nb).to_u64()] = tmp[ip.to_u64()].clone(); return }
+    let min_gallop = s.min_gallop
+    loop {
+        let acount: i64 = 0
+        let bcount: i64 = 0
+        loop {
+            if key_lt(s.keys[s.order[jp.to_u64()]], s.keys[tmp[ip.to_u64()]])? {
+                s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1; bcount += 1; acount = 0
+                if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
+                if bcount >= min_gallop { break }
+            } else {
+                s.order[dest.to_u64()] = tmp[ip.to_u64()].clone(); dest += 1; ip += 1; na -= 1; acount += 1; bcount = 0
+                if na == 1 { rest_a(mut s, dest, jp, nb); s.order[(dest + nb).to_u64()] = tmp[ip.to_u64()].clone(); return }
+                if acount >= min_gallop { break }
+            }
+        }
+        min_gallop += 1
+        loop {
+            if min_gallop > 1 { min_gallop -= 1 }
+            s.min_gallop = min_gallop
+            let k = gallop_right(s.keys.view_of(), tmp.view_of(), s.keys[s.order[jp.to_u64()]], ip, na, 0)?
+            acount = k
+            if k > 0 {
+                for t in 0..k { s.order[(dest + t).to_u64()] = tmp[(ip + t).to_u64()].clone() }
+                dest += k; ip += k; na -= k
+                if na == 1 { rest_a(mut s, dest, jp, nb); s.order[(dest + nb).to_u64()] = tmp[ip.to_u64()].clone(); return }
+                if na == 0 { rest_a(mut s, dest, jp, nb); return }
+            }
+            s.order[dest.to_u64()] = s.order[jp.to_u64()].clone(); dest += 1; jp += 1; nb -= 1
+            if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
+            let b = gallop_left(s.keys.view_of(), s.order.view_of(), s.keys[tmp[ip.to_u64()]], jp, nb, 0)?
+            bcount = b
+            if b > 0 {
+                for t in 0..b { s.order[(dest + t).to_u64()] = s.order[(jp + t).to_u64()].clone() }
+                dest += b; jp += b; nb -= b
+                if nb == 0 { rest_tmp(mut s, dest, tmp, ip, na); return }
+            }
+            s.order[dest.to_u64()] = tmp[ip.to_u64()].clone(); dest += 1; ip += 1; na -= 1
+            if na == 1 { rest_a(mut s, dest, jp, nb); s.order[(dest + nb).to_u64()] = tmp[ip.to_u64()].clone(); return }
+            if !(acount >= 7 || bcount >= 7) { break }
+        }
+        min_gallop += 1
+        s.min_gallop = min_gallop
+    }
+}
+
+fn rest_a(mut s: Sorter, dest: i64, from: i64, n: i64) { for t in 0..n { s.order[(dest + t).to_u64()] = s.order[(from + t).to_u64()].clone() } }
+fn rest_tmp(mut s: Sorter, dest: i64, tmp: Vec<u64>, ip: i64, n: i64) { for t in 0..n { s.order[(dest + t).to_u64()] = tmp[(ip + t).to_u64()].clone() } }
+
+/// `merge_hi`: merges `order[base1..base1 + na]` with `order[base2..base2 + nb]`, `na > nb`, from the end.
+fn merge_hi(mut s: Sorter, base1: i64, na0: i64, base2: i64, nb0: i64) -> () fails { Fail } {
+    let tmp = s.order.slice(base2.to_u64(), (base2 + nb0).to_u64())
+    let dest = base2 + nb0 - 1
+    let ip = base1 + na0 - 1
+    let jp = nb0 - 1
+    let na = na0
+    let nb = nb0
+    s.order[dest.to_u64()] = s.order[ip.to_u64()].clone(); dest -= 1; ip -= 1; na -= 1
+    if na == 0 { down_tmp(mut s, dest, tmp, jp, nb); return }
+    if nb == 1 { copy_a(mut s, base1, na, tmp, jp); return }
+    let min_gallop = s.min_gallop
+    loop {
+        let acount: i64 = 0
+        let bcount: i64 = 0
+        loop {
+            if key_lt(s.keys[tmp[jp.to_u64()]], s.keys[s.order[ip.to_u64()]])? {
+                s.order[dest.to_u64()] = s.order[ip.to_u64()].clone(); dest -= 1; ip -= 1; na -= 1; acount += 1; bcount = 0
+                if na == 0 { down_tmp(mut s, dest, tmp, jp, nb); return }
+                if acount >= min_gallop { break }
+            } else {
+                s.order[dest.to_u64()] = tmp[jp.to_u64()].clone(); dest -= 1; jp -= 1; nb -= 1; bcount += 1; acount = 0
+                if nb == 1 { copy_a(mut s, base1, na, tmp, jp); return }
+                if bcount >= min_gallop { break }
+            }
+        }
+        min_gallop += 1
+        loop {
+            if min_gallop > 1 { min_gallop -= 1 }
+            s.min_gallop = min_gallop
+            let k = na - gallop_right(s.keys.view_of(), s.order.view_of(), s.keys[tmp[jp.to_u64()]], base1, na, na - 1)?
+            acount = k
+            if k > 0 {
+                // memmove: dest is ahead of ip, so from the top down.
+                let t = k - 1
+                while t >= 0 { s.order[(dest - k + 1 + t).to_u64()] = s.order[(ip - k + 1 + t).to_u64()].clone(); t -= 1 }
+                dest -= k; ip -= k; na -= k
+                if na == 0 { down_tmp(mut s, dest, tmp, jp, nb); return }
+            }
+            s.order[dest.to_u64()] = tmp[jp.to_u64()].clone(); dest -= 1; jp -= 1; nb -= 1
+            if nb == 1 { copy_a(mut s, base1, na, tmp, jp); return }
+            let k2 = nb - gallop_left(s.keys.view_of(), tmp.view_of(), s.keys[s.order[ip.to_u64()]], 0, nb, nb - 1)?
+            bcount = k2
+            if k2 > 0 {
+                for t in 0..k2 { s.order[(dest - k2 + 1 + t).to_u64()] = tmp[(jp - k2 + 1 + t).to_u64()].clone() }
+                dest -= k2; jp -= k2; nb -= k2
+                if nb == 1 { copy_a(mut s, base1, na, tmp, jp); return }
+                if nb == 0 { down_a(mut s, dest, ip, na); return }
+            }
+            s.order[dest.to_u64()] = s.order[ip.to_u64()].clone(); dest -= 1; ip -= 1; na -= 1
+            if na == 0 { down_tmp(mut s, dest, tmp, jp, nb); return }
+            if !(acount >= 7 || bcount >= 7) { break }
+        }
+        min_gallop += 1
+        s.min_gallop = min_gallop
+    }
+}
+
+/// The rest of B, written down from `dest`.
+fn down_tmp(mut s: Sorter, dest: i64, tmp: Vec<u64>, jp: i64, nb: i64) {
+    let d = dest
+    let j = jp
+    let n = nb
+    while n > 0 { s.order[d.to_u64()] = tmp[j.to_u64()].clone(); d -= 1; j -= 1; n -= 1 }
+}
+/// The rest of A, written down from `dest`.
+fn down_a(mut s: Sorter, dest: i64, ip: i64, na: i64) {
+    let d = dest
+    let i = ip
+    let n = na
+    while n > 0 { s.order[d.to_u64()] = s.order[i.to_u64()].clone(); d -= 1; i -= 1; n -= 1 }
+}
+/// `CopyA`: A moves one place right and the last B goes first.
+fn copy_a(mut s: Sorter, base1: i64, na: i64, tmp: Vec<u64>, jp: i64) {
+    let k = na
+    while k > 0 { s.order[(base1 + k).to_u64()] = s.order[(base1 + k - 1).to_u64()].clone(); k -= 1 }
+    s.order[base1.to_u64()] = tmp[jp.to_u64()].clone()
+}
+
+/// `1 / 0`: the message depends on whether either side is a float.
+pub fn zero_division(float: bool) -> Fail { Fail { kind: "ZeroDivisionError", message: if float { "float division by zero" } else { "division by zero" } } }
+
+/// The integer `a` converted as Python does for a division by a float: too large is an OverflowError.
+fn int_to_float(v: Value) -> f64 fails { Fail } {
+    let mag = big_abs(v)
+    if std.bigint.BigInt.bit_len(mag) >= 1024 {
+        // The largest integer that rounds to a finite float is 2^1024 - 2^970 - 1.
+        let one = std.bigint.BigInt.one()
+        let limit = std.bigint.BigInt.sub(std.bigint.BigInt.shl(one.clone(), 1024), std.bigint.BigInt.shl(one.clone(), 970))
+        if !(mag < limit) { fail Fail { kind: "OverflowError", message: "int too large to convert to float" } }
+    }
+    let x = std.bigint.BigInt.to_f64(mag)
+    if int_digits(v).starts_with("-") { -x } else { x }
+}
+
+/// The true quotient of two whole numbers, either as large as it comes, rounded once to the nearest float as
+/// CPython does: the exponent is the bit lengths' difference and the 53-bit mantissa is one exact BigInt division,
+/// also for subnormal results (the quotient times 2^1074).
+fn ratio_to_f64(a: Value, b: Value) -> f64 fails { Fail } {
+    let na = int_digits(a).starts_with("-")
+    let nb = int_digits(b).starts_with("-")
+    let neg = na != nb
+    let zero = std.f64.from_bits(if neg { 1u64 << 63 } else { 0u64 })
+    let aa = big_abs(a)
+    if std.bigint.BigInt.is_zero(aa) { return zero }
+    let ab = big_abs(b)
+    let one = std.bigint.BigInt.one()
+    // 2^e <= a/b < 2^(e+1)
+    let e = std.bigint.BigInt.bit_len(aa).to_i64() - std.bigint.BigInt.bit_len(ab).to_i64()
+    if e >= 0 { if aa < std.bigint.BigInt.shl(ab.clone(), e.to_u64()) { e -= 1 } } else { if std.bigint.BigInt.shl(aa.clone(), (-e).to_u64()) < ab { e -= 1 } }
+    let sign_bits = if neg { 1u64 << 63 } else { 0u64 }
+    if e < -1022 {
+        // Subnormal: round a/b * 2^1074 to a whole number.
+        let n = std.bigint.BigInt.shl(aa.clone(), 1074)
+        let (q0, r) = std.bigint.BigInt.div_rem(n, ab.clone()) catch { std.DivByZero { .. } => return zero }
+        let q = round_half_even(q0, r, ab.clone())
+        if !(q < std.bigint.BigInt.shl(one.clone(), 52)) {
+            // Rounded up to the smallest normal number.
+            return std.f64.from_bits(sign_bits | (1u64 << 52))
+        }
+        let bits = std.bigint.BigInt.to_u64_checked(q) catch { std.Overflow { .. } => 0 }
+        return std.f64.from_bits(sign_bits | bits)
+    }
+    // Normal: 53 bits of mantissa.
+    let s = 52 - e
+    let n = if s >= 0 { std.bigint.BigInt.shl(aa.clone(), s.to_u64()) } else { aa.clone() }
+    let d = if s >= 0 { ab.clone() } else { std.bigint.BigInt.shl(ab.clone(), (-s).to_u64()) }
+    let (q0, r) = std.bigint.BigInt.div_rem(n, d) catch { std.DivByZero { .. } => return zero }
+    let q = round_half_even(q0, r, d)
+    let two53 = std.bigint.BigInt.shl(one, 53)
+    if !(q < two53) { q = std.bigint.BigInt.shr(q, 1); e += 1 }
+    if e > 1023 { fail Fail { kind: "OverflowError", message: "integer division result too large for a float" } }
+    let qv = std.bigint.BigInt.to_u64_checked(q) catch { std.Overflow { .. } => 0 }
+    let frac = qv - (1u64 << 52)
+    std.f64.from_bits(sign_bits | ((e + 1023).to_u64() << 52) | frac)
+}
+/// `q`, or `q + 1` when the rest `r` of `q + r/d` is past half, or exactly half with an odd `q`.
+fn round_half_even(q: std.bigint.BigInt, r: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    let q = q.clone()
+    if std.bigint.BigInt.is_zero(r) { return q }
+    let twice = std.bigint.BigInt.add(r, r)
+    let odd = !std.bigint.BigInt.is_zero(std.bigint.BigInt.bit_and(q, std.bigint.BigInt.one()))
+    if twice > d || (twice == d && odd) { return std.bigint.BigInt.add(q, std.bigint.BigInt.one()) }
+    q
+}
+
+/// `v / by`, Python's `/` over two Values: `by` is any number (an int of any size, a bool or a float), not just a
+/// constant written in the source; `by_type` says how the source wrote it ("int" or "float"). An int-written divisor
+/// that is a float Value, or a float-written divisor that is an int Value, behaves as Python's actual operand types
+/// do (int / float, float / int); a float-written numeric divisor is converted to float first, so a 10**400 divisor
+/// is an OverflowError like `float(10**400)`. Non-numbers give Python's TypeError naming both types, and an int
+/// dividend is converted to float before a float divisor is checked for zero (`10**400 / 0.0` is OverflowError).
+pub fn divide(v: Value, by: Value, by_type: str) -> f64 fails { Fail } {
+    let vname = type_name(v)
+    let bname = type_name(by)
+    if !is_number(v) || !is_number(by) { fail type_error("unsupported operand type(s) for /: '$vname' and '$bname'") }
+    let float_divisor = by_type == "float" || by is .Float(_)
+    if float_divisor {
+        let y = if by is .Float(y) { y } else { int_to_float(by)? }
+        if v is .Float(x) {
+            if y == 0.0 { fail zero_division(true) }
+            return x / y
+        }
+        let x = int_to_float(v)?
+        if y == 0.0 { fail zero_division(true) }
+        return x / y
+    }
+    if v is .Float(x) {
+        let y = int_to_float(by)?
+        if y == 0.0 { fail zero_division(true) }
+        return x / y
+    }
+    if int_digits(by) == "0" { fail zero_division(false) }
+    ratio_to_f64(v, by)?
+}
+/// `int(v)` of a number or a text, as Python: 4300 digits at most, and the same message for each refusal.
+pub fn to_int(v: Value) -> Value fails { Fail } {
+    match v {
+        .Str(s) => int_from_text(s)?,
+        .Bool(b) => int(if b { 1 } else { 0 }),
+        .Int(_) | .Big(_) => v.clone(),
+        .Float(x) => {
+            if std.f64.is_nan(x) { fail value_error("cannot convert float NaN to integer") }
+            if std.f64.is_infinite(x) { fail Fail { kind: "OverflowError", message: "cannot convert float infinity to integer" } }
+            trunc(v)
+        },
+        _ => fail type_error("int() argument must be a string, a bytes-like object or a real number, not '${type_name(v)}'"),
+    }
+}
+/// Where each run of decimal digits (Unicode category Nd) begins and how many it has: `0` is ASCII's.
+const DECIMAL_ZEROS: [(u32, u32); 64] = [(0x30, 10), (0x660, 10), (0x6f0, 10), (0x7c0, 10), (0x966, 10), (0x9e6, 10), (0xa66, 10), (0xae6, 10), (0xb66, 10), (0xbe6, 10), (0xc66, 10), (0xce6, 10),
+    (0xd66, 10), (0xde6, 10), (0xe50, 10), (0xed0, 10), (0xf20, 10), (0x1040, 10), (0x1090, 10), (0x17e0, 10), (0x1810, 10), (0x1946, 10), (0x19d0, 10), (0x1a80, 10), (0x1a90, 10), (0x1b50, 10), (0x1bb0, 10), (0x1c40, 10),
+    (0x1c50, 10), (0xa620, 10), (0xa8d0, 10), (0xa900, 10), (0xa9d0, 10), (0xa9f0, 10), (0xaa50, 10), (0xabf0, 10), (0xff10, 10), (0x104a0, 10), (0x10d30, 10), (0x11066, 10), (0x110f0, 10), (0x11136, 10), (0x111d0, 10),
+    (0x112f0, 10), (0x11450, 10), (0x114d0, 10), (0x11650, 10), (0x116c0, 10), (0x11730, 10), (0x118e0, 10), (0x11950, 10), (0x11c50, 10), (0x11d50, 10), (0x11da0, 10), (0x11f50, 10), (0x16a60, 10), (0x16ac0, 10), (0x16b50, 10),
+    (0x1d7ce, 50), (0x1e140, 10), (0x1e2f0, 10), (0x1e4f0, 10), (0x1e950, 10), (0x1fbf0, 10)]
+/// The value 0-9 of a decimal digit in any script, as `int()` and `float()` read them.
+pub fn decimal_value(c: u32) -> Option<u32> {
+    if c >= 0x30 && c <= 0x39 { return .Some(c - 0x30) }
+    // The mathematical digits U+1D7CE.. have five fonts in one run of 50: the value repeats every 10.
+    for r in DECIMAL_ZEROS { if c >= r.0 && c < r.0 + r.1 { return .Some((c - r.0) % 10) } }
+    .None
+}
+/// `s.strip()` of the characters the Unicode White_Space property names: `int()` and `float()` refuse `\x1c`-`\x1f`,
+/// which `str.strip()` takes off.
+pub fn ws_trim(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let width = std.text.from_scalar(c).len()
+        if !std.text.is_whitespace(c) { if from == s.len() { from = at }; to = at + width }
+        at += width
+    }
+    if from >= to { "" } else { s[from..to].clone() }
+}
+/// The text with every decimal digit as its ASCII one, for the number readers; other characters stay.
+pub fn ascii_digits(s: str) -> str {
+    let out = s.clone()
+    let needs = false
+    for c in s.chars() { if c > 127 { needs = true; break } }
+    if !needs { return out }
+    out = ""
+    for c in s.chars() {
+        if decimal_value(c) is .Some(d) { out.push(std.text.from_scalar(0x30 + d)) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// `int(s)`: White_Space around, a sign, decimal digits of any script, and single underscores between them.
+/// Refusals name the text in `repr`.
+fn int_from_text(s: str) -> Value fails { Fail } {
+    let t = ws_trim(s)
+    let at: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let digits = ""
+    let count: u64 = 0
+    let ok = true
+    let last_digit = false
+    while at < t.len() {
+        let b = t.byte(at)
+        if b < 128 {
+            if b >= '0' && b <= '9' { digits.push(t[at..at + 1]); count += 1; last_digit = true; at += 1; continue }
+            if b == '_' && last_digit && at + 1 < t.len() {
+                let next = std.text.scalar_at(t, at + 1)
+                if decimal_value(next).is_some() { last_digit = false; at += 1; continue }
+            }
+            ok = false
+            break
+        }
+        let width = std.text.scalar_len(t.byte(at))
+        let c = std.text.scalar_at(t, at)
+        let .Some(d) = decimal_value(c) else { ok = false; break }
+        digits.push(std.text.from_scalar(0x30 + d))
+        count += 1
+        last_digit = true
+        at += width
+    }
+    if !ok || count == 0 { fail value_error("invalid literal for int() with base 10: ${short_repr(s)}") }
+    if count > 4300 { fail value_error("Exceeds the limit (4300 digits) for integer string conversion: value has $count digits; use sys.set_int_max_str_digits() to increase the limit") }
+    let negative = t.starts_with("-")
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1 }
+    let plain = digits[from..digits.len()].clone()
+    if plain == "0" { return int(0) }
+    let signed = if negative { "-$plain" } else { plain }
+    let n: Option<i64> = try std.num.parse_i64(signed)
+    match n { .Some(x) => int(x), .None => Value.Big { digits: signed } }
+}
+/// `repr(s)` cut at the 200 characters Python keeps in a message about an `int`.
+fn short_repr(s: str) -> str { first_chars(str_repr(s), 200) }
+
+/// `float(v)` of a number or a text.
+pub fn to_float(v: Value) -> f64 fails { Fail } {
+    match v {
+        .Str(s) => parse_float(s) ?? fail value_error("could not convert string to float: ${str_repr(s)}"),
+        .Float(x) => x,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Int(_) | .Big(_) => int_to_float(v)?,
+        _ => fail type_error("float() argument must be a string or a real number, not '${type_name(v)}'"),
+    }
+}
+/// `int(x)` for pixels: far beyond any picture it stops growing, so sums can't overflow.
+pub fn pixels(x: f64) -> i64 fails { Fail } { let _ = to_int(float(x))?; std.f64.clamp(x, -1e15, 1e15).to_i64() }
+
+/// The first `n` characters of `s`.
+pub fn first_chars(s: str, n: u64) -> str { let out = ""; let i: u64 = 0; for c in s.chars() { if i == n { break }; std.text.push_scalar(mut out, c); i += 1 }; out }
+/// The last `n` characters of `s`.
+pub fn last_chars(s: str, n: u64) -> str {
+    let skip = s.char_count()
+    if skip <= n { return s.clone() }
+    skip -= n
+    let out = ""
+    for c in s.chars() { if skip > 0 { skip -= 1 } else { std.text.push_scalar(mut out, c) } }
+    out
+}

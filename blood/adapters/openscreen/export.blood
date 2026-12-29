@@ -16,43 +16,44 @@ fn background_color(name: kit.Value) -> str {
 }
 fn zoom_scale(depth: kit.Value) -> f64 {
     let scales: Vec<f64> = [1.25, 1.5, 1.8, 2.2, 3.5, 5.0]
-    for i in 0..scales.len() { if equal(depth, kit.uint(i + 1)) { return scales[i] } }
+    for i in 0..scales.len() { if kit.equal(depth, kit.uint(i + 1)) { return scales[i] } }
     1.8
 }
 
 /// The source video: the project's media, or the member older projects use.
 fn source_video(s: Session) -> kit.Value fails { kit.Fail } {
-    let v = get(get(s.data, "media", kit.dict([]))?, "screenVideoPath", .Null)?
+    let v = kit.get(kit.get(s.data, "media", kit.dict([]))?, "screenVideoPath", .Null)?
     if v.truthy() { v } else { s.data.at("videoPath") }
 }
 /// `os.path.isfile` of a member that should be a path. A number would be a file descriptor: never a video.
 fn is_video(v: kit.Value) -> bool needs { std.sys.Fs } fails { kit.Fail } {
-    if v is .List(_) | .Dict(_) | .Float(_) { if v.truthy() { fail type_error("stat: path should be string, bytes, os.PathLike or integer, not ${type_name(v)}") } }
+    if v is .List(_) | .Dict(_) | .Float(_) { if v.truthy() { fail kit.type_error("stat: path should be string, bytes, os.PathLike or integer, not ${kit.type_name(v)}") } }
     v is .Str(s) && kit.is_file(s)
 }
 
-/// `int(crop[side] * pixels)`. A text times a number repeats it, and that is what Python then reads as a number.
+/// `int(crop[side] * pixels)`: Python's `int`, and `kit.pixels` only where the product is a float. A text times a
+/// number repeats it, and that is what Python then reads as a number.
 fn crop_side(crop: kit.Value, side: str, size: f64) -> i64 fails { kit.Fail } {
-    let v = member(crop, side)?
+    let v = kit.member(crop, side)?
     match v {
         .Str(s) => {
-            let n = to_int(kit.text(std.text.repeat(s, size.to_u64())))?
+            let n = kit.to_int(kit.text(std.text.repeat(s, size.to_u64())))?
             if n is .Big(_) { fail kit.Fail { kind: "OverflowError", message: "integer division result too large for a float" } }
             n.as_i64()
         },
-        .List(_) => to_int(v)?.as_i64(),
-        .Null | .Dict(_) => fail type_error("unsupported operand type(s) for *: '${type_name(v)}' and 'int'"),
-        _ => pixels(v.as_f64() * size)?,
+        .List(_) => kit.to_int(v)?.as_i64(),
+        .Null | .Dict(_) => fail kit.type_error("unsupported operand type(s) for *: '${kit.type_name(v)}' and 'int'"),
+        _ => kit.pixels(v.as_f64() * size)?,
     }
 }
 /// `max(0.05, min(0.95, v))`: a zoom never centers on the very edge.
 fn focus(v: kit.Value) -> f64 fails { kit.Fail } {
-    let x = if less(v, kit.float(0.95))? { v.as_f64() } else { 0.95 }
+    let x = if kit.less(v, kit.float(0.95))? { v.as_f64() } else { 0.95 }
     if x > 0.05 { x } else { 0.05 }
 }
 fn even(n: i64) -> i64 { n - std.i64.rem_floor(n, 2) }
 /// `r["startMs"] / 1000`, or endMs.
-fn seconds(r: kit.Value, key: str) -> f64 fails { kit.Fail } { divide(member(r, key)?, 1000.0, "int")? }
+fn seconds(r: kit.Value, key: str) -> f64 fails { kit.Fail } { kit.divide(kit.member(r, key)?, kit.int(1000), "int")? }
 /// The first region that contains `t`, its end excluded.
 fn region_at(regions: Vec<kit.Value>, t: f64) -> kit.Value fails { kit.Fail } {
     for r in regions { if seconds(r, "startMs")? <= t && t < seconds(r, "endMs")? { return r.clone() } }
@@ -64,11 +65,11 @@ struct Piece { start: str, end: str, speed: kit.Value, zoom: kit.Value }
 /// The pieces between changes, without what is trimmed.
 fn pieces(zooms: kit.Value, speeds: kit.Value, trims: kit.Value, duration: f64) -> Vec<Piece> fails { kit.Fail } {
     let cuts: Vec<(f64, f64)> = []
-    for r in each(trims)? { cuts.push((seconds(r, "startMs")?, seconds(r, "endMs")?)) }
+    for r in kit.each(trims)? { cuts.push((seconds(r, "startMs")?, seconds(r, "endMs")?)) }
     let times: Vec<f64> = [0.0, duration]
-    for group in [zooms.clone(), speeds.clone(), trims.clone()] { let all = each(group)?; for key in ["startMs", "endMs"] { for r in all { times.push(seconds(r, key)?) } } }
-    let zoom_list = each(zooms)?
-    let speed_list = each(speeds)?
+    for group in [zooms.clone(), speeds.clone(), trims.clone()] { let all = kit.each(group)?; for key in ["startMs", "endMs"] { for r in all { times.push(seconds(r, key)?) } } }
+    let zoom_list = kit.each(zooms)?
+    let speed_list = kit.each(speeds)?
     let marks: Vec<f64> = []
     for t in times { if t >= 0.0 && t <= duration && !marks.contains(t) { marks.push(t) } }
     marks.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
@@ -80,7 +81,7 @@ fn pieces(zooms: kit.Value, speeds: kit.Value, trims: kit.Value, duration: f64) 
         let mid = (a + b) / 2.0
         if cuts.any({ c => c.0 <= mid && mid <= c.1 }) { continue }
         let fast = region_at(speed_list, mid)?
-        let speed = if fast.is_null() { kit.float(1.0) } else { member(fast, "speed")? }
+        let speed = if fast.is_null() { kit.float(1.0) } else { kit.member(fast, "speed")? }
         out.push(Piece { start: kit.float_repr(a), end: kit.float_repr(b), speed, zoom: region_at(zoom_list, mid)? })
     }
     if out.is_empty() { out.push(Piece { start: "0", end: kit.float_repr(duration), speed: kit.float(1.0), zoom: .Null }) }
@@ -97,85 +98,91 @@ fn make_temp_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fail
     dir
 }
 
-fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio } { if aloud { say("  [$stage] $message\n") } }
+/// A progress line. A failed write leaves with its code as `kit.Exit`, not by ending the process, so `render`'s
+/// `defer` still removes its temporary clips.
+fn step(aloud: bool, stage: str, message: str) needs { std.sys.Stdio } fails { kit.Exit } {
+    if aloud {
+        kit.echo("  [$stage] $message\n") catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind) } }
+    }
+}
 
 /// Renders the project into `output`, telling its steps when `aloud`.
-fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {
+fn render(s: Session, output: str, aloud: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
     let ed = s.editor()?
     let source = source_video(s)?
     if !is_video(source)? { fail kit.not_found("Source video not found: ${kit.show(source)}. Set it with: project set-video <path>") }
     let video = source.as_text()
-    step(aloud, "probe", "Probing source video...")
+    step(aloud, "probe", "Probing source video...")?
     let meta = probe(video)?
     let source_width = meta.at("width").as_f64()
     let source_height = meta.at("height").as_f64()
     let fps = std.num.min(meta.at("fps").as_i64(), 30)
 
     let none = kit.list([])
-    let zooms = get(ed, "zoomRegions", none)?
-    let speeds = get(ed, "speedRegions", none)?
-    let trims = get(ed, "trimRegions", none)?
-    let crop = get(ed, "cropRegion", whole_frame())?
-    let aspect = get(ed, "aspectRatio", kit.text("16:9"))?
-    let padding = get(ed, "padding", kit.int(50))?
-    let background = get(ed, "wallpaper", kit.text("gradient_dark"))?
+    let zooms = kit.get(ed, "zoomRegions", none)?
+    let speeds = kit.get(ed, "speedRegions", none)?
+    let trims = kit.get(ed, "trimRegions", none)?
+    let crop = kit.get(ed, "cropRegion", whole_frame())?
+    let aspect = kit.get(ed, "aspectRatio", kit.text("16:9"))?
+    let padding = kit.get(ed, "padding", kit.int(50))?
+    let background = kit.get(ed, "wallpaper", kit.text("gradient_dark"))?
 
-    hashable(aspect)?
+    kit.hashable(aspect)?
     let (canvas_width, canvas_height) = canvas_size(aspect)
-    let scale = 1.0 - divide(padding, 100.0, "float")? * 0.4
-    let width = pixels(canvas_width.to_f64() * scale)?
-    let height = pixels(canvas_height.to_f64() * scale)?
+    let scale = 1.0 - kit.divide(padding, kit.float(100.0), "float")? * 0.4
+    let width = kit.pixels(canvas_width.to_f64() * scale)?
+    let height = kit.pixels(canvas_height.to_f64() * scale)?
     let crop_x = crop_side(crop, "x", source_width)?
     let crop_y = crop_side(crop, "y", source_height)?
     let crop_w = crop_side(crop, "width", source_width)?
     let crop_h = crop_side(crop, "height", source_height)?
 
     // The largest video of that shape that fits inside the padding, with even sides as H.264 needs.
-    if crop_h == 0 { fail zero_division(false) }
+    if crop_h == 0 { fail kit.zero_division(false) }
     let shape = crop_w.to_f64() / crop_h.to_f64()
-    if height == 0 { fail zero_division(false) }
-    if width.to_f64() / height.to_f64() > shape { width = pixels(height.to_f64() * shape)? } else {
-        if shape == 0.0 { fail zero_division(true) }
-        height = pixels(width.to_f64() / shape)?
+    if height == 0 { fail kit.zero_division(false) }
+    if width.to_f64() / height.to_f64() > shape { width = kit.pixels(height.to_f64() * shape)? } else {
+        if shape == 0.0 { fail kit.zero_division(true) }
+        height = kit.pixels(width.to_f64() / shape)?
     }
     width = even(width)
     height = even(height)
 
     let all = pieces(zooms, speeds, trims, meta.at("duration").as_f64())?
-    step(aloud, "timeline", "Built ${all.len()} segments")
+    step(aloud, "timeline", "Built ${all.len()} segments")?
 
     let dir = make_temp_dir()?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let clips: Vec<str> = []
     for i in 0..all.len() {
-        step(aloud, "segment", "Segment ${i + 1}/${all.len()}")
+        step(aloud, "segment", "Segment ${i + 1}/${all.len()}")?
         let p = all[i]
         let framing = ""
         if !p.zoom.is_null() {
-            let depth = get(p.zoom, "depth", kit.int(3))?
-            hashable(depth)?
+            let depth = kit.get(p.zoom, "depth", kit.int(3))?
+            kit.hashable(depth)?
             let by = zoom_scale(depth)
-            let center = member(p.zoom, "focus")?
-            let fx = focus(member(center, "cx")?)?
-            let fy = focus(member(center, "cy")?)?
-            let zw = even(pixels(crop_w.to_f64() / by)?)
-            let zh = even(pixels(crop_h.to_f64() / by)?)
-            let x = std.num.max(0, std.num.min(crop_w - zw, pixels(fx * crop_w.to_f64() - zw.to_f64() / 2.0)?))
-            let y = std.num.max(0, std.num.min(crop_h - zh, pixels(fy * crop_h.to_f64() - zh.to_f64() / 2.0)?))
+            let center = kit.member(p.zoom, "focus")?
+            let fx = focus(kit.member(center, "cx")?)?
+            let fy = focus(kit.member(center, "cy")?)?
+            let zw = even(kit.pixels(crop_w.to_f64() / by)?)
+            let zh = even(kit.pixels(crop_h.to_f64() / by)?)
+            let x = std.num.max(0, std.num.min(crop_w - zw, kit.pixels(fx * crop_w.to_f64() - zw.to_f64() / 2.0)?))
+            let y = std.num.max(0, std.num.min(crop_h - zh, kit.pixels(fy * crop_h.to_f64() - zh.to_f64() / 2.0)?))
             framing = "crop=$zw:$zh:${crop_x + x}:${crop_y + y}"
-        } else if !equal(crop, whole_frame()) { framing = "crop=$crop_w:$crop_h:$crop_x:$crop_y" }
+        } else if !kit.equal(crop, whole_frame()) { framing = "crop=$crop_w:$crop_h:$crop_x:$crop_y" }
         let number = "$i"
         let clip = "$dir/seg_${std.text.repeat("0", 4 - std.num.min(number.len(), 4))}$number.mp4"
         render_clip(video, clip, Clip { start: p.start.clone(), end: p.end.clone(), speed: p.speed.clone(), crop: framing, width, height, fps })?
         clips.push(clip)
     }
-    step(aloud, "concat", "Concatenating ${clips.len()} segments")
+    step(aloud, "concat", "Concatenating ${clips.len()} segments")?
     let joined = "$dir/concat.mp4"
     concat(clips, dir, joined)?
-    step(aloud, "composite", "Adding background and padding")
-    hashable(background)?
+    step(aloud, "composite", "Adding background and padding")?
+    kit.hashable(background)?
     composite(joined, output, Canvas { width: canvas_width, height: canvas_height, video_width: width, video_height: height, color: background_color(background), fps })?
-    step(aloud, "verify", "Verifying output...")
+    step(aloud, "verify", "Verifying output...")?
     let made = probe(output)?
     kit.dict([("output", kit.text(kit.abspath(output))), ("file_size", made.at("file_size")), ("duration", made.at("duration")), ("width", made.at("width")), ("height", made.at("height")), ("codec", made.at("codec")), ("segments_rendered", kit.uint(clips.len()))])
 }

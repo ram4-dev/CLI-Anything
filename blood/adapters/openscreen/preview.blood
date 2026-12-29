@@ -29,7 +29,7 @@ fn with_trajectory(move m: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.E
     m
 }
 
-fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail } {
+fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     let ed = s.editor()?
     if recipe != "quick" { fail kit.value_error("Unknown preview recipe: ${kit.str_repr(recipe)}. Available: quick") }
     let source = project_fingerprint(s)?
@@ -63,7 +63,7 @@ fn capture(s: Session, recipe: str, force: bool, root: Option<str>, command: str
     }
 
     let metrics = kit.dict([("zoom_region_count", count(ed, "zoomRegions")?), ("speed_region_count", count(ed, "speedRegions")?), ("trim_region_count", count(ed, "trimRegions")?), ("annotation_count", count(ed, "annotationRegions")?),
-        ("aspect_ratio", get(ed, "aspectRatio", kit.text("16:9"))?), ("padding", get(ed, "padding", kit.int(50))?), ("background", get(ed, "wallpaper", kit.text("gradient_dark"))?)])
+        ("aspect_ratio", kit.get(ed, "aspectRatio", kit.text("16:9"))?), ("padding", kit.get(ed, "padding", kit.int(50))?), ("background", kit.get(ed, "wallpaper", kit.text("gradient_dark"))?)])
     let facts = kit.dict([("recipe", kit.text(recipe)), ("duration_s", seconds), ("resolution", kit.text(size))])
     if metrics is .Dict(d) { for i in 0..d.len() { facts.set(d.keys[i], d.values[i].clone()) } }
     let status = if warnings.is_empty() { "ok" } else { "partial" }

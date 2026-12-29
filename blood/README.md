@@ -4,12 +4,27 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), the Click interpreter (`click`), output and errors (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
 | `net/` | HTTP as the Python harnesses use it: query parameters, headers, JSON, forms, multipart, auth, redirects, cookies, charset text, streaming lines and downloads, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
-| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `fuzz_urls.py` the browser's URL check; `db_gc` trims the compiler stores (see below) |
+| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython, `fuzz_urls.py` the browser's URL check; `db_gc` trims the compiler stores (see below) |
+
+`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0, using the fake `npx` of the parity suite so it never touches npm or the network; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
+
+A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
+
+| where | Python | Blood |
+|---|---|---|
+| stdout on `/dev/full` (ENOSPC) | 120 | 120 |
+| stderr on `/dev/full` on an error | 120 | 120 |
+| stdout closed pipe (`EPIPE`) | 1 with `click.echo`; obsidian, drawio and openscreen plain print an error and give 120 | 1 |
+| stderr closed pipe on a usage error | 120 | 120 |
+| stderr on `/dev/full` or a closed pipe when nothing is written to it | 0 | 0 |
+| ollama live stream on `/dev/full` / closed pipe | 120 / 1 | 120 / 1 |
+
+(One difference: browser's missing-dependency message on a closed stderr pipe is 1 in Python and 120 here, like any other stderr write.)
 
 ```bash
 . blood/env.sh          # downloads the pinned compiler once, checks it, sets its caches and trims the old ones
@@ -38,7 +53,7 @@ look old. `tools/db_gc_test.sh` proves all this in bash and zsh; `verify.sh` run
 
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
-The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
+The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `check_sort.py`, `check_errors.py`, `io_test.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
 
 ```bash
 tools/py.sh python parity/net_parity.py dist/netcheck              # Python 3.12 + tools/requirements.txt only
@@ -56,20 +71,100 @@ Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFE
 
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
-2. Write `main.blood`: `kit.parse(SPEC, argv)`, the root callback's work, `inv.ready()?`, then `match inv.path`. Order matters: Click runs the root callback before it reads the subcommand.
+2. Write `main.blood`: hand `SPEC` and a `kit.Naming` (the root flag that asks for JSON, and how this harness names each class of error) to `kit.start`, which parses the command line, answers `--help` and `--describe`, runs the body, prints what it returns and reports what failed. Order matters: Click runs the root callback before it reads the subcommand, so `inv.ready()` stays inside the body, after it.
 3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` can carry a check that the difference is the one meant.
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `adapters/NAME/NOTES.md`.
 
+### A complete adapter
+The `main.blood` of a small harness, `cli-anything-greet --json hello [-n NAME] [-c COUNT]` and `add NAME`, with its `SPEC` from `tools/spec.sh`; this exact file, with that spec and package, was built and run before it was written here:
+
+```blood
+/// cli-anything-greet: the smallest complete adapter: the spec, the naming, one command each.
+namespace greet
+
+/// What the commands do. `Fail` is an exception the harness reports; `kit.Exit` leaves with a code.
+fn run(inv: kit.Invocation, js: bool) -> str fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "hello" => {
+            let name = inv.text("name")
+            let count = inv.int("count")
+            if count < 1 { fail kit.value_error("--count must be positive") }
+            if js { return kit.render(kit.dict([("greeting", kit.text("hello, $name")), ("count", kit.int(count))]), "", true) }
+            let out = ""
+            for _ in 0..count.to_u64() { out.push("hello, $name\n") }
+            out
+        },
+        "add" => {
+            let name = inv.text("name")
+            if name.is_empty() { fail kit.runtime_error("no name to add") }
+            kit.render(kit.dict([("added", kit.text(name))]), "Added: $name", js)
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// How this harness names errors in JSON and on stderr (`handle_error` in its Python CLI).
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep: ["ValueError", "IndexError"] }
+}
+
+/// The run inside the common startup: what to print, or the failure the harness reports.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
+```
+
+In the Python harness of that example, `--json` is the root flag `use_json`, a `RuntimeError` is called
+`runtime_error` in JSON, and a `ValueError` or `IndexError` (or a subclass such as `JSONDecodeError`) keeps its
+own name; any other class would be `unexpected` with the line `Unexpected error: ...`. Per harness today:
+
+| Harness | JSON flag | In JSON | Unknown class in Blood | In Python |
+|---|---|---|---|---|
+| ollama, browser | `use_json` | `RuntimeError` as `runtime_error`; `ValueError`, `IndexError` and their subclasses as their own names (`JSONDecodeError`, `UnicodeDecodeError`...) | its own name, `Error: ...` on stderr | its `handle_error` has no `except Exception`: an unknown class is an uncaught traceback on stderr (`Error: ...` with its name is what Blood did before and still does) |
+| obsidian | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name, `Error: ...` on stderr | `except Exception` names every class (`type(e).__name__`), `Error: ...` on stderr |
+| drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...), `IndexError`, `RuntimeError` | `unexpected` | `Unexpected error: ...` |
+| openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
+| blender | `use_json` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
+| intelwatch | none (`--json` goes to npx) | none (it only forwards) | `Traceback (most recent call last):` and the class on stderr | the same |
+
+`kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
+subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`
+and the rest under `OSError`); a `keep` match reports the real class name, a `renames` match the renamed word. The
+hierarchy (`kit.python_parent`) is CPython 3.12's for the builtins and the `json`, `subprocess`, `xml.etree`,
+`defusedxml` and `requests` classes harnesses report (not `ExceptionGroup`, which has two bases);
+`tools/check_errors.py`, run by `verify.sh`, compares the parent chain and 632 `Naming.label` answers with CPython.
+
+The Python exceptions over values that came from a file (a member that isn't a dict, a string where a list was
+expected, `a < b` over mismatched types, `int("x")`, division by zero...) are `kit.get`, `kit.member`, `kit.nth`,
+`kit.size`, `kit.each`, `kit.less`, `kit.more`, `kit.equal`, `kit.to_int`, `kit.to_float`, `kit.divide` and the
+rest of `kit/py.blood`: they fail with Python's class and words. `kit.str_repr` (and so every message that quotes a
+value) calls `str.isprintable()` of Python 3.12's Unicode 15.0, from the table in `kit/printable.blood`; a scalar
+the table doesn't know is escaped as unprintable, which is what CPython does for the unassigned code points of
+that version. `kit.pixels`, used only for openscreen coordinates, stops at ±10^15 where `int()` doesn't (see its
+`NOTES.md`).
+
 ### Blood notes learned here
-- Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal.
+- Print with `kit.echo` and `kit.echo_err`: Click drops the terminal codes that come with the data unless it writes to a terminal. Where Python uses `sys.stdout.write` instead of `click.echo` (ollama's streamed answer), return the text in `Outcome.Done.raw` or call `kit.write_raw`: the codes stay.
 - A `linear` value in an `Option` field can't be overwritten: `std.mem.replace` it and close what comes out.
 - `match` and `is` can't mutate what they look at. Edit nested values with `v.edit("key") { mut x => ... }`, `v.edit_item(i) { mut x => ... }`, or copy with `at`, change and `set` back (position is kept).
 - `Value.at` and `items` return copies; a missing member is `Null`.
 - `(try f()) is .Ok(x)` tests one failure; `let x: Option<T> = try f()` drops several. In a `catch`, `_ => ?` passes the rest on.
 - A slice of a temporary escapes: name it first, and `.clone()` slices you keep.
 - `std.sys.Fs.stat` doesn't follow links: use the kit's `is_file`, `is_dir`, `exists`.
-- Project files edited by hand hold values of any type: `adapters/openscreen/py.blood` has `get`, `[]`, `len`, `<` and `sorted` with Python's exceptions.
+- Project files edited by hand hold values of any type: `kit/py.blood` has `kit.get`, `kit.member`, `kit.size`, `kit.less`, `kit.sorted_by` and the rest with Python's exceptions.
 - `blood guide TOPIC` explains the language; compiler messages say how to fix things.
+- A closure type can only forward an open failure row (`fails E`): a callback that returns `Result<T, Fail>` and a generic `<E>` over the other failures in it is how `kit.start` lets a body fail with its own `kit.Fail` values. A named `fn` can't be passed where a closure is expected; write `{ x => f(x) }`.
+- Testing `kit.start`: `provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test }`, set the arguments with `std.sys.Env.Test.push_arg("...")` and read `std.sys.Stdio.Capture.stdout_text()` / `stderr_text()`; `kit/start_tests.blood` does it.
 
 ## Compiled programs
 

@@ -76,6 +76,14 @@ pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.
     let top = spec.nodes[0]
     let given: Vec<str> = []
     let (root, rest) = level(spec, top, argv, mut given)?
+    // A program that is one command and not a group: everything parsed is already the root command's.
+    if !top.group {
+        inv.root = root.clone()
+        inv.args = move root
+        inv.given = move given
+        inv.rest = move rest
+        return inv
+    }
     inv.root = move root
     if rest.is_empty() { return inv }
     // Click finds the first command word before it runs the root callback; from there on errors wait for `ready`.
@@ -184,7 +192,11 @@ priv fn scan(spec: Spec, node: Node, argv: Vec<str>) -> Level fails { Exit } {
         let inline: Option<str> = .None
         if (try arg.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = .Some(p.after.clone()) }
         let short = !arg.starts_with("--") && name.char_count() == 2
-        if !short && node.help_opts.contains(name) { lv.help = true; continue }
+        if !short && node.help_opts.contains(name) {
+            if inline is .Some(_) { fail bare("Option ${str_repr(name)} does not take a value.") }
+            lv.help = true
+            continue
+        }
         if !short && find_option(node, name) is .Some(hit) {
             let (i, on) = hit
             if takes_value(node.params[i]) {
@@ -305,7 +317,7 @@ priv fn value_of(spec: Spec, node: Node, p: Param, index: u64, hits: Vec<Hit>, t
     if p.envvar is .Some(name) {
         if std.sys.Env.var(name) is .Some(v) {
             if !v.is_empty() {
-                if p.is_flag { return boolean(is_yes(std.text.lower(v))) }
+                if p.is_flag { return boolean(is_yes(lower(v.trim()))) }
                 if !p.multiple { return convert(spec, node, p, v)? }
                 let items: Vec<Value> = []
                 for w in std.text.split_whitespace(v) { items.push(convert(spec, node, p, w)?) }
@@ -337,13 +349,13 @@ priv fn convert(spec: Spec, node: Node, p: Param, s: str) -> Value needs { std.s
         return float(v)
     }
     if p.ty == "Bool" {
-        let low = std.text.lower(s.trim())
+        let low = lower(s.trim())
         if is_yes(low) { return boolean(true) }
         if low.is_empty() || low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return boolean(false) }
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not a valid boolean. Recognized values: '', '0', '1', 'f', 'false', 'n', 'no', 'off', 'on', 't', 'true', 'y', 'yes'")
     }
     if p.ty == "Choice" {
-        for c in p.choices { if c == s || (!p.case_sensitive && std.text.lower(c) == std.text.lower(s)) { return text(c) } }
+        for c in p.choices { if c == s || (!p.case_sensitive && casefold(c) == casefold(s)) { return text(c) } }
         let all = std.text.join(p.choices.map({ c => str_repr(c) }), ", ")
         fail usage(node, spec, "Invalid value for ${p.hint}: ${str_repr(s)} is not ${if p.choices.len() == 1 { "" } else { "one of " }}$all.")
     }

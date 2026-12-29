@@ -8,7 +8,7 @@ const TRAJECTORY_PROTOCOL: str = "preview-trajectory/v1"
 fn slug(s: str) -> str {
     let out = ""
     let gap = false
-    let low = std.text.lower(if s.is_empty() { "preview" } else { s.trim() })
+    let low = lower(if s.is_empty() { "preview" } else { s.trim() })
     for c in low.chars() {
         if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
             if gap && !out.is_empty() { out.push("-") }

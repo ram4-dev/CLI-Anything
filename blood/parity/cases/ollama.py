@@ -17,5 +17,9 @@ CASES = [
         + [H + ["generate", "chat", "-m", "eandm", "--message", "user:hi"], ["--json"] + H + ["generate", "chat", "-m", "eandm", "--message", "user:hi"], H + ["generate", "chat", "-m", "cherr", "--message", "user:hi"], ["--json"] + H + ["generate", "chat", "-m", "cherr", "--message", "user:hi"], H + ["generate", "chat", "-m", "bjson", "--message", "user:hi"], H + ["generate", "chat", "-m", "nel", "--message", "user:hi"]]),
     ("embed", both("embed", "text", "-m", "x", "-i", "a") + both("embed", "text", "-m", "x", "-i", "a", "-i", "b")),
     ("session", both("session", "status") + both("session", "history")),
+    # `sys.stdout.write` in Python, not `click.echo`: terminal codes that come with the tokens are kept.
+    ("terminal codes in the answer", [H + ["generate", "text", "-m", "ansi", "-p", "x"], ["--json", *H, "generate", "text", "-m", "ansi", "-p", "x"],
+        H + ["generate", "chat", "-m", "ansi", "--message", "user:x"], ["--json", *H, "generate", "chat", "-m", "ansi", "--message", "user:x"],
+        H + ["generate", "text", "-m", "ansi", "-p", "x", "--no-stream"], H + ["model", "show", "ansi"], H + ["model", "pull", "ansi", "--no-stream"]]),
     ("server down", [["--host", "http://127.0.0.1:1", "model", "list"], ["--json", "--host", "http://127.0.0.1:1/", "model", "list"], ["--json", "--host", "http://127.0.0.1:1", "model", "rm", "x"]]),
 ]

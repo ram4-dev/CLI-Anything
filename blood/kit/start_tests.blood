@@ -1,0 +1,184 @@
+namespace kit
+
+/// A tiny spec with a `--json` flag and two commands.
+const SPEC_S: str = r#"{"prog": "p", "nodes": [
+  {"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"],
+   "params": [{"name": "use_json", "kind": "option", "opts": ["--json"], "off": [], "flag": "use_json", "ty": "Bool", "required": false, "default": null, "multiple": false, "nargs": 1, "is_flag": true, "count": false, "hint": "", "missing": "", "choices": [], "case_sensitive": true}]},
+  {"path": "boom", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p boom", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []},
+  {"path": "bye", "group": false, "hidden": false, "help": "", "help_text": "", "usage": "Usage: p bye", "no_args": false, "alone": false, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+
+fn answer(inv: Invocation, js: bool) -> Result<Outcome, Fail> {
+    if inv.path == "boom" { return .Err(value_error("mal")) }
+    if inv.path == "bye" { return .Ok(Outcome.Leave { exit: Exit { code: 3, out: "chau\n" } }) }
+    if js { return .Ok(Outcome.Done { out: "{\"ok\": true}\n" }) }
+    .Ok(Outcome.Done { out: "hola\n" })
+}
+
+/// Runs the startup over a captured stdout and stderr: (exit code, stdout, stderr).
+fn boot_out(n: Naming) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => answer(inv, js) })
+    (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+}
+
+test "answers, json and leave through the common start" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json" }
+        let (code, out, err) = boot_out(n)
+        assert code == 0 && out == "hola\n" && err == ""
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.push_arg("--json")
+        let (jcode, jout, _) = boot_out(n)
+        assert jcode == 0 && jout == "{\"ok\": true}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("bye")
+        let (bcode, bout, _) = boot_out(n)
+        assert bcode == 3 && bout == "chau\n"
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "a failure is reported in JSON or as an Error line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json", renames: [("ValueError", "validation")] }
+        std.sys.Env.Test.push_arg("boom")
+        let (code, _, err) = boot_out(n)
+        assert code == 1 && err == "Error: mal\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("--json")
+        std.sys.Env.Test.push_arg("boom")
+        let (jcode, jout, _) = boot_out(n)
+        assert jcode == 1 && jout == "{\"error\": \"mal\", \"type\": \"validation\"}\n"
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "a bad command line leaves with the usage error before the body runs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("nope")
+        let (code, out, err) = boot_out(Naming { json_flag: "use_json" })
+        assert code == 2 && out == "" && err.contains("No such command 'nope'.")
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "raw output keeps its terminal codes, echo output drops them" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let n = Naming { json_flag: "use_json" }
+        let code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "\x1b[32mverde\x1b[0m\n", raw: "\x1b[31mrojo\x1b[0m", err: "aviso\n" }) } })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "verde\n\x1b[31mrojo\x1b[0m"
+        assert std.sys.Stdio.Capture.stderr_text()? == "aviso\n"
+    }
+}
+
+test "the envelope says unexpected and a traceback when asked" {
+    let e = Fail { kind: "MemoryError", message: "sin luz" }
+    assert error_lines(Naming { json_flag: "j" }, e, false) == ("", "Unexpected error: sin luz\n")
+    assert error_lines(Naming { json_flag: "j" }, e, true) == ("{\"error\": \"sin luz\", \"type\": \"unexpected\"}\n", "")
+    assert error_lines(Naming { json_flag: "j", traceback: true }, Fail { kind: "KeyError", message: "'k'" }, false) == ("", "Traceback (most recent call last):\nKeyError: 'k'\n")
+    assert error_lines(Naming { json_flag: "j", traceback: true }, Fail { kind: "TimeoutExpired", message: "x" }, true) == ("", "Traceback (most recent call last):\nsubprocess.TimeoutExpired: x\n")
+    assert error_lines(Naming { json_flag: "j", traceback: true, keep: ["FileNotFoundError"] }, Fail { kind: "FileNotFoundError", message: "no" }, false) == ("", "Error: no\n")
+    assert error_lines(Naming { json_flag: "j", keep_all: true }, Fail { kind: "ValueError", message: "mal" }, true) == ("{\"error\": \"mal\", \"type\": \"ValueError\"}\n", "")
+    assert error_lines(Naming { json_flag: "j", renames: [("RuntimeError", "runtime_error")] }, runtime_error("x"), true) == ("{\"error\": \"x\", \"type\": \"runtime_error\"}\n", "")
+}
+
+/// A Stdio whose stderr writes fail with `kind`; stdout works and stores nothing here.
+priv layer ErrFail(kind: std.sys.IoKind): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } { fail std.sys.io(kind, "<stderr>") }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+fn code_of(kind: std.sys.IoKind, stderr: bool) -> u8 { write_code(kind, stderr) }
+
+test "a failed write to stdout exits 120 on a full disk and 1 on a closed pipe, never 0 or the command's code" {
+    let n = Naming { json_flag: "use_json" }
+    let full = std.sys.IoKind.Other { code: 28 }
+    assert code_of(full, false) == 120 && code_of(.BrokenPipe, false) == 1
+    assert code_of(full, true) == 120 && code_of(.BrokenPipe, true) == 120
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full } {
+        let out_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "hola\n" }) } })
+        assert out_code == 120
+        let raw_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { raw: "x\n" }) } })
+        assert raw_code == 120
+        let c3 = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "x", code: 3 }) } })
+        assert c3 == 120
+        let leave_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Leave { exit: Exit { code: 2, out: "chau\n" } }) } })
+        assert leave_code == 120
+        // stderr is another descriptor and still works: a warning-only Done keeps its code, an error prints and exits 1.
+        let warn = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { err: "aviso\n", code: 4 }) } })
+        assert warn == 4
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 1
+        let echo_kind = try { echo("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .Other { "other" } else { "other-kind" } }
+        assert echo_kind == "other"
+        let raw_kind = try { write_raw("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .Other { "other" } else { "other-kind" } }
+        assert raw_kind == "other"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.BrokenPipe } {
+        let out_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { out: "hola\n" }) } })
+        assert out_code == 1
+        let raw_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done { raw: "x\n" }) } })
+        assert raw_code == 1
+        let leave_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Leave { exit: Exit { code: 2, out: "chau\n" } }) } })
+        assert leave_code == 1
+        let echo_kind = try { echo("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert echo_kind == "pipe"
+        let raw_kind = try { write_raw("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert raw_kind == "pipe"
+        // An error with stdout closed writes stderr, which works, and keeps 1.
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 1
+    }
+}
+
+test "a failed write to stderr exits 120, for a full disk and for a closed pipe too" {
+    let n = Naming { json_flag: "use_json" }
+    provide { std.sys.MemFs, std.sys.Env.Test, ErrFail(.Other { code: 28 }) } {
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 120
+        std.sys.Env.Test.push_arg("nope")
+        let usage = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Ok(Outcome.Done {}) } })
+        assert usage == 120
+        std.sys.Env.Test.clear_args()
+        // With --json an error is printed on stdout, which works and keeps 1.
+        std.sys.Env.Test.push_arg("--json")
+        let json_err = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert json_err == 1
+        std.sys.Env.Test.clear_args()
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, ErrFail(.BrokenPipe) } {
+        let err_code = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert err_code == 120
+        let echo_kind = try { echo_err("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
+        assert echo_kind == "pipe"
+    }
+    // A failed write from an error reported as JSON (stdout) is 120 on a full disk, 1 on a closed pipe.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full } {
+        std.sys.Env.Test.push_arg("--json")
+        let json_full = start(SPEC_S, n, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert json_full == 120
+        std.sys.Env.Test.clear_args()
+    }
+}
+
+test "a kept or renamed class covers its Python subclasses, as except does" {
+    let n = Naming { json_flag: "j", keep: ["ValueError", "IndexError"] }
+    assert error_lines(n, Fail { kind: "JSONDecodeError", message: "x" }, false) == ("", "Error: x\n")
+    assert error_lines(n, Fail { kind: "UnicodeDecodeError", message: "x" }, true) == ("{\"error\": \"x\", \"type\": \"UnicodeDecodeError\"}\n", "")
+    let n2 = Naming { json_flag: "j", keep: ["OSError"] }
+    assert Naming.label(n2, "FileNotFoundError") == ("FileNotFoundError", true)
+    assert Naming.label(n2, "PermissionError") == ("PermissionError", true)
+    assert Naming.label(n2, "IsADirectoryError") == ("IsADirectoryError", true)
+    assert Naming.label(n2, "TimeoutExpired") == ("unexpected", false)
+    let n3 = Naming { json_flag: "j", renames: [("ValueError", "validation")] }
+    assert Naming.label(n3, "JSONDecodeError") == ("validation", true)
+    assert Naming.label(n3, "UnicodeDecodeError") == ("validation", true)
+    assert Naming.label(Naming { json_flag: "j", keep: ["Exception"] }, "KeyError") == ("KeyError", true)
+    assert Naming.label(Naming { json_flag: "j" }, "FileNotFoundError") == ("unexpected", false)
+    assert Naming.label(Naming { json_flag: "j", traceback: true }, "KeyError") == ("unexpected", false)
+}

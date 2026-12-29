@@ -67,54 +67,53 @@ fn run(inv: kit.Invocation, js: bool, mut sh: Shell) -> Printed needs { std.sys.
     }
 }
 
-/// One JSON line on stdout, or the bare message on stderr.
-fn report(message: str, kind: str, before: str, js: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if js { kit.echo("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(kind))]))}\n")? }
-    else { kit.echo_err("$before$message\n")? }
+/// One JSON line on stdout, or the bare message on stderr, under a label of this harness's own.
+fn lines(message: str, kind: str, before: str, js: bool) -> (str, str) {
+    if js { ("${kit.dumps(kit.dict([("error", kit.text(message)), ("type", kit.text(kind))]))}\n", "") }
+    else { ("", "$before$message\n") }
+}
+
+/// Everything main does once the command line is parsed: the dependency check, the daemon, the command.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let argv = std.os.args()
+    // Click only knows a command's --help after this, so Python skips the check when it's anywhere.
+    if !argv.contains("--help") && !argv.contains("--version") {
+        let missing = unavailable()
+        if !missing.is_empty() {
+            let (out, err) = lines(missing, "dependency_error", "Error: ", js)
+            if js { return .Ok(kit.Outcome.Done { out, code: 1 }) }
+            // The error on stderr comes first, then the hint on stdout, as Python prints them.
+            try { kit.echo_err(err)? } catch { std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind, true) }) }
+            return .Ok(kit.Outcome.Done { out: "\nInstall DOMShell Chrome extension:\n  https://chromewebstore.google.com/detail/domshell\n", code: 1 })
+        }
+    }
+    let sh = Shell.new()
+    defer Shell.close(move sh)
+    if inv.root.at("use_daemon").truthy() {
+        try {
+            Shell.start_daemon(mut sh)?
+            if !js { try { kit.echo("Daemon mode: persistent MCP connection active\n")? } catch { std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind) }) } }
+        } catch {
+            kit.Fail { message, .. } => {
+                let (out, err) = lines(message, "daemon_error", "Daemon start failed: ", js)
+                try { kit.echo(out)? } catch { std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind) }) }
+                try { kit.echo_err(err)? } catch { std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind, true) }) }
+                if !js { try { kit.echo_err("Falling back to per-command mode\n")? } catch { std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind, true) }) } }
+            },
+        }
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        let printed = run(inv, js, mut sh)?
+        .Ok(kit.Outcome.Done { out: printed.out, err: printed.err })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try {
-            let argv = std.os.args()
-            let inv = kit.parse(SPEC, argv)?
-            let js = inv.root.at("use_json").truthy()
-            // Click only knows a command's --help after this, so Python skips the check when it's anywhere.
-            if !argv.contains("--help") && !argv.contains("--version") {
-                let missing = unavailable()
-                if !missing.is_empty() {
-                    report(missing, "dependency_error", "Error: ", js)?
-                    if !js { std.sys.Stdio.write_out("\nInstall DOMShell Chrome extension:\n  https://chromewebstore.google.com/detail/domshell\n")? }
-                    return 1
-                }
-            }
-            let sh = Shell.new()
-            defer Shell.close(move sh)
-            if inv.root.at("use_daemon").truthy() {
-                try {
-                    Shell.start_daemon(mut sh)?
-                    if !js { std.sys.Stdio.write_out("Daemon mode: persistent MCP connection active\n")? }
-                } catch {
-                    kit.Fail { message, .. } => {
-                        report(message, "daemon_error", "Daemon start failed: ", js)?
-                        if !js { std.sys.Stdio.eprintln("Falling back to per-command mode") }
-                    },
-                    _ => ?,
-                }
-            }
-            inv.ready()?
-            try {
-                let printed = run(inv, js, mut sh)?
-                kit.echo(printed.out)?
-                kit.echo_err(printed.err)?
-                0
-            } catch {
-                kit.Fail { kind, message } => { report(message, if kind == "RuntimeError" { "runtime_error" } else { kind }, "Error: ", js)?; 1 },
-                _ => ?,
-            }
-        } catch {
-            kit.Exit { code, out, err } => kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }),
-            std.sys.IoError { .. } => 1,
-        }
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

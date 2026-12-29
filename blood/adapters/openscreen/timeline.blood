@@ -3,15 +3,15 @@ namespace openscreen
 
 /// `sorted(editor.get(key, []), key=startMs)`
 fn list_regions(s: Session, key: str) -> kit.Value fails { kit.Fail } {
-    let regions = each(get(s.editor()?, key, kit.list([]))?)?
+    let regions = kit.each(kit.get(s.editor()?, key, kit.list([]))?)?
     let starts: Vec<kit.Value> = []
-    for r in regions { starts.push(member(r, "startMs")?) }
-    kit.list(sorted_by(regions, starts)?)
+    for r in regions { starts.push(kit.member(r, "startMs")?) }
+    kit.list(kit.sorted_by(regions, starts)?)
 }
 
 fn check_times(start: kit.Value, end: kit.Value) fails { kit.Fail } {
-    if less(start, kit.int(0))? { fail kit.value_error("start_ms must be >= 0, got ${kit.show(start)}") }
-    if !less(start, end)? { fail kit.value_error("end_ms (${kit.show(end)}) must be > start_ms (${kit.show(start)})") }
+    if kit.less(start, kit.int(0))? { fail kit.value_error("start_ms must be >= 0, got ${kit.show(start)}") }
+    if !kit.less(start, end)? { fail kit.value_error("end_ms (${kit.show(end)}) must be > start_ms (${kit.show(start)})") }
 }
 
 /// Appends a region made of an id, its times and `fields`, and returns it.
@@ -23,9 +23,9 @@ fn add_region(mut s: Session, key: str, prefix: str, inv: kit.Invocation, move f
     let made = kit.dict([("id", kit.text("${prefix}_${hex[0..8]}")), ("startMs", start), ("endMs", end)])
     for f in move fields { let (name, value) = move f; made.set(name, move value) }
     let ed = s.editor()?
-    if !(ed is .Dict(_)) { fail no_attribute(ed, "setdefault") }
+    if !(ed is .Dict(_)) { fail kit.no_attribute(ed, "setdefault") }
     let all = if ed.has(key) { ed.at(key) } else { kit.list([]) }
-    if !(all is .List(_)) { fail no_attribute(all, "append") }
+    if !(all is .List(_)) { fail kit.no_attribute(all, "append") }
     all.push(made.clone())
     ed.set(key, move all)
     s.data.set("editor", move ed)
@@ -35,7 +35,7 @@ fn add_region(mut s: Session, key: str, prefix: str, inv: kit.Invocation, move f
 fn add_zoom(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Random } fails { kit.Fail } {
     s.need_project()?
     let depth = inv.args.at("depth")
-    if less(depth, kit.int(1))? || less(kit.int(6), depth)? { fail kit.value_error("Invalid depth ${kit.show(depth)}. Valid: [1, 2, 3, 4, 5, 6]") }
+    if kit.less(depth, kit.int(1))? || kit.less(kit.int(6), depth)? { fail kit.value_error("Invalid depth ${kit.show(depth)}. Valid: [1, 2, 3, 4, 5, 6]") }
     if !unit(inv.float("focus_x")) || !unit(inv.float("focus_y")) { fail kit.value_error("Focus coordinates must be 0.0-1.0") }
     add_region(mut s, "zoomRegions", "zoom", inv, [("depth", depth), ("focus", kit.dict([("cx", inv.args.at("focus_x")), ("cy", inv.args.at("focus_y"))])), ("focusMode", inv.args.at("focus_mode"))])?
 }
@@ -62,11 +62,11 @@ fn add_text(mut s: Session, inv: kit.Invocation) -> kit.Value needs { std.sys.Ra
 /// Removes every region with that id. `what` names the kind in the error.
 fn remove_region(mut s: Session, key: str, what: str, id: str) -> kit.Value fails { kit.Fail } {
     let ed = s.editor()?
-    let regions = get(ed, key, kit.list([]))?
-    let _ = size(regions)?
-    let all = each(regions)?
+    let regions = kit.get(ed, key, kit.list([]))?
+    let _ = kit.size(regions)?
+    let all = kit.each(regions)?
     let kept: Vec<kit.Value> = []
-    for r in all { if member(r, "id")? != kit.text(id) { kept.push(r.clone()) } }
+    for r in all { if kit.member(r, "id")? != kit.text(id) { kept.push(r.clone()) } }
     if kept.len() == all.len() { fail kit.value_error("$what not found: $id") }
     ed.set(key, kit.list(move kept))
     s.data.set("editor", move ed)
