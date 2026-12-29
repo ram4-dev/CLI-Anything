@@ -115,6 +115,12 @@ pub fn read(path: str) -> Archive needs { std.sys.Fs } fails { Error } {
 }
 
 pub fn read_with(path: str, limits: Limits) -> Archive needs { std.sys.Fs } fails { Error } {
+    // Check the size before reading so a multi-GB file fails with LargeZipFile instead of
+    // exhausting memory inside `Fs.read`.
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail io_error(e) }
+    if st.len > limits.max_archive_bytes {
+        fail Error { kind: "LargeZipFile", message: "ZIP is ${st.len} bytes; pkg/zip reads at most ${limits.max_archive_bytes}" }
+    }
     let data = std.sys.Fs.read(path) catch { e => fail io_error(e) }
     from_bytes_with(data, limits)?
 }
