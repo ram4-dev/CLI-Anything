@@ -213,3 +213,5 @@ ACCEPTED = {
     "live session with programs installed": EXTRA_START,
     "live poller": EXTRA_START,
 }
+
+IO = {"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}

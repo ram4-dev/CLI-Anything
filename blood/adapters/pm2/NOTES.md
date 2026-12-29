@@ -8,6 +8,13 @@
 | `--describe` | does not exist: exit 2, `No such option: --describe` | prints commands and parameters as JSON, exit 0 |
 | `logs flush ""` | `if name:` reads it as no name: flushes every process' logs, silently | refused with exit 1 and a line on stderr asking for a name or no argument; nothing is flushed. `logs flush` without a name still flushes all |
 
+### Error names
+
+- JSON flag: `--json` (root option `as_json`).
+- In JSON: none (no `except`: a failure is an uncaught traceback).
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr, also with `--json`.
+- In Python: the same.
+
 ## Defects kept for compatibility
 
 - `run_pm2` parses stdout as JSON only when `capture_json` is true and the exit code is 0; when the whole stdout

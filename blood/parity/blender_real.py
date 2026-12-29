@@ -4,8 +4,9 @@ then checks that each one finds the preview bundles the other made. Needs `blend
   tools/py.sh python parity/blender_real.py"""
 import json, os, pathlib, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'tools')); from py_iso import ensure; ensure()
+from tmpdir import mkdtemp
 ROOT = pathlib.Path(__file__).resolve().parent.parent; BLENDER = shutil.which("blender") or sys.exit("no blender on PATH")
-box = pathlib.Path(tempfile.mkdtemp(prefix="blender-real-", dir="/tmp")).resolve(); (box / "home").mkdir()
+box = pathlib.Path(mkdtemp("blender-real-")).resolve(); (box / "home").mkdir()
 env = {"PATH": f"{pathlib.Path(BLENDER).parent}:/usr/bin:/bin", "HOME": str(box / "home"), "TMPDIR": str(box), "LANG": "en_US.UTF-8", "PYTHONPATH": str(ROOT.parent / "blender/agent-harness"), "PYTHONDONTWRITEBYTECODE": "1"}
 CLI = {"python": [sys.executable, "-m", "cli_anything.blender.blender_cli"], "blood": [str(ROOT / "dist/cli-anything-blender")]}
 def cli(impl, *args, project="s.json"):
