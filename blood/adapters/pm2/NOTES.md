@@ -42,9 +42,13 @@ executable).
 **Other adapters that launch programs.** In this repo the same `std.sys` spawn is reached by `kit.run` and direct
 `spawn_io`/`spawn_stdin` calls. `intelwatch` (`npx`, `spawn_io`), `openscreen` (`ffmpeg`/`ffprobe`, `kit.run`),
 `drawio` (`draw.io`, `kit.run`), `browser` (`npx`, `kit.run`) and `blender` (`blender`, `kit.run`) are built on
-them; `dify-workflow` is not in `blood/adapters/` on this branch. Not probed one by one on macOS: the mechanism is
-the same `posix_spawnp` in `std.sys`, so they have the same hole. The fix belongs in `std.sys` (or `kit.run`),
-which is shared; it is tested and fixed once in `kit`, in another issue.
+them; `dify-workflow` is not in `blood/adapters/` on this branch. They were not probed one by one on macOS: the
+mechanism is the same `posix_spawnp` in `std.sys`, so by the code they have the same hole. Probing them and fixing
+it once in `kit` (or `std.sys`) is pending in #95.
+
+**One edge left here.** `exec_refusal` only checks that the interpreter exists and is executable, not that it can be
+loaded: a `#!` whose interpreter exists and is executable but can't be loaded is not detected. Read from the code,
+not probed on macOS; it goes to #95 as well.
 
 ## Environment and arguments that aren't UTF-8
 
