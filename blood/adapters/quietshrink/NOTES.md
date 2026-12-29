@@ -62,6 +62,25 @@
   crashes. `platform.machine()` and `platform.system()` are read at runtime (target OS plus `host_arch`).
 - `probe` prints `str(Path(...))` for the path (doubled slashes and `.` parts removed, `..` kept); copied.
 
+## Shared kit and gen_spec notes
+
+These come from `kit` or `tools/gen_spec.py`, not from this adapter, and are left as they are:
+
+- Click `Path` readability: `gen_spec.py` doesn't emit `readable` and `kit/click.blood` doesn't check it, so an
+  input without read permission is not rejected by the parser; the port passes that path to the child for
+  `compress` and `probe` without checking whether it can be read. No parity case covers it.
+- Arguments that aren't UTF-8: Blood gives the adapter text with U+FFFD in place of the bad bytes (Linux; pm2 notes
+  the same), so a path that doesn't exist can become another name and an output path can be renamed before it
+  reaches the script. The port uses the decoded strings, as every other adapter does.
+- `kit.which` (used by `compress` and `doctor`, and followed by `probe`'s own `PATH` scan): an empty entry in
+  `PATH` is the current folder in Python and is skipped here; without `PATH`, Python uses `/bin:/usr/bin` and
+  here nothing is found; a folder ending in `//` leaves a double slash in the path. The port doesn't change
+  `PATH` lookup.
+- JSON read and written with `kit.loads`, `kit.dumps` and `std.json`: a lone surrogate such as `\ud800` becomes
+  U+FFFD; 100,000 levels of nesting crashes Blood with SIGSEGV where Python raises `RecursionError`; integers
+  longer than 4,300 digits are accepted here where Python rejects them. The port adds no limit or conversion. A
+  real `quietshrink` or `ffprobe` doesn't produce any of these.
+
 ## Shared parser note
 
 Blood's shared click parser (`kit/click.blood`) does not reparse the rest as root options after a leading `--` at
@@ -80,6 +99,11 @@ hevc, with the same ffprobe output and sizes (28370 and 30118 bytes; the tiny cl
 overhead).
 
 Not tried: the real upstream bash `quietshrink` script (not installed; parity uses `parity/fake_quietshrink.py` and
-the real check above used the temporary stand-in), real screen recordings, and Linux (where `hevc_videotoolbox`
-does not exist and `doctor` reports it absent). The parity cases run the fake programs only, never an installed
-program, and use a temporary `HOME` and `TMPDIR`.
+the real check above used the temporary stand-in), real screen recordings, and Linux against real
+`quietshrink`/`ffprobe`/`ffmpeg` (where `hevc_videotoolbox` does not exist and `doctor` reports it absent). The
+parity cases run the fake programs only, never an installed program, and use a temporary `HOME` and `TMPDIR`.
+
+At commit `24e5cf45deacce4266ad8b726c7e6a7319c51ecf` on Linux x86-64, the output guards (existing output, same
+input by path, link or hard link, `--overwrite`), the Ctrl-C/output-closed/0.25 s grace behavior, the SIGTERM and
+SIGHUP temp-file cleanup and the broken-`ffprobe` lookup were checked only against `parity/fake_quietshrink.py` in
+the parity cases; the real thing was not retried after these changes.
