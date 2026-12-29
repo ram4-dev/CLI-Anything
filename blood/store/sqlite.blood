@@ -23,9 +23,6 @@ pub linear struct Db {
     priv path: str,
     priv immutable: bool,
     priv synthetic_savepoint: Option<str>,
-    /// A lock conflict was seen since the last commit on this connection; that commit pauses 2 ms
-    /// once in a file-backed rollback-journal database before the next statement.
-    priv pause_commit: bool,
     /// A WAL database in a folder that takes no new files and has no writable -wal/-shm pair:
     /// CPython's first statements fail as readonly, so this connection does the same.
     priv blocked_readonly: bool,
@@ -136,7 +133,7 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_failure(path, e, false) }
@@ -188,7 +185,7 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let image = if data.len() == 0 { empty_db_image() } else { data }
     let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
-    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, blocked_readonly: false }
 }
 
 /// Whether the folder of `path` may take a new file, asked to the OS for the real permission of
@@ -238,7 +235,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -278,7 +275,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: blocked }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
             },
             .Err(e) => {
                 // A readable database that cannot be opened for writing (a 0444 file) opens
@@ -288,7 +285,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
                     match attempt_ro {
                         .Ok(inner) => {
                             inner.set_busy_timeout(std.time.millis(timeout))
-                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: blocked }
+                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
                         },
                         .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) },
                     }
@@ -334,7 +331,7 @@ priv fn begin_immediate(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.sys.R
             .Ok(_) => return,
             .Err(e) => {
                 if e is .Busy && std.sys.Clock.now() < deadline {
-                    wait_busy(mut db, tries, deadline)
+                    retry_sleep(tries, deadline)
                     continue
                 }
                 fail map_error(mut db, "BEGIN", [], e, false)
@@ -371,10 +368,7 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error }
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "COMMIT")?
     match res {
-        .Ok(_) => {
-            db.synthetic_savepoint = .None
-            after_commit(mut db)
-        },
+        .Ok(_) => db.synthetic_savepoint = .None,
         .Err(e) => fail map_error(mut db, "COMMIT", [], e, true),
     }
 }
@@ -451,10 +445,6 @@ priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
     out
 }
 
-priv fn note_busy(mut db: Db) {
-    db.pause_commit = true
-}
-
 /// Whether the database header says WAL mode (write/read format version 2).
 priv fn header_is_wal(path: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
@@ -465,23 +455,6 @@ priv fn header_is_wal(path: str) -> bool needs { std.sys.Fs } {
     let b = buf.view_of()
     if b.len() < 20 { return false }
     b[18] == 2u8 && b[19] == 2u8
-}
-
-/// After a successful commit: a file-backed rollback-journal writer that hit a lock conflict since
-/// its last commit pauses 2 ms once, so SQLite's busy wait gets a turn; memory databases, WAL and
-/// writers with no conflict are not delayed.
-priv fn after_commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } {
-    if !db.pause_commit { return }
-    db.pause_commit = false
-    if !db.rw || db.immutable || db.path == ":memory:" { return }
-    if header_is_wal(db.path.clone()) { return }
-    std.sys.Clock.sleep(std.time.millis(2))
-}
-
-/// Sleep while retrying a busy statement and mark one pause after the next commit.
-priv fn wait_busy(mut db: Db, tries: u64, deadline: u64) needs { std.sys.Clock, std.sys.Random } {
-    note_busy(mut db)
-    retry_sleep(tries, deadline)
 }
 
 /// A short jittered nap before retrying a busy statement: 1 to 4 ms for the first tries, then
@@ -644,7 +617,7 @@ priv fn begin_implicit_error(mut db: Db) needs { std.sys.Fs, std.sys.Clock, std.
             .Ok(_) => return,
             .Err(e) => {
                 if e is .Busy && std.sys.Clock.now() < deadline {
-                    wait_busy(mut db, tries, deadline)
+                    retry_sleep(tries, deadline)
                     continue
                 }
                 fail map_error(mut db, "BEGIN", [], e, false)
@@ -732,7 +705,6 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
             match done {
                 .Ok(_) => {
                     db.synthetic_savepoint = .None
-                    after_commit(mut db)
                     return Exec { rows: [], changes: -1, last_insert_rowid: db.last_insert_rowid() }
                 },
                 .Err(e) => fail map_error(mut db, sql, params, e, true),
@@ -768,7 +740,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                 .Ok(_) => (),
                 .Err(e) => {
                     if e is .Busy && std.sys.Clock.now() < deadline {
-                        wait_busy(mut db, tries, deadline)
+                        retry_sleep(tries, deadline)
                         continue
                     }
                     fail map_error(mut db, "BEGIN", [], e, false)
@@ -787,7 +759,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                         if e is .Busy && !db.inner.is_poisoned() {
                             shared_rollback(mut db)
                             if std.sys.Clock.now() < deadline {
-                                wait_busy(mut db, tries, deadline)
+                                retry_sleep(tries, deadline)
                                 continue
                             }
                             fail Error { kind: "OperationalError", message: "database is locked" }
@@ -806,7 +778,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                     if e is .Busy && !db.inner.is_poisoned() {
                         shared_rollback(mut db)
                         if std.sys.Clock.now() < deadline {
-                            wait_busy(mut db, tries, deadline)
+                            retry_sleep(tries, deadline)
                             continue
                         }
                         fail Error { kind: "OperationalError", message: "database is locked" }
@@ -907,7 +879,7 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
                     return Exec { rows: done_rows, changes: -1, last_insert_rowid: db.inner.last_insert_rowid() }
                 }
                 if std.sys.Clock.now() < deadline {
-                    wait_busy(mut db, tries, deadline)
+                    retry_sleep(tries, deadline)
                     continue
                 }
                 match retryable {
@@ -935,9 +907,6 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
         .Ok(_) => {
             if first == "COMMIT" || first == "END" || (first == "ROLLBACK" && !has_word(toks.clone(), "TO")) {
                 db.synthetic_savepoint = .None
-            }
-            if first == "COMMIT" || first == "END" || (first == "RELEASE" && !db.in_transaction()) {
-                after_commit(mut db)
             }
             Exec { rows: [], changes: -1, last_insert_rowid: db.inner.last_insert_rowid() }
         },

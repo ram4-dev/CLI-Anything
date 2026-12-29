@@ -688,7 +688,7 @@ priv fn map_error(mut db: Db, sql: str, params: Vec<kit.Value>, e: bsqlite.Error
         .Constraint => map_constraint(mut db, sql, toks, params),
         .Ambiguous => Error { kind: "OperationalError", message: ambiguous_message(mut db, toks) },
         .Unsupported => Error { kind: "OperationalError", message: unsupported_message(sql, toks) },
-        .Busy => { note_busy(mut db); Error { kind: "OperationalError", message: "database is locked" } },
+        .Busy => Error { kind: "OperationalError", message: "database is locked" },
         .Io => Error { kind: "OperationalError", message: "disk I/O error" },
         .Full => Error { kind: "OperationalError", message: "database or disk is full" },
         .InvalidHeader => Error { kind: "DatabaseError", message: "file is not a database" },
