@@ -1,0 +1,546 @@
+/// cli-anything-seaclip: issues, agents, pipelines and schedules over SeaClip-Lite's HTTP API and SQLite file.
+namespace seaclip
+
+const VERSION: str = "1.0.0"
+const DEFAULT_URL: str = "http://127.0.0.1:5200"
+const DB_MISSING: str = "SEACLIP_DB environment variable is required for direct database queries. Set it to the path of your SeaClip-Lite seaclip.db file."
+
+// ReplSkin colors, used only when stdout is a terminal and NO_COLOR is unset, as in Python.
+const RESET: str = "\x1b[0m"
+const BOLD: str = "\x1b[1m"
+const CYAN: str = "\x1b[38;5;80m"
+const ACCENT: str = "\x1b[38;5;75m"
+const WHITE: str = "\x1b[97m"
+const GRAY: str = "\x1b[38;5;245m"
+const DARK_GRAY: str = "\x1b[38;5;240m"
+const LIGHT_GRAY: str = "\x1b[38;5;250m"
+const GREEN: str = "\x1b[38;5;78m"
+const RED: str = "\x1b[38;5;196m"
+const BLUE: str = "\x1b[38;5;75m"
+
+fn color_on() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return false }
+    let no_color = std.sys.Env.var("NO_COLOR") ?? ""
+    if !no_color.is_empty() { return false }
+    let no_color2 = std.sys.Env.var("CLI_ANYTHING_NO_COLOR") ?? ""
+    if !no_color2.is_empty() { return false }
+    true
+}
+
+fn c(code: str, text: str, colored: bool) -> str {
+    if colored { "$code$text$RESET" } else { text.clone() }
+}
+
+fn skin_success(message: str, colored: bool) -> str {
+    let icon = c("$GREEN$BOLD", "✓", colored)
+    let body = c(GREEN, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_error(message: str, colored: bool) -> str {
+    let icon = c("$RED$BOLD", "✗", colored)
+    let body = c(RED, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_info(message: str, colored: bool) -> str {
+    let icon = c(BLUE, "●", colored)
+    let body = c(LIGHT_GRAY, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_status(label: str, value: str, colored: bool) -> str {
+    let lbl = c(GRAY, "  $label:", colored)
+    let val = c(WHITE, " $value", colored)
+    "$lbl$val\n"
+}
+
+fn skin_section(title: str, colored: bool) -> str {
+    let out = "\n"
+    out.push("  ${c("$ACCENT$BOLD", title, colored)}\n")
+    let rule = std.text.repeat("─", title.char_count())
+    out.push("  ${c(DARK_GRAY, rule, colored)}\n")
+    out
+}
+
+fn skin_status_block(pairs: Vec<(str, str)>, title: str, colored: bool) -> str {
+    let out = if title.is_empty() { "" } else { skin_section(title, colored) }
+    let max_key: u64 = 0
+    for p in pairs { let n = p.0.char_count(); if n > max_key { max_key = n } }
+    for p in pairs {
+        let padn = max_key - p.0.char_count()
+        let lbl = c(GRAY, "  ${p.0}${std.text.repeat(" ", padn)}", colored)
+        let val = c(WHITE, "  ${p.1}", colored)
+        out.push("$lbl$val\n")
+    }
+    out
+}
+
+fn pad_cell(text: str, width: u64) -> str {
+    let t = kit.first_chars(text, width)
+    let n = t.char_count()
+    if n >= width { t } else { "$t${std.text.repeat(" ", width - n)}" }
+}
+
+fn skin_table(headers: Vec<str>, rows: Vec<Vec<str>>, colored: bool) -> str {
+    if headers.is_empty() { return "" }
+    let widths: Vec<u64> = []
+    for h in headers {
+        let n = h.char_count()
+        widths.push(if n > 40u64 { 40u64 } else { n })
+    }
+    for row in rows {
+        for i in 0..row.len() {
+            if i < widths.len() {
+                let n = row[i].char_count()
+                let capped = if n > 40u64 { 40u64 } else { n }
+                if capped > widths[i] { widths[i] = capped }
+            }
+        }
+    }
+    let header_cells: Vec<str> = []
+    for i in 0..headers.len() {
+        header_cells.push(c("$CYAN$BOLD", pad_cell(headers[i], widths[i]), colored))
+    }
+    let sep = c(DARK_GRAY, " │ ", colored)
+    let out = "  ${std.text.join(header_cells, sep)}\n"
+    let dashes: Vec<str> = []
+    for w in widths { dashes.push(std.text.repeat("─", w)) }
+    let scope = std.text.join(dashes, "───")
+    out.push("  ${c(DARK_GRAY, scope, colored)}\n")
+    for row in rows {
+        let cells: Vec<str> = []
+        for i in 0..row.len() {
+            if i < widths.len() {
+                cells.push(c(LIGHT_GRAY, pad_cell(row[i], widths[i]), colored))
+            }
+        }
+        out.push("  ${std.text.join(cells, sep)}\n")
+    }
+    out
+}
+
+fn json_out(v: kit.Value) -> kit.Outcome { kit.Outcome.Done { out: kit.render(v, "", true) } }
+
+fn err_out(message: str, as_json: bool, what: str, colored: bool) -> kit.Outcome {
+    if as_json {
+        let d = kit.dict([("error", kit.text(message))])
+        kit.Outcome.Done { out: "${kit.dumps(d)}\n", code: 1 }
+    } else {
+        kit.Outcome.Done { err: skin_error("$what: $message", colored), code: 1 }
+    }
+}
+
+fn rstrip_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") && !out.is_empty() { out = out[0..out.len() - 1u64].clone() }
+    out
+}
+
+fn base_url_of(inv: kit.Invocation) -> str needs { std.sys.Env } {
+    let env = std.sys.Env.var("SEACLIP_URL") ?? ""
+    let fallback = if env.is_empty() { DEFAULT_URL } else { env }
+    let root_url = inv.root.at("url")
+    let chosen = match root_url {
+        .Str(u) => if u.is_empty() { fallback } else { u.clone() },
+        _ => fallback,
+    }
+    rstrip_slash(chosen)
+}
+
+fn db_path() -> Option<str> needs { std.sys.Env } {
+    let p = std.sys.Env.var("SEACLIP_DB") ?? ""
+    if p.is_empty() { .None } else { .Some(p) }
+}
+
+// ── requests-style error text for a failed connection ────────────────────────
+
+fn quote_plus(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+fn query_string(params: kit.Value) -> str {
+    match params {
+        .Dict(d) => {
+            let parts: Vec<str> = []
+            for i in 0..d.keys.len() {
+                let v = d.values[i].clone()
+                let rendered = match v {
+                    .Str(s) => s,
+                    other => kit.show(other),
+                }
+                parts.push("${quote_plus(d.keys[i])}=${quote_plus(rendered)}")
+            }
+            std.text.join(parts, "&")
+        },
+        _ => "",
+    }
+}
+
+fn split_base(base: str) -> (str, str, str, str) {
+    let scheme = "http"
+    let rest = base.clone()
+    if (try base.split_once("://")) is .Ok(p) {
+        scheme = p.before.clone()
+        rest = p.after.clone()
+    }
+    let end = rest.len()
+    for sep in ["/", "?", "#"] {
+        if (try rest.find(sep)) is .Ok(at) { if at < end { end = at } }
+    }
+    let authority = rest[0..end].clone()
+    let prefix = rest[end..rest.len()].clone()
+    let hostport = authority.clone()
+    if (try authority.rsplit_once("@")) is .Ok(p) { hostport = p.after.clone() }
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let host = hostport.clone()
+    let port = default_port.clone()
+    if hostport.starts_with("[") {
+        if (try hostport.find("]")) is .Ok(close) {
+            host = hostport[0..close + 1u64].clone()
+            if close + 1u64 < hostport.len() && hostport.byte(close + 1u64) == ':' {
+                port = hostport[close + 2u64..hostport.len()].clone()
+            }
+        }
+    } else if (try hostport.rsplit_once(":")) is .Ok(p) {
+        host = p.before.clone()
+        port = p.after.clone()
+    }
+    (scheme, host, port, prefix)
+}
+
+fn transport_fail(e: net.Error, base: str, path: str, params: kit.Value) -> kit.Fail {
+    let (scheme, host, port, prefix) = split_base(base)
+    let q = query_string(params)
+    let fullpath = if q.is_empty() { "$prefix$path" } else { "$prefix$path?$q" }
+    let pool = if scheme == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    let conn = if scheme == "https" { "HTTPSConnection" } else { "HTTPConnection" }
+    match e {
+        net.Error.Connect { detail } => {
+            if detail.contains("Connection refused") {
+                let errno: i64 = if std.os.target() is .MacOs { 61i64 } else { 111i64 }
+                return kit.Fail {
+                    kind: "ConnectionError",
+                    message: "$pool(host='$host', port=$port): Max retries exceeded with url: $fullpath (Caused by NewConnectionError(\"$conn(host='$host', port=$port): Failed to establish a new connection: [Errno $errno] Connection refused\"))",
+                }
+            }
+            kit.Fail {
+                kind: "ConnectionError",
+                message: "$pool(host='$host', port=$port): Max retries exceeded with url: $fullpath (Caused by NewConnectionError(\"$conn(host='$host', port=$port): Failed to establish a new connection: $detail\"))",
+            }
+        },
+        net.Error.Timeout => kit.Fail {
+            kind: "ReadTimeout",
+            message: "$pool(host='$host', port=$port): Read timed out. (read timeout=30)",
+        },
+        net.Error.Other { detail } => kit.Fail { kind: "RequestException", message: detail.clone() },
+    }
+}
+
+fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let reply = match (try net.send(net.Request {
+        method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
+    })) {
+        .Ok(r) => r,
+        .Err(e) => fail transport_fail(e, base, path, params),
+    }
+    match (try reply.raise_for_status()) {
+        .Ok(_) => (),
+        .Err(f) => fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() },
+    }
+    match (try reply.json()) {
+        .Ok(v) => v,
+        .Err(f) => fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() },
+    }
+}
+
+// ── SQLite reads ─────────────────────────────────────────────────────────────
+
+fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    let path = match db_path() {
+        .Some(p) => p,
+        .None => fail kit.runtime_error(DB_MISSING),
+    }
+    if kit.is_dir(path) { fail kit.Fail { kind: "OperationalError", message: "disk I/O error" } }
+    let db = match (try store.sqlite.open(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+    let rows = match (try db.query(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            store.sqlite.Db.close(move db)
+            fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() }
+        },
+    }
+    store.sqlite.Db.close(move db)
+    let items: Vec<kit.Value> = []
+    for row in rows { items.push(kit.Value.Dict { dict: row.clone() }) }
+    kit.list(move items)
+}
+
+fn list_agents() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    query_db("SELECT name, role, status, current_issue_id, last_completed_at, last_error, updated_at FROM agents ORDER BY created_at", [])?
+}
+
+fn list_schedules() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    query_db("SELECT id, repo, enabled, interval_minutes, target_column, auto_pipeline, pipeline_mode, ai_mode, last_synced_at, issues_synced FROM schedule_configs ORDER BY id", [])?
+}
+
+fn list_activity(limit: i64) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    let lim: i64 = if limit == 0 { 20 } else { limit }
+    query_db("SELECT event_type, summary, created_at FROM activity_log ORDER BY created_at DESC LIMIT ?", [kit.int(lim)])?
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+fn text_at(v: kit.Value, key: str, fallback: str) -> str fails { kit.Fail } {
+    kit.show(kit.get(v, key, kit.text(fallback))?)
+}
+
+fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { kit.Fail } {
+    let base = base_url_of(inv)
+    match inv.path {
+        "server health" => {
+            let result = match (try api(base, "GET", "/health", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Health check failed", colored),
+            }
+            if as_json { return json_out(result) }
+            let out = skin_success("SeaClip-Lite backend is healthy", colored)
+            if result is .Dict(d) {
+                for i in 0..d.keys.len() {
+                    out.push(skin_status(d.keys[i], kit.show(d.values[i]), colored))
+                }
+            }
+            kit.Outcome.Done { out: out }
+        },
+        "issue list" => {
+            let d = kit.Dict.new()
+            let status = inv.text("status")
+            if !status.is_empty() { d.set("status", kit.text(status)) }
+            let priority = inv.text("priority")
+            if !priority.is_empty() { d.set("priority", kit.text(priority)) }
+            let search = inv.text("search")
+            if !search.is_empty() { d.set("search", kit.text(search)) }
+            match inv.opt_int("limit") {
+                .Some(n) => if n != 0 { d.set("limit", kit.int(n)) },
+                .None => (),
+            }
+            let params = if d.is_empty() { kit.Value.Null } else { kit.Value.Dict { dict: d } }
+            let issues = match (try api(base, "GET", "/api/issues", params, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to list issues", colored),
+            }
+            if as_json { return json_out(issues) }
+            if !issues.truthy() { return kit.Outcome.Done { out: skin_info("No issues found.", colored) } }
+            let rows: Vec<Vec<str>> = []
+            for item in kit.each(issues)? {
+                rows.push([
+                    kit.first_chars(text_at(item, "id", "")?, 8),
+                    kit.first_chars(text_at(item, "title", "")?, 40),
+                    text_at(item, "status", "")?,
+                    text_at(item, "priority", "")?,
+                ])
+            }
+            kit.Outcome.Done { out: skin_table(["ID", "Title", "Status", "Priority"], rows, colored) }
+        },
+        "issue create" => {
+            let title = inv.text("title")
+            let description = inv.text("description")
+            let priority = inv.text("priority")
+            let body = kit.dict([("title", kit.text(title.clone())), ("description", kit.text(description)), ("priority", kit.text(priority))])
+            let result = match (try api(base, "POST", "/api/issues", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to create issue", colored),
+            }
+            if as_json { return json_out(result) }
+            let id = kit.show(kit.get(result, "id", kit.text("unknown"))?)
+            kit.Outcome.Done { out: skin_success("Issue created: $id", colored) }
+        },
+        "issue move" => {
+            let issue_id = inv.text("issue_id")
+            let column = inv.text("column")
+            let body = kit.dict([("column", kit.text(column.clone()))])
+            let result = match (try api(base, "POST", "/api/issues/$issue_id/move", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to move issue", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} moved to $column", colored) }
+        },
+        "issue status" => {
+            let issue_id = inv.text("issue_id")
+            let new_status = inv.text("new_status")
+            let body = kit.dict([("status", kit.text(new_status.clone()))])
+            let result = match (try api(base, "POST", "/api/issues/$issue_id/status", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to update status", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} status set to $new_status", colored) }
+        },
+        "issue delete" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "DELETE", "/api/issues/$issue_id", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to delete issue", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} deleted", colored) }
+        },
+        "agent list" => {
+            let agents = match (try list_agents()) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to list agents", colored),
+            }
+            if as_json { return json_out(agents) }
+            if !agents.truthy() { return kit.Outcome.Done { out: skin_info("No agents found.", colored) } }
+            let rows: Vec<Vec<str>> = []
+            for a in kit.each(agents)? {
+                rows.push([text_at(a, "name", "")?, text_at(a, "label", "")?, text_at(a, "status", "")?])
+            }
+            kit.Outcome.Done { out: skin_table(["Name", "Label", "Status"], rows, colored) }
+        },
+        "pipeline start" => {
+            let issue_id = inv.text("issue_id")
+            let mode = inv.text("mode")
+            let body = kit.dict([("mode", kit.text(mode.clone()))])
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/start", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to start pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Pipeline started for ${kit.first_chars(issue_id, 8)} (mode: $mode)", colored) }
+        },
+        "pipeline status" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "GET", "/api/pipeline/$issue_id/status", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to get pipeline status", colored),
+            }
+            if as_json { return json_out(result) }
+            let iid = kit.first_chars(kit.show(kit.get(result, "issue_id", kit.text(issue_id.clone()))?), 8)
+            let stage = kit.show(kit.get(result, "current_stage", kit.text("unknown"))?)
+            let status = kit.show(kit.get(result, "status", kit.text("unknown"))?)
+            let mode = kit.show(kit.get(result, "mode", kit.text("unknown"))?)
+            let pairs: Vec<(str, str)> = [("Issue", iid), ("Stage", stage), ("Status", status), ("Mode", mode)]
+            kit.Outcome.Done { out: skin_status_block(pairs, "Pipeline Status", colored) }
+        },
+        "pipeline resume" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/resume", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to resume pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Pipeline resumed for ${kit.first_chars(issue_id, 8)}", colored) }
+        },
+        "pipeline stop" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/stop", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to stop pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Pipeline stopped for ${kit.first_chars(issue_id, 8)}", colored) }
+        },
+        "scheduler list" => {
+            let schedules = match (try list_schedules()) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to list schedules", colored),
+            }
+            if as_json { return json_out(schedules) }
+            if !schedules.truthy() { return kit.Outcome.Done { out: skin_info("No schedules configured.", colored) } }
+            let rows: Vec<Vec<str>> = []
+            for s in kit.each(schedules)? {
+                rows.push([
+                    kit.first_chars(text_at(s, "id", "")?, 8),
+                    text_at(s, "name", "")?,
+                    text_at(s, "cron", "")?,
+                    text_at(s, "enabled", "")?,
+                ])
+            }
+            kit.Outcome.Done { out: skin_table(["ID", "Name", "Cron", "Enabled"], rows, colored) }
+        },
+        "scheduler add" => {
+            let name = inv.text("name")
+            let cron = inv.text("cron")
+            let d = kit.Dict.new()
+            d.set("name", kit.text(name.clone()))
+            d.set("cron", kit.text(cron))
+            match inv.opt_text("repo") {
+                .Some(r) => if !r.is_empty() { d.set("repo", kit.text(r)) },
+                .None => (),
+            }
+            let result = match (try api(base, "POST", "/api/scheduler/add", .Null, kit.Value.Dict { dict: d })) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to add schedule", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Schedule '$name' added", colored) }
+        },
+        "scheduler sync" => {
+            let schedule_id = inv.text("schedule_id")
+            let result = match (try api(base, "POST", "/api/scheduler/$schedule_id/sync", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to sync schedule", colored),
+            }
+            if as_json { return json_out(result) }
+            kit.Outcome.Done { out: skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored) }
+        },
+        "activity list" => {
+            let limit = match inv.opt_int("limit") { .Some(n) => n, .None => 20 }
+            let activities = match (try list_activity(limit)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e.message, as_json, "Failed to list activity", colored),
+            }
+            if as_json { return json_out(activities) }
+            if !activities.truthy() { return kit.Outcome.Done { out: skin_info("No activity found.", colored) } }
+            let rows: Vec<Vec<str>> = []
+            for a in kit.each(activities)? {
+                let ts = kit.first_chars(text_at(a, "timestamp", "")?, 19)
+                let kind = text_at(a, "type", "")?
+                let msg = kit.get(a, "message", kit.text(""))?
+                let detail = kit.first_chars(kit.show(kit.get(a, "detail", msg)?), 50)
+                rows.push([ts, kind, detail])
+            }
+            kit.Outcome.Done { out: skin_table(["Time", "Type", "Detail"], rows, colored) }
+        },
+        "" => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+    if inv.root.at("version").truthy() {
+        return .Ok(kit.Outcome.Done { out: "cli-anything-seaclip, version $VERSION\n" })
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let colored = color_on()
+    try {
+        .Ok(run(inv, as_json, colored)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, as_json) })
+    }
+}
