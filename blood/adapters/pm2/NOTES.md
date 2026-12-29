@@ -44,7 +44,7 @@ executable).
 `drawio` (`draw.io`, `kit.run`), `browser` (`npx`, `kit.run`) and `blender` (`blender`, `kit.run`) are built on
 them; `dify-workflow` is not in `blood/adapters/` on this branch. Not probed one by one on macOS: the mechanism is
 the same `posix_spawnp` in `std.sys`, so they have the same hole. The fix belongs in `std.sys` (or `kit.run`),
-which is shared.
+which is shared; it is tested and fixed once in `kit`, in another issue.
 
 ## Environment and arguments that aren't UTF-8
 
@@ -53,24 +53,7 @@ which is shared.
   with surrogates and hands it to the child unchanged). Probed on this Mac with a stand-in printing whether the
   variable is set: Python "present", Blood "absent". A variable whose *name* isn't UTF-8 is dropped on both sides;
   `std.sys.Env.vars_bytes` and `EnvMap.set_bytes` exist, but passing them to a spawn is not available to an adapter.
-- An argument with non-UTF-8 bytes (`logs view 
-
-`pm2` 7.1.4 installed with `npm install --prefix` in a temporary folder, with its own `PM2_HOME` there and a
-`srv.js` that sleeps. `lifecycle start`, `process list`, `process describe`, `process metrics`, `logs view --lines`,
-`logs flush`, `system save`, `system version`, `lifecycle restart`, `lifecycle stop` and `lifecycle delete` ran
-through Blood and Python on the same daemon and printed the same lines (memory and cpu percentages differ between
-any two runs); `pm2 kill` at the end left no process behind. `system startup` was not run on the real pm2. The temporary install
-in `/tmp/pm2-real` was removed after checking no process of it was left.
-
-## Not tested
-
-- Ctrl-C: Python's `subprocess.run` lets the child run on and exits with KeyboardInterrupt; Blood's `run_bytes` does
-  not forward SIGINT either, but no case drives a terminal.
-- A pm2 that takes longer than the 30-second timeout: parity can't wait a minute per case, and the timeout result
-  ("Command timed out after 30s: ...") is the one Python builds.
-- A `pm2` whose owner may not execute it (mode 0610): Blood asks `/bin/sh`'s `test -x` so it skips it like Python's
-  `os.access`; parity covers it, but only a shell with the same owner rules answers the same.
-\xff'\xfe'`) is read as U+FFFD here and reaches `pm2` as such;
+- An argument with non-UTF-8 bytes (`logs view \xff'\xfe'`) is read as U+FFFD here and reaches `pm2` as such;
   Python keeps the bytes as surrogates and crashes with `UnicodeEncodeError` when it builds the child's argv.
 
 ## Tried on the real thing
