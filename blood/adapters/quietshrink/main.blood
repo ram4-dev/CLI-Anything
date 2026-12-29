@@ -216,17 +216,70 @@ fn find_bash_cli() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     fail kit.Fail { kind: "ClickException", message: BASH_MISSING.clone() }
 }
 
+/// The path the bash script will write: the given output, or its default name, and `.mov` appended unless it already
+/// ends in `.mov` or `.mp4` (the script's own rules).
+fn script_output(input: str, given: Option<str>, replace: bool) -> str {
+    let out = match given {
+        .Some(p) => p.clone(),
+        .None => {
+            if replace {
+                let base = if input.ends_with(".mov") { input[0..input.len() - 4].clone() } else { input.clone() }
+                "$base.quietshrink.mov"
+            } else {
+                let dot: Option<u64> = .None
+                let at: u64 = 0
+                for c in input.chars() {
+                    if c == 46 { dot = .Some(at) }
+                    at += std.text.from_scalar(c).len()
+                }
+                match dot {
+                    .Some(i) => "${input[0..i]}_compressed.${input[i + 1..input.len()]}",
+                    .None => "${input}_compressed.$input",
+                }
+            }
+        },
+    }
+    if out.ends_with(".mov") || out.ends_with(".mp4") { out } else { "$out.mov" }
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    sa.dev == sb.dev && sa.inode == sb.inode
+}
+
+fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    let _ = st
+    true
+}
+
+/// Refuses an output that is the input file itself (same path, link or hard link) and, unless `--overwrite` or
+/// `--replace` was given, one that already exists.
+fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = kit.abspath(output.clone())
+    if same_file(input, output.clone()) {
+        fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the input file: $shown. Choose a different output path." }
+    }
+    if !overwrite && !replace && exists_follow(output.clone()) {
+        fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $shown. Use --overwrite to replace." }
+    }
+}
+
 fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted } {
     let bash_cli = find_bash_cli()?
     let quality = inv.text("quality")
     let gop = inv.args.at("gop")
     let audio = inv.text("audio")
     let input = posix_path(inv.text("input_path"))
+    let replace = inv.flag("replace")
+    let given_out: Option<str> = match inv.opt_text("output_path") { .Some(p) => .Some(posix_path(p)), .None => .None }
+    let actual = script_output(input.clone(), given_out.clone(), replace)
+    output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
     let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
-    if inv.flag("replace") { args.push("--replace") }
+    if replace { args.push("--replace") }
     args.push(input)
-    let output = inv.opt_text("output_path")
-    if output is .Some(p) { args.push(posix_path(p)) }
+    if given_out is .Some(p) { args.push(p.clone()) }
     let ran = run_program(bash_cli.clone(), bash_cli, args)?
     let stdout = decode(ran.out)?
     let stderr = decode(ran.err)?
@@ -360,7 +413,7 @@ fn run(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.s
 }
 
 fn naming() -> kit.Naming {
-    kit.Naming { json_flag: "json_mode", keep: ["ClickException"], traceback: true }
+    kit.Naming { json_flag: "json_mode", keep: ["ClickException", "FileExistsError"], traceback: true }
 }
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
@@ -406,6 +459,13 @@ fn eager(args: Vec<str>) -> u8 {
     0
 }
 
+/// The generated spec plus the Blood-only `--overwrite` option on `compress` (the script has no such option;
+/// it is handled here and never passed on, and `--help` keeps Python's text).
+const REPLACE_PARAM: str = r#""flag":"--replace","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Replace input file with compressed version","hint":"'--replace'","missing":"Missing option '--replace'."},"#
+const OVERWRITE_PARAM: str = r#"{"name":"overwrite","kind":"option","opts":["--overwrite"],"off":[],"flag":"--overwrite","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Overwrite an existing output file","hint":"'--overwrite'","missing":"Missing option '--overwrite'."},"#
+
+fn spec_with_overwrite() -> str { SPEC.replace(REPLACE_PARAM.clone(), "${REPLACE_PARAM}${OVERWRITE_PARAM}") }
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         match eager(std.os.args()) {
@@ -413,6 +473,6 @@ pub fn main() -> u8 {
             2 => return kit.leave(kit.Exit { code: 0, out: "${root_help()}\n" }),
             _ => {},
         }
-        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        kit.start(spec_with_overwrite(), naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

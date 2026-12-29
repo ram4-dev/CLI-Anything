@@ -5,6 +5,9 @@
 | Command | Python | Blood |
 |---|---|---|
 | `--describe` as the only argument | usage error (`No such option: --describe`) | answers Blood's own description, like every adapter; `--describe` with another word is the same usage error |
+| `compress` to an output that already exists | runs the script, which overwrites it | refuses with `Error: Output file already exists: <path>. Use --overwrite to replace.` and exit 1, unless `--overwrite` or `--replace` is given (with `--replace` alone, as before) |
+| `compress` to the input file itself (same path, link or hard link) | runs the script, which can truncate the input and, with `--replace`, leave only `<input>.quietshrink_backup` | refuses always, also with `--replace` or `--overwrite`: `Error: Output file is the same as the input file: <path>. Choose a different output path.` |
+| `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script; `--help` keeps Python's text, so it isn't listed there |
 | `probe`'s ffprobe child | `argv[0]` is the bare `"ffprobe"` | `argv[0]` is the path found on PATH; a script sees the same resolved `$0` on both sides (the kernel passes the script path) and ffprobe doesn't print a binary's `argv[0]` |
 
 `compress` and `doctor` pass the path found by `which` on both sides, so their children get the same `argv[0]`.
@@ -19,7 +22,8 @@
 - ClickException from `find_bash_cli`: `Error: quietshrink bash CLI not found on $PATH. ...` on stderr, exit 1,
   also with `--json`, as Click prints it in Python.
 - Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr, without Python's frames
-  (`Naming { keep: ["ClickException"], traceback: true }`).
+  (`Naming { keep: ["ClickException", "FileExistsError"], traceback: true }`). The output guards raise `FileExistsError`,
+  printed as `Error: <message>` on stderr with exit 1, also with `--json`.
 - In Python: the same.
 
 ## Children, environment and signals
