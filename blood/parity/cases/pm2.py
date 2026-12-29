@@ -1,6 +1,6 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
-import atexit, json, pathlib, shutil, sys, tempfile
+import atexit, json, os, pathlib, shutil, stat, sys, tempfile
 
 BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-pm2-", dir="/tmp"))
 atexit.register(shutil.rmtree, BIN)
@@ -230,3 +230,60 @@ ACCEPTED = {
     "--describe": ("Blood answers its own description; Python has no such option", only_describe),
     "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush)
 }
+
+# The folders the harness adds ahead of PATH (backend.blood's EXTRA_PATH_DIRS and Python's _EXTRA_PATH_DIRS). A pm2
+# installed in one of them is found before this file's stand-in whenever PATH doesn't already name that folder, so a
+# case whose PATH would reach it is taken out before it runs, for both sides. Only stat is used: the installed pm2 is
+# never started.
+EXTRA_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+
+def installed_pm2():
+    """The pm2 files in EXTRA_DIRS this machine can run, looked up without starting them: real path -> path."""
+    found = {}
+    for d in EXTRA_DIRS:
+        cand = f"{d}/pm2"
+        try:
+            st = os.stat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(cand, os.X_OK):
+            found[os.path.realpath(cand)] = cand
+    return found
+
+def runnable(cand):
+    """What the harness takes for a pm2 it can run: a file (or link to one), not a folder, whose execute bit it can use."""
+    try:
+        st = os.stat(cand)
+    except OSError:
+        return False
+    return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(cand, os.X_OK)
+
+def reaches_installed(steps, installed):
+    """The installed pm2 a command of this case would find, or None. The search is the one both sides do: the extra
+    folders PATH doesn't name come first, then PATH's own folders (an empty entry is no folder), and the first pm2
+    that can run answers, this file's stand-ins included."""
+    path = PATH
+    for step in steps:
+        if not step: continue
+        if step[0] == "env":
+            if "PATH" in step[1]: path = step[1]["PATH"]
+            continue
+        if isinstance(step[0], str) and step[0] in ("write", "call", "sh"): continue   # no command of the harness
+        aug = path
+        for d in EXTRA_DIRS:
+            if d not in aug: aug = f"{d}:{aug}"
+        for d in aug.split(":"):
+            if d == "": continue   # skipped here, or the working folder for Python; never an install folder
+            cand = f"{d}/pm2"
+            real = os.path.realpath(cand)
+            if real in installed: return installed[real]
+            if str(BIN) + "/" in cand and runnable(cand): return None   # a stand-in of this file answers first
+    return None
+
+installed = installed_pm2()
+for title, steps in list(CASES):
+    hit = reaches_installed(steps, installed) if installed else None
+    if hit:
+        CASES.remove((title, steps))
+        print(f"NOT RUN: {title} — this machine has a pm2 at {hit}, found ahead of the stand-in by the case's PATH; it is "
+              "not run, neither with Python nor with Blood", file=sys.stderr, flush=True)
