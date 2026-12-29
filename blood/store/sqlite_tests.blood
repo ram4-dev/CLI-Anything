@@ -95,6 +95,8 @@ test "open_rw on a read-only file or folder reads and fails writes like CPython"
         {
             let db = open_rw(rofile.clone())?
             defer Db.close(move db)
+            // Opening a database creates no probe file in the folder.
+            for e in std.sys.Fs.list(dir.clone())? { assert !e.name.contains("store-write-probe") }
             let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
             let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
             db.commit()?

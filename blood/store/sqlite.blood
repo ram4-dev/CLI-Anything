@@ -188,19 +188,14 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, busy_until: 0 }
 }
 
-/// Whether the folder of `path` takes a new file: SQLite creates its rollback journal there at the
-/// first write, so a writable database in a read-only folder behaves as read-only, as in CPython.
-priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// Whether the folder of `path` may take a new file, read from its permission bits without
+/// creating anything there; SQLite creates its rollback journal in that folder at the first write.
+priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs } {
     let parent = kit.parent(path)
     let dir = if parent.is_empty() { ".".clone() } else { parent }
-    let probe = "$dir/.store-write-probe-${std.sys.Clock.now()}"
-    match (try std.sys.Fs.open(probe.clone(), .CreateNew)) {
-        .Ok(fd) => {
-            std.sys.close_quiet(move fd)
-            let _ = try std.sys.Fs.remove(probe)
-            true
-        },
-        .Err(e) => !(e.kind is .Denied || e.kind is .NotPermitted || e.kind is .NotDir),
+    match (try std.sys.Fs.stat(dir)) {
+        .Ok(st) => (st.kind is .Dir) && ((st.mode.to_u32() & 0o222) != 0),
+        .Err(_) => false,
     }
 }
 
