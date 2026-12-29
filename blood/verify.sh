@@ -32,6 +32,13 @@ for n in "$@"; do
   parity/run.sh "$n" -j "${JOBS:-2}" > "dist/$n.log" 2>&1 || { fail=1; echo "parity FAILED: $n"; }
   grep -vE '^✔' "dist/$n.log" || true
 done
+if printf '%s\n' "$@" | grep -qx blender; then
+  echo "== blender cross"
+  tools/py.sh python parity/blender_live_cross.py > dist/blender_live_cross.log 2>&1 || { fail=1; echo "blender live cross FAILED"; tail -40 dist/blender_live_cross.log; }
+  grep -E '^[✔✖]' dist/blender_live_cross.log || true
+  tools/py.sh python parity/blender_trajectory_cross.py > dist/blender_trajectory_cross.log 2>&1 || { fail=1; echo "blender trajectory cross FAILED"; tail -40 dist/blender_trajectory_cross.log; }
+  grep -E '^[✖]|^Differences|^ - ' dist/blender_trajectory_cross.log | head -40 || true
+fi
 if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
   echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }
   cat dist/io.log

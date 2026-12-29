@@ -35,7 +35,7 @@ pub fn start_of(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
         return .None
     }
     if std.os.windows() { return .None }
-    let ran = run(["/bin/ps", "-ww", "-p", "$pid", "-o", "lstart="], 5) catch { _ => return .None }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "lstart="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return .None }
     if ran.code != 0 { return .None }
     let line = ran.stdout.trim()
     if line.is_empty() { .None } else { .Some(line.clone()) }

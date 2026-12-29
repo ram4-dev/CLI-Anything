@@ -15,6 +15,7 @@ box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-"))
 home = box / "home"; home.mkdir()
 work = box / "work"; work.mkdir()
 sessions = []
+temps = []
 failed = []
 
 def check(what, ok):
@@ -71,13 +72,30 @@ def pollers(session_dir):
             found.append(int(pid))
     return found
 
+def start_marker(pid):
+    try:
+        stat = pathlib.Path(f"/proc/{int(pid)}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except OSError:
+        pass
+    p = subprocess.run(["/bin/ps", "-ww", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True,
+                       env={"TZ": "UTC0", "LC_ALL": "C", "LANG": "C"})
+    return p.stdout.strip() if p.returncode == 0 else ""
+
 def forget_processes():
     for d in sessions:
         try:
-            pid = read_session(d).get("poller", {}).get("pid")
-            if pid and alive(pid): os.kill(int(pid), signal.SIGKILL)
+            poller = read_session(d).get("poller", {})
+            pid = poller.get("pid")
+            stored = poller.get("process_start")
+            if pid and stored and alive(pid) and start_marker(pid) == stored:
+                os.kill(int(pid), signal.SIGKILL)
         except Exception:
             pass
+    for c in temps:
+        if c.poll() is None:
+            c.kill()
+            c.wait()
 
 try:
     fake_base = [FAKE]
@@ -133,6 +151,49 @@ try:
         sp = blood(env, "preview", "live", "stop", "--root-dir", str(box / ("r-" + label.split()[0])), project=proj)
         time.sleep(0.3)
         check(f"{label}: three starts leave one poller", count == 1 and st["poller"]["running"] is True and sp["poller"]["terminated"] is True and not pollers(d))
+
+    # A stale process_start is nothing: stop doesn't warn, start launches a fresh poller, the foreign sleep stays.
+    env = env_with(FAKE)
+    blood(env, "scene", "new", "-n", "STALE", "-o", "stale.json")
+    st0 = blood(env, "preview", "live", "start", "--mode", "manual", "--root-dir", str(box / "rst"), project=work / "stale.json")
+    dst = st0["_session_dir"]; sessions.append(dst)
+    foreign = subprocess.Popen(["/bin/sleep", "30"]); temps.append(foreign)
+    sj = read_session(dst)
+    sj["status"] = "active"; sj["live_mode"] = "poll"
+    sj["poller"] = {"pid": foreign.pid, "running": False, "spawned_at": "2026-01-01T00:00:00Z", "command": ["/bin/sleep", "30"], "log_path": str(pathlib.Path(dst) / "poller.log"), "process_start": "12345"}
+    (pathlib.Path(dst) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
+    stop_stale = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rst"), project=work / "stale.json")
+    warned = "warning" in stop_stale
+    (pathlib.Path(dst) / "session.json").write_text(json.dumps({**sj, "status": "active"}, indent=2) + "\n")
+    started_stale = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(box / "rst"), project=work / "stale.json")
+    time.sleep(0.3)
+    st_stale = blood(env, "preview", "live", "status", "--root-dir", str(box / "rst"), project=work / "stale.json")
+    sp_stale = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rst"), project=work / "stale.json")
+    time.sleep(0.3)
+    check("stale start marker: stop doesn't warn, start launches a new poller, foreign process untouched",
+          not warned and stop_stale["poller"]["terminated"] is False and alive(foreign.pid) and st_stale["poller"]["running"] is True
+          and sp_stale["poller"]["terminated"] is True and not pollers(dst) and alive(foreign.pid))
+    foreign.terminate(); foreign.wait()
+
+    # 12 simultaneous starts, ten rounds: always one poller.
+    env = env_with(FAKE)
+    blood(env, "scene", "new", "-n", "RACE", "-o", "race.json")
+    race_ok = True
+    for r in range(10):
+        root = box / f"rrace-{r}"
+        procs = [subprocess.Popen([str(BLOOD), "--json", "--project", "race.json", "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(12)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        if any(p.returncode != 0 for p in procs): race_ok = False; break
+        d = json.loads(outs[0][0])["_session_dir"]; sessions.append(d)
+        time.sleep(0.4)
+        count = len(pollers(d))
+        st = blood(env, "preview", "live", "status", "--root-dir", str(root), project=work / "race.json")
+        sp = blood(env, "preview", "live", "stop", "--root-dir", str(root), project=work / "race.json")
+        if count != 1 or st["poller"]["running"] is not True or sp["poller"]["terminated"] is not True:
+            race_ok = False; break
+        time.sleep(0.15)
+        if pollers(d): race_ok = False; break
+    check("12 simultaneous starts in 10 rounds leave one poller each", race_ok)
 
     # P2: a Python-started poller counts as busy for Blood, isn't signalled, and Python keeps process_start.
     env = env_with(FAKE)

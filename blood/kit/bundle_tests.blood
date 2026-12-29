@@ -21,37 +21,63 @@ fn bundle_step(reason: str) -> Step {
     Step { reason: text(reason), command: text("cli-anything-test preview capture"), started_at: text("2026-01-01T00:00:00Z"), finished_at: text("2026-01-01T00:00:01Z") }
 }
 
-test "a damaged trajectory is an error and its file is left alone" {
+fn load_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = load_trajectory(dir)?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+fn append_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+fn summary_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = summarize_trajectory(load_trajectory(dir)?)?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+
+test "reading and appending trajectories follow Python for broken, empty and wrong shapes" {
     provide { std.sys.Host } {
         let dir = bundle_folder("broken")?
         defer bundle_discard(dir)
         let path = "$dir/trajectory.json"
         write_text(path, "{")?
-        let load_kind = try { let _ = load_trajectory(dir)?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let append_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let kept = read_text(path)?
+        let open_load = load_kind(dir); let open_append = append_kind(dir); let open_kept = read_text(path)?
+        write_text(path, "")?
+        let empty_load = load_kind(dir); let empty_append = append_kind(dir)
         write_text(path, "[]")?
-        let shape_kind = try { let _ = load_trajectory(dir)?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let bad_steps = r#"{"protocol_version": "preview-trajectory/v1", "steps": 5, "keep": "me"}"#
+        let list_load = load_trajectory(dir)?.truthy(); let list_append = append_kind(dir); let list_kept = read_text(path)?
+        write_text(path, "null")?
+        let null_load = load_trajectory(dir)?.truthy(); let null_append = append_kind(dir); let null_kept = read_text(path)?
+        write_text(path, "0")?
+        let zero_load = load_trajectory(dir)?.truthy(); let zero_append = append_kind(dir)
+        write_text(path, "\"\"")?
+        let str0_load = load_trajectory(dir)?.truthy(); let str0_append = append_kind(dir)
+        write_text(path, "true")?
+        let true_load = load_kind(dir); let true_append = append_kind(dir)
+        write_text(path, "\"x\"")?
+        let str_load = load_kind(dir); let str_append = append_kind(dir)
+        write_text(path, "5")?
+        let num_load = load_kind(dir); let num_append = append_kind(dir)
+        let bad_steps = r#"{"steps": 5, "keep": "me"}"#
         write_text(path, bad_steps)?
-        let steps_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let steps_kept = read_text(path)?
-        let bad_dict = r#"{"protocol_version": "preview-trajectory/v1", "steps": {"step-0001": {"x": 1}}, "keep": "me"}"#
+        let steps_load = load_trajectory(dir)?.truthy()
+        let steps_summary = summary_kind(dir)
+        let steps_append = append_kind(dir); let steps_kept = read_text(path)?
+        let bad_dict = r#"{"steps": {"a": {}}, "keep": "me"}"#
         write_text(path, bad_dict)?
-        let dict_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let dict_kept = read_text(path)?
-        let bad_text = r#"{"protocol_version": "preview-trajectory/v1", "steps": "ab", "keep": "me"}"#
+        let dict_append = append_kind(dir); let dict_kept = read_text(path)?
+        let bad_text = r#"{"steps": "ab", "keep": "me"}"#
         write_text(path, bad_text)?
-        let str_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
-        let str_kept = read_text(path)?
+        let text_append = append_kind(dir); let text_kept = read_text(path)?
         bundle_discard(dir)
-        assert load_kind == "JSONDecodeError"
-        assert append_kind == "JSONDecodeError"
-        assert kept == "{"
-        assert shape_kind == "ValueError"
-        assert steps_kind == "TypeError" && steps_kept == bad_steps
-        assert dict_kind == "AttributeError" && dict_kept == bad_dict
-        assert str_kind == "AttributeError" && str_kept == bad_text
+        assert open_load == "JSONDecodeError" && open_append == "JSONDecodeError" && open_kept == "{"
+        assert empty_load == "JSONDecodeError" && empty_append == "JSONDecodeError"
+        assert !list_load && list_append == "AttributeError" && list_kept == "[]"
+        assert !null_load && null_append == "AttributeError" && null_kept == "null"
+        assert !zero_load && zero_append == "AttributeError"
+        assert !str0_load && str0_append == "AttributeError"
+        assert true_load == "AttributeError" && true_append == "AttributeError"
+        assert str_load == "AttributeError" && str_append == "AttributeError"
+        assert num_load == "AttributeError" && num_append == "AttributeError"
+        assert steps_load && steps_summary == "TypeError" && steps_append == "TypeError" && steps_kept == bad_steps
+        assert dict_append == "AttributeError" && dict_kept == bad_dict
+        assert text_append == "AttributeError" && text_kept == bad_text
     }
 }
 

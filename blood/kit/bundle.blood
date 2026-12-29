@@ -217,22 +217,33 @@ pub fn without_nulls(v: Value) -> Value {
     Value.Dict { dict: out }
 }
 pub fn trajectory_path(session_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { "${resolve(session_dir)}/trajectory.json" }
-/// The trajectory, or an empty dict when there is none yet. A broken one is an error: the next step would otherwise
-/// replace it.
+/// The trajectory for readers: an empty dict when there is none, and falsy JSON (null, [], 0, "") counts as empty like
+/// Python's `if trajectory:`. A truthy non-object fails like Python's `.get` on it. Malformed JSON is still an error.
 pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     let path = trajectory_path(session_dir)
     if !is_file(path) { return dict([]) }
     let t = read_json(path)?
-    if !(t is .Dict(_)) { fail Fail { kind: "ValueError", message: "trajectory must be a JSON object" } }
+    if !t.truthy() { return dict([]) }
+    if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
+    t
+}
+
+/// The trajectory for adding a step: any non-object, even a falsy one, fails like Python's `existing.get`.
+fn load_for_append(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
+    let path = trajectory_path(session_dir)
+    if !is_file(path) { return dict([]) }
+    let t = read_json(path)?
+    if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
+    t
+}
+
+pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value fails { Fail } {
     let raw_steps = t.at("steps")
     if raw_steps.truthy() && !(raw_steps is .List(_)) {
         if raw_steps is .Dict(_) || raw_steps is .Str(_) { fail Fail { kind: "AttributeError", message: "'str' object has no attribute 'get'" } }
         fail type_error("'${type_name(raw_steps)}' object is not iterable")
     }
-    t
-}
-pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value {
-    let steps = t.at("steps").items()
+    let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let n = steps.len()
     let last = if n > 0 { steps[n - 1].clone() } else { dict([]) }
     let tail: Vec<Value> = []
@@ -261,8 +272,12 @@ pub fn history_item(m: Value, s: Step) -> Value {
 pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value.Null, project_name: Value = Value.Null, session_name: Value = Value.Null }
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
 pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
-    let t = load_trajectory(session_dir)?
+    let t = load_for_append(session_dir)?
     let raw_steps = t.at("steps")
+    if raw_steps.truthy() && !(raw_steps is .List(_)) {
+        if raw_steps is .Dict(_) || raw_steps is .Str(_) { fail Fail { kind: "AttributeError", message: "'str' object has no attribute 'get'" } }
+        fail type_error("'${type_name(raw_steps)}' object is not iterable")
+    }
     let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
     let n = steps.len() + 1

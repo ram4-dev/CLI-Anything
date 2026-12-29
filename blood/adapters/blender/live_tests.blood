@@ -27,13 +27,19 @@ test "a heartbeat from another pid writes its own pid and process start together
     }
 }
 
-test "a live pid without process_start is busy but not ours" {
+test "a live pid without process_start is busy but not ours; a mismatched start is nothing" {
     provide { std.sys.Host } {
-        let record = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("command", kit.texts(["/bin/true"]))])
-        let alive = poller_alive(record)
-        let ours = poller_running(record)
-        let unverifiable = kit.child_of(record).is_none()
-        assert alive && !ours && unverifiable
+        let pid = kit.uint(std.sys.Process.pid().to_u64())
+        let bare = kit.dict([("pid", pid.clone()), ("command", kit.texts(["/bin/true"]))])
+        let busy = poller_busy(bare)
+        let ours = poller_running(bare)
+        let unverifiable = kit.child_of(bare).is_none()
+        let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("command", kit.texts(["/bin/true"]))])
+        let stale_busy = poller_busy(stale)
+        let stale_ours = poller_running(stale)
+        let stale_known = kit.child_of(stale).is_some()
+        assert busy && !ours && unverifiable
+        assert !stale_busy && !stale_ours && stale_known
     }
 }
 
@@ -70,5 +76,23 @@ test "stopping a session with an unverified live poller leaves a warning and doe
         let status = stopped.at("status").as_text()
         remove_dir(root)
         assert warning && not_terminated && status == "stopped"
+    }
+}
+
+test "stopping with a mismatched start leaves no false warning" {
+    provide { std.sys.Host } {
+        let root = test_dir("stale")?
+        defer remove_dir(root)
+        let s = Session { project: kit.dict([("name", kit.text("Vieja")), ("metadata", kit.dict([("created", kit.text("2026-01-01T00:00:00Z"))]))]), path: .None }
+        let dir = live_dir(s, "quick", .Some(root.clone()))?
+        kit.make_dirs(dir)?
+        kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
+            ("status", kit.text("active")), ("live_mode", kit.text("poll")),
+            ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(false)), ("process_start", kit.text("not-this-start")), ("command", kit.texts(["foreign"]))]))]))?
+        let stopped = live_stop(s, "quick", .Some(root.clone()))?
+        let warned = stopped.has("warning")
+        let not_terminated = !stopped.at("poller").at("terminated").truthy()
+        remove_dir(root)
+        assert !warned && not_terminated
     }
 }

@@ -33,7 +33,13 @@ fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.s
 fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
     if kit.child_of(poller) is .Some(c) { c.running() } else { false }
 }
-fn poller_alive(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.record_alive(poller) }
+/// Busy means ours, or alive without a start marker. A mismatched marker is not a poller.
+fn poller_busy(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if kit.child_of(poller) is .Some(c) { c.is_ours() } else { kit.record_alive(poller) }
+}
+fn poller_unverified(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
+    kit.child_of(poller).is_none() && kit.record_alive(poller)
+}
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
@@ -151,8 +157,11 @@ fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { 
         kit.put(mut poller, "running", kit.boolean(running))?
         v.set("poller", move poller)
     }
-    let t = kit.load_trajectory(dir)?
-    if t.truthy() { v.set("trajectory_summary", kit.summarize_trajectory(t)) }
+    let t = kit.load_trajectory(dir) catch { kit.Fail { .. } => kit.dict([]) }
+    if t.truthy() {
+        let summary = kit.summarize_trajectory(t) catch { kit.Fail { .. } => kit.Value.Null }
+        if !summary.is_null() { v.set("trajectory_summary", move summary) }
+    }
     with_refs(dir, move v)
 }
 
@@ -165,7 +174,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
     let ended = if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
-    let left_alive = poller_alive(poller)
+    let left_unverified = poller_unverified(poller)
     poller.set("running", kit.boolean(false))
     poller.set("stopped_at", now.clone())
     poller.set("last_exit_reason", kit.text("manual-stop"))
@@ -177,9 +186,9 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let kept = kit.dict([])
     if v is .Dict(d) { for i in 0..d.len() { if !d.keys[i].starts_with("_") { kept.set(d.keys[i], d.values[i].clone()) } } }
     kit.write_session(dir, kept)?
-    if left_alive {
+    if left_unverified {
         let pid = kit.show(v.at("poller").at("pid"))
-        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: its process start could not be verified."))
+        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: it has no process_start marker, so it may belong to another harness."))
     }
     with_refs(dir, move v)
 }
@@ -196,6 +205,14 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
     let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", dir.clone()]
     let log = "$dir/poller.log"
     let command = kit.texts(argv.clone())
+    let current = kit.load_session(real)?
+    let existing = current.at("poller")
+    if poller_busy(existing) {
+        let pid = existing.at("pid")
+        let old_command = if existing.at("command").truthy() { existing.at("command") } else { command.clone() }
+        let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }
+        return kit.dict([("launched", kit.boolean(true)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
+    }
     let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?
     let pid = kit.int(child.pid.to_i64())
     kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone()))]))]))?

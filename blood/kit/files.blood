@@ -152,8 +152,16 @@ pub struct Ran { code: i64, stdout: str, stderr: str, timed_out: bool }
 /// `subprocess.run(argv, capture_output=True, text=True, timeout=seconds)`; 0 seconds means no limit. A program killed
 /// by a signal has a negative code.
 pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    run_inner(argv, seconds, .None)?
+}
+/// `run` with the child's whole environment given as `KEY=VALUE` entries.
+pub fn run_with_env(argv: Vec<str>, seconds: u64, env: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    run_inner(argv, seconds, .Some(env.clone()))?
+}
+priv fn run_inner(argv: Vec<str>, seconds: u64, child_env: Option<Vec<str>>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.env = child_env.clone()
     if seconds > 0 { std.sys.timeout(mut cmd, seconds * 1_000_000_000) }
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return Ran { code: -9, stdout: "", stderr: "", timed_out: true },

@@ -8,8 +8,7 @@
 | `trim remove`, `annotation remove`, `project set-video` with `-s` | say it's done and don't save | save |
 | `export render`, `preview capture` that fail | leave their temporary clips behind | remove them |
 | two captures in the same second | the second one fails because its folder already exists | gets its own folder, with `_2`, `_3`... |
-| a trajectory whose top level isn't a JSON object | crashes with Python's `AttributeError` traceback | reports `ValueError: trajectory must be a JSON object` through the common envelope |
-| a trajectory with `steps` that isn't a list | fails with `TypeError` or `AttributeError` and leaves the file | fails with the same class and leaves the file; the message is the kit's |
+| a trajectory whose `steps` is a dict or string | `preview capture` appends the step to the keys or letters and rewrites the file | fails with `AttributeError` and leaves the file |
 | `preview latest` with two bundles in the same second and different keys | `sorted(rglob)` orders the names lexicographically | equal ordering for different keys; `_10` sorts after `_9` for the same key, which Python's lexicographic order gets wrong |
 | rendering a region with negative or infinite speed | never ends and takes all the memory | refuses the speed |
 | a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
