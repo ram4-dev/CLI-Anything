@@ -12,6 +12,13 @@ if FAKE.get("ignore_sigint"):
 if "sigint_exit" in FAKE:
     _code = int(FAKE["sigint_exit"])
     signal.signal(signal.SIGINT, lambda *_: sys.exit(_code))
+if "sigint_cleanup" in FAKE:
+    def _cleanup(*_):
+        import time
+        time.sleep(float(FAKE["sigint_cleanup"]))
+        Path(FAKE.get("cleanup_marker", "cleaned")).write_text("done")
+        sys.exit(int(FAKE.get("code", 0)))
+    signal.signal(signal.SIGINT, _cleanup)
 want_stdin = FAKE.get("stdin", False)
 data = sys.stdin.buffer.read() if want_stdin else b""
 

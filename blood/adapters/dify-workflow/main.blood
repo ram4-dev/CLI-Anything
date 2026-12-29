@@ -22,31 +22,77 @@ fn rstrip(s: str) -> str {
     if to == 0 { "" } else { s[0..to].clone() }
 }
 
-/// Python's `sys.path` without the working folder or empty entries (including the `-c` slot and empty
-/// `PYTHONPATH` entries). Works on Python older than 3.11, which has no `-P`.
-const PY_FIND: str = "import os, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]; import site; site.main(); import importlib.util; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"
-const PY_RUN: str = "import os, sys; cwd = os.path.realpath(os.getcwd()); sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]; import site; site.main(); import runpy; runpy.run_module('dify_workflow.cli', run_name='__main__', alter_sys=True)"
+/// Python's `sys.path` without the working folder or empty entries (including the `-c` slot). The working
+/// folder is also left out of `PYTHONPATH` in the child (`clean_pythonpath`). Works on Python older than 3.11,
+/// which has no `-P`.
+const PY_FIND: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import importlib.util; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"
+const PY_RUN: str = "import sys; sys.path[:] = [p for p in sys.path if p]; import os, site; site.main(); import runpy; runpy._run_module_as_main('dify_workflow.cli', alter_argv=True)"
 
-/// `importlib.util.find_spec("dify_workflow") is not None` in some Python on PATH, installed modules only.
-fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let py = kit.which("python3") ?? kit.which("python") ?? ""
-    if py.is_empty() { return .None }
+fn is_cwd(path: str, cwd: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    st.dev == cwd.dev && st.inode == cwd.inode
+}
+
+/// `PYTHONPATH` without empty entries or entries that are the working folder.
+fn clean_pythonpath() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = std.sys.Env.var("PYTHONPATH") ?? ""
+    if raw.is_empty() { return .None }
+    let cwd = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(".")) catch { _ => return .None }
+    let kept: Vec<str> = []
+    for part in raw.split(":") {
+        if part.is_empty() || is_cwd(part, cwd) { continue }
+        kept.push(part.clone())
+    }
+    if kept.is_empty() { .None } else { .Some(std.text.join(kept, ":")) }
+}
+
+fn python_env_vars() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let clean = clean_pythonpath()
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k == "PYTHONPATH" { continue }
+        out.push("${k}=$v")
+    }
+    if clean is .Some(p) { out.push("PYTHONPATH=$p") }
+    out
+}
+
+fn python_env_map() -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
+    let clean = clean_pythonpath()
+    let env = std.sys.Env.snapshot()
+    if clean is .Some(p) {
+        env.set("PYTHONPATH", p) catch { _ => std.sys.EnvMap.empty() }
+    } else {
+        env.unset("PYTHONPATH")
+    }
+}
+
+/// `importlib.util.find_spec("dify_workflow") is not None` in one Python, installed modules only.
+fn python_has_module(py: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(py)
     std.sys.arg(mut cmd, "-S")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, PY_FIND)
-    let out = std.sys.run_bytes(cmd, 0) catch { _ => return .None }
-    if out.spawn is .Some(_) { return .None }
+    cmd.env = .Some(python_env_vars())
+    let out = std.sys.run_bytes(cmd, 0) catch { _ => return false }
+    if out.spawn is .Some(_) { return false }
     match out.status {
-        .Code { code } => if code == 0 { .Some(py) } else { .None },
-        _ => .None,
+        .Code { code } => code == 0,
+        _ => false,
     }
 }
 
+/// `python3` on PATH, then `python` if `python3` has no module.
+fn python_with_module() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if kit.which("python3") is .Some(py) { if python_has_module(py) { return .Some(py) } }
+    if kit.which("python") is .Some(py) { if python_has_module(py) { return .Some(py) } }
+    .None
+}
+
 /// `require_dify_workflow_command`: the upstream program, or Python with its module.
-fn upstream() -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
-    if kit.which("dify-workflow") is .Some(path) { return [path] }
-    if python_with_module() is .Some(py) { return [py, "-S", "-c", PY_RUN] }
+fn upstream() -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    if kit.which("dify-workflow") is .Some(path) { return ([path], false) }
+    if python_with_module() is .Some(py) { return ([py, "-S", "-c", PY_RUN], true) }
     fail kit.runtime_error(MISSING)
 }
 
@@ -74,11 +120,34 @@ fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     got is .Some(.Int)
 }
 
+/// Python's `subprocess` waits 0.25 s after SIGINT for the child to finish before killing it.
+fn grace_child(mut child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = std.sys.IoChild.wait_within(mut child, 250_000_000) catch { _ => .None }
+}
+
+fn grace_raw(mut child: std.sys.ReadPipeChild) needs { std.sys.Process, std.sys.Clock } {
+    let sink = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 250_000_000
+    while std.sys.Clock.now() < until {
+        let left = until - std.sys.Clock.now()
+        let step = if left < 50_000_000 { left } else { 50_000_000 }
+        let timed = false
+        let failed = false
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut sink, step) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            _ => { failed = true; 0 }
+        }
+        if failed { return }
+        if !timed && n == 0 { return }
+    }
+}
+
 /// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`, plus Ctrl-C.
-fn run_with_input(argv: Vec<str>) -> kit.Outcome needs { std.sys.Process, std.sys.Signals } fails { kit.Fail } {
+fn run_with_input(argv: Vec<str>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if py_module { cmd.env = .Some(python_env_vars()) }
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_io(cmd, opts) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
     let stopped = false
@@ -89,6 +158,7 @@ fn run_with_input(argv: Vec<str>) -> kit.Outcome needs { std.sys.Process, std.sy
         if exited is .Some(_) { break }
     }
     if stopped {
+        grace_child(mut child)
         std.sys.IoChild.abort(move child)
         close_watch(move watch)
         return aborted()
@@ -127,14 +197,29 @@ fn forward_bytes(base: Vec<str>, logical: Vec<str>) -> Vec<std.bytes.Bytes> need
 
 fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
 
+/// A private temp file for stderr; falls back to /tmp when TMPDIR has no usable folder.
+fn private_temp_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let name = "cli-anything-dify-${pid}-${nonce}.err"
+    let first = "${std.sys.temp_dir()}/$name"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .CreateNew, 0o600) catch {
+        _ => {
+            let second = "/tmp/$name"
+            let fallback = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(second), .CreateNew, 0o600)?
+            std.sys.Fs.close_quiet(move fallback)
+            return second
+        }
+    }
+    std.sys.Fs.close_quiet(move made)
+    first
+}
+
 /// Runs a non-UTF-8 argv through RawCommand: stdout pipe, stderr to a private temp file, stdin inherited.
-fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals } fails { kit.Fail } {
+fn run_raw(move argv: Vec<std.bytes.Bytes>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { kit.Fail } {
     let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
     let cmd = std.sys.RawCommand.new(move argv)
-    let (pid, nonce) = std.sys.Fs.temp_seed("")
-    let err_path = "${std.sys.temp_dir()}/cli-anything-dify-${pid}-${nonce}.err"
-    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(err_path), .CreateNew, 0o600) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
-    std.sys.Fs.close_quiet(move made)
+    if py_module { cmd.env = .Some(python_env_map()) }
+    let err_path = private_temp_path() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
     let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
     let stdout = std.bytes.Bytes.new()
@@ -154,6 +239,7 @@ fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Proce
     }
     if !stopped && interrupted(watch) { stopped = true }
     if stopped {
+        grace_raw(mut child)
         std.sys.ReadPipeChild.abort(move child)
         close_watch(move watch)
         discard(err_path)
@@ -167,9 +253,9 @@ fn run_raw(move argv: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Proce
 }
 
 /// Runs the upstream CLI for this command and its forwarded arguments.
-fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
-    let base = upstream()?
+    let (base, py_module) = upstream()?
     let logical: Vec<str> = []
     for word in inv.path.split(" ") { logical.push(word.clone()) }
     for a in inv.rest { logical.push(a.clone()) }
@@ -178,14 +264,14 @@ fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.
     for b in raw { if !valid_utf8(b) { invalid = true } }
     if invalid {
         let argv = forward_bytes(base, logical)
-        return run_raw(move argv)?
+        return run_raw(move argv, py_module)?
     }
     for w in logical { base.push(w.clone()) }
-    run_with_input(base)?
+    run_with_input(base, py_module)?
 }
 
 /// The run inside the common startup: the version, then the command.
-fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
+fn serve(inv: kit.Invocation) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
     if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-dify-workflow, version $VERSION\n" }) }
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     try {

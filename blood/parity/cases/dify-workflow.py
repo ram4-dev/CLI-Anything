@@ -16,6 +16,7 @@ EMPTY = BIN / "empty"
 EMPTY.mkdir()
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-dify-workflow"
 HARNESS = pathlib.Path(__file__).resolve().parents[3] / "dify-workflow" / "agent-harness"
+UV = shutil.which("uv") or ""
 RUN = BIN / "run-dify"
 RUN.write_text(f"""#!/bin/sh
 if [ -n "$PYTHONPATH" ]; then
@@ -48,54 +49,79 @@ import sys
 Path("decoy-ran").write_text("yes")
 sys.stdout.write("desde la carpeta\\n")
 """
-MODULE_CHECK = r'''import pathlib, shutil, subprocess, sys, tempfile
+MODULE_CHECK = r'''import os, pathlib, pwd, shlex, shutil, subprocess, sys, tempfile
 BLOOD = __BLOOD__
 REAL = __PYTHON__
+REAL_SH = __REAL_SH__
+UV = __UV__
 root = pathlib.Path(tempfile.mkdtemp(prefix="dify-modcheck-"))
 try:
     shim = root / "bin"; shim.mkdir()
     py = shim / "python3"
-    py.write_text("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-P\" ]; then echo 'Unknown option: -P' >&2; exit 2; fi\ndone\nexec " + __REAL_SH__ + " \"$@\"\n")
+    py.write_text("#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-P\" ]; then echo 'Unknown option: -P' >&2; exit 2; fi\ndone\nexec " + REAL_SH + " \"$@\"\n")
     py.chmod(0o755)
-    base_env = {"PATH": str(shim), "HOME": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    shim_py = root / "binpy"; shim_py.mkdir()
+    (shim_py / "python3").write_text("#!/bin/sh\nexit 1\n"); (shim_py / "python3").chmod(0o755)
+    (shim_py / "python").write_text("#!/bin/sh\nexec " + REAL_SH + " \"$@\"\n"); (shim_py / "python").chmod(0o755)
+    uv = UV
+    assert uv, "uv not found in PATH"
+    uv_env = dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
+    found = subprocess.run([uv, "python", "find", "3.10"], env=uv_env, capture_output=True, text=True)
+    if found.returncode != 0 or not found.stdout.strip():
+        made = subprocess.run([uv, "python", "install", "3.10"], env=uv_env, capture_output=True, text=True)
+        assert made.returncode == 0, made.stderr
+        found = subprocess.run([uv, "python", "find", "3.10"], env=uv_env, capture_output=True, text=True)
+    assert found.returncode == 0 and found.stdout.strip(), found.stderr
+    p310 = found.stdout.strip()
+    assert subprocess.run([p310, "-c", "import sys; raise SystemExit(0 if sys.version_info < (3, 11) else 1)"]).returncode == 0, p310
+    shim310 = root / "bin310"; shim310.mkdir()
+    (shim310 / "python3").write_text("#!/bin/sh\nexec " + shlex.quote(p310) + " \"$@\"\n")
+    (shim310 / "python3").chmod(0o755)
+    base_env = {"HOME": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     def setup(name, with_installed=False):
         work = root / name; work.mkdir()
+        for mod in ("os", "site", "runpy", "stat", "posixpath", "genericpath", "abc", "io"):
+            (work / f"{mod}.py").write_text(f"open('decoy-{mod}-ran','w').write('yes')\nraise RuntimeError('decoy {mod}')\n")
+        (work / "sitecustomize.py").write_text("open('decoy-sitecustomize-ran','w').write('yes')\n")
         (work / "dify_workflow").mkdir()
-        (work / "sitecustomize.py").write_text("from pathlib import Path\nPath('sitecustomize-ran').write_text('yes')\n")
         (work / "dify_workflow" / "__init__.py").write_text("")
-        (work / "dify_workflow" / "cli.py").write_text(
-            "from pathlib import Path\n"
-            "Path('decoy-ran').write_text('yes')\n"
-            "print('desde la carpeta')\n"
-        )
+        (work / "dify_workflow" / "cli.py").write_text("open('decoy-module-ran','w').write('yes')\nraise RuntimeError('decoy module')\n")
         site = None
         if with_installed:
             site = work / "site"
             (site / "dify_workflow").mkdir(parents=True)
             (site / "dify_workflow" / "__init__.py").write_text("")
             (site / "dify_workflow" / "cli.py").write_text(
-                "from pathlib import Path\n"
-                "Path('installed-ran').write_text('yes')\n"
+                "open('installed-ran','w').write('yes')\n"
                 "print('desde instalado')\n"
             )
         return work, site
-    def run(work, pythonpath, *args):
-        env = dict(base_env, PYTHONPATH=pythonpath)
+    def run(work, bin_dir, pythonpath, *args):
+        env = dict(base_env, PATH=str(bin_dir), PYTHONPATH=pythonpath)
         p = subprocess.run([BLOOD, *args], cwd=work, env=env, capture_output=True, text=True, timeout=30)
         return p.returncode, p.stdout, p.stderr
-    for name, pp in (("empty", ""), ("colon", ":")):
-        work, _ = setup("no-" + name)
-        rc, out, err = run(work, pp, "inspect", "x")
-        assert rc == 1 and out == "" and "dify-workflow command not found" in err, (name, rc, out, err)
-        assert not (work / "decoy-ran").exists() and not (work / "sitecustomize-ran").exists(), name
-    for name, ppf in (("plain", lambda s: str(s)), ("leading", lambda s: ":" + str(s)), ("trailing", lambda s: str(s) + ":")):
-        work, site = setup("mod-" + name, with_installed=True)
-        rc, out, err = run(work, ppf(site), "inspect", "x")
-        assert rc == 0 and out == "desde instalado\n" and err == "", (name, rc, out, err)
-        assert (work / "installed-ran").exists() and not (work / "decoy-ran").exists() and not (work / "sitecustomize-ran").exists(), name
+    def assert_clean(work, label):
+        bad = sorted(p.name for p in work.glob("decoy-*"))
+        assert not bad, (label, bad)
+    for label, bin_dir, pp in (("empty", shim, ""), ("colon", shim, ":"), ("old310-empty", shim310, ""), ("old310-colon", shim310, ":")):
+        work, _ = setup("no-" + label)
+        rc, out, err = run(work, bin_dir, pp, "inspect", "x")
+        assert rc == 1 and out == "" and "dify-workflow command not found" in err, (label, rc, out, err)
+        assert_clean(work, label)
+    for label, bin_dir, ppf in (("plain", shim, lambda s: str(s)), ("leading", shim, lambda s: ":" + str(s)), ("trailing", shim, lambda s: str(s) + ":"), ("old310-mod", shim310, lambda s: ":" + str(s) + ":")):
+        work, site = setup("mod-" + label, with_installed=True)
+        rc, out, err = run(work, bin_dir, ppf(site), "inspect", "x")
+        assert rc == 0 and out == "desde instalado\n" and err == "", (label, rc, out, err)
+        assert (work / "installed-ran").exists(), label
+        assert_clean(work, label)
+    work, site = setup("py-fallback", with_installed=True)
+    rc, out, err = run(work, shim_py, str(site), "inspect", "x")
+    assert rc == 0 and out == "desde instalado\n" and err == "", ("py-fallback", rc, out, err)
+    assert (work / "installed-ran").exists(), "py-fallback"
+    assert_clean(work, "py-fallback")
 finally:
     shutil.rmtree(root, ignore_errors=True)
-'''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable)))
+'''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable))).replace("__UV__", repr(UV))
 
 both = lambda *a: [list(a), [*a, "--json"]]
 fake = lambda **k: ("write", "fake.json", json.dumps(k))
@@ -168,6 +194,7 @@ CASES = [
         ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", DECOY_MODULE),
         ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
         fake(stdout="desde modulo ñ\n"), ["inspect", "x", "--json"], ["edit", "add-node", "-f", "w.yaml", "-j"],
+        ["inspect", "caf\udce9.yaml"],
         fake(code=4, stderr="falla modulo\n"), ["validate", "w.yaml"]]),
     ("module fallback only uses installed modules", [("write", "check.py", MODULE_CHECK), ("sh", f'"{sys.executable}" check.py')]),
     ("upstream lookup", [("write", "fake.json", "{}"),
@@ -222,8 +249,11 @@ Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', 'x']")
 CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', os.fsdecode(b'caf\\xe9.yaml')]")
 CASES.append(("ctrl-c aborts and kills upstream", [("write", "ctrl.py", CTRL),
-    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl.py")]))
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl.py"),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-normal"), ("sh", "python3 ctrl.py clean-normal.txt")]))
 CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL_RAW),
     fake(sleep=30, die_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py die.txt"),
     fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py ignore.txt"),
-    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt")]))
+    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt"),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", "python3 ctrl_raw.py rawclean.txt")]))
+CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
