@@ -891,9 +891,52 @@ priv fn update_matched_rowids(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<
 }
 
 /// The rowids of the row an UPSERT's DO UPDATE branch changes: the rows matching its conflict target
-/// with the values the INSERT tried to write.
+/// with the values the INSERT tried to write. Without a target, SQLite updates the row that
+/// conflicted first in unique-index order.
 priv fn upsert_matched_rowids(mut db: Db, t: TableCols, inserts: Vec<Assign>, target: Vec<str>) -> Option<Vec<i64>> needs { std.sys.Fs } {
-    if target.is_empty() { return .None }
+    if target.is_empty() {
+        for set in unique_sets(mut db, t.clone()) {
+            let vals: Vec<ExprVal> = []
+            let usable = true
+            for col in set.clone() {
+                let ev = match assigned(inserts.clone(), col.clone()) {
+                    .Some(v) => v,
+                    .None => insert_default(t.clone(), col.clone()),
+                }
+                match ev {
+                    .Null => usable = false,
+                    .Other => usable = false,
+                    _ => vals.push(ev),
+                }
+            }
+            if !usable || vals.len() != set.len() { continue }
+            let owned: Vec<bsqlite.OwnedVal> = []
+            let converted = true
+            for ev in vals {
+                match expr_owned(ev) {
+                    .Some(ov) => owned.push(ov),
+                    .None => converted = false,
+                }
+            }
+            if !converted { continue }
+            let qb = "SELECT rowid FROM ${quote_ident(t.name)} WHERE "
+            for i in 0..set.len() {
+                if i > 0 { qb.push(" AND ") }
+                qb.push(quote_ident(set[i]))
+                qb.push(" IS ?")
+            }
+            match query_rows_owned(mut db, qb, owned) {
+                .Some(rows) => {
+                    match rowids_of(rows) {
+                        .Some(ids) => if !ids.is_empty() { return .Some(ids) },
+                        .None => return .None,
+                    }
+                },
+                .None => return .None,
+            }
+        }
+        return .None
+    }
     let owned: Vec<bsqlite.OwnedVal> = []
     for col in target.clone() {
         let ev = match assigned(inserts.clone(), col.clone()) {

@@ -478,7 +478,14 @@ priv fn target_conflicts(mut db: Db, t: TableCols, assigns: Vec<Assign>, target:
 priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>, upsert_set: Vec<Assign>, upsert_target: Vec<str>, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Error needs { std.sys.Fs } {
     let sets = unique_sets(mut db, t.clone())
     let insert_branch = if first == "INSERT" {
-        upsert_set.is_empty() || !target_conflicts(mut db, t.clone(), assigns.clone(), upsert_target.clone())
+        if upsert_set.is_empty() {
+            true
+        } else if upsert_target.is_empty() {
+            // ON CONFLICT DO UPDATE without a target handles every conflict in its update branch.
+            false
+        } else {
+            !target_conflicts(mut db, t.clone(), assigns.clone(), upsert_target.clone())
+        }
     } else {
         false
     }
