@@ -4,6 +4,15 @@
 
 None known.
 
+### Error names
+
+- JSON flag: `use_json`.
+- In JSON: `RuntimeError` as `runtime_error`; `ValueError`, `IndexError` and their subclasses as their own names
+  (`JSONDecodeError`, `UnicodeDecodeError`...).
+- Unknown class in Blood: its own name, `Error: ...` on stderr.
+- In Python: `handle_error` has no `except Exception`: an unknown class is an uncaught traceback on stderr
+  (`Error: ...` with its name is what Blood did before and still does).
+
 ## Defects kept for compatibility
 
 - Python's `stream_to_stdout` ignores a `{"error"}` line during a streamed `generate text` and

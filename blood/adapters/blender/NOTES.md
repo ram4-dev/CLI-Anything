@@ -27,6 +27,14 @@ that reads the traceback would notice. It costs one flag in `kit.Naming` (`trace
 know (`file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError`, `JSONDecodeError`,
 `UnicodeDecodeError`) are reported by the common envelope like the rest.
 
+### Error names
+
+- JSON flag: `use_json`.
+- In JSON: `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`,
+  `JSONDecodeError`, `UnicodeDecodeError`.
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr, also with `--json`.
+- In Python: the same.
+
 ## Defects kept for compatibility
 
 - `render execute` only writes a script; `preview capture` renders.

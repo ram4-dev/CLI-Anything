@@ -12,6 +12,14 @@
 | order of words inside `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>` | checked | not checked |
 | plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
+### Error names
+
+- JSON flag: `json_mode`.
+- In JSON: `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...),
+  `IndexError`, `RuntimeError`.
+- Unknown class in Blood: `unexpected`.
+- In Python: `Unexpected error: ...`.
+
 ## Defects kept for compatibility
 
 - Compressed pages, which the app often writes, can't be read or edited.

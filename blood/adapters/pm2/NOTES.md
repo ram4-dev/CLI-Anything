@@ -9,6 +9,13 @@
 | `logs flush ""` | `if name:` reads it as no name: flushes every process' logs, silently | refused with exit 1 and a line on stderr asking for a name or no argument; nothing is flushed. `logs flush` without a name still flushes all |
 | pm2 lookup | — | `pm2` is looked up only in the folders `PATH` names (plus the install folders it adds); otherwise it is reported missing |
 
+### Error names
+
+- JSON flag: `--json` (root option `as_json`).
+- In JSON: none (no `except`: a failure is an uncaught traceback).
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr, also with `--json`.
+- In Python: the same.
+
 ## Defects kept for compatibility
 
 - `run_pm2` parses stdout as JSON only when `capture_json` is true and the exit code is 0; when the whole stdout

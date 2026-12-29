@@ -1,7 +1,8 @@
 """Every command against parity/fake_domshell.py, found as `npx`. $HOME/wire.log holds what each version sent to it."""
 import atexit, json, os, pathlib, re, shutil, sys, tempfile
+from tmpdir import mkdtemp
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-npx-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-npx-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_domshell.py"
 (BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n'); (BIN / "npx").chmod(0o755)
@@ -133,3 +134,15 @@ daemon("daemon: every command", *both(*START), ["--daemon", "act", "type", "x", 
 daemon("daemon: failures", *[["--daemon", "act", "type", "/main/nope", "secreto"], ["--daemon", "fs", "cat", "/nope"], ["--json", "--daemon", "fs", "ls", "/nope"], ["--daemon", "fs", "nope"], ["--daemon", "nope"]])
 CASES.append(("daemon that can't start", [fake(die="start"), ["--daemon", "page", "info"], ["--json", "--daemon", "page", "info"], *both("session", "daemon-start"), fake(refuse="init"), ["--daemon", "page", "info"], *both("session", "daemon-start")]))
 ACCEPTED["daemon that can't start"] = ACCEPTED["daemon: failures"]
+
+IO = {
+    "plain": ["session", "status"], "json": ["--json", "session", "status"], "bad": ["nope"],
+    "env": {"PATH": PATH},
+    "own": [
+        {"name": "dependency error normal", "args": ["fs", "pwd"], "env": {"PATH": "/nonexistent"}, "exit": 1},
+        {"name": "dependency error stdout /dev/full", "args": ["fs", "pwd"], "env": {"PATH": "/nonexistent"}, "out": "full", "exit": 120},
+        {"name": "dependency error stderr /dev/full", "args": ["fs", "pwd"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
+        {"name": "dependency error stdout closed pipe", "args": ["fs", "pwd"], "env": {"PATH": "/nonexistent"}, "out": "closed", "exit": 1},
+        {"name": "dependency error stderr closed pipe", "args": ["fs", "pwd"], "env": {"PATH": "/nonexistent"}, "err": "closed", "exit": 120},
+    ],
+}

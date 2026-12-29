@@ -1,7 +1,8 @@
 """Every argument goes to `npx intelwatch`, which here is parity/fake_intelwatch.py, found as `npx` in PATH."""
 import atexit, json, pathlib, shutil, sys, tempfile
+from tmpdir import mkdtemp
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-intelwatch-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-intelwatch-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_intelwatch.py"
 (BIN / "npx").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
@@ -13,6 +14,10 @@ for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("
 # An empty folder for PATHs where npx must not be found: /usr/bin and /bin can have the machine's own.
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
+OK = BIN / "ok"; OK.mkdir()
+(OK / "npx").write_text('#!/bin/sh\necho ok\n')
+(OK / "npx").chmod(0o755)
+OK_PATH = f"{OK}:/usr/bin:/bin"
 PATH = f"{BIN}:/usr/bin:/bin"
 ENV = {"IW_CASE": "ñ 🗺️"}
 
@@ -28,6 +33,11 @@ CASES = [
     ("streams, env and files", [
         ["--stderr"], ["--both"], ["--ansi"], ["--big", "1000"], ["--cwd"], ["--env"],
         ["--write", "out.txt", "hola ñ\nlinea 2"], ["--write", "sub/dir/f.txt", "x"],
+    ]),
+    ("stdin is inherited", [
+        ("stdin", "hola ñ\nsegunda línea 🗺️\n"), ["--query", "x"], ["--json"],
+        ("stdin", ""), ["--query", "y"],
+        ("stdin", None), ["--query", "z"],
     ]),
     ("a walk of several steps", [
         ["--list"], ["--add", "primera"], ["--list"], ["--add", "segunda ñ 🗺️"], ["--add", ""], ["--list"],
@@ -68,4 +78,19 @@ def only_describe(python, blood):
 
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python forwards it to npx", only_describe),
+}
+
+IO = {
+    # It forwards stdout and stderr from npx instead of writing them itself: no generic plain/json runs.
+    "own": [
+        {"name": "forwards plain", "args": ["--query", "x"], "env": {"PATH": OK_PATH}, "exit": 0, "output": "ok\n"},
+        {"name": "forwards --json", "args": ["--json", "--query", "x"], "env": {"PATH": OK_PATH}, "exit": 0, "output": "ok\n"},
+        {"name": "missing npx normal", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "exit": 1, "contains": "Error: 'npx' command not found"},
+        {"name": "missing npx stderr /dev/full", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
+        {"name": "missing npx stdout /dev/full", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "out": "full", "exit": 1},
+        {"name": "missing npx stderr closed pipe", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "err": "closed", "exit": 120},
+        {"name": "usage error normal", "args": ["--help=x"], "exit": 2},
+        {"name": "usage error stderr /dev/full", "args": ["--help=x"], "err": "full", "exit": 120},
+        {"name": "usage error stderr closed pipe", "args": ["--help=x"], "err": "closed", "exit": 120},
+    ],
 }

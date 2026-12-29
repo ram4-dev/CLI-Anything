@@ -10,11 +10,11 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `store/` | SQLite (`bsqlite`), ZIP, YAML and TOML with Python's behavior; `store/fuzz_store.py` compares it with CPython |
 | `adapters/NAME/` | One program each. `spec.blood` is generated from the Python CLI; `main.blood` and its siblings are written by hand |
 | `parity/` | Runs the same commands through Python and Blood and compares stdout, stderr, exit codes and files; `net_parity.py` compares `net/` with `requests` against `fake_net.py`, request by request |
-| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython, `fuzz_urls.py` the browser's URL check |
+| `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython, `fuzz_urls.py` the browser's URL check; `db_gc` trims the compiler stores (see below) |
 
-`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0, using the fake `npx` of the parity suite so it never touches npm or the network; `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
+`fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0; each adapter declares in `parity/cases/NAME.py` the commands, environment and own cases to run (`IO`; its format is in the header of `tools/io_test.py`, and a wrong declaration fails, saying why), so `io_test.py` doesn't name any adapter and new ports don't edit it. `tools/io_test_test.sh` proves the checks of a declaration and the refusal of wrong ones, `tools/parity_test.sh` proves `parity.py` fails when the two sides differ, `tools/verify_test.sh` proves which adapters `verify.sh` runs, and `tools/verify_runtime_test.sh` proves `verify.sh` stops its adapters and cuts a hung `io` check; `verify.sh` runs all four. `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
 
-A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
+A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 
 | where | Python | Blood |
 |---|---|---|
@@ -28,11 +28,30 @@ A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and
 (One difference: browser's missing-dependency message on a closed stderr pipe is 1 in Python and 120 here, like any other stderr write.)
 
 ```bash
-. blood/env.sh          # downloads the pinned compiler once, checks it, and sets its caches
+. blood/env.sh          # downloads the pinned compiler once, checks it, sets its caches and trims the old ones
 blood/build.sh NAME     # dist/cli-anything-NAME
 blood/parity/run.sh NAME [-k TEXT] [-v] [-j N]
 blood/verify.sh [NAME...]   # everything a change must pass; without names, what changed since origin/blood
 ```
+Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`. A store remembers the checkout
+it belongs to (`.checkout`) and when it was last used (`.used`), and how recently it was used is the newest of `.used`,
+the store folder and its direct entries, so a store a build is writing to is never taken for old, even when it comes
+from before this change or its shell loaded `env.sh` days ago. Sourcing `blood/env.sh` records both for its own store
+and starts `tools/db_gc`, a bash program of its own with an empty environment (only `BLOOD_DB_TTL_H` and
+`BLOOD_DB_MAX_GB` pass), so no option, variable or function of the calling shell reaches it. `db_gc` runs at most once
+an hour per cache (a `.db_gc.stamp` in the cache folder), under a `.db_gc.lock`, so the loads in between only record
+their store and return. When it runs it removes the stores of checkouts that are gone, the ones unused for more than
+`BLOOD_DB_TTL_H` hours (24 by default), and the oldest ones while the total passes `BLOOD_DB_MAX_GB` gigabytes (4 by
+default, decimals allowed). It never removes the store of the shell loading it, nor one a running `blood` holds:
+before each store goes it reads the process list again (a `blood --db` with an absolute or relative path, a link or
+`//`), and the store's date and checkout again, so a store just used stays; then the store is renamed to
+`db/.trash.<pid>.<time>` and removed, so a build that starts at that moment does not find it, and a leftover `.trash`
+of a run that is gone is removed on the next trim. A date that cannot be read or does not look real (before 2001,
+ahead of the clock, or longer than 12 digits) is not trusted: the store stays, and when in doubt nothing goes. A `db/`
+that is a link is left alone. Without `ps` and `/proc` (a very small container) it removes nothing and says so on
+stderr. The limits compare wall-clock times, so a clock that jumps forward by more than the limit makes fresh stores
+look old. `tools/db_gc_test.sh` proves all this in bash and zsh; `verify.sh` runs it.
+
 Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
 
 The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `check_sort.py`, `check_errors.py`, `io_test.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
@@ -47,14 +66,16 @@ tools/py.sh --pythonpath "../NAME/agent-harness" python tools/gen_spec.py ...  #
 
 `parity/blender_real.py` renders with real Blender through both versions and compares pixels.
 
-Results of the first six: [PILOT.md](PILOT.md).
+Pilot results: [PILOT.md](PILOT.md).
+
+`tools/tmpdir.py` picks the folder for temporary files: `$TMPDIR` when set, else `/tmp` if it has room and isn't a tmpfs, else `~/.cache/cli-anything-blood/tmp`; `verify.sh` exports it as `TMPDIR`.
 
 Not ported on purpose: the interactive mode. Behavior changed on purpose: [DIFFERENCES.md](DIFFERENCES.md) and each `adapters/NAME/NOTES.md`.
 
 ## Porting a harness
 1. Add `adapters/NAME/package.blood` (copy `ollama`'s; drop `net` and `http` if it makes no requests) and run `tools/spec.sh NAME`. Parameters, help and usage errors now work.
 2. Write `main.blood`: hand `SPEC` and a `kit.Naming` (the root flag that asks for JSON, and how this harness names each class of error) to `kit.start`, which parses the command line, answers `--help` and `--describe`, runs the body, prints what it returns and reports what failed. Order matters: Click runs the root callback before it reads the subcommand, so `inv.ready()` stays inside the body, after it.
-3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind. Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` can carry a check that the difference is the one meant.
+3. Write `parity/cases/NAME.py` covering every command with and without `--json`, its errors, and files left behind, and declare its `IO` (commands, environment and own write-failure cases). Mask only what really changes between runs; ids that other places refer to go in `IDS`, which keeps them distinct. A case in `ACCEPTED` carries a check that the difference is the one meant; `parity/cases/_checks.py` has ready ones for the interactive mode that isn't ported and for `--describe`.
 4. Then try it on the real application. Equal to Python is not the same as right: list what you fix in `adapters/NAME/NOTES.md`.
 
 ### A complete adapter
@@ -108,17 +129,8 @@ pub fn main() -> u8 {
 
 In the Python harness of that example, `--json` is the root flag `use_json`, a `RuntimeError` is called
 `runtime_error` in JSON, and a `ValueError` or `IndexError` (or a subclass such as `JSONDecodeError`) keeps its
-own name; any other class would be `unexpected` with the line `Unexpected error: ...`. Per harness today:
-
-| Harness | JSON flag | In JSON | Unknown class in Blood | In Python |
-|---|---|---|---|---|
-| ollama, browser | `use_json` | `RuntimeError` as `runtime_error`; `ValueError`, `IndexError` and their subclasses as their own names (`JSONDecodeError`, `UnicodeDecodeError`...) | its own name, `Error: ...` on stderr | its `handle_error` has no `except Exception`: an unknown class is an uncaught traceback on stderr (`Error: ...` with its name is what Blood did before and still does) |
-| obsidian | `use_json` | `RuntimeError` as `runtime_error`, the rest as they are | its own name, `Error: ...` on stderr | `except Exception` names every class (`type(e).__name__`), `Error: ...` on stderr |
-| drawio | `json_mode` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`, `JSONDecodeError`...), `IndexError`, `RuntimeError` | `unexpected` | `Unexpected error: ...` |
-| openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
-| blender | `use_json` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
-| intelwatch | none (`--json` goes to npx) | none (it only forwards) | `Traceback (most recent call last):` and the class on stderr | the same |
-| pm2 | `--json` (root option `as_json`) | none (no `except`: a failure is an uncaught traceback) | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
+own name; any other class would be `unexpected` with the line `Unexpected error: ...`. Each adapter's `NOTES.md`
+says how it names errors on stderr and in JSON (its `kit.Naming`).
 
 `kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
 subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`
