@@ -2,8 +2,8 @@
 # verify.sh [NAME...]  everything a change must pass. Without names: the adapters changed since the base branch, or all
 # of them when something shared changed. BASE (default origin/blood) is what it compares with.
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
-# ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name. The adapter runs
-# in its own process group: on a timeout, after 10 s, the whole group is killed, and its temporary folder (TMPDIR /
+# ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs, its io checks included; it ends FAILED with its
+# name. The adapter runs in its own process group: on a timeout, after 10 s, the whole group is killed, and its temporary folder (TMPDIR /
 # verify-adapter-NAME-*) is removed. Ctrl-C, SIGTERM and SIGHUP to verify.sh (alone or its whole group) stop every
 # worker's group the same way and remove its folder. A worker killed with kill -9 is noticed by the parent, which
 # still kills what is left of its group and removes its folder; if verify.sh itself is killed with kill -9, nothing
@@ -29,6 +29,7 @@ run_adapter() {
   if [ ! -f "adapters/$n/NOTES.md" ]; then echo "missing adapters/$n/NOTES.md" >> "$section"; f=1; fi
   if ! parity/run.sh "$n" -j "$inner" > "dist/$n.log" 2>&1; then f=1; echo "parity FAILED: $n" >> "$section"; fi
   grep -vE '^✔' "dist/$n.log" >> "$section" || true
+  if ! tools/py.sh python tools/io_test.py "$n" > "dist/$n.io.log" 2>&1; then f=1; echo "io FAILED: $n" >> "$section"; fi
   echo "$f" > "dist/$n.fail"
 }
 if [ "$mode" = "__adapter" ]; then run_adapter "$@"; exit 0; fi
@@ -212,7 +213,7 @@ trap 'on_signal HUP 129' HUP
 trap 'on_exit' EXIT
 
 for n in "$@"; do
-  rm -f "dist/$n.fail" "dist/$n.status" "dist/$n.log"
+  rm -f "dist/$n.fail" "dist/$n.status" "dist/$n.log" "dist/$n.io.log"
 done
 names=("$@")
 next=0
@@ -271,7 +272,9 @@ for n in "$@"; do
   fi
 done
 if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
-  echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }
-  cat dist/io.log
+  echo "== io"
+  for n in "$@"; do
+    if [ -f "dist/$n.io.log" ]; then cat "dist/$n.io.log"; fi
+  done
 fi
 [ $fail = 0 ] && echo "ALL GREEN: ${*:-no adapters changed}" || { echo "FAILED"; exit 1; }
