@@ -29,8 +29,8 @@ fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail
 
 /// `save_config`: JSON with indent 2, following links and refusing a read-only file. The config file is written
 /// whole (atomic replace, a reader never sees half) and is 0600 from creation.
-fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    save_private(config_path(), kit.dumps(cfg, .{ indent: 2 }))?
+fn save_config(cfg: kit.Value, gate: std.sync.Mutex<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    gate.with { _ => save_private(config_path(), kit.dumps(cfg, .{ indent: 2 }))? }
 }
 
 /// Writes `path` whole with mode 0600, respecting links (the link stays and its target is written),
@@ -79,14 +79,16 @@ fn load_session() -> (kit.Value, kit.Value) needs { std.sys.Fs, std.sys.Env } fa
 /// `_locked_save_json`: JSON with indent 2 and no trailing newline. Replaces the whole file (a concurrent
 /// reader sees the old or the new one, never half), keeping Python's refusal of a read-only file and its
 /// handling of links.
-fn save_session(messages: kit.Value, history: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn save_session(messages: kit.Value, history: kit.Value, gate: std.sync.Mutex<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let path = session_path()
     let body = kit.dumps(kit.dict([("messages", messages.clone()), ("history", history.clone())]), .{ indent: 2 })
-    // An existing session file must be readable as well as writable before it is replaced.
-    if kit.exists(path) && kit.is_file(kit.resolve(path)) {
-        let full = kit.resolve(path)
-        let fd = std.sys.Fs.open(full, .ReadWrite) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) }) }
-        std.sys.Fs.close_quiet(move fd)
+    gate.with { _ =>
+        // An existing session file must be readable as well as writable before it is replaced.
+        if kit.exists(path) && kit.is_file(kit.resolve(path)) {
+            let full = kit.resolve(path)
+            let fd = std.sys.Fs.open(full, .ReadWrite) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) }) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
     }
-    kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
 }

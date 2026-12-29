@@ -1,6 +1,6 @@
 """Every command of novita against parity/fake_novita.py, plus config/session files, broken files, write
 failures and the interactive mode that isn't ported."""
-import atexit, pathlib, shutil, sys
+import atexit, json, pathlib, shutil, sys
 from tmpdir import mkdtemp
 from _server import start
 from _checks import answers_describe, interactive_not_ported
@@ -59,6 +59,62 @@ CTRL_STREAM = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", 
 IGN_SRC = CTRL_SRC.replace("preexec_fn=default_sigint", "preexec_fn=ignore_sigint").replace("time.sleep(0.3)", "time.sleep(0.1)").replace("timeout=5", "timeout=10").replace("def default_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_DFL)", "def ignore_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_IGN)")
 IGN_CHAT = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'chat', '-p', 'hola', '--model', 'delay:__TOKEN__']")
 IGN_STREAM = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'stream', '-p', 'hola', '--model', 'delaystream:__TOKEN__']")
+SAVE_CUT_SRC = r"""import json, os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+home = Path(os.environ["HOME"])
+d = home / ".cli-anything-novita"
+d.mkdir(parents=True, exist_ok=True)
+session = d / "session.json"
+body = {"messages": [{"role": "user", "content": "x" * __SIZE__}], "history": []}
+session.write_text(json.dumps(body))
+initial = session.stat().st_size
+proc = subprocess.Popen([__RUN__, "--api-key", "sk-test", "chat", "-p", "hola", "--model", "plain"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 20
+sent = False
+while time.time() < deadline and proc.poll() is None:
+    hit = any(name.startswith(".session.json.blood-tmp-") for name in os.listdir(d))
+    try:
+        if session.stat().st_size != initial:
+            hit = True
+    except OSError:
+        hit = True
+    if hit:
+        os.killpg(proc.pid, signal.SIGINT)
+        sent = True
+        break
+if not sent:
+    raise SystemExit("could not catch the save window")
+try:
+    out, err = proc.communicate(timeout=15)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+Path(__RESULT__).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+"""
+SAVE_CUT = SAVE_CUT_SRC.replace("__RUN__", repr(str(RUN))).replace("__SIZE__", "12000000").replace("__RESULT__", repr("save-cut.txt"))
+def check_save_cut(python, blood):
+    def files_of(seen):
+        return seen[1]
+    bf = files_of(blood)
+    if any(".blood-tmp-" in name for name in bf):
+        return False
+    key = next((name for name in bf if name.endswith("/home/.cli-anything-novita/session.json")), None)
+    if key is None:
+        return False
+    try:
+        data = json.loads(bf[key])
+    except ValueError:
+        return False
+    msgs = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(msgs, list) or not any(m.get("content") == "hola" for m in msgs if isinstance(m, dict)):
+        return False
+    pf = files_of(python)
+    pkey = next((name for name in pf if name.endswith("/home/.cli-anything-novita/session.json")), None)
+    return pkey is None or pf.get(pkey) != bf.get(key)
+
 K = ["--api-key", "sk-test"]
 J = ["--json", *K]
 
@@ -414,6 +470,10 @@ CASES = [
         ("write", "ign_stream.py", IGN_STREAM),
         ("sh", f'"{sys.executable}" ign_stream.py ignstream.txt'),
     ]),
+    ("ctrl-c while saving a session", [
+        ("write", "save_cut.py", SAVE_CUT),
+        ("sh", f'"{sys.executable}" save_cut.py'),
+    ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),
 ]
@@ -424,6 +484,7 @@ ACCEPTED = {
         "session clear", "session history", "session status", "stream", "test",
     ])),
     "interactive mode": ("the interactive mode is not ported", interactive_not_ported("cli-anything-novita")),
+    "ctrl-c while saving a session": ("Blood finishes the save and leaves no temporary file", check_save_cut),
 }
 
 IO = {

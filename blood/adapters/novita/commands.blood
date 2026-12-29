@@ -88,12 +88,12 @@ fn slice_tail(v: kit.Value, limit: i64) -> kit.Value fails { kit.Fail } {
     }
 }
 
-fn do_config_set(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn do_config_set(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let key = inv.text("key")
     let value = inv.text("value")
     let cfg = load_config()?
     kit.put(mut cfg, key.clone(), kit.text(value.clone()))?
-    save_config(cfg)?
+    save_config(cfg, gate)?
     let shown = if key == "api_key" && value.char_count() > 10u64 { "${kit.first_chars(value, 10)}..." } else { value.clone() }
     render(kit.dict([("key", kit.text(key.clone())), ("value", kit.text(shown.clone()))]), "✓ Set $key = $shown", js)
 }
@@ -137,12 +137,12 @@ fn do_config_get(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.s
     }
 }
 
-fn do_config_delete(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn do_config_delete(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let key = inv.text("key")
     let cfg = load_config()?
     if kit.contains(cfg, key.clone())? {
         if cfg is .Dict(_) { let _ = cfg.remove(key.clone()) } else { fail kit.type_error("'${kit.type_name(cfg)}' object does not support item deletion") }
-        save_config(cfg)?
+        save_config(cfg, gate)?
         render(kit.dict([("deleted", kit.text(key.clone()))]), "✓ Deleted $key", js)
     } else {
         render(kit.dict([("error", kit.text("$key not found"))]), "$key not found in config", js)
@@ -165,8 +165,8 @@ fn do_session_status(js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { 
     render(data, "Session status", js)
 }
 
-fn do_session_clear(js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    save_session(kit.list([]), kit.list([]))?
+fn do_session_clear(js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    save_session(kit.list([]), kit.list([]), gate)?
     render(kit.dict([("cleared", kit.boolean(true))]), "Session cleared", js)
 }
 
@@ -177,7 +177,7 @@ fn do_session_history(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, 
     render(sliced, "History ($count entries)", js)
 }
 
-fn do_chat(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+fn do_chat(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
     let key = api_key(inv.root.at("api_key_opt"))?
     let model = pick_model(inv)
     let (messages, history) = load_session()?
@@ -187,9 +187,9 @@ fn do_chat(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs
     let result = chat_completion(key, model.clone(), kit.list(move sent), inv.opt_float("temperature"), opt_int_value(inv, "max_tokens"))?
     let content = choice_content(result)?
     let with_user = append_message(messages, "user", kit.text(prompt))?
-    save_session(with_user.clone(), history.clone())?
+    save_session(with_user.clone(), history.clone(), gate)?
     let with_assistant = append_message(with_user, "assistant", content.clone())?
-    save_session(with_assistant, history)?
+    save_session(with_assistant, history, gate)?
     let usage = kit.get(result, "usage", kit.dict([]))?
     let data = kit.dict([("content", content)])
     if usage.truthy() { data.set("usage", usage) }
@@ -218,7 +218,7 @@ fn do_models() -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdi
     ""
 }
 
-fn do_stream(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
+fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
     let key = api_key(inv.root.at("api_key_opt"))?
     let model = pick_model(inv)
     let (messages, history) = load_session()?
@@ -276,24 +276,24 @@ fn do_stream(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.
         try { kit.echo("\n")? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, "<stdout>") }
     }
     let with_user = append_message(messages, "user", kit.text(prompt))?
-    save_session(with_user.clone(), history.clone())?
+    save_session(with_user.clone(), history.clone(), gate)?
     let with_assistant = append_message(with_user, "assistant", kit.text(full))?
-    save_session(with_assistant, history)?
+    save_session(with_assistant, history, gate)?
     render(kit.dict([("content", kit.text(full))]), "✓ Stream completed", js)
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
+fn run(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
     match inv.path {
-        "chat" => do_chat(inv, js)?,
-        "stream" => do_stream(inv, js)?,
+        "chat" => do_chat(inv, js, gate)?,
+        "stream" => do_stream(inv, js, gate)?,
         "test" => do_test(inv, js)?,
         "models" => do_models()?,
         "session status" => do_session_status(js)?,
-        "session clear" => do_session_clear(js)?,
+        "session clear" => do_session_clear(js, gate)?,
         "session history" => do_session_history(inv, js)?,
-        "config set" => do_config_set(inv, js)?,
+        "config set" => do_config_set(inv, js, gate)?,
         "config get" => do_config_get(inv, js)?,
-        "config delete" => do_config_delete(inv, js)?,
+        "config delete" => do_config_delete(inv, js, gate)?,
         "config path" => do_config_path(js),
         _ => fail kit.no_repl(inv.prog),
     }

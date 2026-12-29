@@ -2,11 +2,11 @@
 namespace novita
 
 /// Installs a watcher for SIGINT while a request runs: Click prints "Aborted!" and exits 1, as Python does.
-fn serve_command(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn serve_command(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
     let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
     try {
-        .Ok(kit.Outcome.Done { out: run(inv, js)? })
+        .Ok(kit.Outcome.Done { out: run(inv, js, gate)? })
     } catch {
         kit.Fail { kind, message } => {
             if uncaught {
@@ -31,11 +31,12 @@ fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    if inv.path != "chat" && inv.path != "stream" { return serve_command(inv, js) }
-    if sigint_ignored() { return serve_command(inv, js) }
+    let gate = std.sync.Mutex.new(0u8)
+    if inv.path != "chat" && inv.path != "stream" { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r }
+    if sigint_ignored() { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r }
     let stop = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)
-    let watch = std.sys.Signals.open([.Int]) catch { _ => return serve_command(inv, js) }
+    let watch = std.sys.Signals.open([.Int]) catch { _ => { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r } }
     let raw: i32 = match std.sys.Signals.poll_fd(watch) { .Some(f) => f.raw_fd(), .None => -1i32 }
     let result = scope {
         let watcher = fork {
@@ -50,7 +51,8 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
                         let n = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000))?
                         if n > 0u64 {
                             let _ = try kit.echo_err("\nAborted!\n")
-                            std.sys.Process.exit(1)
+                            // Wait for a save in progress to finish and remove its temporary file.
+                            gate.with { _ => std.sys.Process.exit(1) }
                         }
                     }
                     let _ = try std.sys.Poll.deregister(mut poll, raw)
@@ -62,11 +64,12 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
             }
         }
         while !ready.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
-        let result = serve_command(inv, js)
+        let result = serve_command(inv, js, gate)
         stop.store(true, std.sync.Ordering.Release)
         watcher.join_ok()
         result
     }
+    let _ = std.sync.Mutex.into_inner(move gate)
     let _ = try std.sys.Signals.close(move watch)
     result
 }
