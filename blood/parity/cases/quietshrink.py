@@ -345,16 +345,32 @@ work = pathlib.Path("guard"); work.mkdir()
 abs_backup = os.path.abspath("guard/in.mov.quietshrink_backup")
 backup_said = f"Error: Backup file already exists: {abs_backup}. It may be the only copy of the original; remove it first or compress without --replace.\n"
 out_said = f"Error: Output file already exists: {os.path.abspath('guard/out.mov')}. Use --overwrite to replace.\n"
+def untouched(tag):
+    assert (work / "in.mov").read_text() == "in\n", tag
+    assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n", tag
+    assert (work / "out.mov").read_text() == "out\n", tag
+    assert not (work / "in.mov.quietshrink.mov").exists(), tag
+    assert not (work / "in_compressed.mov").exists(), tag
 for extra in (("--replace",), ("--replace", "--json"), ("--replace", "--overwrite"), ("--replace", "--json", "--overwrite")):
     r = run("compress", "guard/in.mov", *extra)
     assert r.returncode == 1 and r.stdout == "" and r.stderr == backup_said, (extra, r.returncode, r.stdout, r.stderr)
-    assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n" and (work / "in.mov").read_text() == "in\n", extra
-    assert not (work / "in.mov.quietshrink.mov").exists(), extra
-r = run("compress", "guard/in.mov", "guard/out.mov", "--replace")
-assert r.returncode == 1 and r.stdout == "" and r.stderr == out_said, (r.returncode, r.stdout, r.stderr)
-r = run("compress", "guard/in.mov", "guard/out.mov", "--replace", "--json")
-assert r.returncode == 1 and r.stdout == "" and r.stderr == out_said, (r.returncode, r.stdout, r.stderr)
-assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n" and (work / "out.mov").read_text() == "out\n"
+    untouched("default " + " ".join(extra))
+for extra in (("--replace",), ("--replace", "--json")):
+    r = run("compress", "guard/in.mov", "guard/out.mov", *extra)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == out_said, (extra, r.returncode, r.stdout, r.stderr)
+    untouched("given " + " ".join(extra))
+r = run("compress", "guard/in.mov", "guard/new.mov", "--replace")
+assert r.returncode == 1 and r.stdout == "" and r.stderr == backup_said, (r.returncode, r.stdout, r.stderr)
+untouched("free output plain")
+assert not (work / "new.mov").exists()
+r = run("compress", "guard/in.mov", "guard/new.mov", "--replace", "--json")
+assert r.returncode == 1 and r.stdout == "" and r.stderr == backup_said, (r.returncode, r.stdout, r.stderr)
+untouched("free output json")
+assert not (work / "new.mov").exists()
+r = run("compress", "guard/in.mov", "guard/new.mov", "--replace", "--overwrite")
+assert r.returncode == 1 and r.stdout == "" and r.stderr == backup_said, (r.returncode, r.stdout, r.stderr)
+untouched("free output overwrite")
+assert not (work / "new.mov").exists()
 r = run("compress", "guard/in.mov")
 assert r.returncode == 0 and "'guard/in.mov']" in r.stdout, (r.returncode, r.stdout, r.stderr)
 assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n"
