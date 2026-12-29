@@ -159,6 +159,31 @@ fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } {
     rstrip_slash(raw)
 }
 
+/// urllib's own checks before dialing: a bare path is a ValueError, a scheme other than http/https or a
+/// missing host a URLError, as `urllib.request.urlopen` reports them.
+fn urlopen_check(url: str) fails { kit.Fail } {
+    // urllib's splittype: `^[a-zA-Z][a-zA-Z0-9+.-]*:`
+    let colon: i64 = -1
+    let i: u64 = 0
+    for c in url.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        if c == ':' { if i > 0 { colon = i.to_i64() }; break }
+        if i == 0 { if !letter { break } } else if !(letter || digit || c == '+' || c == '-' || c == '.') { break }
+        i += 1
+    }
+    if colon <= 0 { fail kit.value_error("unknown url type: '${url}'") }
+    let at = colon.to_u64()
+    let scheme = url[0..at].clone()
+    if !(scheme == "http" || scheme == "https") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error unknown url type: ${scheme}>" } }
+    let rest = url[at + 1..url.len()].clone()
+    if !rest.starts_with("//") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
+    let after = rest[2..rest.len()].clone()
+    let host = after.clone()
+    if (try after.split_once("/")) is .Ok(p) { host = p.before.clone() }
+    if host.is_empty() { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
+}
+
 /// `serialize_state`: compact JSON, zlib level 9, URL-safe base64 without padding, prefixed `pako:`.
 fn serialize_state(state: kit.Value) -> str needs { Zlib } fails { kit.Fail } {
     let payload = std.bytes.of_str(kit.dumps(state, .{ tight: true }))
@@ -268,6 +293,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let serialized = serialize_state(st)?
             let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)
             let url = render_url(base, serialized, fmt.clone())?
+            urlopen_check(url)?
             let reply = net.send(net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }) catch {
                 net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${urllib_reason(detail)}>" },
                 net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },

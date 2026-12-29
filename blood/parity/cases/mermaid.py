@@ -64,6 +64,9 @@ CASES = [
         + pr("d.json", "export", "render", "x.svg") + [["--project", "d.json", "export", "render", "x.svg", "-f", "png"]]),
     ("server says no", [("env", {"MERMAID_RENDERER_URL": f"{URL}/nada"}), ["project", "new", "-o", "d.json"]]
         + pr("d.json", "export", "render", "x.svg")),
+    ("renderer url is not a url", [["project", "new", "-o", "d.json"]]
+        + [step for bad in ("", "htp://x", "http:/x", "x://y", "http://", "nada") for step in
+           [("env", {"MERMAID_RENDERER_URL": bad}), ["--project", "d.json", "export", "render", "z.svg"], ["--json", "--project", "d.json", "export", "render", "z.svg"]]]),
     ("session undo and redo", both("session", "undo") + both("session", "redo") + [["project", "new", "-o", "d.json"]]
         + both("session", "undo") + both("session", "redo") + pr("d.json", "diagram", "set", "--text", "uno") + pr("d.json", "diagram", "set", "--text", "dos")
         + pr("d.json", "session", "status") + pr("d.json", "session", "undo") + pr("d.json", "diagram", "show") + pr("d.json", "session", "undo")
