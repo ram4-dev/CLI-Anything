@@ -50,7 +50,7 @@ snake_case, the nine result fields kept when not None, `cost_dollars` as the Pyt
 
 ## Tried on the real thing
 
-Compared with the Python harness at commit `bc10f9c`.
+Compared with the Python harness at commit `bc10f9c`, the last change to the code; only this note came after it.
 
 Only against `parity/fake_exa.py` (a Python stand-in speaking the API's JSON) and a closed local port: every
 command with and without `--json` matches the Python harness through `exa-py` 2.31.0. Wire-level edge cases tried
