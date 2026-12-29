@@ -99,6 +99,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.redirect(302 if special.startswith("hop302:") else 307, special[7:])
         if special in ("same302", "same307"):
             return self.redirect(302 if special == "same302" else 307, "/keyecho")
+        if isinstance(special, str) and special.startswith("delay:"):
+            open(special[6:], "w").write("1")
+            time.sleep(1.0)
         if isinstance(special, str) and special.startswith("slow:"):
             open(special[5:], "w").write("1")
             time.sleep(10)

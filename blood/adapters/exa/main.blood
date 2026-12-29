@@ -397,33 +397,52 @@ fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(move w)
 }
 
+/// The request itself: Exa's headers, the body, and the key named in `own_headers` so it goes only to the
+/// requested server.
+fn send_once(base: str, key: str, endpoint: str, payload: str) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
+    try {
+        .Ok(net.send(net.Request {
+            method: "POST".clone(),
+            url: "$base$endpoint",
+            headers: [
+                ("x-api-key", key.clone()),
+                ("User-Agent", "cli-anything".clone()),
+                ("Content-Type", "application/json".clone()),
+                ("x-exa-integration", "cli-anything".clone()),
+            ],
+            body: .Some(payload.clone()),
+            timeout_ms: 600_000,
+            own_headers: ["x-api-key".clone()],
+        })?)
+    } catch {
+        net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),
+        net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: "timed out" }),
+        net.Error.Other { detail } => .Err(kit.Fail { kind: "RequestException", message: detail }),
+    }
+}
+
+/// Whether SIGINT was already ignored when this process started (an agent or a script started it in the
+/// background): Click leaves it ignored and does not abort. Asking `signal()` for the old handler and
+/// putting it back works on Linux and macOS.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if prev == std.u64.MAX { return false }
+    if prev == std.sys.SIG_IGN { return true }
+    let _ = std.sys.ProcSys.signal(2, prev)
+    false
+}
+
 /// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving "Aborted!".
-fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
-    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+/// When SIGINT was already ignored at start it is not watched, so the request runs to its answer.
+fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     let payload = kit.dumps(body)
+    if sigint_ignored() { return send_once(base, key, endpoint, payload) }
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
     let out: Result<net.Reply, kit.Fail> = scope {
         let done = std.sync.WaitFlag.new()
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
         let task = fork {
-            let reply: Result<net.Reply, kit.Fail> = try {
-                .Ok(net.send(net.Request {
-                    method: "POST".clone(),
-                    url: "$base$endpoint",
-                    headers: [
-                        ("x-api-key", key.clone()),
-                        ("User-Agent", "cli-anything".clone()),
-                        ("Content-Type", "application/json".clone()),
-                        ("x-exa-integration", "cli-anything".clone()),
-                    ],
-                    body: .Some(payload.clone()),
-                    timeout_ms: 600_000,
-                    own_headers: ["x-api-key".clone()],
-                })?)
-            } catch {
-                net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),
-                net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: "timed out" }),
-                net.Error.Other { detail } => .Err(kit.Fail { kind: "RequestException", message: detail }),
-            }
+            let reply: Result<net.Reply, kit.Fail> = send_once(base.clone(), key.clone(), endpoint.clone(), payload.clone())
             done.notify_all()
             reply
         }
@@ -451,7 +470,7 @@ fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Re
     out
 }
 
-fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { kit.Fail } {
+fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let reply = match send_interruptible(base, key, endpoint, body) {
         .Ok(r) => r,
         .Err(e) => fail e,
@@ -531,7 +550,7 @@ fn out_value(v: kit.Value, js: bool) -> str {
 }
 
 /// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
-fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     let ok = false
     let message = ""
     let warnings = ""
@@ -578,7 +597,7 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
     kit.Outcome.Done { out: out_value(result, js), err: warnings, code: if ok { 0 } else { 1 } }
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } fails { kit.Fail } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     match inv.path {
         "server status" => status(inv, js),
         "search" => {
@@ -616,7 +635,7 @@ fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     kit.Outcome.Done { code: 1 }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let result = try { run(inv, js)? } catch {
         e => error_outcome(e, js),
@@ -625,7 +644,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
             kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })

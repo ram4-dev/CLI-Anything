@@ -36,14 +36,18 @@ try: marker.unlink()
 except FileNotFoundError: pass
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+def ignore_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 mode = sys.argv[2]
 if mode == "json":
     args = ["--json", "search", "slow:" + str(marker)]
 elif mode == "body":
     args = ["search", "slowbody:" + str(marker)]
+elif mode == "ignored":
+    args = ["search", "delay:" + str(marker)]
 else:
     args = ["search", "slow:" + str(marker)]
-proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=default_sigint)
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=ignore_sigint if mode == "ignored" else default_sigint)
 deadline = time.time() + 15
 while not marker.exists() and time.time() < deadline:
     time.sleep(0.02)
@@ -127,6 +131,10 @@ CASES = [
         ("sh", f'"{sys.executable}" ctrl.py plain.txt search'),
         ("sh", f'"{sys.executable}" ctrl.py json.txt json'),
         ("sh", f'"{sys.executable}" ctrl.py body.txt body'),
+    ]),
+    ("ctrl-c already ignored at start does not abort", [
+        ("write", "ctrl.py", CTRL),
+        ("sh", f'"{sys.executable}" ctrl.py ignored.txt ignored'),
     ]),
     ("connection errors with credentials and base paths", [
         ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1"}), *both("search", "q"), *both("server", "status"),

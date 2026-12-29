@@ -60,7 +60,8 @@ the code line in `core/search.py` or `utils/exa_backend.py`, without repeats).
 ## Signals
 
 Ctrl-C while a request waits for headers or a slow body cancels it at once and prints `\nAborted!\n` on stderr, exit 1,
-like Click in Python (plain and `--json`; also `server status`).
+like Click in Python (plain and `--json`; also `server status`). When SIGINT was already ignored when the process
+started, it is not watched and the request runs to its answer.
 
 ## Not tested
 
