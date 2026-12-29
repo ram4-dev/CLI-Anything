@@ -3,7 +3,9 @@
 #   - Ctrl-C (INT), SIGTERM and SIGHUP to verify.sh, alone or to its whole process group, make it exit non-zero in a
 #     few seconds, with no worker, parity or child process left alive and no verify-adapter-* folder left;
 #   - an adapter whose io checks hang ends FAILED with its name after ADAPTER_TIMEOUT, leaves no child, and the other
-#     adapters still run and pass.
+#     adapters still run and pass;
+#   - a parity timeout shows the last lines parity wrote;
+#   - a failed build never runs io_test on an old binary.
 # It uses only /bin/sh, bash and sleep in the fake repository; it never builds Blood.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -225,4 +227,62 @@ else
   fi
 fi
 
-[ $fail = 0 ] && echo "✔ verify.sh stops its adapters on signals and cuts a hung io check by ADAPTER_TIMEOUT" || exit 1
+# 3. A parity timeout shows the end of what parity wrote.
+ctl="$box/ctl-tail"; rtmp="$box/tmp-tail"; rlog="$box/log-tail"
+mkdir -p "$ctl" "$rtmp"; printf 'zztail\n' > "$ctl/parity_hang"
+set -m
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=2 JOBS=1 "$BASH" "$blood/verify.sh" zztail > "$rlog" 2>&1 &
+vpid=$!
+set +m
+deadline=$(( SECONDS + 10 )); gone=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
+  sleep 0.1
+done
+if [ "$gone" != 1 ]; then
+  bad "parity timeout tail: verify.sh still running after 10 s"
+  stop_launched "$vpid" ""
+else
+  rc=0; wait "$vpid" || rc=$?
+  worker=""; parity=""; child=""
+  if [ -f "$ctl/pids-zztail" ]; then read -r worker parity child < "$ctl/pids-zztail"; fi
+  left=""
+  if [ -n "$worker" ] && ! wait_gone "$worker" "$parity" "$child"; then left="$worker $parity $child"; fi
+  folders="$(find "$rtmp" -maxdepth 1 -type d -name 'verify-adapter-*' 2>/dev/null || true)"
+  if [ "$rc" != 0 ] && grep -q 'FAILED: zztail' "$rlog" && grep -q 'line before the hang' "$rlog" \
+     && [ -z "$left" ] && [ -z "$folders" ]; then
+    ok "parity timeout: shows the last lines parity wrote"
+  else
+    bad "parity timeout: rc=$rc left='${left}' folders='${folders}' log='$(tail -n 5 "$rlog" | tr '\n' ' ')'"
+    if [ -n "$worker" ]; then stop_launched "" "$worker" "$parity" "$child"; fi
+  fi
+fi
+
+# 4. A failed build does not run io on a stale binary.
+ctl="$box/ctl-build"; rtmp="$box/tmp-build"; rlog="$box/log-build"
+mkdir -p "$ctl" "$rtmp" "$blood/dist"; printf 'zzold\n' > "$ctl/build_fail"
+printf '#!/bin/sh\nexit 0\n' > "$blood/dist/cli-anything-zzold"; chmod +x "$blood/dist/cli-anything-zzold"
+set -m
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=5 JOBS=1 "$BASH" "$blood/verify.sh" zzold > "$rlog" 2>&1 &
+vpid=$!
+set +m
+deadline=$(( SECONDS + 10 )); gone=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
+  sleep 0.1
+done
+if [ "$gone" != 1 ]; then
+  bad "stale io: verify.sh still running after 10 s"
+  stop_launched "$vpid" ""
+else
+  rc=0; wait "$vpid" || rc=$?
+  called="$(cat "$ctl/io-called" 2>/dev/null || true)"
+  folders="$(find "$rtmp" -maxdepth 1 -type d -name 'verify-adapter-*' 2>/dev/null || true)"
+  if [ "$rc" != 0 ] && ! printf '%s\n' "$called" | grep -qxF zzold && [ -z "$folders" ]; then
+    ok "failed build: io does not run on the old binary"
+  else
+    bad "failed build: rc=$rc called='$(printf '%s' "$called" | tr '\n' ' ')' folders='${folders}'"
+  fi
+fi
+
+[ $fail = 0 ] && echo "✔ verify.sh stops its adapters on signals, cuts hung io checks and does not reuse old binaries" || exit 1

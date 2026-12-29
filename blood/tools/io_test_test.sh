@@ -35,6 +35,28 @@ if out="$(cd "$root" && "$root/tools/py.sh" python "$root/tools/io_test.py" zzok
   printf '%s' "$out" | grep -q 'io: 1 adapters, 10 checks' && ok "a right IO runs its checks: $(printf '%s' "$out" | tail -1)" || bad "a right IO ran other checks: $out"
 else bad "a right IO failed: $out"; fi
 
+# A binary that exits 0 even when its write fails must be caught (otherwise expect could stop reporting failures).
+printf '%s\n' "IO = $GOOD" > "$root/parity/cases/zzlie.py"
+cat > "$root/dist/cli-anything-zzlie" <<'EOF'
+#!/bin/sh
+trap '' PIPE
+printf 'ok\n' 2>/dev/null || true
+exit 0
+EOF
+chmod +x "$root/dist/cli-anything-zzlie"
+if out="$(cd "$root" && "$root/tools/py.sh" python "$root/tools/io_test.py" zzlie 2>&1)"; then
+  bad "a binary that exits 0 after a failed write passed io_test"
+elif printf '%s' "$out" | grep -q '✖ zzlie'; then
+  ok "a binary that exits 0 after a failed write is reported"
+else bad "io_test failed without naming zzlie: $out"; fi
+
+write zzoutbad 'IO = {"own": [{"name": "x", "args": ["render", "presets"], "exit": 0, "output": "not this\n"}]}'
+if out="$(cd "$root" && "$root/tools/py.sh" python "$root/tools/io_test.py" zzoutbad 2>&1)"; then
+  bad "a wrong exact output passed io_test"
+elif printf '%s' "$out" | grep -q '✖ zzoutbad x'; then
+  ok "a wrong exact output is reported"
+else bad "wrong exact output failed without naming it: $out"; fi
+
 rejects zzjsno 'IO = {"jsno": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}' "unknown key 'jsno'"
 rejects zzbda 'IO = {"plain": [], "json": [], "bda": ["nope"]}' "unknown key 'bda'"
 rejects zzownkey 'IO = {"own": [{"name": "x", "args": ["render", "presets"], "exit": 0, "contain": "y"}]}' "unknown key 'contain'"
@@ -46,5 +68,6 @@ rejects zznoname 'IO = {"own": [{"args": ["render", "presets"], "exit": 0}]}' 'n
 rejects zznoexit 'IO = {"own": [{"name": "x", "args": ["render", "presets"]}]}' 'needs "exit"'
 rejects zznothing 'IO = {}' 'needs "plain", "json" and "bad" commands, or "own" cases'
 rejects zznotdict 'IO = []' 'has no IO = {...}'
+rejects zzouttype 'IO = {"own": [{"name": "x", "args": ["render", "presets"], "exit": 0, "output": 1}]}' 'needs "output" as text'
 
 [ $fail = 0 ] && echo "✔ io_test.py rejects a wrong IO declaration and runs a right one" || exit 1

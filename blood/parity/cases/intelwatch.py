@@ -14,6 +14,10 @@ for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("
 # An empty folder for PATHs where npx must not be found: /usr/bin and /bin can have the machine's own.
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
+OK = BIN / "ok"; OK.mkdir()
+(OK / "npx").write_text('#!/bin/sh\necho ok\n')
+(OK / "npx").chmod(0o755)
+OK_PATH = f"{OK}:/usr/bin:/bin"
 PATH = f"{BIN}:/usr/bin:/bin"
 ENV = {"IW_CASE": "ñ 🗺️"}
 
@@ -79,8 +83,8 @@ ACCEPTED = {
 IO = {
     # It forwards stdout and stderr from npx instead of writing them itself: no generic plain/json runs.
     "own": [
-        {"name": "forwards plain", "args": ["--query", "x"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
-        {"name": "forwards --json", "args": ["--json", "--query", "x"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
+        {"name": "forwards plain", "args": ["--query", "x"], "env": {"PATH": OK_PATH}, "exit": 0, "output": "ok\n"},
+        {"name": "forwards --json", "args": ["--json", "--query", "x"], "env": {"PATH": OK_PATH}, "exit": 0, "output": "ok\n"},
         {"name": "missing npx normal", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "exit": 1, "contains": "Error: 'npx' command not found"},
         {"name": "missing npx stderr /dev/full", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
         {"name": "missing npx stdout /dev/full", "args": ["--query", "x"], "env": {"PATH": "/nonexistent"}, "out": "full", "exit": 1},

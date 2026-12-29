@@ -7,13 +7,13 @@ Reads each adapter's declaration from parity/cases/NAME.py, so adding an adapter
       "plain": [...], "json": [...], "bad": [...],  # generic runs; all three or none (none when it doesn't write itself)
       "env": {...},                                 # optional extra environment for the generic runs
       "own": [{"name": ..., "args": [...], "env": {...}, "out": "pipe"|"full"|"closed", "err": "pipe"|"full"|"closed",
-               "exit": N, "contains": ..., "nonempty": True}],  # its own cases
+               "exit": N, "contains": ..., "nonempty": True, "output": "exact text"}],  # its own cases
   }
 A declaration with an unknown key (also inside an "own" case), an empty list or command, a mode that isn't "pipe",
 "full" or "closed", or that ends up running no checks fails, saying what is wrong.
 Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
-plus a usage error on stderr. "contains" and "nonempty" on an own case are checks too. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
+plus a usage error on stderr. "contains", "nonempty" and "output" (the whole text) on an own case are checks too. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
 import importlib.util, os, pathlib, shutil, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
@@ -41,7 +41,12 @@ def run_in(binary, args, cwd, out="pipe", err="pipe", env_extra=None):
     kw = {"stdout": stream(out), "stderr": stream(err)}
     p = subprocess.Popen([binary, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, **kw)
     for w in fds.values(): os.close(w)
-    so, se = p.communicate(timeout=120)
+    try:
+        so, se = p.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        so, se = p.communicate()
+        raise
     return p.returncode, (so or b"").decode("utf8", "replace") + (se or b"").decode("utf8", "replace")
 
 problems = []; checks = 0
@@ -51,7 +56,7 @@ def expect(name, what, got, want, text=""):
     if got != want: problems.append(f"✖ {name} {what}: exit {got}, expected {want}{(' (' + text.strip()[:120] + ')') if text else ''}")
 
 TOP_KEYS = {"plain", "json", "bad", "env", "own"}
-OWN_KEYS = {"name", "args", "env", "out", "err", "exit", "contains", "nonempty"}
+OWN_KEYS = {"name", "args", "env", "out", "err", "exit", "contains", "nonempty", "output"}
 MODES = {"pipe", "full", "closed"}
 
 def validate(name, io):
@@ -78,6 +83,7 @@ def validate(name, io):
         if not isinstance(c.get("exit"), int) or isinstance(c.get("exit"), bool): return bad(f'own case {i} ({c["name"]!r}) needs "exit" as a number')
         if "contains" in c and not isinstance(c["contains"], str): return bad(f'own case {i} ({c["name"]!r}) needs "contains" as text')
         if "nonempty" in c and not isinstance(c["nonempty"], bool): return bad(f'own case {i} ({c["name"]!r}) needs "nonempty" as true or false')
+        if "output" in c and not isinstance(c["output"], str): return bad(f'own case {i} ({c["name"]!r}) needs "output" as text')
         if "env" in c and not isinstance(c["env"], dict): return bad(f'own case {i} ({c["name"]!r}) needs "env" as a dict')
     if not generic and not own:
         return bad('needs "plain", "json" and "bad" commands, or "own" cases (each with "name", "args" and "exit")')
@@ -136,8 +142,10 @@ def own(name, binary, io):
             expect(name, c["name"], rc, c["exit"], text)
             if "contains" in c:
                 expect_text(name, c["name"], c["contains"] in text, f"missing {c['contains']!r} in {text[:120]!r}")
-            if c.get("nonempty"):
+            if "nonempty" in c:
                 expect_text(name, c["name"], bool(text.strip()), "wrote nothing")
+            if "output" in c:
+                expect_text(name, c["name"], text == c["output"], f"got {text[:120]!r}, expected {c['output'][:120]!r}")
         finally:
             shutil.rmtree(box, ignore_errors=True)
 

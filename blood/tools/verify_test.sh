@@ -4,7 +4,8 @@
 #     adapter exists, parity/fake_NAME.py when it exists) runs only that adapter;
 #   - anything shared runs every adapter: kit, net, mcp, store, tools, the scripts, and any other file under
 #     parity/ (parity.py, run.sh, cases/_checks.py, a fake of no adapter, a new file), also one added later;
-#   - a file that names one adapter but isn't its own (`cases/fake_NAME.py` is the stand-in, not a module) is shared;
+#   - a file that names one adapter but isn't its own (`cases/fake_NAME.py` is the stand-in, not a module), and a file
+#     inside a subfolder such as `parity/fake_pm2/pm2.py` or `parity/cases/helpers/pm2.py`, is shared;
 #   - two adapters changed, or no base at all (BASE that isn't a commit), runs all.
 # It never runs a build: it asks verify.sh __names, which prints the selection and exits.
 set -euo pipefail
@@ -50,6 +51,9 @@ one blood/parity/cases/fake_pm2.py
 one blood/parity/fake_pm2.py pm2
 one blood/parity/fake_nope.py
 one blood/parity/fake_programs/x
+one blood/parity/fake_pm2/pm2.py
+one blood/parity/fake_programs/pm2.py
+one blood/parity/cases/helpers/pm2.py
 one blood/parity/parity.py
 one blood/parity/run.sh
 one blood/parity/new_thing.py

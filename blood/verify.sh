@@ -56,9 +56,21 @@ if [ $# -eq 0 ]; then
     case "$f" in
       blood/adapters/*/*) continue ;;
       blood/README.md|blood/AGENTS.md|blood/DIFFERENCES.md|blood/PILOT.md|blood/SUMMARY.md) continue ;;
-      blood/parity/cases/_*.py) own="$(basename "$f" .py)"; own="${own#_}"; [ -d "adapters/$own" ] && continue ;;
-      blood/parity/cases/*.py) own="$(basename "$f" .py)"; [ -d "adapters/$own" ] && continue ;;
-      blood/parity/fake_*.py) own="$(basename "$f" .py)"; own="${own#fake_}"; [ -d "adapters/$own" ] && continue ;;
+      blood/parity/cases/_*.py)
+        own="${f#blood/parity/cases/}"
+        case "$own" in */*) ;; *)
+          own="${own%.py}"; own="${own#_}"; [ -d "adapters/$own" ] && continue ;;
+        esac ;;
+      blood/parity/cases/*.py)
+        own="${f#blood/parity/cases/}"
+        case "$own" in */*) ;; *)
+          own="${own%.py}"; [ -d "adapters/$own" ] && continue ;;
+        esac ;;
+      blood/parity/fake_*.py)
+        own="${f#blood/parity/}"
+        case "$own" in */*) ;; *)
+          own="${own%.py}"; own="${own#fake_}"; [ -d "adapters/$own" ] && continue ;;
+        esac ;;
       # The test of this script and the selection it proves: in blood/tools/, and running every adapter is right.
     esac
     all=1
@@ -75,6 +87,7 @@ echo "== python"; tools/py_test.sh
 echo "== verify"; tools/verify_test.sh
 echo "== verify_runtime"; tools/verify_runtime_test.sh
 echo "== io_test"; tools/io_test_test.sh
+echo "== parity_test"; tools/parity_test.sh
 echo "== cache";  tools/db_gc_test.sh
 echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log
@@ -266,6 +279,10 @@ for n in "$@"; do
   f="$(cat "dist/$n.fail" 2>/dev/null || echo '')"
   if [ "$rc" = 124 ]; then
     echo "FAILED: $n (timed out after ${ADAPTER_TIMEOUT}s)"; fail=1
+    if [ -s "dist/$n.log" ]; then
+      echo "--- last lines of parity ($n)"
+      tail -n 20 "dist/$n.log"
+    fi
   elif [ "$rc" != 0 ]; then
     echo "FAILED: $n (worker exited $rc)"; fail=1
   elif [ "$f" != 0 ]; then

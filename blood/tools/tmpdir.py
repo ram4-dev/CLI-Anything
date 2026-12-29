@@ -11,9 +11,8 @@ def _writable_room(p):
     try:
         p.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(p).free < MIN_FREE: return False
-        probe = p / f".tmpdir-probe-{os.getpid()}"
-        try: probe.write_bytes(b"x" * (256 * 1024))
-        finally: probe.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(dir=p, prefix=".tmpdir-probe-") as probe:
+            probe.write(b"x" * (256 * 1024))
         return True
     except OSError: return False
 
