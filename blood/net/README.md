@@ -6,8 +6,9 @@ Python harnesses need it.
 - `Request`: `method`, `url`, `headers`, `params` (a dict, a list of pairs, or a string), `json`,
   `data` (form fields), `files` (multipart), `body`, `auth` (`Basic`, `Bearer`, `Token` or an
   `Authorization` header), `timeout_ms` (`0`, the default, is no timeout as in requests),
-  `allow_redirects`, `max_bytes` (`0`, the default, is no limit as in requests). `params`, `json`
-  and `data` take `kit.Value`.
+  `allow_redirects`, `max_bytes` (`0`, the default, is no limit as in requests), `own_headers`
+  (header names that go only to the requested server, see below). `params`, `json` and `data`
+  take `kit.Value`.
 - `net.send(r)` buffers a reply (`Reply.status`, `headers`, `content_type`, `text`, `body`, `url`,
   `ok()`, `header()`, `json()`, `raise_for_status()`). `text` is decoded by the response charset;
   without one, ASCII is ASCII, valid UTF-8 is UTF-8, BOM-marked UTF-16 is UTF-16, and the rest is
@@ -19,6 +20,14 @@ Python harnesses need it.
   timeout leaves no half file (requests leaves the partial file).
 - `net.Session.new()` keeps headers, default auth and cookies across the requests of one command;
   `Session.send`, `.stream_lines` and `.download` take the same `Request`.
+
+`Request.own_headers` names the headers that go only to the requested server, such as `["x-api-key"]`.
+Names match ASCII case-insensitively. On a redirect that changes host, scheme or port (the same rule
+that drops `Authorization`), each named header is removed, and it stays removed on later hops even if
+one comes back to the original server. With the list empty (the default) every header follows the
+redirects as before. It applies to `send`, `stream_lines` and `download`, and to the `Session`
+methods. It is an addition of `net`, a difference on purpose: in `requests`, a caller with an
+`x-api-key` header has to strip it on redirects itself.
 
 ## What matches requests
 

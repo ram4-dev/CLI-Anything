@@ -115,7 +115,7 @@ priv enum Step {
     Follow { method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, location: str },
 }
 
-priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, hops: u32, allow_redirects: bool, prev_frag: str) -> Step fails { Error } {
+priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: http.Method, url: str, headers: Vec<(str, str)>, body: Option<Vec<u8>>, hops: u32, allow_redirects: bool, prev_frag: str, own_headers: Vec<str>) -> Step fails { Error } {
     if !allow_redirects || !http.is_redirect(status) { return Step.Stop }
     let location: str = match resp_headers.get("Location") {
         .Some(v) => v,
@@ -144,6 +144,7 @@ priv fn redirect_step(status: u16, resp_headers: http.ClientHeaders, method: htt
     if should_strip_auth(old_parts, new_parts) {
         remove_header(mut next_headers, "Authorization")
         remove_header(mut next_headers, "Proxy-Authorization")
+        for name in own_headers { remove_header(mut next_headers, name) }
     }
     Step.Follow { method: next_method, url: next_url, headers: next_headers, body: next_body, location: location.clone() }
 }
