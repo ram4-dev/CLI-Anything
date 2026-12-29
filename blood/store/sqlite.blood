@@ -26,6 +26,9 @@ pub linear struct Db {
     /// After this monotonic time a lock conflict was seen on this connection; a commit in a
     /// file-backed rollback-journal database then pauses 2 ms before the next statement.
     priv busy_until: u64,
+    /// A WAL database in a folder that takes no new files and has no writable -wal/-shm pair:
+    /// CPython's first statements fail as readonly, so this connection does the same.
+    priv blocked_readonly: bool,
 }
 
 priv fn describe_unsupported(path: str, opening: bool) -> str needs { std.sys.Fs } {
@@ -133,10 +136,10 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0 }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
             },
             .Err(e) => {
-                if !(e is .Busy) { fail open_error_at(path, e, false) }
+                if !(e is .Busy) { fail open_failure(path, e, false) }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 wait_open(path.clone(), 20)
             },
@@ -185,7 +188,7 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let image = if data.len() == 0 { empty_db_image() } else { data }
     let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
-    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, busy_until: 0 }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
 }
 
 /// Whether the folder of `path` may take a new file, read from its permission bits without
@@ -199,6 +202,29 @@ priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Whether an existing file can be opened for writing right now, without creating or changing it.
+priv fn existing_file_writable(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .WriteOnly)) {
+        .Ok(fd) => { std.sys.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+priv const WAL_READONLY_MESSAGE: str = "unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
+
+/// bsqlite cannot open a WAL database whose main file is read-only when no live -wal/-shm index
+/// exists; CPython can. Say why instead of a bare "unable to open database file".
+priv fn wal_readonly_error() -> Error {
+    Error { kind: "OperationalError", message: WAL_READONLY_MESSAGE }
+}
+
+priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs { std.sys.Fs } {
+    if e is .Io && kit.is_file(path) && header_is_wal(path) && !existing_file_writable(path) {
+        return wal_readonly_error()
+    }
+    open_error_at(path, e, opening)
+}
+
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
 /// A database file that is read-only, or lives in a folder that cannot take its journal, opens
 /// read-only instead: reads work and the first write fails as a readonly database, like CPython.
@@ -207,7 +233,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0 }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -228,7 +254,13 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
             fail Error { kind: "OperationalError", message: "unable to open database file" }
         }
     }
-    let read_only = kit.is_file(path) && !dir_takes_new_files(path)
+    let wal = header_is_wal(path.clone())
+    let dir_ok = dir_takes_new_files(path.clone())
+    // With WAL, an existing writable -wal/-shm pair is enough to write even in a folder that takes
+    // no new files, as in CPython.
+    let sidecars_ok = wal && existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm")
+    let read_only = if wal { !dir_ok && !sidecars_ok } else { kit.is_file(path) && !dir_ok }
+    let blocked = wal && !dir_ok && !sidecars_ok && existing_file_writable(path.clone())
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
         let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
@@ -241,7 +273,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0 }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: blocked }
             },
             .Err(e) => {
                 // A readable database that cannot be opened for writing (a 0444 file) opens
@@ -251,12 +283,12 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
                     match attempt_ro {
                         .Ok(inner) => {
                             inner.set_busy_timeout(std.time.millis(timeout))
-                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0 }
+                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: blocked }
                         },
-                        .Err(re) => if !(re is .Busy) { fail open_error_at(path, re, true) },
+                        .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) },
                     }
                 } else if !(e is .Busy) {
-                    fail open_error_at(path, e, true)
+                    fail open_failure(path, e, true)
                 }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 wait_open(path.clone(), 20)
@@ -425,10 +457,11 @@ priv fn note_busy(mut db: Db) needs { std.sys.Clock } {
 priv fn header_is_wal(path: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .Read) catch { _ => return false }
     defer std.sys.close_quiet(move fd)
-    let buf = std.bytes.Bytes.zeroed(20)
+    let buf = std.bytes.Bytes.new()
     let n: u64 = std.sys.Fs.read_at(fd, 0, 20, mut buf) catch { _ => return false }
     if n < 20 { return false }
     let b = buf.view_of()
+    if b.len() < 20 { return false }
     b[18] == 2u8 && b[19] == 2u8
 }
 
@@ -656,6 +689,9 @@ pub fn Db.execute(mut db: Db, sql: str, params: Vec<kit.Value>) -> Exec needs { 
     stamp_clock(mut db.inner)
     let toks = lex(sql)
     let first = first_word(toks)
+    if db.blocked_readonly && !(first == "BEGIN" || first == "COMMIT" || first == "END" || first == "ROLLBACK") {
+        fail Error { kind: "OperationalError", message: "attempt to write a readonly database" }
+    }
     let is_dml = first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" || (first == "WITH" && with_is_dml(toks))
     let plan = plan_params(toks.clone())
     if plan.required != params.len() {
