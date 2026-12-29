@@ -6,7 +6,9 @@ same body keys and order (camelCase, `contents` as a nested object for `/search`
 SDK when nothing was asked for), same headers (`x-api-key`, `User-Agent: cli-anything`, `Content-Type:
 application/json`, `x-exa-integration: cli-anything`), same base URL resolution (`EXA_BASE_URL` stripped, trailing
 slashes dropped, else `https://api.exa.ai`), same 600 s timeout and the same response parsing (camelCase to
-snake_case, the nine result fields kept when not None, `cost_dollars` as the Python `CostDollars` dataclass text).
+snake_case, the nine result fields kept when not None, `cost_dollars` as the Python `CostDollars` dataclass text) and the
+same `ExaWarning` lines on stderr for `/search` response `warnings` (with the code line in `core/search.py` or
+`utils/exa_backend.py`, without repeats).
 
 ## Different from Python on purpose
 
@@ -16,6 +18,7 @@ snake_case, the nine result fields kept when not None, `cost_dollars` as the Pyt
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
 | a transport or URL error the `requests` library words itself | e.g. `Invalid URL 'notaurl/search': No scheme supplied...`, `No connection adapters were found for 'ftp://x/search'`, `Invalid leading whitespace, reserved character(s), or return character(s) in header value: 'key\nline'`, `'latin-1' codec can't encode...` | the same class and exit code with the network layer's own words (`invalid URL`, `invalid URL: only http and https`, `invalid header`); connection failures use `requests`' wording for host, port and url (no userinfo; a DNS failure gives `NameResolutionError`), except that an IPv6 literal keeps the network layer's cause since it does not dial IPv6 |
 | `EXA_API_KEY` with non-Latin-1 text | encoded as Latin-1 into the header (`ñ` goes as byte 0xF1); an emoji fails with `UnicodeEncodeError` | sent as UTF-8 (`ñ` goes as two bytes); no client-side refusal |
+| the `ExaWarning` line for a `/search` response warning | the absolute path of the installed `cli_anything/exa/core/search.py:58` (or `utils/exa_backend.py:51` for `server status`) | the same package-relative path and line, `cli_anything/exa/core/search.py:58` / `cli_anything/exa/utils/exa_backend.py:51` |
 
 ### Error names
 

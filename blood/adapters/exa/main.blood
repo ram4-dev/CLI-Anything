@@ -260,6 +260,28 @@ fn connect_message(base: str, endpoint: str, detail: str) -> str {
     "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
 }
 
+/// exa-py's ExaWarning lines for a /search response body's `warnings`, in the source's order and without repeats.
+fn body_warnings(data: kit.Value, file: str, line: u64, source: str) -> str {
+    if !(data is .Dict(_)) { return "" }
+    let raw = data.at("warnings")
+    if !(raw is .List(_)) { return "" }
+    let out = ""
+    let seen: Vec<str> = []
+    for item in raw.items() {
+        if !(item is .Dict(_)) { continue }
+        let code = item.at("code")
+        let path = item.at("path")
+        let message = item.at("message")
+        if !(code is .Str(_)) || !(path is .Str(_)) || !(message is .Str(_)) { continue }
+        let text = "[exa] POST /search ${kit.show(code)} at ${kit.show(path)}: ${kit.show(message)}"
+        if seen.contains(text) { continue }
+        seen.push(text.clone())
+        out.push("$file:$line: ExaWarning: $text\n")
+        out.push("  $source\n")
+    }
+    out
+}
+
 fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let reply = net.send(net.Request {
         method: "POST".clone(),
@@ -354,6 +376,7 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
     let trimmed = kit.strip(std.sys.Env.var("EXA_API_KEY") ?? "")
     let ok = false
     let message = ""
+    let warnings = ""
     if trimmed.is_empty() {
         message = MISSING_KEY.clone()
     } else {
@@ -364,7 +387,8 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
             ("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])),
         ])
         try {
-            let _ = api(base, trimmed, "/search", body)?
+            let raw = api(base, trimmed, "/search", body)?
+            warnings = body_warnings(raw, "cli_anything/exa/utils/exa_backend.py", 51u64, "client.search(\"test\", num_results=1)")
             ok = true
             message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
         } catch {
@@ -374,7 +398,7 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
         }
     }
     let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
-    kit.Outcome.Done { out: out_value(result, js), code: if ok { 0 } else { 1 } }
+    kit.Outcome.Done { out: out_value(result, js), err: warnings, code: if ok { 0 } else { 1 } }
 }
 
 fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env } fails { kit.Fail } {
@@ -384,8 +408,9 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let key = api_key()?
             let base = base_url()
             let raw = api(base, key, "/search", search_body(inv))?
+            let warnings = body_warnings(raw, "cli_anything/exa/core/search.py", 58u64, "response = client.search(query, **kwargs)")
             let data = response_to_dict(raw)?
-            kit.Outcome.Done { out: out_value(data, js) }
+            kit.Outcome.Done { out: out_value(data, js), err: warnings }
         },
         "contents" => {
             let key = api_key()?

@@ -63,6 +63,8 @@ class H(http.server.BaseHTTPRequestHandler):
         headers = {k.lower(): v for k, v in self.headers.items()}
         if headers.get("x-api-key") == "badkey":
             return self.reply(401, {"error": "bad key"})
+        if headers.get("x-api-key") == "warnkey":
+            return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
         special = body.get("query") if self.path == "/search" else (body.get("urls") or [""])[0] if self.path == "/contents" else ""
         if special == "http500": return self.reply(500, b"boom text", "text/plain")
         if special == "http401": return self.reply(401, b'{"error":"bad key"}')
@@ -79,6 +81,13 @@ class H(http.server.BaseHTTPRequestHandler):
         if special == "badcost": return self.reply(200, {"results": [], "costDollars": 5})
         if special == "nullcost": return self.reply(200, {"results": [], "costDollars": None})
         if special == "empty": return self.reply(200, {"results": []})
+        if special == "warn": return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
+        if special == "warn2": return self.reply(200, {"results": [], "warnings": [
+            {"code": "A", "path": "/a", "message": "first"}, {"code": "B", "path": "/b", "message": "first"},
+            {"bad": 1}, {"code": "C", "path": "/c", "message": "third"}, {"code": "A", "path": "/a", "message": "first"}]})
+        if special == "warnbad": return self.reply(200, {"results": [], "warnings": "abc"})
+        if special == "warnobj": return self.reply(200, {"results": [], "warnings": {"code": "A", "path": "/a", "message": "x"}})
+        if special == "warnitem": return self.reply(200, {"results": [], "warnings": [1, None, {"code": "A", "path": "/a", "message": "x"}]})
         if special == "odd": return self.reply(200, ODD)
         if special == "multi": return self.reply(200, MULTI)
         if special == "long":

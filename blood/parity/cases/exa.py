@@ -3,6 +3,7 @@ from _checks import answers_describe, interactive_not_ported
 PORT = start("fake_exa.py")
 BASE = f"http://127.0.0.1:{PORT}"
 ENV = {"EXA_API_KEY": "testkey", "EXA_BASE_URL": BASE}
+MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\.py:51): ExaWarning: )", "")]
 both = lambda *a: [list(a), ["--json", *a]]
 def env_both(extra, *a):
     return [("env", extra), *both(*a)]
@@ -39,6 +40,9 @@ CASES = [
     ("http and body errors", [step for q in ("http500", "http401", "badjson", "longbad", "emptybody", "spaces", "noresults",
         "nullresults", "strresults", "intresults", "bigresults", "resultnum", "badcost", "nullcost") for step in both("search", q)]
         + [step for u in ("http500", "badjson", "emptybody", "noresults", "resultnum") for step in both("contents", u)]),
+    ("search warnings", [step for q in ("warn", "warn2", "warnbad", "warnobj", "warnitem") for step in both("search", q)]
+        + both("contents", "warn")),
+    ("server status warnings", [("env", {"EXA_API_KEY": "warnkey"}), *both("server", "status")]),
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
