@@ -1,0 +1,8 @@
+Package {
+    name: "pm2"
+    version: "1.0.0"
+    entry: "pm2.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
