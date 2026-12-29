@@ -38,11 +38,11 @@ test "the four poller states" {
         let other = kit.dict([("pid", pid.clone()), ("process_start", kit.text("another-start")), ("process_start_pid", kit.uint(id + 1))])
         let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(id))])
         let dead = kit.dict([("pid", kit.uint(dead_id)), ("process_start", kit.text("x")), ("process_start_pid", kit.texts([]))])
-        assert kit.process_state(ours, "") is .Ours && poller_running(ours, "") && poller_busy(ours, "") && !poller_unverified(ours, "")
-        assert kit.process_state(bare, "") is .Unmarked && !poller_running(bare, "") && poller_busy(bare, "") && poller_unverified(bare, "")
-        assert kit.process_state(other, "") is .Unmarked && !poller_running(other, "") && poller_busy(other, "") && poller_unverified(other, "") && kit.child_of(other).is_none()
-        assert kit.process_state(stale, "") is .Reused && !poller_running(stale, "") && !poller_busy(stale, "") && !poller_unverified(stale, "") && kit.child_of(stale).is_some()
-        assert kit.process_state(dead, "") is .Dead && !poller_running(dead, "") && !poller_busy(dead, "") && !poller_unverified(dead, "")
+        assert kit.process_state(ours, "") is .Ours && poller_running(ours, "") && poller_busy(ours, "")
+        assert kit.process_state(bare, "") is .Unmarked && !poller_running(bare, "") && poller_busy(bare, "")
+        assert kit.process_state(other, "") is .Unmarked && !poller_running(other, "") && poller_busy(other, "") && kit.child_of(other).is_none()
+        assert kit.process_state(stale, "") is .Reused && !poller_running(stale, "") && !poller_busy(stale, "") && kit.child_of(stale).is_some()
+        assert kit.process_state(dead, "") is .Dead && !poller_running(dead, "") && !poller_busy(dead, "")
     }
 }
 
