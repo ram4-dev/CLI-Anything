@@ -18,6 +18,25 @@ sessions = []
 temps = []
 failed = []
 
+import atexit
+_cleaned = False
+def cleanup_box():
+    global _cleaned
+    if _cleaned: return
+    _cleaned = True
+    try:
+        forget_processes()
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+def _on_term(signum, frame):
+    try:
+        cleanup_box()
+    finally:
+        os._exit(128 + signum)
+signal.signal(signal.SIGTERM, _on_term)
+atexit.register(cleanup_box)
+
 def check(what, ok, detail=""):
     print(("✔" if ok else "✖"), what, detail if not ok else "")
     if not ok: failed.append(what)
@@ -113,12 +132,18 @@ def forget_processes():
             stored = poller.get("process_start")
             if pid and stored_pid == pid and stored and alive(pid) and start_marker(pid) == stored:
                 os.kill(int(pid), signal.SIGKILL)
+                continue
+            if pid and alive(pid) and is_poller_for_pid(pid, d):
+                os.kill(int(pid), signal.SIGKILL)
         except Exception:
             pass
     for c in temps:
-        if c.poll() is None:
-            c.kill()
-            c.wait()
+        try:
+            if c.poll() is None:
+                c.kill()
+                c.wait()
+        except Exception:
+            pass
 
 def wait_no_pollers(session_dir, timeout=1.5):
     end = time.time() + timeout
@@ -152,12 +177,33 @@ def turn_sequences(only_sample):
     ]
     return list(dict.fromkeys(picks))
 
-def record_running(impl, poller):
+def is_poller_for_pid(pid, session_dir):
+    try:
+        raw = pathlib.Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+        args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        return False
+    n = len(args)
+    return n >= 5 and args[n - 5:n] == ["preview", "live", "monitor", "--session-dir", session_dir]
+
+def record_state(session_dir, poller):
+    pid = poller.get("pid")
+    if not pid or not alive(pid):
+        return "Dead"
+    stored = poller.get("process_start")
+    marker_pid = poller.get("process_start_pid")
+    if isinstance(stored, str) and stored and marker_pid == pid:
+        return "Ours" if start_marker(pid) == stored else "Reused"
+    return "Ours" if is_poller_for_pid(pid, session_dir) else "Unmarked"
+
+def record_running(impl, poller, session_dir=None):
     pid = poller.get("pid")
     if impl == "python":
         return bool(pid and alive(pid))
-    return bool(pid and alive(pid) and str(poller.get("process_start_pid")) == str(pid)
-                and isinstance(poller.get("process_start"), str) and poller.get("process_start") == start_marker(pid))
+    if session_dir is None:
+        return bool(pid and alive(pid) and str(poller.get("process_start_pid")) == str(pid)
+                    and isinstance(poller.get("process_start"), str) and poller.get("process_start") == start_marker(pid))
+    return record_state(session_dir, poller) == "Ours"
 
 def run_turn_sequence(idx, seq):
     env = env_with(FAKE)
@@ -168,7 +214,7 @@ def run_turn_sequence(idx, seq):
     for step, (impl, action) in enumerate(seq):
         pre_running = None
         if session_dir:
-            try: pre_running = record_running(impl, read_session(session_dir).get("poller", {}))
+            try: pre_running = record_running(impl, read_session(session_dir).get("poller", {}), session_dir)
             except Exception: pre_running = None
         if action == "start":
             args = ["preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)]
@@ -191,7 +237,7 @@ def run_turn_sequence(idx, seq):
             if count > 1:
                 problems.append(f"step {step} {impl} {action}: {count} pollers")
             if action == "status" and rc == 0 and data is not None:
-                post_running = record_running(impl, read_session(session_dir).get("poller", {}))
+                post_running = record_running(impl, read_session(session_dir).get("poller", {}), session_dir)
                 running = data.get("poller", {}).get("running") if isinstance(data.get("poller"), dict) else None
                 # A poller can leave between the command reading the session and this check; accept either side of the transition.
                 if pre_running is not None and pre_running == post_running:
@@ -302,7 +348,7 @@ try:
     st_stale = blood(env, "preview", "live", "status", "--root-dir", str(box / "rst"), project=work / "stale.json")
     sp_stale = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rst"), project=work / "stale.json")
     time.sleep(0.3)
-    check("stale start marker: stop doesn't warn, start launches a new poller, foreign process untouched",
+    check("stale start marker: foreign sleep is not ours nor busy; stop doesn't warn, start launches a new poller",
           not warned and stop_stale["poller"]["terminated"] is False and alive(foreign.pid) and st_stale["poller"]["running"] is True
           and sp_stale["poller"]["terminated"] is True and not pollers(dst) and alive(foreign.pid))
     foreign.terminate(); foreign.wait()
@@ -360,9 +406,9 @@ try:
     st_after = blood(env, "preview", "live", "status", "--root-dir", str(root_t), project=work / "turn.json")
     time.sleep(0.5)
     count_later = len(pollers(dturn))
-    check("Blood start/stop then Python start: one poller, Blood start doesn't add one, stop warns and nothing revives",
-          turn_stop["poller"]["terminated"] is True and count_turn == 1 and st_turn["poller"]["running"] is False
-          and count_again == 1 and stop_turn["poller"]["terminated"] is False and "not signalled" in stop_turn.get("warning", "")
+    check("Blood start/stop then Python start: one poller, Blood start doesn't add one, stop terminates it and nothing revives",
+          turn_stop["poller"]["terminated"] is True and count_turn == 1 and st_turn["poller"]["running"] is True
+          and count_again == 1 and stop_turn["poller"]["terminated"] is True and "warning" not in stop_turn
           and count_after == 0 and count_later == 0 and st_after["status"] == "stopped")
 
     # P2: a Python-started poller counts as busy for Blood, isn't signalled, and Python keeps process_start.
@@ -375,11 +421,70 @@ try:
     time.sleep(0.3)
     s2 = read_session(d2)
     busy = len(pollers(d2)) == 1 and s2["poller"]["pid"] == py_pid and "process_start" not in s2["poller"]
+    st2 = blood(env, "preview", "live", "status", "--root-dir", str(box / "r2"), project=work / "p2.json")
     stopped2 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "r2"), project=work / "p2.json")
-    check("Python poller: Blood counts it as busy, doesn't spawn or signal it, and warns on stop",
-          busy and stopped2["poller"]["terminated"] is False and "not signalled" in stopped2.get("warning", "") and alive(py_pid))
-    time.sleep(0.6)
-    check("Python poller: leaves after seeing the stopped session", not alive(py_pid))
+    check("Python poller: Blood counts it as its own poller (live pid, command line naming the session), doesn't spawn another, stop terminates it",
+          busy and st2["poller"]["running"] is True and stopped2["poller"]["terminated"] is True and "warning" not in stopped2 and not alive(py_pid))
+
+    # Slow render: Python starts the poller, Blood stops during the render; session stays stopped and nothing is left.
+    slow2 = box / "slow_fake2"; slow2.mkdir()
+    (slow2 / "blender").write_text("#!/bin/sh\n[ \"$1\" = --version ] && { echo Blender 5.3.1; exit 0; }\nsleep 4\nout=$(sed -n \"s/^scene.render.filepath = '\\\\(.*\\\\)'$/\\\\1/p\" \"$3\")\ncp \"$3\" \"$out\"\n")
+    (slow2 / "blender").chmod(0o755)
+    env = env_with(slow2, FAKE)
+    python_cli(env, "scene", "new", "-n", "PYRENDER", "-o", "pyrender.json")
+    root_sr = box / "rslowpy"
+    py_sr = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root_sr), project=work / "pyrender.json")
+    dsr = py_sr["_session_dir"]; sessions.append(dsr)
+    py_sr_pid = read_session(dsr)["poller"]["pid"]
+    obj = json.loads((work / "pyrender.json").read_text()); obj["name"] = "PYRENDER changed"; (work / "pyrender.json").write_text(json.dumps(obj))
+    time.sleep(0.9)
+    # The Python poller is inside the slow render now.
+    stop_sr = blood(env, "preview", "live", "stop", "--root-dir", str(root_sr), project=work / "pyrender.json")
+    check("Python slow render: Blood stop terminates the unmarked poller by its command line",
+          stop_sr["poller"]["terminated"] is True and "warning" not in stop_sr and not alive(py_sr_pid))
+    time.sleep(5.5)
+    after_sr = blood(env, "preview", "live", "status", "--root-dir", str(root_sr), project=work / "pyrender.json")
+    left_sr = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
+    blender_left = [l for l in left_sr.splitlines() if str(slow2 / "blender") in l and "ps -ax" not in l]
+    check("Python slow render: session stays stopped after the render would have finished and no process is left",
+          after_sr["status"] == "stopped" and after_sr["poller"]["running"] is False and len(pollers(dsr)) == 0 and len(blender_left) == 0)
+
+    # A process with another session folder or a similar text never receives a signal.
+    env = env_with(FAKE)
+    python_cli(env, "scene", "new", "-n", "OTHER", "-o", "other.json")
+    py_other = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(box / "rother"), project=work / "other.json")
+    d_other = py_other["_session_dir"]; sessions.append(d_other)
+    other_pid = read_session(d_other)["poller"]["pid"]
+    # A session record pointing at the other session's poller, stopped from a different folder record.
+    blood(env, "scene", "new", "-n", "MINE", "-o", "mine.json")
+    mine_start = blood(env, "preview", "live", "start", "--mode", "manual", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    dmine = mine_start["_session_dir"]; sessions.append(dmine)
+    # unmarked foreign sleep with similar text in its argument list
+    similar = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "preview", "live", "monitor", "--session-dir", dmine + "x"]); temps.append(similar)
+    prefix = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "monitor", "--session-dir", dmine]); temps.append(prefix)
+    time.sleep(0.2)
+    # Stop dmine: its record is a dead/empty poller? It has manual start no poller. Write foreign pid into dmine poller record (unmarked) then stop: none matches dmine, so none signalled.
+    sm = read_session(dmine)
+    sm["status"] = "active"; sm["poller"] = {"pid": similar.pid, "running": True, "command": ["python", "preview", "live", "monitor", "--session-dir", dmine + "x"]}
+    (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
+    stop_mine = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    check("similar text in another argument order is not signalled; stop warns",
+          stop_mine["poller"]["terminated"] is False and "warning" in stop_mine and alive(similar.pid) and alive(prefix.pid))
+    sm["poller"] = {"pid": prefix.pid, "running": True, "command": ["python", "monitor", "--session-dir", dmine]}
+    (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
+    stop_mine2 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    check("a shorter command line for this folder is not signalled either",
+          stop_mine2["poller"]["terminated"] is False and "warning" in stop_mine2 and alive(prefix.pid))
+    # session record for dmine pointing at other session's live poller (its own command line names d_other, not dmine)
+    sm["status"] = "active"; sm["poller"] = {"pid": other_pid, "running": True, "command": ["foreign"]}
+    (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
+    stop_mine3 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    check("another session's poller with its own folder is not signalled",
+          stop_mine3["poller"]["terminated"] is False and "warning" in stop_mine3 and alive(other_pid) and len(pollers(d_other)) == 1)
+    similar.terminate(); prefix.terminate(); similar.wait(); prefix.wait()
+    # clean the other Python poller with its own harness
+    py_other_stop = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rother"), project=work / "other.json")
+    check("Blood stops the Python poller in its own session folder", py_other_stop["poller"]["terminated"] is True and not alive(other_pid))
 
     # Python rewrite keeps Blood's process_start.
     env = env_with(FAKE)
@@ -410,6 +515,5 @@ try:
         for seq, problems in turn_bad[:5]:
             print("  ", seq, problems)
 finally:
-    forget_processes()
-    shutil.rmtree(box, ignore_errors=True)
+    cleanup_box()
 sys.exit(bool(failed))

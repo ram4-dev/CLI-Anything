@@ -120,3 +120,18 @@ test "two writers at once keep every update and every read sees whole JSON" {
         assert replaced && all && seed == "x" && have == count * 2 && seen == have
     }
 }
+
+test "a new session file is born with the mode a Python open gets under the umask" {
+    provide { std.sys.Host } {
+        let dir = session_folder("newmode")?
+        defer discard_tree(dir)
+        write_session(dir, dict([("a", int(1))]))?
+        let fresh = session_mode("$dir/session.json")
+        session_chmod("$dir/session.json", 0o600)?
+        write_session(dir, dict([("a", int(2))]))?
+        let kept = session_mode("$dir/session.json")
+        discard_tree(dir)
+        // 0666 under the test process umask, or 0644 under the common 0022: not the compiler's private 0600.
+        assert fresh != 0o600 && (fresh & 0o600) == 0o600 && kept == 0o600
+    }
+}

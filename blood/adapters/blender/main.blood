@@ -206,7 +206,7 @@ fn preview(inv: kit.Invocation, s: Session) -> Answer needs { std.sys.Fs, std.sy
         "preview live start" => {
             let v = live_start(s, Live { recipe, root, force, refresh: refresh.clone(), mode: inv.text("mode"), poll: inv.args.at("source_poll_ms"), command: kit.strip(command), reason: "live-start" })?
             let dir = v.at("_session_dir").as_text()
-            if v.at("live_mode").as_text() == "poll" && !poller_busy(v.at("poller")) { v.set("poller", spawn_poller(dir)?) }
+            if v.at("live_mode").as_text() == "poll" && !poller_busy(v.at("poller"), dir) { v.set("poller", spawn_poller(dir)?) }
             if inv.flag("open_window") { v.set("viewer", spawn_viewer(dir, refresh)?) }
             said("Started live preview session: $dir", move v)
         },

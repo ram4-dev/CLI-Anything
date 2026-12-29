@@ -20,8 +20,8 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | State | Record | `status` running | `live start` | `live stop` |
 |---|---|---|---|---|
-| `Ours` | `pid` alive; `process_start_pid` is that pid and `process_start` is its current start | `true` | doesn't launch | signals it |
-| `Unmarked` | `pid` alive without an own marker (missing, or a marker for another pid) | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
+| `Ours` | `pid` alive and either its own marker (`process_start_pid` is that pid and `process_start` is its current start) or full command line ending `preview live monitor --session-dir <this folder>` | `true` | doesn't launch | signals it (checks command line again right before) |
+| `Unmarked` | `pid` alive without an own marker and not a poller of this session | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
 | `Reused` | own marker for that pid, but the process at the pid has another start | `false` | launches a new one | leaves it, no warning |
 | `Dead` | `pid` not alive | `false` | launches a new one | nothing |
 
@@ -32,6 +32,9 @@ around it; Blender's `publish` does, OpenScreen's `capture` and the Python harne
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.
+New files that Harnesses create whole (`session.json`, a trajectory) are born with mode 0666 narrowed by the umask
+(0644/0664 as Python's `open`), and keep their mode when replaced; a SIGKILL during that whole-file replacement can
+leave a hidden `.<name>.blood-tmp-*` sibling behind; the target stays complete and nothing cleans the temp automatically.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
 

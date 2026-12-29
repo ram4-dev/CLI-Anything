@@ -296,7 +296,7 @@ pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: 
     if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
     t.set("steps", list(move steps))
     let path = trajectory_path(session_dir)
-    std.sys.write_text(path, "${dumps(t, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
+    write_new(path, "${dumps(t, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
     t.set("_trajectory_path", text(path))
     t.set("latest_step", step)
     t

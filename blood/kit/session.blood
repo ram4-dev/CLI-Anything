@@ -30,9 +30,10 @@ pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails
     dict([])
 }
 
-/// Replaces session.json whole: the poller, the viewer and the commands read it at any time.
+/// Replaces session.json whole: the poller, the viewer and the commands read it at any time. An existing file keeps its
+/// mode; a new one gets 0666 under the umask (the usual 0664), like Python's `open(..., "w")`.
 pub fn write_session(dir: str, v: Value) needs { std.sys.Fs } fails { Fail } {
-    std.sys.write_text("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail os_fail(e) }
+    write_new("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
 }
 
 /// Merges dicts recursively into `into`.

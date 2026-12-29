@@ -84,3 +84,43 @@ test "launching a missing program fails and starts nothing" {
         assert failure == "FileNotFoundError"
     }
 }
+
+test "a command line naming this session is a poller; another folder or a similar text is not" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-${uuid_hex()?}"
+        make_dirs(dir)?
+        defer bg_discard(dir)
+        let mine = "$dir/mine"
+        let other = "$dir/other"
+        make_dirs(mine)?
+        make_dirs(other)?
+        let fake = "$dir/cli-anything-blender"
+        write_text(fake, "#!/bin/sh\nsleep 30\n")?
+        let fd = std.sys.Fs.open(fake, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let exact = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone()], .Null, .Null)?
+        defer { quiet_stop(exact) }
+        let sibling = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", other.clone()], .Null, .Null)?
+        defer { quiet_stop(sibling) }
+        let prefix = launch([fake.clone(), "monitor", "--session-dir", mine.clone()], .Null, .Null)?
+        defer { quiet_stop(prefix) }
+        let extra = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone(), "x"], .Null, .Null)?
+        defer { quiet_stop(extra) }
+        std.sys.Clock.sleep(std.time.millis(150))
+        let ours_when_ok = is_poller_for(exact.pid, mine)
+        let other_folder = is_poller_for(sibling.pid, mine)
+        let fewer_args = is_poller_for(prefix.pid, mine)
+        let extra_arg = is_poller_for(extra.pid, mine)
+        let only_prefix_text = is_poller_for(exact.pid, "$dir/min")
+        let stopped_other = stop_poller_for(sibling.pid, mine.clone())?
+        let stopped_extra = stop_poller_for(extra.pid, mine.clone())?
+        let stopped_prefix = stop_poller_for(prefix.pid, mine.clone())?
+        let other_alive = Child.alive(sibling)
+        let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
+        let ours_gone = Child.wait_gone(exact, 2000)
+        assert ours_when_ok && !other_folder && !fewer_args && !extra_arg && !only_prefix_text
+        assert !stopped_other && !stopped_extra && !stopped_prefix && other_alive
+        assert ours_stopped && ours_gone
+    }
+}

@@ -37,12 +37,12 @@ test "the four poller states" {
         let bare = kit.dict([("pid", pid.clone()), ("command", kit.texts(["/bin/true"]))])
         let other = kit.dict([("pid", pid.clone()), ("process_start", kit.text("another-start")), ("process_start_pid", kit.uint(id + 1))])
         let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(id))])
-        let dead = kit.dict([("pid", kit.uint(dead_id)), ("process_start", kit.text("x")), ("process_start_pid", kit.uint(dead_id))])
-        assert kit.process_state(ours) is .Ours && poller_running(ours) && poller_busy(ours) && !poller_unverified(ours)
-        assert kit.process_state(bare) is .Unmarked && !poller_running(bare) && poller_busy(bare) && poller_unverified(bare)
-        assert kit.process_state(other) is .Unmarked && !poller_running(other) && poller_busy(other) && poller_unverified(other) && kit.child_of(other).is_none()
-        assert kit.process_state(stale) is .Reused && !poller_running(stale) && !poller_busy(stale) && !poller_unverified(stale) && kit.child_of(stale).is_some()
-        assert kit.process_state(dead) is .Dead && !poller_running(dead) && !poller_busy(dead) && !poller_unverified(dead)
+        let dead = kit.dict([("pid", kit.uint(dead_id)), ("process_start", kit.text("x")), ("process_start_pid", kit.texts([]))])
+        assert kit.process_state(ours, "") is .Ours && poller_running(ours, "") && poller_busy(ours, "") && !poller_unverified(ours, "")
+        assert kit.process_state(bare, "") is .Unmarked && !poller_running(bare, "") && poller_busy(bare, "") && poller_unverified(bare, "")
+        assert kit.process_state(other, "") is .Unmarked && !poller_running(other, "") && poller_busy(other, "") && poller_unverified(other, "") && kit.child_of(other).is_none()
+        assert kit.process_state(stale, "") is .Reused && !poller_running(stale, "") && !poller_busy(stale, "") && !poller_unverified(stale, "") && kit.child_of(stale).is_some()
+        assert kit.process_state(dead, "") is .Dead && !poller_running(dead, "") && !poller_busy(dead, "") && !poller_unverified(dead, "")
     }
 }
 
@@ -63,13 +63,14 @@ test "an auto-poll publish can't turn a stopped session active again" {
     }
 }
 
-test "stopping a session with an unverified live poller leaves a warning and doesn't signal" {
+test "stopping a session with a live pid that isn't its poller leaves a warning and doesn't signal" {
     provide { std.sys.Host } {
         let root = test_dir("warning")?
         defer remove_dir(root)
         let s = Session { project: kit.dict([("name", kit.text("Aviso")), ("metadata", kit.dict([("created", kit.text("2026-01-01T00:00:00Z"))]))]), path: .None }
         let dir = live_dir(s, "quick", .Some(root.clone()))?
         kit.make_dirs(dir)?
+        // This test process itself is alive, but its command line is not `preview live monitor --session-dir <dir>`.
         kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
             ("status", kit.text("active")), ("live_mode", kit.text("poll")),
             ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("command", kit.texts(["foreign"]))]))]))?

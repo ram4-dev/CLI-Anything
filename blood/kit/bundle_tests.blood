@@ -93,11 +93,12 @@ test "a trajectory appends steps atomically whether it is missing or valid" {
         defer bundle_discard(dir)
         let missing = load_trajectory(dir)?
         let one = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("start"))?
+        let fresh_mode = bundle_mode("$dir/trajectory.json")
         let inode_one = std.sys.Fs.stat("$dir/trajectory.json")?.inode
         bundle_chmod("$dir/trajectory.json", 0o600)?
         let two = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("push"))?
         let inode_two = std.sys.Fs.stat("$dir/trajectory.json")?.inode
-        let replaced = inode_one != inode_two && bundle_mode("$dir/trajectory.json") == 0o600
+        let replaced = inode_one != inode_two && fresh_mode != 0o600 && (fresh_mode & 0o600) == 0o600 && bundle_mode("$dir/trajectory.json") == 0o600
         let count = two.at("step_count").as_i64()
         let current = two.at("current_step_id").as_text()
         let latest = two.at("latest_step").at("publish_reason").as_text()

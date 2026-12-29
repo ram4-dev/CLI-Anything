@@ -62,6 +62,26 @@ pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails 
     make_dirs(parent(abspath(path)))?
     std.sys.write_text(path, body)?
 }
+/// Writes `body` whole: a new file gets `mode` narrowed by the umask, as Python's `open` does; an existing one is
+/// replaced keeping its mode. Atomic: an existing target never sees a partial write.
+pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = path.clone()
+    match stat(full) {
+        .Some(old) => {
+            let new = std.sys.AtomicFile.create(full, old.mode.to_u32() & 0o777)?
+            std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { kind, path: p } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, p) } }
+            let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+            let _ = try std.sys.set_file_mode(fd, old.mode.to_u32() & 0o777)
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { kind, path: p } => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(kind, p) } }
+        },
+        .None => {
+            let new = std.sys.AtomicFile.create(full, mode)?
+            std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { kind, path: p } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, p) } }
+            std.sys.AtomicFile.commit(move new)?
+        },
+    }
+}
 /// Saves a project file. The Python harnesses truncate it in place under a lock, so a reader can see half a file;
 /// this replaces it whole. Like them, it refuses a read-only file and can write to a device.
 pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {

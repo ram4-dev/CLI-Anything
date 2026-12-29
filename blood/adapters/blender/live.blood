@@ -30,10 +30,10 @@ fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.s
     if kit.is_file(kit.trajectory_path(dir)) { v.set("_trajectory_path", kit.text(kit.trajectory_path(dir))) }
     v
 }
-fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Ours }
-/// Busy means ours, or alive without an own marker. A marker for another process (reused pid) is nothing.
-fn poller_busy(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Ours | .Unmarked }
-fn poller_unverified(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller) is .Unmarked }
+fn poller_running(poller: kit.Value, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller, dir) is .Ours }
+/// Busy means ours, or alive without an own marker and not a poller of this session. A reused pid is nothing.
+fn poller_busy(poller: kit.Value, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller, dir) is .Ours | .Unmarked }
+fn poller_unverified(poller: kit.Value, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller, dir) is .Unmarked }
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
@@ -88,7 +88,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     let project_flag = if s.file() is .Some(f) { " --project $f" } else { "" }
     let root_flag = if live.root is .Some(r) { " --root-dir $r" } else { "" }
     let poller = kit.or_value(old.at("poller"), kit.dict([]))
-    poller.set("running", kit.boolean(poller_running(poller)))
+    poller.set("running", kit.boolean(poller_running(poller, dir)))
     let state = kit.or_value(old.at("source_state"), kit.dict([]))
     if s.file() is .Some(f) { state.set("source_type", kit.text("project-file")); state.set("project_path", kit.text(f)) }
     state.set("project_name", kit.get(s.project, "name")?)
@@ -147,7 +147,7 @@ fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { 
     let v = kit.load_session(dir)?
     let poller = kit.get(v, "poller")?
     if poller.truthy() {
-        let running = poller_running(poller)
+        let running = poller_running(poller, dir)
         kit.put(mut poller, "running", kit.boolean(running))?
         v.set("poller", move poller)
     }
@@ -167,9 +167,12 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let v = live_status(s, recipe, root)?
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
-    let state = kit.process_state(poller)
+    let state = kit.process_state(poller, place)
     let ended = if state is .Ours {
-        if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
+        if kit.child_of(poller) is .Some(c) { c.stop()? } else {
+            // Unmarked but its command line names this session's folder: stop it, reading the line again before the signal.
+            if kit.process_id(poller.at("pid")) is .Some(pid) { kit.stop_poller_for(pid, place)? } else { false }
+        }
     } else { false }
     let left_unverified = state is .Unmarked
     poller.set("running", kit.boolean(false))
@@ -185,7 +188,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     kit.write_session(dir, kept)?
     if left_unverified {
         let pid = kit.show(v.at("poller").at("pid"))
-        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: it has no process_start marker, so it may belong to another harness."))
+        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: it has no process_start marker and its command line doesn't name this session."))
     }
     with_refs(dir, move v)
 }
@@ -204,7 +207,7 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
     let command = kit.texts(argv.clone())
     let current = kit.load_session(real)?
     let existing = current.at("poller")
-    if poller_busy(existing) {
+    if poller_busy(existing, dir) {
         let pid = existing.at("pid")
         let old_command = if existing.at("command").truthy() { existing.at("command") } else { command.clone() }
         let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }

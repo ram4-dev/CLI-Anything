@@ -9,9 +9,11 @@ const SIGTERM: i32 = 15
 pub struct Child { pid: u64, start: str }
 
 /// The four states of a session's poller record, decided in one place (`process_state`):
-/// - `Ours`: the record's pid is alive and its own marker (`process_start_pid` = pid, `process_start` = current start).
-/// - `Unmarked`: the record's pid is alive but has no own marker (missing, or a marker for another pid): busy, not
-///   signalled, warned on stop.
+/// - `Ours`: the record's pid is alive and either has its own marker (`process_start_pid` = pid, `process_start` =
+///   current start) or, without an own marker, its full command line ends in `preview live monitor --session-dir`
+///   followed by this session's folder.
+/// - `Unmarked`: the record's pid is alive without an own marker and its command line doesn't name this session: busy,
+///   not signalled, warned on stop.
 /// - `Reused`: the record has our marker for its pid, but the process at that pid has another start time: nothing.
 /// - `Dead`: the record's pid isn't alive: nothing.
 pub enum ProcessState { Ours, Unmarked, Reused, Dead }
@@ -98,22 +100,65 @@ pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs }
     false
 }
 
-/// Classifies a session's poller record into the four states above. The marker belongs to `process_start_pid`; a
-/// marker for another pid is no own marker.
-pub fn process_state(record: Value) -> ProcessState needs { std.sys.Process, std.sys.Fs } {
+/// The full command line of `pid` split into arguments, or Null when it can't be read.
+fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() {
+        let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
+        let line = std.text.from_utf8_lossy(bytes.view_of())
+        let args: Vec<str> = []
+        for p in line.split("\x00") { if !p.is_empty() { args.push(p.clone()) } }
+        if args.is_empty() { return .None }
+        return .Some(args)
+    }
+    if std.os.windows() { return .None }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return .None }
+    if ran.code != 0 { return .None }
+    let line = ran.stdout.trim()
+    if line.is_empty() { return .None }
+    let args: Vec<str> = []
+    for p in line.split(" ") { if !p.is_empty() { args.push(p.clone()) } }
+    .Some(args)
+}
+
+/// Whether `pid`'s full command line ends, argument by argument, in `preview live monitor --session-dir <dir>`.
+pub fn is_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if dir.is_empty() { return false }
+    if dir.contains(" ") {
+        // A path with spaces can't be split from `ps` output; read the raw line and match the exact trailing text with
+        // a word boundary before it.
+        if std.os.linux() { return false }
+        if std.os.windows() { return false }
+        let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return false }
+        if ran.code != 0 { return false }
+        let line = ran.stdout.trim()
+        let tail = " preview live monitor --session-dir $dir"
+        if !line.ends_with(tail) { return false }
+        let head = line[0..line.len() - tail.len()].clone()
+        return !head.is_empty() && !head.ends_with(" ")
+    }
+    let .Some(args) = command_line(pid) else { return false }
+    let n = args.len()
+    if n < 5 { return false }
+    args[n - 5] == "preview" && args[n - 4] == "live" && args[n - 3] == "monitor" && args[n - 2] == "--session-dir" && args[n - 1] == dir
+}
+
+/// Classifies a session's poller record into the four states above. `dir` is the session folder whose poller an
+/// unmarked process may be. The marker belongs to `process_start_pid`; a marker for another pid is no own marker.
+pub fn process_state(record: Value, dir: str = "") -> ProcessState needs { std.sys.Process, std.sys.Fs } {
     if !(record is .Dict(_)) { return .Dead }
     let .Some(pid) = process_id(record.at("pid")) else { return .Dead }
     if !alive(pid) { return .Dead }
     let stored = record.at("process_start")
-    if !(stored is .Str(_)) { return .Unmarked }
-    let start = stored.as_text()
-    if start.is_empty() { return .Unmarked }
-    let .Some(marker_pid) = process_id(record.at("process_start_pid")) else { return .Unmarked }
-    if marker_pid != pid { return .Unmarked }
-    match start_of(pid) {
-        .Some(current) => if current == start { .Ours } else { .Reused },
-        .None => .Unmarked,
+    if stored is .Str(_) {
+        let start = stored.as_text()
+        if !start.is_empty() && process_id(record.at("process_start_pid")) is .Some(marker_pid) && marker_pid == pid {
+            match start_of(pid) {
+                .Some(current) => return if current == start { .Ours } else { .Reused },
+                .None => {},
+            }
+        }
     }
+    if !dir.is_empty() && is_poller_for(pid, dir) { .Ours } else { .Unmarked }
 }
 
 /// The child described by a session record with `pid` and its own `process_start`/`process_start_pid`, or Null when it
@@ -166,12 +211,27 @@ pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys
 }
 
 /// Waits up to `ms` for the process to leave; True when it is gone.
-pub fn Child.wait_gone(c: Child, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+pub fn Child.wait_gone(c: Child, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } { wait_pid_gone(c.pid, ms) }
+fn wait_pid_gone(pid: u64, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let waited: u64 = 0
     while waited <= ms {
-        if !alive(c.pid) { return true }
+        if !alive(pid) { return true }
         std.sys.Clock.sleep(std.time.millis(10))
         waited += 10
     }
-    !alive(c.pid)
+    !alive(pid)
+}
+
+/// Stops a poller without a start marker whose command line names this session folder. The command line is read
+/// again right before each signal; if it doesn't match, no signal is sent. False when it was gone or not this poller.
+pub fn stop_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Fail } {
+    if !is_poller_for(pid, dir) { return false }
+    let sent = try { std.sys.Process.kill(pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+    if !sent { return false }
+    if wait_pid_gone(pid, 2000) { return true }
+    if is_poller_for(pid, dir) {
+        let _ = try { std.sys.Process.kill(pid, std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = wait_pid_gone(pid, 1000)
+    }
+    true
 }
