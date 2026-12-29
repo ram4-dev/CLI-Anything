@@ -137,6 +137,7 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_failure(path, e, false) }
+                if wal_index_not_writable(path.clone()) { fail wal_readonly_error() }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },
@@ -225,6 +226,15 @@ priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs 
     open_error_at(path, e, opening)
 }
 
+/// A WAL database whose main file cannot be written and that has no live writable `-wal`/`-shm`
+/// pair: `bsqlite` reports a busy lock while it tries to rebuild the index it cannot write. That
+/// is not a writer another process holds, so it must not wait the busy timeout; a writable WAL
+/// database (or one with a live writable pair) that is busy keeps waiting as before.
+priv fn wal_index_not_writable(path: str) -> bool needs { std.sys.Fs } {
+    header_is_wal(path) && !existing_file_writable(path)
+        && !(existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm"))
+}
+
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
 /// A database file that is read-only, or lives in a folder that cannot take its journal, opens
 /// read-only instead: reads work and the first write fails as a readonly database, like CPython.
@@ -285,10 +295,12 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
                             inner.set_busy_timeout(std.time.millis(timeout))
                             break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
                         },
-                        .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) },
+                        .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) } else if wal_index_not_writable(path.clone()) { fail wal_readonly_error() },
                     }
                 } else if !(e is .Busy) {
                     fail open_failure(path, e, true)
+                } else if wal_index_not_writable(path.clone()) {
+                    fail wal_readonly_error()
                 }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))

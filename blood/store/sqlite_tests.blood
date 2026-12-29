@@ -291,6 +291,8 @@ CASES = [
     ("wal-444-755-stale", "wal", True, False, "stale"),
     ("wal-444-555-no", "wal", True, True, False),
     ("wal-444-555-yes", "wal", True, True, True),
+    ("wal-444-444-755", "wal", True, False, "ro"),
+    ("wal-444-444-555", "wal", True, True, "ro"),
 ]
 def make(base, journal, file_ro, dir_ro, sidecars):
     os.makedirs(base)
@@ -312,7 +314,8 @@ def make(base, journal, file_ro, dir_ro, sidecars):
                 if os.path.exists(path+ext): os.remove(path+ext)
     os.chmod(path, 0o444 if file_ro else 0o644)
     if journal == "wal" and sidecars:
-        os.chmod(path+"-wal", 0o644); os.chmod(path+"-shm", 0o644)
+        side_mode = 0o444 if sidecars == "ro" else 0o644
+        os.chmod(path+"-wal", side_mode); os.chmod(path+"-shm", side_mode)
     if dir_ro: os.chmod(base, 0o555)
 def norm_rows(rows):
     return "OK " + ",".join(str(r[0]) for r in rows)
@@ -389,6 +392,7 @@ open(done, "w").close()
             "delete-644-755", "delete-644-555", "delete-444-755", "delete-444-555",
             "wal-644-755-no", "wal-644-755-yes", "wal-644-555-no", "wal-644-555-yes",
             "wal-444-755-no", "wal-444-755-yes", "wal-444-755-stale", "wal-444-555-no", "wal-444-555-yes",
+            "wal-444-444-755", "wal-444-444-555",
         ]
         // bsqlite cannot open a read-only WAL database without a live -wal/-shm index; those
         // cells (and one with stale sidecars left by a crash, which CPython still reads) fail
@@ -396,8 +400,31 @@ open(done, "w").close()
         let limit_msg = "OPEN_ERR OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
         for name in cases {
             let got = run_matrix_case("$root/bl/$name/app.db")
-            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" {
+            if name == "wal-444-755-no" || name == "wal-444-555-no" || name == "wal-444-755-stale" || name == "wal-444-444-755" || name == "wal-444-444-555" {
                 assert got == limit_msg
+                if name == "wal-444-444-755" || name == "wal-444-444-555" {
+                    // A WAL database whose main file and -wal/-shm are 0444 fails at once: no 5 s
+                    // wait for a lock no other process holds (CPython reads it).
+                    let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
+                    assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
+                    for which in ["rw", "ro"] {
+                        let t0 = std.sys.Clock.now()
+                        let msg = if which == "rw" {
+                            match (try open_rw("$root/bl/$name/app.db")) {
+                                .Ok(db) => { Db.close(move db); "OK" },
+                                .Err(e) => "${e.kind}: ${e.message}",
+                            }
+                        } else {
+                            match (try open("$root/bl/$name/app.db")) {
+                                .Ok(db) => { Db.close(move db); "OK" },
+                                .Err(e) => "${e.kind}: ${e.message}",
+                            }
+                        }
+                        let ms = (std.sys.Clock.now() - t0) / 1_000_000
+                        assert msg == "OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
+                        assert ms < 1500
+                    }
+                }
                 if name == "wal-444-755-stale" {
                     // CPython reads the committed rows and only refuses writes; Blood fails at open.
                     let expect = std.sys.Fs.read_text("$root/expected/$name.txt")?
