@@ -475,7 +475,7 @@ priv fn target_conflicts(mut db: Db, t: TableCols, assigns: Vec<Assign>, target:
 /// INSERT, DEFAULT) values and queries which unique set conflicts. On an UPDATE or UPSERT update
 /// branch only constraints whose columns are set can start conflicting. If a constraint cannot be
 /// evaluated and the answer is not unique, returns the bare text instead of guessing.
-priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>, upsert_set: Vec<Assign>, upsert_target: Vec<str>) -> Error needs { std.sys.Fs } {
+priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>, upsert_set: Vec<Assign>, upsert_target: Vec<str>, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Error needs { std.sys.Fs } {
     let sets = unique_sets(mut db, t.clone())
     let insert_branch = if first == "INSERT" {
         upsert_set.is_empty() || !target_conflicts(mut db, t.clone(), assigns.clone(), upsert_target.clone())
@@ -485,8 +485,19 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
     let active = if first == "INSERT" && !insert_branch { upsert_set.clone() } else { assigns.clone() }
     let use_defaults = first == "INSERT" && insert_branch
     let is_update = first == "UPDATE" || (first == "INSERT" && !insert_branch)
+    // On an UPDATE or an UPSERT update the row's own unchanged values must not count as a conflict.
+    let matched: Option<Vec<i64>> = if is_update {
+        if first == "UPDATE" {
+            update_matched_rowids(mut db, sql, toks, params)
+        } else {
+            upsert_matched_rowids(mut db, t.clone(), assigns.clone(), upsert_target)
+        }
+    } else {
+        .None
+    }
     let known: Vec<Vec<str>> = []
     let uncertain: Vec<Vec<str>> = []
+    let unresolved = false
     for set in sets {
         if is_update {
             let touched = false
@@ -514,7 +525,24 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
         // A UNIQUE constraint with a NULL in it can never conflict (SQLite allows several NULLs).
         if has_null { continue }
         if all_known && vals.len() == set.len() {
-            if set_conflicts(mut db, t.clone(), set.clone(), vals) {
+            let hit = if is_update {
+                match matched.clone() {
+                    .Some(ids) => {
+                        if ids.len() >= 2 {
+                            true
+                        } else {
+                            match set_conflicts_excluding(mut db, t.clone(), set.clone(), vals, ids) {
+                                .Some(b) => b,
+                                .None => { unresolved = true; false },
+                            }
+                        }
+                    },
+                    .None => { unresolved = true; false },
+                }
+            } else {
+                set_conflicts(mut db, t.clone(), set.clone(), vals)
+            }
+            if hit {
                 let dup = false
                 for k in known { if same_set(k.clone(), set.clone()) { dup = true } }
                 if !dup { known.push(set.clone()) }
@@ -525,6 +553,7 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
             if !dup { uncertain.push(set.clone()) }
         }
     }
+    if unresolved { return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" } }
     if uncertain.len() > 0 {
         if known.is_empty() && uncertain.len() == 1 { return unique_message(t.name, uncertain[0].clone()) }
         return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
@@ -590,9 +619,9 @@ priv fn map_constraint(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<kit.Val
                         .None => return Error { kind: "IntegrityError", message: "NOT NULL constraint failed" },
                     }
                 },
-                .Some(.Unique) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
-                .Some(.PrimaryKey) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
-                .Some(.RowId) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target),
+                .Some(.Unique) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target, sql, toks, params),
+                .Some(.PrimaryKey) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target, sql, toks, params),
+                .Some(.RowId) => return unique_error(mut db, t, first, assigns, upsert_set, upsert_target, sql, toks, params),
                 .Some(.ForeignKey) => return Error { kind: "IntegrityError", message: "FOREIGN KEY constraint failed" },
                 .Some(.Check) => {
                     if extract_check(t.create_sql) is .Some(expr) { return Error { kind: "IntegrityError", message: "CHECK constraint failed: $expr" } }

@@ -302,6 +302,14 @@ def gen_sqlite_ops():
     ops = [{"kind": "sql", "sql": SQLITE_SCHEMA, "params": []}]
     for stmt in SQLITE_EXTRA_SCHEMA:
         ops.append({"kind": "sql", "sql": stmt, "params": []})
+    # Leave a UNIQUE column at its own value while another collides: the error must name the
+    # column that actually conflicts (issue #91).
+    ops.extend([
+        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["a", "e1", "u1"]},
+        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["p", "e5", "u3"]},
+        {"kind": "sql", "sql": "UPDATE u SET email = ?, username = ? WHERE id = ?", "params": ["e1", "u3", "p"]},
+        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = excluded.email, username = excluded.username", "params": ["p", "e5", "u1"]},
+    ])
     ops.extend(gen_constraint_ops())
     bad = [
         ("SELECT * FROM nope", []),

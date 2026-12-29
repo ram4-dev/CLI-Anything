@@ -763,6 +763,184 @@ priv fn parse_upsert_set(toks: Vec<Tok>, params: Vec<kit.Value>, table: TableCol
     }
 }
 
+priv fn sql_literal(v: kit.Value) -> Option<str> {
+    match v {
+        .Null => .Some("NULL".clone()),
+        .Bool { value } => .Some(if value { "1".clone() } else { "0".clone() }),
+        .Int { value } => .Some("${value}"),
+        .Big { digits } => .Some(digits.clone()),
+        .Str { value } => {
+            let out = "'"
+            out.push(value.replace("'", "''"))
+            out.push("'")
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// The text of tokens `from..to` from the original SQL, with parameter tokens replaced by the
+/// literal value they were bound to. Used to re-run an UPDATE's WHERE clause as a probe query.
+priv fn render_sql_range(sql: str, toks: Vec<Tok>, slots: Vec<u64>, params: Vec<kit.Value>, from: u64, to: u64) -> Option<str> {
+    if from >= to || to > toks.len() { return .None }
+    let out = ""
+    let prev = toks[from].start
+    let i = from
+    while i < to {
+        let t = toks[i]
+        if t.start > prev { out.push(sql[prev..t.start]) }
+        if t.kind == TK_PARAM || t.kind == TK_NAMED {
+            let slot = slots[i]
+            if slot == 0 || slot > params.len() { return .None }
+            match sql_literal(params[slot - 1].clone()) {
+                .Some(lit) => out.push(lit),
+                .None => return .None,
+            }
+        } else {
+            out.push(sql[t.start..t.end])
+        }
+        prev = t.end
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Rows from a probe query, or None when the query itself fails (for example a WITHOUT ROWID table,
+/// which has no rowid to compare against).
+priv fn query_rows_owned(mut db: Db, sql: str, owned: Vec<bsqlite.OwnedVal>) -> Option<Vec<Vec<bsqlite.OwnedVal>>> needs { std.sys.Fs } {
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params(sql, owned.view_of())
+    match res {
+        .Ok(rs) => {
+            let out: Vec<Vec<bsqlite.OwnedVal>> = []
+            for r in rs.rows { out.push(r.vals.clone()) }
+            .Some(out)
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn rowids_of(rows: Vec<Vec<bsqlite.OwnedVal>>) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    for r in rows {
+        if r.len() < 1 { continue }
+        match r[0] {
+            .Int(n) => out.push(n),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// The rowids an UPDATE will touch, found by running its WHERE clause as a SELECT.
+priv fn update_matched_rowids(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Option<Vec<i64>> needs { std.sys.Fs } {
+    if first_word(toks.clone()) != "UPDATE" { return .None }
+    let .Some((table, after_table)) = qualified_at(toks.clone(), 1) else { return .None }
+    let alias_at = after_table
+    if alias_at < toks.len() && toks[alias_at].kind == TK_WORD && toks[alias_at].upper == "AS" { alias_at += 1 }
+    let alias: Option<str> = match ident_at(toks.clone(), alias_at) {
+        .Some(a) => .Some(a),
+        .None => .None,
+    }
+    let slots = param_slots(toks.clone())
+    let depth: u64 = 0
+    let where_at = toks.len()
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if is_sym(t, "(") { depth += 1; i += 1; continue }
+        if is_sym(t, ")") { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == 0 && t.kind == TK_WORD && t.upper == "WHERE" { where_at = i; break }
+        i += 1
+    }
+    let from_table = if alias is .Some(a) {
+        "${quote_ident(table)} AS ${quote_ident(a)}"
+    } else {
+        quote_ident(table)
+    }
+    if where_at == toks.len() {
+        let q = "SELECT rowid FROM $from_table"
+        match query_rows_owned(mut db, q, []) {
+            .Some(rows) => return rowids_of(rows),
+            .None => return .None,
+        }
+    }
+    // The clause runs until a top-level RETURNING (if any).
+    let end = toks.len()
+    depth = 0
+    let k = where_at + 1
+    while k < toks.len() {
+        let t = toks[k]
+        if is_sym(t, "(") { depth += 1; k += 1; continue }
+        if is_sym(t, ")") { if depth > 0 { depth -= 1 }; k += 1; continue }
+        if depth == 0 && t.kind == TK_WORD && t.upper == "RETURNING" { end = k; break }
+        k += 1
+    }
+    let clause = render_sql_range(sql, toks.clone(), slots, params, where_at + 1, end)?
+    let q = "SELECT rowid FROM $from_table WHERE $clause"
+    match query_rows_owned(mut db, q, []) {
+        .Some(rows) => rowids_of(rows),
+        .None => .None,
+    }
+}
+
+/// The rowids of the row an UPSERT's DO UPDATE branch changes: the rows matching its conflict target
+/// with the values the INSERT tried to write.
+priv fn upsert_matched_rowids(mut db: Db, t: TableCols, inserts: Vec<Assign>, target: Vec<str>) -> Option<Vec<i64>> needs { std.sys.Fs } {
+    if target.is_empty() { return .None }
+    let owned: Vec<bsqlite.OwnedVal> = []
+    for col in target.clone() {
+        let ev = match assigned(inserts.clone(), col.clone()) {
+            .Some(v) => v,
+            .None => insert_default(t.clone(), col.clone()),
+        }
+        match expr_owned(ev) {
+            .Some(ov) => owned.push(ov),
+            .None => return .None,
+        }
+    }
+    let qb = "SELECT rowid FROM ${quote_ident(t.name)} WHERE "
+    for i in 0..target.len() {
+        if i > 0 { qb.push(" AND ") }
+        qb.push(quote_ident(target[i]))
+        qb.push(" IS ?")
+    }
+    match query_rows_owned(mut db, qb, owned) {
+        .Some(rows) => rowids_of(rows),
+        .None => .None,
+    }
+}
+
+priv fn id_in(ids: Vec<i64>, id: i64) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+/// Whether a unique set conflicts with a row other than the ones the statement is updating.
+priv fn set_conflicts_excluding(mut db: Db, t: TableCols, set: Vec<str>, vals: Vec<ExprVal>, excluded: Vec<i64>) -> Option<bool> needs { std.sys.Fs } {
+    let owned: Vec<bsqlite.OwnedVal> = []
+    for ev in vals {
+        match expr_owned(ev) {
+            .Some(ov) => owned.push(ov),
+            .None => return .None,
+        }
+    }
+    let qb = "SELECT rowid FROM ${quote_ident(t.name)} WHERE "
+    for i in 0..set.len() {
+        if i > 0 { qb.push(" AND ") }
+        qb.push(quote_ident(set[i]))
+        qb.push(" IS ?")
+    }
+    let rows = query_rows_owned(mut db, qb, owned)?
+    for r in rows {
+        if r.len() < 1 { continue }
+        match r[0] {
+            .Int(id) => if !id_in(excluded.clone(), id) { return .Some(true) },
+            _ => return .Some(true),
+        }
+    }
+    .Some(false)
+}
+
 priv fn assigned(assigns: Vec<Assign>, col: str) -> Option<ExprVal> {
     for i in 0..assigns.len() { if same_name(assigns[i].col, col) { return .Some(assigns[i].val.clone()) } }
     .None

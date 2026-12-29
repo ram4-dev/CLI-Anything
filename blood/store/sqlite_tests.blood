@@ -155,6 +155,34 @@ test "open_rw on a read-only file or folder reads and fails writes like CPython"
     }
 }
 
+test "UPDATE and UPSERT name the column that conflicts, not one left at its own value" {
+    provide { std.sys.Host } {
+        let tdir = folder("unique-column")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("a"), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("p"), kit.text("e5"), kit.text("u3")])?
+        db.commit()?
+        // username stays at u3 (the row's own value); email moves to e1, which row a has.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e1"), kit.text("u3"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+        // Both columns now collide with row a: SQLite reports the first index it checks (username).
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e1"), kit.text("u1"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.username")
+        // An UPSERT whose email is unchanged and whose username collides with another row.
+        let r: Result<Exec, Error> = try db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, username=excluded.username", [kit.text("p"), kit.text("e5"), kit.text("u1")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.username")
+        // Updating a row to its own unique value is not a conflict at all.
+        let ok = db.execute("UPDATE u SET email=?, username=? WHERE id=?", [kit.text("e5"), kit.text("u3"), kit.text("p")])?
+        assert ok.changes == 1
+        db.commit()?
+    }
+}
+
 fn wall_utc() -> str needs { std.sys.Process } {
     let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
     r.stdout.trim().clone()
