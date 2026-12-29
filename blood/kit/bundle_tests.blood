@@ -36,12 +36,22 @@ test "a damaged trajectory is an error and its file is left alone" {
         write_text(path, bad_steps)?
         let steps_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
         let steps_kept = read_text(path)?
+        let bad_dict = r#"{"protocol_version": "preview-trajectory/v1", "steps": {"step-0001": {"x": 1}}, "keep": "me"}"#
+        write_text(path, bad_dict)?
+        let dict_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
+        let dict_kept = read_text(path)?
+        let bad_text = r#"{"protocol_version": "preview-trajectory/v1", "steps": "ab", "keep": "me"}"#
+        write_text(path, bad_text)?
+        let str_kind = try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "" } catch { Fail { kind, .. } => kind.clone() }
+        let str_kept = read_text(path)?
         bundle_discard(dir)
         assert load_kind == "JSONDecodeError"
         assert append_kind == "JSONDecodeError"
         assert kept == "{"
         assert shape_kind == "ValueError"
         assert steps_kind == "TypeError" && steps_kept == bad_steps
+        assert dict_kind == "AttributeError" && dict_kept == bad_dict
+        assert str_kind == "AttributeError" && str_kept == bad_text
     }
 }
 
@@ -87,4 +97,13 @@ test "ten or more captures in the same second get different folders and latest p
         bundle_discard(dir)
         assert same_second && first_id != last_id && got == last_id
     }
+}
+
+test "same-second bundles compare suffixes numerically and other names lexicographically" {
+    let a = "/b/20260101T000000Z_00000000_quick_9/manifest.json"
+    let b = "/b/20260101T000000Z_00000000_quick_10/manifest.json"
+    let c = "/b/20260101T000000Z_9a000000_quick/manifest.json"
+    let d = "/b/20260101T000000Z_10a00000_quick/manifest.json"
+    assert natural_cmp(a, b) is .Less
+    assert natural_cmp(c, d) is .Greater
 }

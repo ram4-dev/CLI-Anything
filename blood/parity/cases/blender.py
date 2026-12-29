@@ -1,4 +1,4 @@
-import json, pathlib, random, time
+import json, pathlib, random, re, time
 HERE = pathlib.Path(__file__).resolve().parent.parent
 BASE = "/usr/bin:/bin"; FAKE = f"{HERE}/fake_blender:{BASE}"; ALL = f"{HERE}/fake_programs:{FAKE}"
 PATH = BASE
@@ -16,8 +16,8 @@ SHOW = [J + P + ["scene", "json"], run("render", "script", "o.png")]
 IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(?=-quick)"]
 # Process ids, and the program's own name when the poller starts itself.
 MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"),
-    # Blood records the poller's process start time; Python has no such field.
-    (r'\n[ \t]*"process_start":\s*"[^"]*",', ""), (r',\n[ \t]*"process_start":\s*"[^"]*"', ""), (r'\n[ \t]*process_start: [^\n]*', ""),
+    # Blood records the poller's process start time; the value changes per run, the key is accepted separately.
+    (r'("process_start":\s*)"[^"]*"', r'\1"<START>"'), (r'(\bprocess_start: )[^\n]*', r'\1<START>'),
     (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
 
 GROUPS = {"scene": "new open save info profiles json", "object": "add remove duplicate transform set list get", "material": "create assign set list get",
@@ -158,8 +158,40 @@ def raw_names(s):
 def speed_saved(python, blood):
     (pl, pf), (bl, bf) = python, blood; p, b = json.loads(pf["<WORK>/s.json"]), json.loads(bf["<WORK>/s.json"]); was = p["scene"].pop("fps"), b["scene"].pop("fps")
     return was == (24, 30) and p == b and pl[:2] == bl[:2] and bl[2][2] == pl[2][2].replace('"old_fps": 24', '"old_fps": 30') and bl[3][2] == pl[3][2].replace("fps: 24", "fps: 30")
+def strip_extra_start(text):
+    removed = 0
+    text, n = re.subn(r'(?m)^[ \t]*process_start: <START>\n?', '', text)
+    removed += n
+    text, n = re.subn(r'\n[ \t]*"process_start":\s*"<START>",', '', text)
+    removed += n
+    text, n = re.subn(r',\n[ \t]*"process_start":\s*"<START>"', '', text)
+    removed += n
+    return text, removed
+
+def only_extra_start(python, blood):
+    """Blood has `process_start` in its poller records and outputs; removing just that key makes both sides equal."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    removed = 0
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or pe != be: return False
+        pn, pr = strip_extra_start(po)
+        bn, br = strip_extra_start(bo)
+        if pr or pn != bn: return False
+        removed += br
+    if set(pf) != set(bf): return False
+    for key in pf:
+        pn, pr = strip_extra_start(pf[key])
+        bn, br = strip_extra_start(bf[key])
+        if pr or pn != bn: return False
+        removed += br
+    return removed > 0
+
+EXTRA_START = ("Blood records the poller's process start time (process_start); Python doesn't", only_extra_start)
 ACCEPTED = {
     "speed is saved": ("Python answers that the speed changed but never saves it", speed_saved),
     "quotes in names": ("Python pastes names raw: a quote breaks the script or runs code", as_python(raw_names)),
     "only material keyframes": ("Python writes an empty `if` block, a syntax error", as_python(lambda s: s.replace("if obj:\n    pass\n", "if obj:\n"))),
+    "live session with programs installed": EXTRA_START,
+    "live poller": EXTRA_START,
 }

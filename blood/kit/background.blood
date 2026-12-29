@@ -41,6 +41,11 @@ pub fn start_of(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if line.is_empty() { .None } else { .Some(line.clone()) }
 }
 
+/// The start marker of this process, to be written together with its pid by a heartbeat.
+pub fn self_start() -> str needs { std.sys.Fs, std.sys.Process } {
+    start_of(std.sys.Process.pid().to_u64()) ?? ""
+}
+
 /// `kill(pid, 0)`: whether some process has this number and hasn't exited. Permission denied still means it is there.
 pub fn alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
     let there = try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
@@ -76,6 +81,13 @@ fn still_ours(pid: u64, start: str) -> bool needs { std.sys.Fs, std.sys.Process 
             .None => false,
         }
     }
+}
+
+/// Whether the record names a process that is alive, even when its start marker is missing or unverified.
+pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !(record is .Dict(_)) { return false }
+    if process_id(record.at("pid")) is .Some(pid) { return alive(pid) }
+    false
 }
 
 /// The child described by a session record with `pid` and `process_start`, or Null when it doesn't carry them.

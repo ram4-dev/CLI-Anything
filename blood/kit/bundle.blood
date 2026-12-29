@@ -53,30 +53,34 @@ fn strip_leading_zeros(s: str) -> str {
     while at + 1 < s.len() && s.byte(at) == 48 { at += 1 }
     s[at..s.len()].clone()
 }
-/// Orders paths with digit runs compared as numbers, so `_10` comes after `_9`.
+fn compare_digits(a: str, b: str) -> Ordering {
+    let da = strip_leading_zeros(a)
+    let db = strip_leading_zeros(b)
+    if da.len() != db.len() { return if da.len() < db.len() { .Less } else { .Greater } }
+    std.text.cmp(da, db)
+}
+/// Splits `base_12` into `base` and `12`, only when the tail is all digits.
+fn digit_suffix(name: str) -> Option<(str, str)> {
+    let at = name.rfind("_") catch { _ => return .None }
+    let tail = name[at + 1..name.len()].clone()
+    if tail.is_empty() { return .None }
+    for c in tail.chars() { if !(c >= 48 && c <= 57) { return .None } }
+    .Some((name[0..at].clone(), tail))
+}
+/// Orders bundle directories of the same parent: `_10` after `_9`, and different names lexicographically like `sorted(rglob)`.
 fn natural_cmp(a: str, b: str) -> Ordering {
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len() && j < b.len() {
-        let ca = a.byte(i)
-        let cb = b.byte(j)
-        if ca >= 48 && ca <= 57 && cb >= 48 && cb <= 57 {
-            let si = i
-            let sj = j
-            while i < a.len() && a.byte(i) >= 48 && a.byte(i) <= 57 { i += 1 }
-            while j < b.len() && b.byte(j) >= 48 && b.byte(j) <= 57 { j += 1 }
-            let da = strip_leading_zeros(a[si..i].clone())
-            let db = strip_leading_zeros(b[sj..j].clone())
-            if da.len() != db.len() { return if da.len() < db.len() { .Less } else { .Greater } }
-            let c = std.text.cmp(da, db)
-            if !(c is .Equal) { return c }
-            continue
-        }
-        if ca != cb { return if ca < cb { .Less } else { .Greater } }
-        i += 1
-        j += 1
+    let da = parent(a)
+    let db = parent(b)
+    if parent(da) != parent(db) { return std.text.cmp(a, b) }
+    let na = basename(da)
+    let nb = basename(db)
+    if na == nb { return .Equal }
+    match (digit_suffix(na), digit_suffix(nb)) {
+        (.Some((ba, sa)), .Some((bb, sb))) if ba == bb => compare_digits(sa, sb),
+        (.None, .Some((bb, _))) if na == bb => .Less,
+        (.Some((ba, _)), .None) if ba == nb => .Greater,
+        _ => std.text.cmp(na, nb),
     }
-    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
 }
 /// Every manifest.json under `dir`, last path first, with numeric suffixes in numeric order.
 fn manifests(dir: str) -> Vec<str> needs { std.sys.Fs } {
@@ -220,6 +224,11 @@ pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.En
     if !is_file(path) { return dict([]) }
     let t = read_json(path)?
     if !(t is .Dict(_)) { fail Fail { kind: "ValueError", message: "trajectory must be a JSON object" } }
+    let raw_steps = t.at("steps")
+    if raw_steps.truthy() && !(raw_steps is .List(_)) {
+        if raw_steps is .Dict(_) || raw_steps is .Str(_) { fail Fail { kind: "AttributeError", message: "'str' object has no attribute 'get'" } }
+        fail type_error("'${type_name(raw_steps)}' object is not iterable")
+    }
     t
 }
 pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value {
@@ -254,7 +263,7 @@ pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value
 pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
     let t = load_trajectory(session_dir)?
     let raw_steps = t.at("steps")
-    let steps: Vec<Value> = if raw_steps.truthy() { each(raw_steps)? } else { [] }
+    let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
     let n = steps.len() + 1
     let id = "step-${std.text.repeat("0", 4 - std.num.min("$n".len(), 4))}$n"

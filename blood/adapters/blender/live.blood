@@ -33,6 +33,7 @@ fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.s
 fn poller_running(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
     if kit.child_of(poller) is .Some(c) { c.running() } else { false }
 }
+fn poller_alive(poller: kit.Value) -> bool needs { std.sys.Fs, std.sys.Process } { kit.record_alive(poller) }
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
@@ -65,8 +66,12 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
     let held = kit.lock_folder(dir)?
     defer std.sys.Fs.close_quiet(move held)
-    link_current(dir, m.at("_bundle_dir").as_text())?
     let old = kit.load_session(dir)?
+    // A poller that finishes after the user stopped the session must not bring it back to active.
+    if live.reason == "auto-poll" && (old.at("status").as_text() != "active" || old.at("live_mode").as_text() != "poll") {
+        fail kit.Fail { kind: "RuntimeError", message: "Live preview session is no longer active" }
+    }
+    link_current(dir, m.at("_bundle_dir").as_text())?
     let now = kit.text(kit.now_utc())
     let name = if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { kit.get(s.project, "name", kit.text("Untitled"))? }
     let _ = kit.load_trajectory(dir)?
@@ -160,6 +165,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
     let ended = if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
+    let left_alive = poller_alive(poller)
     poller.set("running", kit.boolean(false))
     poller.set("stopped_at", now.clone())
     poller.set("last_exit_reason", kit.text("manual-stop"))
@@ -171,6 +177,10 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let kept = kit.dict([])
     if v is .Dict(d) { for i in 0..d.len() { if !d.keys[i].starts_with("_") { kept.set(d.keys[i], d.values[i].clone()) } } }
     kit.write_session(dir, kept)?
+    if left_alive {
+        let pid = kit.show(v.at("poller").at("pid"))
+        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: its process start could not be verified."))
+    }
     with_refs(dir, move v)
 }
 
@@ -204,7 +214,7 @@ fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let v = kit.load_session(dir)?
     let now = kit.text(kit.now_utc())
     if !v.truthy() { return kit.lit(r#"{"action": "exit", "reason": "missing-session"}"#) }
-    let beat = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("last_heartbeat", now.clone())])
+    let beat = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("last_heartbeat", now.clone()), ("process_start", kit.text(kit.self_start()))])
     for rule in [("status", "active", "session-status", "status"), ("live_mode", "poll", "live-mode", "mode")] {
         let found = kit.get(v, rule.0)?
         if found == kit.text(rule.1) { continue }
@@ -213,6 +223,8 @@ fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         kit.update_session(dir, kit.dict([("poller", move beat)]))?
         return kit.dict([("action", kit.text("exit")), ("reason", kit.text("${rule.3}:${kit.show(found)}"))])
     }
+    // The heartbeat lands before any render so the record always has this poller's pid and start together.
+    kit.update_session(dir, kit.dict([("poller", beat.clone())]))?
     let project = v.at("project_path")
     let seen = file_fingerprint(project)?
     let state = kit.dict([("source_type", kit.text("project-file")), ("project_path", project.clone())])
