@@ -25,6 +25,9 @@ def sessj(*a): return ["--json", "session", *a]
 def home_file(path, body):
     return ("sh", f"mkdir -p ../home/$(dirname {path}) && cat > ../home/{path} <<'JSON'\n{body}\nJSON\n")
 
+def mode_600(path):
+    return ("sh", f'f=../home/{path}; m="$(stat -Lc %a "$f" 2>/dev/null || stat -Lf %Lp "$f")"; test "$m" = 600 || (echo "mode $m on {path}" >&2; exit 1)')
+
 CASES = [
     ("help everywhere", [
         ["--help"], ["chat", "--help"], ["stream", "--help"], ["test", "--help"], ["models", "--help"],
@@ -163,6 +166,20 @@ CASES = [
         cfg("get"), cfgj("get"),
         cfg("delete", "api_key"), cfg("get"), cfgj("get"),
         cfg("set", "api_key", "a"),
+    ]),
+    ("config file permissions", [
+        cfg("set", "api_key", "sk-new"),
+        mode_600(".config/cli-anything-novita/config.json"),
+        home_file(".config/cli-anything-novita/config.json", '{"api_key": "sk-old"}'),
+        ("sh", "chmod 644 ../home/.config/cli-anything-novita/config.json"),
+        cfg("set", "api_key", "sk-prev"),
+        mode_600(".config/cli-anything-novita/config.json"),
+        ("sh", "chmod 644 ../home/.config/cli-anything-novita/config.json && mv ../home/.config/cli-anything-novita/config.json ../home/.config/cli-anything-novita/real.json && ln -s real.json ../home/.config/cli-anything-novita/config.json"),
+        cfg("set", "api_key", "sk-link"),
+        ("sh", "test -L ../home/.config/cli-anything-novita/config.json"),
+        mode_600(".config/cli-anything-novita/config.json"),
+        mode_600(".config/cli-anything-novita/real.json"),
+        cfg("get", "api_key"),
     ]),
     ("config broken files", [
         home_file(".config/cli-anything-novita/config.json", "{"),

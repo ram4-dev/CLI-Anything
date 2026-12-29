@@ -69,7 +69,8 @@ services are tested against a stand-in only. `parity/fake_novita.py` stands in f
 implementations, serves plain and streamed answers (SSE with CRLF, CR, invalid JSON lines, `[DONE]`, invalid
 choices), HTTP 401/404/500, junk bodies, big integers and nested usage, and the config commands use the real files
 under the temporary `HOME` (permissions, read-only files, links, broken and non-UTF-8 files, directory in place of
-a file). The config file's mode was checked by hand after `config set`: `-rw-------` (0600).
+a file). The config file's mode (0600) is checked by the parity case with `stat` on a new file, on a previous
+0644 file and through a link.
 
 Ran on macOS at the HEAD of this branch (full sha in the PR): `blood/build.sh novita`, `blood/parity/run.sh
 novita` (30 cases, all green; `--describe` and the interactive mode under `ACCEPTED`), and `tools/py.sh python
