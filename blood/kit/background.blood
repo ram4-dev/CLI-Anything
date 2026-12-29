@@ -9,13 +9,13 @@ const SIGTERM: i32 = 15
 pub struct Child { pid: u64, start: str }
 
 /// The four states of a session's poller record, decided in one place (`process_state`):
-/// - `Ours`: the record's pid is alive and either has its own marker (`process_start_pid` = pid, `process_start` =
-///   current start) or, without a matching own marker, its full command line ends in `preview live monitor
-///   --session-dir` followed by this session's folder.
-/// - `Unmarked`: the record's pid is alive without an own marker and its command line doesn't name this session: busy,
-///   not signalled, warned on stop.
-/// - `Reused`: the record has our marker for its pid, but the process at that pid has another start time and its
-///   command line doesn't name this session: nothing.
+/// - `Ours`: the record's pid is alive and its full command line ends in `preview live monitor --session-dir` followed
+///   by this session's folder. When no folder is given, its own marker (`process_start_pid` = pid, `process_start` =
+///   current start) decides.
+/// - `Unmarked`: the record's pid is alive without a matching own marker and its command line doesn't name this
+///   session: busy, not signalled, warned on stop.
+/// - `Reused`: the record has our marker for its pid, but the process at that pid isn't this folder's poller (another
+///   start time, or its command line doesn't name this session, as when a session folder is copied): nothing.
 /// - `Dead`: the record's pid isn't alive: nothing.
 pub enum ProcessState { Ours, Unmarked, Reused, Dead }
 
@@ -198,19 +198,25 @@ pub fn process_state(record: Value, dir: str = "") -> ProcessState needs { std.s
     let .Some(pid) = process_id(record.at("pid")) else { return .Dead }
     if !alive(pid) { return .Dead }
     let stored = record.at("process_start")
+    let marked = false
     let reused = false
     if stored is .Str(_) {
         let start = stored.as_text()
         if !start.is_empty() && process_id(record.at("process_start_pid")) is .Some(marker_pid) && marker_pid == pid {
             match start_of(pid) {
-                .Some(current) => if current == start { return .Ours } else { reused = true },
+                .Some(current) => if current == start { marked = true } else { reused = true },
                 .None => {},
             }
         }
     }
-    // A stale marker can be a reused pid or a poller of this session (Python's copies it, an older binary or a reused
-    // number may not carry a fresh one); the strict command-line check decides, and a foreign process stays `Reused`.
-    if !dir.is_empty() && is_poller_for(pid, dir) { return .Ours }
+    // A valid marker copied with the session folder points at another session's poller, so the command line of this
+    // session's poller decides when the folder is known; a marker alone isn't ours.
+    if !dir.is_empty() {
+        if is_poller_for(pid, dir) { return .Ours }
+        if marked || reused { return .Reused }
+        return .Unmarked
+    }
+    if marked { return .Ours }
     if reused { .Reused } else { .Unmarked }
 }
 

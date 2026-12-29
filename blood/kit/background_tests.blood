@@ -117,6 +117,11 @@ test "a command line naming this session is a poller; another folder or a simila
         let reused_is_poller = process_state(stale_exact, mine) is .Ours
         let reused_other = process_state(stale_exact, other) is .Reused
         let reused_fewer_args = process_state(stale_prefix, mine) is .Reused
+        // A valid marker copied with the session folder belongs to the poller of the original folder, not this one.
+        let marked = dict([("pid", uint(exact.pid)), ("process_start", text(start_of(exact.pid) ?? "")), ("process_start_pid", uint(exact.pid))])
+        let marked_mine = process_state(marked, mine) is .Ours
+        let marked_copy = process_state(marked, other) is .Reused
+        let marked_no_dir = process_state(marked, "") is .Ours
         let other_folder = is_poller_for(sibling.pid, mine)
         let fewer_args = is_poller_for(prefix.pid, mine)
         let extra_arg = is_poller_for(extra.pid, mine)
@@ -130,6 +135,7 @@ test "a command line naming this session is a poller; another folder or a simila
         let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
         let ours_gone = Child.wait_gone(exact, 2000)
         assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args
+        assert marked_mine && marked_copy && marked_no_dir
         assert !other_folder && !fewer_args && !extra_arg && !empty_arg && !only_prefix_text
         assert !stopped_other && !stopped_extra && !stopped_empty && !stopped_prefix && other_alive
         assert ours_stopped && ours_gone
@@ -162,12 +168,16 @@ test "a poller is recognized by its session folder resolved, or by its text when
         defer { let c = gone.clone(); quiet_stop(c) }
         std.sys.Clock.sleep(std.time.millis(150))
         std.sys.Fs.remove("$dir/gone")?
+        let marked_exact = dict([("pid", uint(exact.pid)), ("process_start", text(start_of(exact.pid) ?? "")), ("process_start_pid", uint(exact.pid))])
+        let marked_link = process_state(marked_exact, "$dir/link") is .Ours
+        let marked_other = process_state(marked_exact, "$dir/real/other") is .Reused
         assert is_poller_for(linked.pid, "$dir/real/mine")
         assert is_poller_for(exact.pid, "$dir/link")
         assert is_poller_for(relative.pid, "$dir/link")
         assert is_poller_for(dotted.pid, "$dir/real/mine")
         assert is_poller_for(exact.pid, "$dir/real/sub/../mine/")
         assert !is_poller_for(exact.pid, "$dir/real/other")
+        assert marked_link && marked_other
         assert is_poller_for(gone.pid, "$dir/gone")
         assert !is_poller_for(gone.pid, "$dir/gone/")
         let stopped = stop_poller_for(linked.pid, "$dir/real/mine")?
