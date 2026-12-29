@@ -4,8 +4,8 @@ namespace pm2
 const EXTRA_PATH_DIRS: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
 const TIMEOUT_SECONDS: u64 = 30
 
-/// `_augmented_path`: PATH with the usual install folders in front of what is missing from it. An empty PATH is not
-/// empty after it: the result is "folder:" and `shutil.which` still looks only in its folders.
+/// `_augmented_path`: PATH with the usual install folders in front of what is missing from it. The PATH it
+/// answers may end with `:`.
 fn augmented_path(base: str) -> str {
     let path = base.clone()
     for p in EXTRA_PATH_DIRS { if !path.contains(p) { path = "$p:$path" } }
@@ -128,9 +128,8 @@ fn exec_refusal(path: str) -> Option<kit.Fail> needs { std.sys.Fs, std.sys.Env, 
     .None
 }
 
-/// `shutil.which("pm2", path=augmented)`, except that an empty PATH entry is skipped: `shutil.which` reads it as
-/// the current folder, and an augmented PATH always ends with `:` when the PATH it starts from is empty. A file (or
-/// a link to one) that is not a folder and can be executed.
+/// Look for `pm2` only in the folders `PATH` names (plus the added install folders). Empty entries are skipped: the
+/// lookup answers the first file (or link to one) that is not a folder and can be executed.
 fn find_pm2() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let path = augmented_path(std.sys.Env.var("PATH") ?? "")
     for dir in path.split(":") {

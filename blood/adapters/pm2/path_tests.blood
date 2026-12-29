@@ -1,0 +1,53 @@
+namespace pm2
+
+/// A folder with a stand-in `pm2` that prints `word`.
+fn make_pm2(dir: str, word: str) needs { std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(dir, 0o755) catch { _ => return }
+    let path = "$dir/pm2"
+    let _ = try std.sys.write_text(path.clone(), "#!/bin/sh\necho $word\n")
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return }
+    let _ = try std.sys.set_file_mode(fd, 0o755)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+test "pm2 is looked up only in the folders PATH names" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("pm2-path-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = std.test.TempDir.path(dir)
+        let one = "$base/one"
+        let two = "$base/two"
+        make_pm2(one.clone(), "one")
+        make_pm2(two.clone(), "two")
+        // The install folders it adds come first. Where none of them has a pm2, PATH alone decides.
+        let system: Option<str> = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "")
+            find_pm2()
+        }
+        if system is .Some(sys) {
+            for path in ["", ":", ":$one", "$one:", ":$two:$one"] {
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("PATH", path.clone())
+                    assert find_pm2() is .Some(x) && x == sys
+                }
+            }
+        } else {
+            let cases: Vec<(str, Option<str>)> = [
+                ("", .None), (":", .None), ("::", .None),
+                (":$one", .Some("one")), ("$one:", .Some("one")),
+                (":$two:$one", .Some("two")), ("$one:::$two", .Some("one")),
+            ]
+            for c in cases {
+                provide { std.sys.Env.Test } {
+                    std.sys.Env.Test.set("PATH", c.0.clone())
+                    let found = find_pm2()
+                    let missing = try { let _ = pm2_bin()?; false } catch { _ => true }
+                    match c.1 {
+                        .None => assert found is .None && missing,
+                        .Some(word) => assert found is .Some(_) && !missing && (pm2_version() catch { _ => "" }) == word,
+                    }
+                }
+            }
+        }
+    }
+}
