@@ -60,25 +60,25 @@ def cli(cmd, *args, env=None, cwd=work):
         raise RuntimeError(f"{cmd} {args} exited {p.returncode}\n{p.stdout}\n{p.stderr}")
     return json.loads(p.stdout)
 
-def ric(cmd, *args, env=None):
-    p = subprocess.run([str(x) for x in cmd] + list(args), cwd=work, env=env, capture_output=True, text=True, timeout=60)
+def ric(cmd, *args, env=None, cwd=work):
+    p = subprocess.run([str(x) for x in cmd] + list(args), cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
     return p.returncode, p.stdout, p.stderr
 
-def blood_raw(env, *args, project=None):
+def blood_raw(env, *args, project=None, cwd=work):
     a = ["--json"] + (["--project", str(project)] if project else []) + list(args)
-    return ric([BLOOD], *a, env=env)
+    return ric([BLOOD], *a, env=env, cwd=cwd)
 
-def python_raw(env, *args, project=None):
+def python_raw(env, *args, project=None, cwd=work):
     a = ["--json"] + (["--project", str(project)] if project else []) + list(args)
-    return ric([sys.executable, "-m", "cli_anything.blender.blender_cli"], *a, env=env)
+    return ric([sys.executable, "-m", "cli_anything.blender.blender_cli"], *a, env=env, cwd=cwd)
 
-def blood(env, *args, project=None):
-    rc, out, err = blood_raw(env, *args, project=project)
+def blood(env, *args, project=None, cwd=work):
+    rc, out, err = blood_raw(env, *args, project=project, cwd=cwd)
     if rc != 0: raise RuntimeError(f"blood {args} exited {rc}\n{out}\n{err}")
     return json.loads(out)
 
-def python_cli(env, *args, project=None):
-    rc, out, err = python_raw(env, *args, project=project)
+def python_cli(env, *args, project=None, cwd=work):
+    rc, out, err = python_raw(env, *args, project=project, cwd=cwd)
     if rc != 0: raise RuntimeError(f"python {args} exited {rc}\n{out}\n{err}")
     return json.loads(out)
 
@@ -278,6 +278,252 @@ def run_turn_sequence(idx, seq):
             problems.append("leftover poller after cleanup")
         shutil.rmtree(root, ignore_errors=True)
     return problems
+
+def spelled_paths(path, is_dir, variant, base):
+    if variant == "plain":
+        return str(path), str(base)
+    if variant == "relative":
+        return os.path.relpath(str(path), str(base)), str(base)
+    if variant == "dots":
+        rel = os.path.relpath(str(path), str(base))
+        return f"{base}/sub/../{rel}", str(base)
+    if is_dir:
+        return str(path) + "/", str(base)
+    return str(path.parent) + "//" + path.name, str(base)
+
+def link_layout(env, base, placement, label):
+    (base / "sub").mkdir(parents=True, exist_ok=True)
+    other = base / "other"
+    other.mkdir(parents=True, exist_ok=True)
+    real_proj = base / ("proj-real" if placement == "project" else "proj")
+    real_proj.mkdir(parents=True, exist_ok=True)
+    project = real_proj / "scene.json"
+    root_path = None
+    if placement == "project":
+        link_proj = base / "proj-link"
+        os.symlink(real_proj, link_proj)
+        project = link_proj / "scene.json"
+    elif placement == "cli":
+        target = other / ".cli-anything"
+        target.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, real_proj / ".cli-anything")
+    elif placement == "root":
+        root_path = base / "root"
+        root_path.mkdir(parents=True, exist_ok=True)
+        target = other / "blender"
+        target.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, root_path / "blender")
+    elif placement == "session":
+        root_path = base / "root"
+        (root_path / "blender").mkdir(parents=True, exist_ok=True)
+        (other / "live").mkdir(parents=True, exist_ok=True)
+        os.symlink(other / "live", root_path / "blender" / "live")
+    blood(env, "scene", "new", "-n", label, "-o", str(project), cwd=base)
+    return project, root_path, real_proj, other
+
+def manual_live(env, project, root_path, base):
+    args = ["preview", "live", "start", "--mode", "manual"]
+    if root_path is not None:
+        args += ["--root-dir", str(root_path)]
+    return blood(env, *args, project=project, cwd=base)
+
+def logical_of(d, placement, real_proj, root_path):
+    name = pathlib.Path(d).name
+    if placement == "cli":
+        return real_proj / ".cli-anything" / "previews" / "blender" / "live" / name
+    if placement == "root":
+        return root_path / "blender" / "live" / name
+    if placement == "session":
+        return root_path / "blender" / "live" / name
+    return pathlib.Path(d)
+
+def unmarked_code(finish_marker):
+    return (
+        "import json, pathlib, sys, time\n"
+        "time.sleep(1.5)\n"
+        f"pathlib.Path({str(finish_marker)!r}).write_text('done')\n"
+        "target = pathlib.Path(sys.argv[-1])\n"
+        "if not target.is_absolute():\n"
+        "    target = pathlib.Path.cwd() / target\n"
+        "session = target.resolve() / 'session.json'\n"
+        "try:\n"
+        "    data = json.loads(session.read_text())\n"
+        "    data['status'] = 'active'\n"
+        "    data.setdefault('poller', {})['running'] = True\n"
+        "    session.write_text(json.dumps(data, indent=2) + '\\n')\n"
+        "except Exception:\n"
+        "    pass\n"
+    )
+
+def set_poller_record(session_dir, pid):
+    path = pathlib.Path(session_dir) / "session.json"
+    data = json.loads(path.read_text())
+    data["status"] = "active"
+    data["live_mode"] = "poll"
+    data["poller"] = {"pid": pid, "running": True, "command": ["foreign"],
+                      "spawned_at": "2026-01-01T00:00:00Z",
+                      "log_path": str(pathlib.Path(session_dir) / "poller.log")}
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+def wait_process_gone(path_marker, timeout=8):
+    end = time.time() + timeout
+    while time.time() < end:
+        ps_out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
+        if str(path_marker) not in ps_out:
+            return True
+        time.sleep(0.05)
+    return False
+
+def symlink_case(job):
+    idx, placement, kind, variant = job
+    base = box / f"sym-{idx}"
+    base.mkdir()
+    marker = base / "render.started"
+    finish_marker = base / "unmarked.finished"
+    env_fast = env_with(FAKE)
+    if kind == "python":
+        slow_dir = base / "slow"
+        slow_dir.mkdir()
+        script = slow_dir / "blender"
+        script.write_text(f"#!{sys.executable}\n"
+                          "import ast, pathlib, sys, time\n"
+                          "if sys.argv[1:2] == ['--version']:\n    print('Blender 5.3.1'); sys.exit(0)\n"
+                          f"pathlib.Path({str(marker)!r}).touch()\n"
+                          "time.sleep(2)\n"
+                          "body = pathlib.Path(sys.argv[3]).read_text()\n"
+                          "line = [l for l in body.splitlines() if l.startswith('scene.render.filepath = ')][0]\n"
+                          "pathlib.Path(ast.literal_eval(line.split(' = ', 1)[1])).write_text(body)\n")
+        script.chmod(0o755)
+        env = env_with(slow_dir, FAKE)
+    else:
+        env = env_with(FAKE)
+    project, root_path, real_proj, other = link_layout(env_fast, base, placement, f"SYM{idx}")
+    root_args = []
+    if placement in ("root", "session"):
+        rarg, _ = spelled_paths(root_path, True, variant, base)
+        root_args = ["--root-dir", rarg]
+    parg, cwd = spelled_paths(project, False, variant, base)
+    prep_disk = None
+    logical = None
+    if placement == "session":
+        pre = manual_live(env_fast, project, root_path, base)
+        d = pre["_session_dir"]; sessions.append(d)
+        logical = logical_of(d, placement, real_proj, root_path)
+        if not os.path.islink(str(root_path / "blender" / "live")):
+            return f"{kind} poller, link in {placement}, {variant}", False, "link not taken"
+        if kind == "python":
+            pre = None
+        else:
+            prep_disk = d
+    if kind == "python":
+        started = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *root_args, project=parg, cwd=cwd)
+        d = started["_session_dir"]; sessions.append(d)
+        pid = read_session(d)["poller"]["pid"]
+        marker.unlink(missing_ok=True)
+        again = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *root_args, project=parg, cwd=cwd)
+        start_ok = (again["poller"].get("running") is True and again["poller"].get("launched") is not True
+                    and alive(pid) and len(pollers(d)) == 1)
+        marker.unlink(missing_ok=True)
+        obj = json.loads(project.read_text()); obj["name"] = f"SYM{idx} changed"; project.write_text(json.dumps(obj))
+        deadline = time.time() + 12
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        rendered = marker.exists()
+        st = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
+        running = st["poller"]["running"] is True
+        stopped = blood(env, "preview", "live", "stop", *root_args, project=parg, cwd=cwd)
+        stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
+        gone = not alive(pid)
+        slow_left = not wait_process_gone(slow_dir, 8)
+        time.sleep(0.4)
+        after = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
+        sess = read_session(d)
+        stayed = (after["status"] == "stopped" and after["poller"]["running"] is False
+                  and sess.get("status") == "stopped" and not alive(pid) and len(pollers(d)) == 0)
+        ok = rendered and start_ok and running and stopped_ok and gone and stayed and not slow_left
+        detail = "" if ok else (f"rendered={rendered} start={start_ok} running={running} stop={stopped.get('poller')} "
+                                f"gone={gone} stayed={stayed} slow_left={slow_left}")
+        return f"{kind} poller, link in {placement}, {variant}", ok, detail
+    if kind == "unmarked" and placement == "session":
+        d = prep_disk
+    elif kind == "unmarked":
+        pre = manual_live(env_fast, project, root_path, base)
+        d = pre["_session_dir"]; sessions.append(d)
+    if logical is None:
+        logical = logical_of(d, placement, real_proj, root_path)
+    arg, pcwd = spelled_paths(logical, True, variant, base)
+    proc = subprocess.Popen([sys.executable, "-c", unmarked_code(finish_marker), "preview", "live", "monitor", "--session-dir", arg],
+                            cwd=pcwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    temps.append(proc)
+    time.sleep(0.15)
+    set_poller_record(d, proc.pid)
+    st = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
+    running = st["poller"]["running"] is True
+    again = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *root_args, project=parg, cwd=cwd)
+    start_ok = again["poller"].get("running") is True and again["poller"].get("launched") is not True and alive(proc.pid)
+    stopped = blood(env, "preview", "live", "stop", *root_args, project=parg, cwd=cwd)
+    stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
+    gone = not alive(proc.pid)
+    time.sleep(1.8)
+    after = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
+    sess = read_session(d)
+    stayed = (after["status"] == "stopped" and after["poller"]["running"] is False
+              and sess.get("status") == "stopped" and not alive(proc.pid) and not finish_marker.exists())
+    if proc.poll() is None:
+        proc.kill(); proc.wait()
+    ok = running and start_ok and stopped_ok and gone and stayed
+    detail = "" if ok else (f"running={running} start={start_ok} stop={stopped.get('poller')} gone={gone} "
+                            f"stayed={stayed} finish={finish_marker.exists()}")
+    return f"{kind} poller, link in {placement}, {variant}", ok, detail
+
+def contrary_case(job):
+    idx, placement, kind = job
+    base = box / f"conj-{idx}"
+    base.mkdir()
+    env = env_with(FAKE)
+    base_b = base / "b"; base_b.mkdir()
+    project_b, root_b, real_b, other_b = link_layout(env, base_b, placement, f"CONJ{idx}B")
+    logical_b = None
+    prep_disk_b = None
+    if placement == "session":
+        pre_b = manual_live(env, project_b, root_b, base_b)
+        if not os.path.islink(str(root_b / "blender" / "live")):
+            return f"other session through link in {placement} ({kind}) is not signalled", False, "link not taken"
+    if kind == "python":
+        b_args = ["--root-dir", str(root_b)] if root_b is not None else []
+        started_b = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *b_args, project=project_b, cwd=base_b)
+        d_b = started_b["_session_dir"]; sessions.append(d_b)
+        pid_b = read_session(d_b)["poller"]["pid"]
+        time.sleep(0.15)
+        proc_b = None
+    else:
+        pre_b2 = manual_live(env, project_b, root_b, base_b)
+        d_b = pre_b2["_session_dir"]; sessions.append(d_b)
+        logical_b = logical_of(d_b, placement, real_b, root_b)
+        finish_b = base_b / "unmarked.finished"
+        proc_b = subprocess.Popen([sys.executable, "-c", unmarked_code(finish_b), "preview", "live", "monitor", "--session-dir", str(logical_b)],
+                                  cwd=base_b, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        temps.append(proc_b)
+        time.sleep(0.15)
+        set_poller_record(d_b, proc_b.pid)
+        pid_b = proc_b.pid
+    base_a = base / "a"; base_a.mkdir()
+    project_a, root_a, real_a, other_a = link_layout(env, base_a, "project", f"CONJ{idx}A")
+    pre_a = manual_live(env, project_a, root_a, base_a)
+    d_a = pre_a["_session_dir"]; sessions.append(d_a)
+    set_poller_record(d_a, pid_b)
+    refused = blood(env, "preview", "live", "stop", project=project_a, cwd=base_a)
+    alive_b = alive(pid_b)
+    still_one = (len(pollers(d_b)) == 1) if kind == "python" else alive_b
+    refused_ok = refused["poller"]["terminated"] is False and "warning" in refused and alive_b and still_one
+    b_args = ["--root-dir", str(root_b)] if root_b is not None else []
+    stop_b = blood(env, "preview", "live", "stop", *b_args, project=project_b, cwd=base_b)
+    b_ok = stop_b["poller"]["terminated"] is True and "warning" not in stop_b and not alive(pid_b)
+    if proc_b is not None and proc_b.poll() is None:
+        proc_b.kill(); proc_b.wait()
+    ok = refused_ok and b_ok
+    detail = "" if ok else f"refused={refused.get('poller')} alive_b={alive_b} still_one={still_one} stop_b={stop_b.get('poller')}"
+    return f"other session through link in {placement} ({kind}) is not signalled", ok, detail
 
 try:
     fake_base = [FAKE]
@@ -557,6 +803,26 @@ try:
         odd_results = list(pool.map(odd_case, odd_jobs))
     for where, ok, detail in odd_results:
         check(f"Python slow render stopped by Blood, and no similar folder signalled: {where}", ok, detail)
+
+    # Session folders reached through a link in the project folder, in .cli-anything, in <root-dir>/blender and in the
+    # session folder itself; stop/status/start addressed through the same link and spelled relative, with `..` and with
+    # a trailing slash. A Python poller and an unmarked poller are both recognised, with a slow render, and stopping
+    # leaves the session stopped and no process behind.
+    sym_combos = [(pl, kd, vr) for pl in ("project", "cli", "root", "session")
+                  for kd in ("python", "unmarked") for vr in ("plain", "relative", "dots", "trailing")]
+    sym_jobs = [(i, pl, kd, vr) for i, (pl, kd, vr) in enumerate(sym_combos)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        sym_results = list(pool.map(symlink_case, sym_jobs))
+    for where, ok, detail in sym_results:
+        check(f"link session folder: {where}: running, stop terminates, stays stopped, nothing left", ok, detail)
+
+    # The contrary: another session whose folder is reached through a link is never signalled.
+    conj_combos = [(pl, kd) for pl in ("project", "cli", "root", "session") for kd in ("python", "unmarked")]
+    conj_jobs = [(i, pl, kd) for i, (pl, kd) in enumerate(conj_combos)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        conj_results = list(pool.map(contrary_case, conj_jobs))
+    for where, ok, detail in conj_results:
+        check(f"contrary: {where}", ok, detail)
 
     # A process with another session folder or a similar text never receives a signal.
     env = env_with(FAKE)
