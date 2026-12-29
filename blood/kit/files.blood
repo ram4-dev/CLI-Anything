@@ -128,6 +128,8 @@ pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { s
 pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let shown = abspath(path)
     make_dirs(parent(shown))?
+    // Python's open keeps a trailing slash and gets EISDIR; abspath would have dropped it.
+    if path.ends_with("/") { fail std.sys.io(.IsDir, path.clone()) }
     write_new(shown, body, 0o666)?
 }
 /// The state of a file, or of what a link points to. `Fs.stat` describes the link itself.

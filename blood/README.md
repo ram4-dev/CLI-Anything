@@ -40,6 +40,7 @@ link creates the file it points at, as Python's `open` does). When the folder wo
 in a read-only folder) or the target isn't a regular file, `write_new` writes in place instead of replacing whole,
 which is not atomic but succeeds as Python does. A file with no read permission but write permission (0200) is
 replaced like Python's `open` does. New files get mode 0666 narrowed by the umask.
+Replacing a file whole breaks its hard links, makes the new file belong to the current user and group, and keeps only the 0777 permission bits (the setgid bit is lost).
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.

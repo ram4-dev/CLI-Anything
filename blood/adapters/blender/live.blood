@@ -134,6 +134,11 @@ fn live_start(s: Session, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.E
 fn live_push(s: Session, move live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
     // Without a session yet, a push starts a manual one.
     let old = live_status(s, live.recipe, live.root) catch { e => { if e.kind != "FileNotFoundError" { fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() } }; kit.dict([]) } }
+    // Python's push reads live_status, which summarizes the trajectory: a broken trajectory fails it here even
+    // though status and stop tolerate the same file.
+    let dir = live_dir(s, live.recipe, live.root)?
+    let trajectory = kit.load_trajectory(dir)?
+    if trajectory.truthy() { let _ = kit.summarize_trajectory(trajectory)? }
     let mode = kit.or_value(old.at("live_mode"), kit.text("manual"))
     live.mode = kit.show(mode)
     live.poll = kit.to_int(kit.or_value(old.at("source_poll_ms"), kit.int(500)))?

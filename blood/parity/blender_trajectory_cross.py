@@ -46,27 +46,28 @@ for _s in _STOP_SIGNALS:
 atexit.register(cleanup_box)
 
 CONTENTS = [
-    ("no file", None),
-    ("empty file", b""),
-    ("open brace", b"{"),
-    ("trailing comma", b'{"a": 1,}'),
-    ("cut", b'{"version": "1.0", "scene": {"fps'),
-    ("not json", b"not json"),
-    ("bom", "\ufeff{}".encode()),
-    ("bad utf8", b"\xff{}"),
-    ("steps 5", b'{"steps": 5}'),
-    ("steps dict", b'{"steps": {"a": {}}}'),
-    ("steps str", b'{"steps": "ab"}'),
-    ("null", b"null"),
-    ("empty list", b"[]"),
-    ("zero", b"0"),
-    ("empty string json", b'""'),
-    ("true", b"true"),
-    ("string x", b'"x"'),
-    ("list one", b"[1]"),
-    ("number five", b"5"),
-    ("empty dict", b"{}"),
-    ("valid", b'{"protocol_version": "preview-trajectory/v1", "steps": []}'),
+    ("no file", None, None),
+    ("empty file", b"", "JSONDecodeError"),
+    ("open brace", b"{", "JSONDecodeError"),
+    ("trailing comma", b'{"a": 1,}', "JSONDecodeError"),
+    ("cut", b'{"version": "1.0", "scene": {"fps', "JSONDecodeError"),
+    ("not json", b"not json", "JSONDecodeError"),
+    ("bom", "\ufeff{}".encode(), "JSONDecodeError"),
+    ("bad utf8", b"\xff{}", "UnicodeDecodeError"),
+    ("steps 5", b'{"steps": 5}', "TypeError"),
+    ("steps dict", b'{"steps": {"a": {}}}', "AttributeError"),
+    ("steps str", b'{"steps": "ab"}', "AttributeError"),
+    ("steps list of ints", b'{"steps": [1, 2]}', "AttributeError"),
+    ("null", b"null", None),
+    ("empty list", b"[]", None),
+    ("zero", b"0", None),
+    ("empty string json", b'""', None),
+    ("true", b"true", "AttributeError"),
+    ("string x", b'"x"', "AttributeError"),
+    ("list one", b"[1]", "AttributeError"),
+    ("number five", b"5", "AttributeError"),
+    ("empty dict", b"{}", None),
+    ("valid", b'{"protocol_version": "preview-trajectory/v1", "steps": []}', None),
 ]
 
 def env_with():
@@ -150,7 +151,7 @@ try:
         return sess, child
 
     deltas = []
-    for name, content in CONTENTS:
+    for name, content, py_error in CONTENTS:
         restored = {}
         for impl, fn in (("python", python_cli), ("blood", blood)):
             restored[impl] = restore(impl, content)
@@ -166,13 +167,13 @@ try:
                 if p_rc == 0:
                     check(f"{name} stop: both stop Python's poller", b_rc == 0 and "terminated" in got["blood"][1] and got["blood"][1].count('"terminated": true') == 1)
                 else:
-                    check(f"{name} stop: Blood stops even when Python fails", b_rc == 0 and got["blood"][1].count('"terminated": true') == 1, f"python={p_err[0]}")
+                    check(f"{name} stop: Blood stops when Python fails with {py_error}", b_rc == 0 and p_err[0] == py_error and got["blood"][1].count('"terminated": true') == 1, f"python={p_err[0]} expected={py_error}")
                 if p_rc != 0: deltas.append((name, cmd, f"Python {p_err[0]}; Blood ok"))
             else:
                 if p_rc == 0:
                     check(f"{name} status: matches Python success", b_rc == 0)
                 else:
-                    check(f"{name} status: Blood answers when Python fails", b_rc == 0, f"python={p_err[0]}")
+                    check(f"{name} status: Blood answers when Python fails with {py_error}", b_rc == 0 and p_err[0] == py_error, f"python={p_err[0]} expected={py_error}")
                     deltas.append((name, cmd, f"Python {p_err[0]}; Blood ok"))
         for impl in ("python", "blood"):
             child = restored[impl][1]
@@ -182,6 +183,14 @@ try:
                 except subprocess.TimeoutExpired: child.kill(); child.wait()
 
         # start and push on fresh manual sessions with the same trajectory
+        expected_steps = 1
+        if content:
+            try:
+                original = json.loads(content)
+                if isinstance(original, dict) and isinstance(original.get("steps"), list):
+                    expected_steps = len(original["steps"]) + 1
+            except Exception:
+                pass
         for cmd in ("start", "push"):
             got = {}
             for impl, fn in (("python", python_cli), ("blood", blood)):
@@ -202,7 +211,7 @@ try:
                 ok = changed_match and p_bytes is not None and b_bytes is not None
                 try:
                     pj, bj = json.loads(p_bytes), json.loads(b_bytes)
-                    ok = ok and pj.get("step_count") == bj.get("step_count") == 1
+                    ok = ok and pj.get("step_count") == bj.get("step_count") == expected_steps
                 except Exception:
                     ok = False
                 check(f"{name} {cmd}: both succeed and write a trajectory", ok)

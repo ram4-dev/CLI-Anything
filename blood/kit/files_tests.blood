@@ -83,6 +83,9 @@ test "folders that can't be made are blamed" {
         assert below == "[Errno 20] Not a directory: '$file/a'"
         let taken = try { make_dirs(file)?; "" } catch { std.sys.IoError { kind, path } => os_error(std.sys.io(kind, path)) }
         assert taken == "[Errno 17] File exists: '$file'"
+        let slash = "$dir/p.json/"
+        let trailing = try { save_project(slash, "{}")?; "" } catch { e => { let f = os_fail(e); "${f.kind}: ${f.message}" } }
+        assert trailing == "IsADirectoryError: [Errno 21] Is a directory: '$slash'" && !exists("$dir/p.json")
         std.sys.Fs.remove_tree(dir)?
     }
 }

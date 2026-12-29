@@ -246,11 +246,15 @@ pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value fails { Fail } {
     let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let n = steps.len()
     let last = if n > 0 { steps[n - 1].clone() } else { dict([]) }
+    // Python calls `.get` on the latest step and on each recent step: anything that isn't an object fails there.
+    if n > 0 { let _ = get(last.clone(), "command")? }
     let tail: Vec<Value> = []
     let want = std.num.max(recent, 1)
     for i in (if n > want { n - want } else { 0 })..n {
         let item = Value.Null
-        for key in ["step_id", "step_index", "bundle_id", "publish_reason", "command", "command_finished_at", "status", "cached"] { item.set(key, steps[i].at(key)) }
+        for key in ["step_id", "step_index", "bundle_id", "publish_reason", "command", "command_finished_at", "status", "cached"] {
+            item.set(key, get(steps[i].clone(), key)?)
+        }
         tail.push(without_nulls(item))
     }
     without_nulls(dict([("protocol_version", t.at("protocol_version")), ("software", t.at("software")), ("recipe", t.at("recipe")), ("step_count", if t.has("step_count") { t.at("step_count") } else { uint(n) }),
