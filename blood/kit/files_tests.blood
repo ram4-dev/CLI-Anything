@@ -26,6 +26,38 @@ test "saving a project keeps permissions, links and read-only files" {
     }
 }
 
+test "write_new writes through a link, leaving the link, and follows a broken one as Python's open does" {
+    provide { std.sys.Host } {
+        let dir = folder("newlink")?
+        defer { std.sys.Fs.remove_tree(dir)? }
+        let target = "$dir/target.json"
+        write_text(target, "old")?
+        chmod(target, 0o640)?
+        std.sys.Fs.symlink(target, "$dir/link.json")?
+        let before = stat(target)
+        write_new("$dir/link.json", "new", 0o666)?
+        let link_stat: Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/link.json")
+        let kept_link = if link_stat is .Some(s) { s.kind is .Symlink } else { false }
+        let through = std.sys.Fs.read_text(target)? == "new" && std.sys.Fs.read_text("$dir/link.json")? == "new"
+        let after = stat(target)
+        let replaced = match after { .Some(s) => match before { .Some(b) => s.inode != b.inode, .None => false }, .None => false }
+        let mode_kept = match after { .Some(s) => (s.mode.to_u32() & 0o777) == 0o640, .None => false }
+        // A broken link: the file it points at is created and the link stays a link.
+        let made = "$dir/made.json"
+        std.sys.Fs.symlink(made, "$dir/broken.json")?
+        write_new("$dir/broken.json", "created", 0o666)?
+        let broken_stat: Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/broken.json")
+        let still_link = if broken_stat is .Some(s) { s.kind is .Symlink } else { false }
+        let created = is_file(made) && std.sys.Fs.read_text(made)? == "created" && std.sys.Fs.read_text("$dir/broken.json")? == "created"
+        assert kept_link
+        assert through
+        assert replaced
+        assert mode_kept
+        assert still_link
+        assert created
+    }
+}
+
 test "folders that can't be made are blamed" {
     provide { std.sys.Host } {
         let dir = folder("dirs")?

@@ -62,10 +62,33 @@ pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails 
     make_dirs(parent(abspath(path)))?
     std.sys.write_text(path, body)?
 }
+/// The file `path` names when it is a link: the file to replace, so the link stays. A broken link names the file it
+/// would create, as Python's `open` does. A plain path is returned unchanged.
+fn link_target(path: str) -> str needs { std.sys.Fs } {
+    let cur = path.clone()
+    let hops: u64 = 0
+    while hops < 40 {
+        let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(cur)
+        match found {
+            .Some(s) => if s.kind is .Symlink {
+                let t: Option<str> = try std.sys.Fs.read_link(cur)
+                match t {
+                    .Some(where) => cur = if where.starts_with("/") { where.clone() } else { let up = parent(cur); if up.is_empty() { where.clone() } else if up == "/" { "/$where" } else { "$up/$where" } },
+                    .None => return cur,
+                }
+            } else { return cur.clone() },
+            .None => return cur,
+        }
+        hops += 1
+    }
+    cur
+}
+
 /// Writes `body` whole: a new file gets `mode` narrowed by the umask, as Python's `open` does; an existing one is
-/// replaced keeping its mode. Atomic: an existing target never sees a partial write.
+/// replaced keeping its mode. Atomic: an existing target never sees a partial write. A link is written through: the
+/// file it points at is replaced whole and the link stays.
 pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let full = path.clone()
+    let full = link_target(path)
     match stat(full) {
         .Some(old) => {
             let new = std.sys.AtomicFile.create(full, old.mode.to_u32() & 0o777)?

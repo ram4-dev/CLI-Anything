@@ -31,7 +31,8 @@ went through a link (a `.cli-anything` or `<root-dir>/blender` link, for example
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
 `kit` use `kit.write_new` (on `std.sys.AtomicFile`), which keeps the existing file's mode; `session.json` and
-trajectories use it, and `save_project` also keeps links and mode.
+trajectories use it. A link is written through: the file it points at is replaced whole and the link stays (a broken
+link creates the file it points at, as Python's `open` does). `save_project` also keeps links and mode.
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.
