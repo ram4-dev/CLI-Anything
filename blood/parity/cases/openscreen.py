@@ -108,6 +108,13 @@ CASES = [
     ("preview", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "demo.v1.openscreen"]] + [["--session", "fija", "--project", "demo.v1.openscreen", *a] for a in (["preview", "capture"], ["--json", "preview", "capture"], ["preview", "latest"], ["--json", "preview", "latest", "--recipe", "quick"], ["preview", "latest", "--recipe", "otra"], ["--json", "preview", "capture", "--root-dir", "aparte/é"], ["--json", "preview", "latest", "--root-dir", "aparte/é"])]
         + [["-s", "--project", "demo.v1.openscreen", "project", "set", "padding", "10"], NEXT_SECOND, ["--json", "--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture"], NEXT_SECOND, ["--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture", "--force"], ["--json", "--project", "demo.v1.openscreen", "preview", "latest"]]),
     ("preview refuses", [NEW, MEDIA, P + ["preview", "capture"], NEXT_SECOND, ["--json", *P, "preview", "capture"]] + on("preview", "capture", "--recipe", "it's") + on("preview", "capture", "--recipe", "") + on("preview", "latest") + both("preview", "latest") + both("preview", "latest", "--root-dir", "x") + [movie("roto.mp4"), P + ["preview", "capture", "--root-dir", "r"], NEXT_SECOND, ["--json", *P, "preview", "capture", "--root-dir", "r"]] + on("preview", "latest", "--root-dir", "r")),
+    ("read-only trajectory", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"],
+        ("sh", "chmod 444 .cli-anything/previews/openscreen/quick/trajectory.json"),
+        NEXT_SECOND, ["--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"],
+        NEXT_SECOND, ["--json", "--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"],
+        ("sh", "chmod 644 .cli-anything/previews/openscreen/quick/trajectory.json"),
+        NEXT_SECOND, ["--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"]]),
 ]
 
 def shared_bundle():
