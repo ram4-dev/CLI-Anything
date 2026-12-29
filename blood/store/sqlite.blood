@@ -188,20 +188,18 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, blocked_readonly: false }
 }
 
-/// Whether the folder of `path` may take a new file, asked to the OS for the real permission of
-/// this process (`access(W_OK)`) without creating anything there; SQLite creates its rollback
-/// journal in that folder at the first write.
-priv fn dir_takes_new_files(path: str) -> bool needs { std.os.Libc } {
+/// Whether the folder of `path` may take a new file, decided from its `stat` permission bits
+/// without FFI and without creating anything there: the write and search bits (`0o300`) of the
+/// class POSIX applies, the owner's for this user's folder. `Stat` carries no owner id without
+/// FFI, so a folder of another user is judged by its owner bits too (read-only when it grants
+/// write only to group or other), and a layer tracking no POSIX bits (`mode == 0`) is writable.
+priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs } {
     let parent = kit.parent(path)
     let dir = if parent.is_empty() { ".".clone() } else { parent }
-    match (try std.os.DirFd.open_dir(dir)) {
-        .Ok(d) => {
-            let ok = std.os.DirFd.access_bytes(d, ".", 2)
-            std.os.DirFd.close_quiet(move d)
-            ok
-        },
-        .Err(_) => false,
-    }
+    let st = std.sys.Fs.stat(dir) catch { _ => return false }
+    if st.kind != .Dir { return false }
+    if st.mode == 0u16 { return true }
+    (st.mode & 0o300u16) == 0o300u16
 }
 
 /// Whether an existing file can be opened for writing right now, without creating or changing it.
@@ -230,7 +228,7 @@ priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
 /// A database file that is read-only, or lives in a folder that cannot take its journal, opens
 /// read-only instead: reads work and the first write fails as a readonly database, like CPython.
-pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let timeout = clamp_timeout(timeout_ms)
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
@@ -299,7 +297,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     }
 }
 
-pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+pub fn open_rw(path: str) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     open_rw_with_timeout(path, DEFAULT_TIMEOUT_MS)?
 }
 
