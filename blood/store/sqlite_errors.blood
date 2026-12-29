@@ -497,7 +497,8 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
     }
     let known: Vec<Vec<str>> = []
     let uncertain: Vec<Vec<str>> = []
-    let unresolved = false
+    let unresolved_count: u64 = 0
+    let unresolved_set: Vec<str> = []
     for set in sets {
         if is_update {
             let touched = false
@@ -533,11 +534,19 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
                         } else {
                             match set_conflicts_excluding(mut db, t.clone(), set.clone(), vals, ids) {
                                 .Some(b) => b,
-                                .None => { unresolved = true; false },
+                                .None => {
+                                    unresolved_count += 1
+                                    unresolved_set = set.clone()
+                                    false
+                                },
                             }
                         }
                     },
-                    .None => { unresolved = true; false },
+                    .None => {
+                        unresolved_count += 1
+                        unresolved_set = set.clone()
+                        false
+                    },
                 }
             } else {
                 set_conflicts(mut db, t.clone(), set.clone(), vals)
@@ -553,7 +562,14 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
             if !dup { uncertain.push(set.clone()) }
         }
     }
-    if unresolved { return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" } }
+    if unresolved_count > 0 {
+        // A WITHOUT ROWID table has no rowid for the probe query; when only one unique set was
+        // touched it is the one that conflicted (as SQLite reports for a single constraint).
+        if known.is_empty() && uncertain.is_empty() && unresolved_count == 1 {
+            return unique_message(t.name, unresolved_set)
+        }
+        return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+    }
     if uncertain.len() > 0 {
         if known.is_empty() && uncertain.len() == 1 { return unique_message(t.name, uncertain[0].clone()) }
         return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }

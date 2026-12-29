@@ -386,6 +386,24 @@ test "UPDATE error probes parenthesize negative literals and render floats" {
     }
 }
 
+test "UPDATE on a WITHOUT ROWID table names the only unique set it touches" {
+    provide { std.sys.Host } {
+        let tdir = folder("without-rowid")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE w(id TEXT PRIMARY KEY, email TEXT UNIQUE) WITHOUT ROWID", [])?
+        let _ = db.execute("INSERT INTO w(id,email) VALUES(?,?)", [kit.text("a"), kit.text("e1")])?
+        let _ = db.execute("INSERT INTO w(id,email) VALUES(?,?)", [kit.text("p"), kit.text("e5")])?
+        db.commit()?
+        let r: Result<Exec, Error> = try db.execute("UPDATE w SET email=? WHERE id=?", [kit.text("e1"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: w.email")
+        let r: Result<Exec, Error> = try db.execute("UPDATE w SET id=? WHERE id=?", [kit.text("a"), kit.text("p")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: w.id")
+    }
+}
+
 fn wall_utc() -> str needs { std.sys.Process } {
     let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
     r.stdout.trim().clone()
