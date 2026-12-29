@@ -22,7 +22,7 @@ Shared code: 2,915 lines in `kit`, 1,810 in `net` and 183 in `mcp` (blank lines 
 - drawio: compressed pages, which the app often writes, can't be read. Removing an unknown shape still deletes its connectors.
 - browser: each one-shot command uses its own tab group, so `page open` then `fs ls` see different tabs. Page text reaches the agent unfiltered. Private networks are allowed by default, and the option that blocks them has gaps.
 - openscreen: annotations, quality, gradients, blur and corners are ignored when rendering; GIF export fails.
-- blender: `preview live stop` signals a saved process id without checking whose it is. Material keyframes never reach the script.
+- blender: material keyframes never reach the script.
 - drawio, openscreen, blender: undo and redo do nothing between commands.
 
 ## Done since the first pilot

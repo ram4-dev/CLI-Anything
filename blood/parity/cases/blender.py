@@ -13,12 +13,13 @@ replace = lambda text: ("sh", f"printf %s '{text}' > new && mv new s.json")
 SHOW = [J + P + ["scene", "json"], run("render", "script", "o.png")]
 
 # Bundle ids, fingerprints and live session names depend on the time and the folder: numbered, so that they must still agree with each other.
-IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(?=-quick)"]
-# Process ids, and the program's own name when the poller starts itself.
+IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(?=-quick)",
+    # Pids get numbered per value, so a process_start_pid that differs from pid gets a different number and parity fails.
+    r"(?<=pid: )\d+", r'(?<="pid": )\d+', r'(?<="process_start_pid": )\d+']
+# Process ids left in another shape, and the program's own name when the poller starts itself.
 MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"),
     # Blood records the poller's process start time; the value changes per run, the key is accepted separately.
     (r'("process_start":\s*)"[^"]*"', r'\1"<START>"'), (r'(\bprocess_start: )[^\n]*', r'\1<START>'),
-    (r'("process_start_pid":\s*)\d+', r'\1<PID>'), (r'(\bprocess_start_pid: )\d+', r'\1<PID>'),
     (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
 
 GROUPS = {"scene": "new open save info profiles json", "object": "add remove duplicate transform set list get", "material": "create assign set list get",
@@ -161,19 +162,34 @@ def speed_saved(python, blood):
     return was == (24, 30) and p == b and pl[:2] == bl[:2] and bl[2][2] == pl[2][2].replace('"old_fps": 24', '"old_fps": 30') and bl[3][2] == pl[3][2].replace("fps: 24", "fps: 30")
 def strip_extra_start(text):
     removed = 0
-    text, n = re.subn(r'(?m)^[ \t]*(?:process_start: <START>|process_start_pid: <PID>)\n?', '', text)
+    text, n = re.subn(r'(?m)^[ \t]*(?:process_start: <START>|process_start_pid: (?:<id \d+>|<PID>))\n?', '', text)
     removed += n
-    for field, value in (("process_start", '"<START>"'), ("process_start_pid", "<PID>")):
-        text, n = re.subn(r'\n[ \t]*"' + field + r'":\s*' + re.escape(value) + r',', '', text)
+    for field, value in (("process_start", r'"<START>"'), ("process_start_pid", r'(?:<id \d+>|<PID>)')):
+        text, n = re.subn(r'\n[ \t]*"' + field + r'":\s*' + value + r',', '', text)
         removed += n
-        text, n = re.subn(r',\n[ \t]*"' + field + r'":\s*' + re.escape(value), '', text)
+        text, n = re.subn(r',\n[ \t]*"' + field + r'":\s*' + value, '', text)
         removed += n
     return text, removed
 
+def marker_pid_matches(text):
+    """Every process_start_pid in a Blood output/file must carry the same number as its preceding pid."""
+    current = None
+    for line in text.splitlines():
+        m = re.match(r'^\s*"?(pid|process_start_pid)"?:\s*([^,}\n]+)', line)
+        if not m: continue
+        key, value = m.group(1), m.group(2).strip()
+        if key == "pid": current = value
+        elif current is None or value != current:
+            return False
+    return True
+
 def only_extra_start(python, blood):
-    """Blood has `process_start` in its poller records and outputs; removing just that key makes both sides equal."""
+    """Blood has `process_start`/`process_start_pid` in its poller records and outputs, with matching pid, and removing
+    just those keys makes both sides equal."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl): return False
+    if any(not marker_pid_matches(bo) or not marker_pid_matches(be) for _, _, bo, be in bl): return False
+    if any(not marker_pid_matches(v) for v in bf.values()): return False
     removed = 0
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba or pc != bc or pe != be: return False

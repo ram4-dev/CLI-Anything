@@ -60,7 +60,15 @@ def python_cli(env, *args, project=None):
     return json.loads(out)
 
 def read_session(session_dir):
-    return json.loads((pathlib.Path(session_dir) / "session.json").read_text())
+    path = pathlib.Path(session_dir) / "session.json"
+    last = None
+    for _ in range(600):
+        try:
+            return json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            last = exc
+            time.sleep(0.005)
+    raise last
 
 def alive(pid):
     try:
@@ -144,6 +152,13 @@ def turn_sequences(only_sample):
     ]
     return list(dict.fromkeys(picks))
 
+def record_running(impl, poller):
+    pid = poller.get("pid")
+    if impl == "python":
+        return bool(pid and alive(pid))
+    return bool(pid and alive(pid) and str(poller.get("process_start_pid")) == str(pid)
+                and isinstance(poller.get("process_start"), str) and poller.get("process_start") == start_marker(pid))
+
 def run_turn_sequence(idx, seq):
     env = env_with(FAKE)
     root = box / f"turns-{idx}"
@@ -151,6 +166,10 @@ def run_turn_sequence(idx, seq):
     session_dir = None
     problems = []
     for step, (impl, action) in enumerate(seq):
+        pre_running = None
+        if session_dir:
+            try: pre_running = record_running(impl, read_session(session_dir).get("poller", {}))
+            except Exception: pre_running = None
         if action == "start":
             args = ["preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)]
         elif action == "stop":
@@ -172,16 +191,14 @@ def run_turn_sequence(idx, seq):
             if count > 1:
                 problems.append(f"step {step} {impl} {action}: {count} pollers")
             if action == "status" and rc == 0 and data is not None:
-                poller = read_session(session_dir).get("poller", {})
-                pid = poller.get("pid")
+                post_running = record_running(impl, read_session(session_dir).get("poller", {}))
                 running = data.get("poller", {}).get("running") if isinstance(data.get("poller"), dict) else None
-                if impl == "python":
-                    expected = bool(pid and alive(pid))
-                else:
-                    running_ours = bool(pid and alive(pid) and poller.get("process_start_pid") == pid and poller.get("process_start") == start_marker(pid))
-                    expected = running_ours
-                if running is not expected:
-                    problems.append(f"step {step} {impl} status running={running} expected={expected}")
+                # A poller can leave between the command reading the session and this check; accept either side of the transition.
+                if pre_running is not None and pre_running == post_running:
+                    if running is not pre_running:
+                        problems.append(f"step {step} {impl} status running={running} expected={pre_running}")
+                elif running is not pre_running and running is not post_running:
+                    problems.append(f"step {step} {impl} status running={running} expected={pre_running}..{post_running}")
     if session_dir:
         last_stop = None
         for i, (impl, action) in enumerate(seq):
@@ -290,25 +307,37 @@ try:
           and sp_stale["poller"]["terminated"] is True and not pollers(dst) and alive(foreign.pid))
     foreign.terminate(); foreign.wait()
 
-    # 12 simultaneous starts, ten rounds: always one poller.
+    # 12 simultaneous starts on a fresh root-dir, 40 rounds: every start succeeds and one poller remains.
     env = env_with(FAKE)
     blood(env, "scene", "new", "-n", "RACE", "-o", "race.json")
     race_ok = True
-    for r in range(10):
+    race_problem = ""
+    for r in range(40):
         root = box / f"rrace-{r}"
         procs = [subprocess.Popen([str(BLOOD), "--json", "--project", "race.json", "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(12)]
         outs = [p.communicate(timeout=60) for p in procs]
-        if any(p.returncode != 0 for p in procs): race_ok = False; break
+        bad = [(p.returncode, o[1]) for p, o in zip(procs, outs) if p.returncode != 0]
+        if bad:
+            race_ok = False; race_problem = f"round {r}: start failed {bad[0]}"; break
         d = json.loads(outs[0][0])["_session_dir"]; sessions.append(d)
-        time.sleep(0.4)
+        launched_true = 0
+        for o in outs:
+            try:
+                pr = json.loads(o[0]).get("poller", {})
+                if isinstance(pr, dict) and pr.get("launched") is True: launched_true += 1
+            except Exception:
+                pass
+        if launched_true != 1:
+            race_ok = False; race_problem = f"round {r}: launched true {launched_true} times"; break
+        time.sleep(0.05)
         count = len(pollers(d))
         st = blood(env, "preview", "live", "status", "--root-dir", str(root), project=work / "race.json")
         sp = blood(env, "preview", "live", "stop", "--root-dir", str(root), project=work / "race.json")
         if count != 1 or st["poller"]["running"] is not True or sp["poller"]["terminated"] is not True:
-            race_ok = False; break
-        time.sleep(0.15)
-        if pollers(d): race_ok = False; break
-    check("12 simultaneous starts in 10 rounds leave one poller each", race_ok)
+            race_ok = False; race_problem = f"round {r}: count={count} status={st['poller']} stop={sp['poller']}"; break
+        if not wait_no_pollers(d, 1.0):
+            race_ok = False; race_problem = f"round {r}: poller left"; break
+    check("12 simultaneous starts on a fresh root-dir in 40 rounds leave one poller each", race_ok, race_problem)
 
     # Turning Blood -> stop -> Python start on the same project: one poller, Blood start doesn't add one,
     # Blood stop warns and doesn't signal, and nothing comes back after the final stop.

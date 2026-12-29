@@ -29,6 +29,9 @@ The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
 `kit` use `std.sys.write_text`, which keeps the existing file's mode (and `save_project` also keeps links and mode).
+`kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
+Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
+keep running until it finishes, as in Python and the base branch.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, measured on all six, plain and `--json`, with the real commands:
 

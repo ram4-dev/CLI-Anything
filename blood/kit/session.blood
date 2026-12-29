@@ -10,10 +10,24 @@ pub fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
     fd
 }
 
-/// The session in `dir`, or an empty dict when there is none yet. A broken one is an error.
-pub fn load_session(dir: str) -> Value needs { std.sys.Fs } fails { Fail } {
+/// The session in `dir`, or an empty dict when there is none yet. A broken one is an error. Retries briefly because
+/// the Python harness rewrites `session.json` in place and another process can read it mid-write.
+pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     let path = "$dir/session.json"
-    if is_file(path) { read_json(path)? } else { dict([]) }
+    if !is_file(path) { return dict([]) }
+    let tries: u64 = 0
+    while true {
+        let attempt: Result<Value, Fail> = try read_json(path)
+        match attempt {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if tries >= 40 { fail e }
+                tries += 1
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    dict([])
 }
 
 /// Replaces session.json whole: the poller, the viewer and the commands read it at any time.

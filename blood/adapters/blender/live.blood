@@ -141,10 +141,10 @@ fn live_push(s: Session, move live: Live) -> kit.Value needs { std.sys.Fs, std.s
     live_start(s, live)?
 }
 
-fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
     let dir = live_dir(s, recipe, root)?
     if !kit.is_file("$dir/session.json") { fail kit.not_found("No Blender live preview session found") }
-    let v = read_json("$dir/session.json")?
+    let v = kit.load_session(dir)?
     let poller = kit.get(v, "poller")?
     if poller.truthy() {
         let running = poller_running(poller)
@@ -208,7 +208,7 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
         let pid = existing.at("pid")
         let old_command = if existing.at("command").truthy() { existing.at("command") } else { command.clone() }
         let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }
-        return kit.dict([("launched", kit.boolean(true)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
+        return kit.dict([("launched", kit.boolean(false)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
     }
     let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?
     let pid = kit.int(child.pid.to_i64())

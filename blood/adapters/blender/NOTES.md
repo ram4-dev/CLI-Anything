@@ -38,6 +38,7 @@ know (`file_not_found`, `file_exists`, `ValueError`, `IndexError`, `RuntimeError
 - `render execute` only writes a script; `preview capture` renders.
 - Material keyframes never reach the script. Frame 0 renders the current frame. Two material names that differ in punctuation share a variable.
 - `session undo` and `redo` do nothing between commands.
+- `preview live stop` signals the poller's pid only; a render it already launched is its child and finishes on its own, as in Python and the base branch.
 
 ## Tried on the real thing
 
