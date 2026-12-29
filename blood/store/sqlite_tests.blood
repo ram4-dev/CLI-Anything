@@ -44,7 +44,7 @@ fn immutable_error_is(path: str, kind: str, message: str) -> bool needs { std.sy
 }
 
 test "opens read-only and read-write, binds parameters, and returns rows as kit dicts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("basic")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -86,7 +86,7 @@ fn schmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "open_rw on a read-only file or folder reads and fails writes like CPython" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("readonly-mode")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -141,6 +141,34 @@ test "open_rw on a read-only file or folder reads and fails writes like CPython"
             let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
             assert err_is(refused, "OperationalError", "attempt to write a readonly database")
         }
+        // A folder with a write bit for the group but none for its owner (0575): the real
+        // permission of this process is what counts, not whether any write bit is set.
+        let owndir = "$dir/owned"
+        std.sys.Fs.make_dir_all(owndir.clone())?
+        let ownfile = "$owndir/app.db"
+        {
+            let db = open_rw(ownfile.clone())?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(ownfile.clone(), 0o666)?
+        schmod(owndir.clone(), 0o575)?
+        {
+            let db = open_rw(ownfile.clone()) catch { e => {
+                schmod(owndir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            assert db.is_readonly()
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        schmod(owndir.clone(), 0o755)?
         // A new database in a 0555 folder cannot be created.
         let newdb = "$rodir/new.db"
         match (try open_rw(newdb)) {
@@ -158,7 +186,7 @@ test "open_rw on a read-only file or folder reads and fails writes like CPython"
 }
 
 test "UPDATE and UPSERT name the column that conflicts, not one left at its own value" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("unique-column")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -186,7 +214,7 @@ test "UPDATE and UPSERT name the column that conflicts, not one left at its own 
 }
 
 test "UPDATE of several rows names no column when more than one unique set can conflict" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("unique-multirow")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -227,7 +255,7 @@ fn norm_commit(r: Result<(), Error>) -> str {
     }
 }
 
-fn run_matrix_case(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn run_matrix_case(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let db = open_rw(path) catch { e => return "OPEN_ERR ${e.kind}: ${e.message}" }
     defer Db.close(move db)
     let out: Vec<str> = []
@@ -240,7 +268,7 @@ fn run_matrix_case(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 test "open_rw matches CPython across file/folder permissions, journal modes and WAL sidecars" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("readonly-matrix")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -385,7 +413,7 @@ open(done, "w").close()
 }
 
 test "UPDATE error probes parenthesize negative literals and render floats" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("probe-literals")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -409,7 +437,7 @@ test "UPDATE error probes parenthesize negative literals and render floats" {
 }
 
 test "UPDATE on a WITHOUT ROWID table names the only unique set it touches" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("without-rowid")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -427,7 +455,7 @@ test "UPDATE on a WITHOUT ROWID table names the only unique set it touches" {
 }
 
 test "UPSERT without a conflict target names the column that conflicts after updating" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("upsert-no-target")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -470,7 +498,7 @@ fn between(value: str, before: str, after: str) -> bool {
 }
 
 test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real clock" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("clock")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -502,7 +530,7 @@ test "DEFAULT CURRENT_TIMESTAMP, datetime('now') and date('now') use the real cl
 }
 
 test "transactions follow sqlite3: implicit on DML, commit, rollback, and close rolls back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("tx")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -542,7 +570,7 @@ test "transactions follow sqlite3: implicit on DML, commit, rollback, and close 
 }
 
 test "reports sqlite3's usual errors and messages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("errors")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -661,7 +689,7 @@ test "reports sqlite3's usual errors and messages" {
 }
 
 test "UNIQUE and NOT NULL messages name the column with ?, ?N, literals, DEFAULTs, UPDATE and UPSERT, like CPython" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("constraint-msgs")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -789,7 +817,7 @@ for c in json.load(open(sys.argv[1])):
 }
 
 test "named parameters with a sequence fail as ProgrammingError, and duplicate columns keep the first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let db = open_rw(":memory:")?
         defer Db.close(move db)
         let r: Result<Exec, Error> = try db.execute("SELECT :x", [kit.int(5)])
@@ -843,7 +871,7 @@ c.close()
 }
 
 test "waits for another writer: open, open_rw, rollback journal and WAL, and the content is all there" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("busy")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -904,7 +932,7 @@ test "waits for another writer: open, open_rw, rollback journal and WAL, and the
 }
 
 test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fails at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("busy-timeout")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -960,7 +988,7 @@ open(done, "w").close()
 }
 
 test "open_immutable reads a locked database like CPython's mode=ro&immutable=1" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("immutable")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1014,7 +1042,7 @@ test "open_immutable reads a locked database like CPython's mode=ro&immutable=1"
     }
 }
 
-fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let msg = ""
     match (try open_rw_with_timeout(path, 5000)) {
         .Ok(db) => {
@@ -1060,7 +1088,7 @@ open(done, "w").close()
 }
 
 test "a PRAGMA write waits for a held write lock on a new and on a journal-normal database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("pragma-wait")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1094,7 +1122,7 @@ test "a PRAGMA write waits for a held write lock on a new and on a journal-norma
 
 /// One of three racing writers: opens the database, writes `ready`, busy-waits for `go` and then
 /// runs `PRAGMA journal_mode = WAL`, CREATE, INSERT and commit on its own connection.
-fn pragma_wal_worker(path: str, go: str, ready: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn pragma_wal_worker(path: str, go: str, ready: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let msg = ""
     match (try open_rw_with_timeout(path, 5000)) {
         .Ok(db) => {
@@ -1122,7 +1150,7 @@ fn pragma_wal_worker(path: str, go: str, ready: str, out: str, val: i64) -> () n
 }
 
 test "three concurrent PRAGMA journal_mode = WAL settle on a new and on a journal-normal database" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("pragma-race")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1185,7 +1213,7 @@ test "three concurrent PRAGMA journal_mode = WAL settle on a new and on a journa
 }
 
 test "two writers creating the same new database at once both succeed, like CPython" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("create-race")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1246,7 +1274,7 @@ print("ok" if not errs and n == 2 else "fail %r %d" % (errs, n))
 }
 
 test "after a failed DML, in_transaction follows CPython's: compile errors leave none, binding and constraint errors keep it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("fail-tx")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1321,7 +1349,7 @@ print("".join(out))
 }
 
 test "several writers at once, Python and Blood, in WAL: every row lands once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("writers")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1381,7 +1409,7 @@ c.close()
     }
 }
 
-fn setup_table(path: str, wal: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
+fn setup_table(path: str, wal: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.os.Libc } {
     match (try open_rw(path)) {
         .Ok(db) => {
             match (try db.execute("CREATE TABLE t(x INTEGER)", [])) { .Ok(_) => (), .Err(_) => () }
@@ -1398,7 +1426,7 @@ fn setup_table(path: str, wal: bool) -> () needs { std.sys.Fs, std.sys.Clock, st
 
 /// One writer of the explicit-begin scripts: open, begin (by method or by `execute("BEGIN")`), pause,
 /// INSERT, commit. Writes "" on success or the error to `out`.
-fn explicit_writer(path: str, out: str, val: i64, pause_ms: i64, use_exec: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn explicit_writer(path: str, out: str, val: i64, pause_ms: i64, use_exec: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let msg = ""
     match (try open_rw_with_timeout(path, 5000)) {
         .Ok(db) => {
@@ -1433,7 +1461,7 @@ fn explicit_writer(path: str, out: str, val: i64, pause_ms: i64, use_exec: bool)
 }
 
 /// One writer of the heavy script: `rounds` explicit `begin; INSERT; commit` transactions.
-fn explicit_rounds(path: str, out: str, who: i64, rounds: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn explicit_rounds(path: str, out: str, who: i64, rounds: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let msg = ""
     match (try open_rw_with_timeout(path, 5000)) {
         .Ok(db) => {
@@ -1520,7 +1548,7 @@ print("ok" if not errs and n == 90 else "fail %r %d" % (errs, n))
 "#
 
 test "two writers that begin, pause 300 ms and insert both commit in journal normal and WAL, like CPython" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("begin-two")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1559,7 +1587,7 @@ test "two writers that begin, pause 300 ms and insert both commit in journal nor
 }
 
 test "three writers doing begin; INSERT; commit 30 times each leave all 90 rows in journal normal and WAL, like CPython" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("begin-many")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1602,7 +1630,7 @@ test "three writers doing begin; INSERT; commit 30 times each leave all 90 rows 
 }
 
 test "an explicit begin waits at its BEGIN where CPython's waits at its first write" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("begin-wait")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1658,7 +1686,7 @@ print("ok" if bms < 200 and ims >= 300 else "fail begin %d ms insert %d ms" % (b
 }
 
 test "SAVEPOINT in WAL waits for another writer and release commits, like CPython" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("savepoint-wal")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1729,7 +1757,7 @@ c.close()
 }
 
 test "VACUUM inside a transaction is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let db = open_rw(":memory:")?
         defer Db.close(move db)
         let _ = db.execute("CREATE TABLE t(a INTEGER)", [])?
@@ -1741,7 +1769,7 @@ test "VACUUM inside a transaction is refused" {
     }
 }
 
-fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     match (try open_rw(path)) {
         .Ok(db) => { Db.close(move db); false },
         .Err(e) => e.kind == "DatabaseError" && e.message == message,
@@ -1749,7 +1777,7 @@ fn open_rw_error_is(path: str, message: str) -> bool needs { std.sys.Fs, std.sys
 }
 
 test "open_rw names what bsqlite cannot write: expression indexes, auto_vacuum, FTS3/FTS4, R*Tree" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("unsupported")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1839,7 +1867,7 @@ open(exited, "w").close()
 }
 
 test "reads WAL frames of a database another process holds open, respects its lock, and writes cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let tdir = folder("wal")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
