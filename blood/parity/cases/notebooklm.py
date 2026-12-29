@@ -11,6 +11,16 @@ atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_notebooklm.py"
 (BIN / "notebooklm").write_text(f'#!{sys.executable} -I\nimport runpy\nrunpy.run_path({str(FAKE)!r}, run_name="__main__")\n')
 (BIN / "notebooklm").chmod(0o755)
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-notebooklm"
+RUN = BIN / "run-notebooklm"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-notebooklm'; from cli_anything.notebooklm.notebooklm_cli import main; main()" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
 PATH = f"{BIN}:{EMPTY}"
@@ -172,6 +182,172 @@ CASES.append(("raw arguments reach the program", [
     ["source", "list", "--notebook", "nb-\udce9"],
     ["download", "report", "out-\udce9.md", "--notebook", "nb-\udce9"],
     ["--notebook", "root-ok", "source", "list", "--notebook", "sub-\udce9"],
+]))
+CTRL_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+marker, outname = sys.argv[1], sys.argv[2]
+proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path(marker).exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path(marker).read_text())
+os.kill(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+alive = True
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        alive = False
+Path(outname).write_text(f"rc={proc.returncode}\nout={out.decode('utf8','replace')!r}\nerr={err.decode('utf8','replace')!r}\nalive_child={alive}\n")
+try:
+    Path(marker).unlink()
+except FileNotFoundError:
+    pass
+"""
+CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['auth', 'status']")
+CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['download', 'report', os.fsdecode(b'caf\\xe9.md')]")
+TERM_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+sig = int(sys.argv[1])
+marker = sys.argv[2]
+outname = sys.argv[3]
+proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path(marker).exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path(marker).read_text())
+os.kill(proc.pid, sig)
+try:
+    proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        break
+left = sorted(p.name for p in Path(os.environ["TMPDIR"]).glob("cli-anything-notebooklm-*.err"))
+Path(outname).write_text(f"rc={proc.returncode}\nleft={left}\n")
+try:
+    Path(marker).unlink()
+except FileNotFoundError:
+    pass
+"""
+TERM = TERM_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['auth', 'status']")
+
+CASES.append(("slow, big, closed stdout and signal exit", [
+    fake(sleep=0.2, stdout="lento ñ\n"), ["auth", "status"],
+    fake(stdout="".join(f"linea {i} ñ 🗺️\n" for i in range(200))), ["chat", "history"],
+    fake(stdout="ok\n", stderr="aviso ignorado\n".replace("\\n", "\n") + "x" * 5000, code=0), ["auth", "status"],
+    fake(stdout="algo\n", close_stdout=True), ["auth", "status"],
+    fake(stdout="algo\n", close_stdout=True), ["--json", "auth", "status"],
+    fake(stdout="parcial\n", stderr="morí\n", signal=15), ["auth", "status"],
+    fake(stdout="parcial\n", stderr="morí\n", signal=15), ["--json", "auth", "status"],
+    fake(stdout="fondo\n", bg_stdout=0.3), ["auth", "status"],
+]))
+CASES.append(("ctrl-c aborts and kills the program", [
+    ("write", "ctrl.py", CTRL),
+    fake(sleep=30, die_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started die.txt'),
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started ignore.txt'),
+    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started exit0.txt'),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned"), ("sh", f'"{sys.executable}" ctrl.py started clean.txt'),
+]))
+CASES.append(("ctrl-c with raw arguments", [
+    ("write", "ctrl_raw.py", CTRL_RAW),
+    fake(sleep=30, die_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py started die.txt'),
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py started ignore.txt'),
+]))
+CASES.append(("ctrl-c after stdout closes", [
+    ("write", "ctrl.py", CTRL),
+    fake(sleep=30, ignore_sigint=True, close_stdout=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started closed.txt'),
+]))
+CASES.append(("terminate and hangup leave no stderr temp file", [
+    ("write", "term.py", TERM),
+    fake(sleep=30, marker="started-term"), ("sh", f'"{sys.executable}" term.py 15 started-term term.txt'),
+    fake(sleep=30, marker="started-hup"), ("sh", f'"{sys.executable}" term.py 1 started-hup hup.txt'),
+]))
+SETUP = """import os, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+sess = home / ".cli-anything-notebooklm" / "session.json"
+op = sys.argv[1]
+def clear(p):
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    elif p.is_dir():
+        import shutil
+        shutil.rmtree(p)
+if op == "invalid_utf8":
+    sess.parent.mkdir(parents=True, exist_ok=True)
+    sess.write_bytes(b"\\xff\\xfe")
+elif op == "session_dir":
+    clear(sess)
+    sess.mkdir(parents=True, exist_ok=True)
+elif op == "parent_file":
+    clear(sess)
+    clear(sess.parent)
+    sess.parent.write_text("x")
+elif op == "parent_dir":
+    clear(sess.parent)
+    sess.parent.mkdir(parents=True, exist_ok=True)
+elif op == "readonly_session":
+    sess.parent.mkdir(parents=True, exist_ok=True)
+    sess.write_text('{"active_notebook": "orig"}')
+    sess.chmod(0o444)
+elif op == "writable_session":
+    sess.chmod(0o644)
+elif op == "readonly_dir":
+    clear(sess)
+    sess.parent.chmod(0o555)
+elif op == "writable_dir":
+    sess.parent.chmod(0o755)
+elif op == "symlink_session":
+    sess.parent.chmod(0o755)
+    clear(sess)
+    target = home / "target.json"
+    target.write_text("{}")
+    sess.symlink_to(target)
+else:
+    raise SystemExit("unknown op")
+"""
+CASES.append(("session failures in HOME", [
+    jfake(),
+    ("write", "setup.py", SETUP),
+    ("sh", f'"{sys.executable}" setup.py invalid_utf8'), ["source", "list"], ["--json", "source", "list"],
+    ("sh", f'"{sys.executable}" setup.py session_dir'), ["source", "list"], ["--json", "source", "list"],
+    ("sh", f'"{sys.executable}" setup.py parent_file'), ["source", "list"],
+    ("sh", f'"{sys.executable}" setup.py parent_dir'),
+    ("sh", f'"{sys.executable}" setup.py readonly_session'), ["source", "list"],
+    ["--notebook", "nuevo", "auth", "status"], ["--json", "--notebook", "nuevo", "auth", "status"],
+    ("sh", f'"{sys.executable}" setup.py writable_session'),
+    ("sh", f'"{sys.executable}" setup.py readonly_dir'), ["--notebook", "x", "auth", "status"], ["source", "list"],
+    ("sh", f'"{sys.executable}" setup.py symlink_session'), ["--notebook", "sym", "auth", "status"],
 ]))
 CASES.append(("interactive placeholder", [[], ["--json"], ["repl"], ["--notebook", "x"]]))
 CASES.append(("--describe", [["--describe"]]))
