@@ -1,7 +1,49 @@
+import atexit, pathlib, shutil, sys
 from _server import start
 from _checks import answers_describe, interactive_not_ported
+from tmpdir import mkdtemp
 PORT = start("fake_exa.py")
 BASE = f"http://127.0.0.1:{PORT}"
+BIN = pathlib.Path(mkdtemp("exa-ctrl-"))
+atexit.register(shutil.rmtree, BIN, True)
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-exa"
+HARNESS = pathlib.Path(__file__).resolve().parents[3] / "exa" / "agent-harness"
+RUN = BIN / "run-exa"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  PYTHONPATH="$PYTHONPATH:{HARNESS}" exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-exa'; from cli_anything.exa.exa_cli import main; main()" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+CTRL = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+marker = Path("arrived").resolve()
+try: marker.unlink()
+except FileNotFoundError: pass
+mode = sys.argv[2]
+if mode == "json":
+    args = ["--json", "search", "slow:" + str(marker)]
+elif mode == "body":
+    args = ["search", "slowbody:" + str(marker)]
+else:
+    args = ["search", "slow:" + str(marker)]
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+deadline = time.time() + 15
+while not marker.exists() and time.time() < deadline:
+    time.sleep(0.02)
+t0 = time.time()
+os.kill(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+    dt = time.time() - t0
+except subprocess.TimeoutExpired:
+    proc.kill()
+    out, err = proc.communicate()
+    dt = 0
+Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt < 2}\n")
+""".replace("__RUN__", repr(str(RUN)))
 ENV = {"EXA_API_KEY": "testkey", "EXA_BASE_URL": BASE}
 MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\.py:51): ExaWarning: )", "")]
 both = lambda *a: [list(a), ["--json", *a]]
@@ -46,6 +88,12 @@ CASES = [
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
+    ("ctrl-c aborts slow responses", [
+        ("write", "ctrl.py", CTRL),
+        ("sh", f'"{sys.executable}" ctrl.py plain.txt search'),
+        ("sh", f'"{sys.executable}" ctrl.py json.txt json'),
+        ("sh", f'"{sys.executable}" ctrl.py body.txt body'),
+    ]),
     ("connection errors with credentials and base paths", [
         ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1"}), *both("search", "q"), *both("server", "status"),
         ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1/api/v2"}), *both("search", "q"),

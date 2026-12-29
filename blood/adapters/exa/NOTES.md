@@ -42,6 +42,11 @@ same `ExaWarning` lines on stderr for `/search` response `warnings` (with the co
 - `search` and `contents` don't validate dates, location, domains or the query string: whatever Click accepted is
   sent as it is.
 
+## Signals
+
+Ctrl-C while a request waits for headers or a slow body cancels it at once and prints `\nAborted!\n` on stderr, exit 1,
+like Click in Python (plain and `--json`; also `server status`).
+
 ## Not tested
 
 - The real Exa API: no key was used (the harness may only be tried against a stand-in). `parity/fake_exa.py` covers

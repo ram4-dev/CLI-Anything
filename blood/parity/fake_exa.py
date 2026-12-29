@@ -1,5 +1,5 @@
 """A deterministic stand-in for Exa's REST API: answers from the request and echoes what it received."""
-import http.server, json, sys
+import http.server, json, sys, time
 
 def echo_results(body, headers, path, raw):
     summary = {
@@ -66,6 +66,20 @@ class H(http.server.BaseHTTPRequestHandler):
         if headers.get("x-api-key") == "warnkey":
             return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
         special = body.get("query") if self.path == "/search" else (body.get("urls") or [""])[0] if self.path == "/contents" else ""
+        if isinstance(special, str) and special.startswith("slow:"):
+            open(special[5:], "w").write("1")
+            time.sleep(10)
+            return
+        if isinstance(special, str) and special.startswith("slowbody:"):
+            open(special[9:], "w").write("1")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "35")
+            self.end_headers()
+            self.wfile.write(b'{"results":[')
+            self.wfile.flush()
+            time.sleep(10)
+            return
         if special == "http500": return self.reply(500, b"boom text", "text/plain")
         if special == "http401": return self.reply(401, b'{"error":"bad key"}')
         if special == "badjson": return self.reply(200, b"<html>nope\n</html>", "text/html")

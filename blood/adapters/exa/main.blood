@@ -282,22 +282,67 @@ fn body_warnings(data: kit.Value, file: str, line: u64, source: str) -> str {
     out
 }
 
-fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    let reply = net.send(net.Request {
-        method: "POST".clone(),
-        url: "$base$endpoint",
-        headers: [
-            ("x-api-key", key.clone()),
-            ("User-Agent", "cli-anything".clone()),
-            ("Content-Type", "application/json".clone()),
-            ("x-exa-integration", "cli-anything".clone()),
-        ],
-        body: .Some(kit.dumps(body)),
-        timeout_ms: 600_000,
-    }) catch {
-        net.Error.Connect { detail } => fail kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) },
-        net.Error.Timeout => fail kit.Fail { kind: "Timeout", message: "timed out" },
-        net.Error.Other { detail } => fail kit.Fail { kind: "RequestException", message: detail },
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving "Aborted!".
+fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let payload = kit.dumps(body)
+    let out: Result<net.Reply, kit.Fail> = scope {
+        let done = std.sync.WaitFlag.new()
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let task = fork {
+            let reply: Result<net.Reply, kit.Fail> = try {
+                .Ok(net.send(net.Request {
+                    method: "POST".clone(),
+                    url: "$base$endpoint",
+                    headers: [
+                        ("x-api-key", key.clone()),
+                        ("User-Agent", "cli-anything".clone()),
+                        ("Content-Type", "application/json".clone()),
+                        ("x-exa-integration", "cli-anything".clone()),
+                    ],
+                    body: .Some(payload.clone()),
+                    timeout_ms: 600_000,
+                })?)
+            } catch {
+                net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),
+                net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: "timed out" }),
+                net.Error.Other { detail } => .Err(kit.Fail { kind: "RequestException", message: detail }),
+            }
+            done.notify_all()
+            reply
+        }
+        let aborted = false
+        while !done.is_set() {
+            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+            if got is .Some(_) { aborted = true; break }
+            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
+            if waited is .Some(_) { aborted = true; break }
+        }
+        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
+        if aborted { tok.cancel() }
+        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
+        done.close()
+        if aborted {
+            .Err(kit.Fail { kind: "Aborted", message: "" })
+        } else {
+            match joined {
+                .Ok(r) => r,
+                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
+            }
+        }
+    }
+    close_watch(move watch)
+    out
+}
+
+fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { kit.Fail } {
+    let reply = match send_interruptible(base, key, endpoint, body) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
     }
     if reply.status >= 400 {
         fail kit.Fail { kind: "ValueError", message: "Request failed with status code ${reply.status}: ${reply.text}" }
@@ -372,11 +417,12 @@ fn out_value(v: kit.Value, js: bool) -> str {
 }
 
 /// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
-fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env } {
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } {
     let trimmed = kit.strip(std.sys.Env.var("EXA_API_KEY") ?? "")
     let ok = false
     let message = ""
     let warnings = ""
+    let aborted = false
     if trimmed.is_empty() {
         message = MISSING_KEY.clone()
     } else {
@@ -393,15 +439,18 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
             message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
         } catch {
             kit.Fail { kind, message: detail } => {
-                message = if kind == "RuntimeError" { detail } else { "Exa API error: $detail" }
+                if kind == "Aborted" { aborted = true } else {
+                    message = if kind == "RuntimeError" { detail } else { "Exa API error: $detail" }
+                }
             },
         }
     }
+    if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
     kit.Outcome.Done { out: out_value(result, js), err: warnings, code: if ok { 0 } else { 1 } }
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env } fails { kit.Fail } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.tasks.Tasks } fails { kit.Fail } {
     match inv.path {
         "server status" => status(inv, js),
         "search" => {
@@ -427,6 +476,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
 /// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json. A failed write there is
 /// uncaught in Python: a closed pipe leaves 1 and a full disk 120, the same code as writing to stdout.
 fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if e.kind == "Aborted" { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
     if js {
         let line = "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n"
@@ -438,7 +488,7 @@ fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     kit.Outcome.Done { code: 1 }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let result = try { run(inv, js)? } catch {
         e => error_outcome(e, js),
@@ -447,7 +497,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
             kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
