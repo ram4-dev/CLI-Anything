@@ -11,8 +11,10 @@ Shared kit differences seen through this adapter, not touched here: `kit.which` 
 and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
 says the command is not found; a lone surrogate in session JSON (from a `\udcXX` escape, where Python keeps it and
 passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root `--notebook` are not preserved in
-`session.json`. Raw non-UTF-8 bytes given on the command line (arguments and subcommand `--notebook`) do reach the
-wrapped program unchanged.
+`session.json`; a lone surrogate in the program's `--json` output is printed as `\ufffd`; a `--json` answer with an
+integer of 5000 digits or 3000 nested levels is printed, where Python's json gives `ValueError` or `RecursionError`.
+Raw non-UTF-8 bytes given as arguments and as a subcommand `--notebook` value do reach the wrapped program unchanged;
+a root `--notebook` value that is not UTF-8 is saved in `session.json` and reaches the program as U+FFFD.
 
 ### Error names
 
@@ -30,6 +32,8 @@ wrapped program unchanged.
 - The child is launched through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, inside the adapter.
   Non-UTF-8 environment values and names reach the program byte for byte (parity case `stdin and environment`), and
   non-UTF-8 arguments are restored from `std.os.args_bytes()` (parity case `raw arguments reach the program`).
+- An `active_notebook` containing a NUL byte fails with `OSError` (`Invalid argument`), where Python raises
+  `ValueError` (`embedded null byte`).
 - The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed
   (empty, bad format), a missing interpreter and a permissions refusal are reported with Python's class and words
   (parity case `program missing or not runnable`). It never runs a program installed on the machine or uses the
@@ -63,6 +67,8 @@ wrapped program unchanged.
 - A session file that holds valid JSON which is not an object crashes with `AttributeError` (command) or
   `TypeError` (root `--notebook`), as in Python; broken JSON silently falls back to `{"active_notebook": null}`.
 - No timeout on the wrapped program: if it never exits, both versions wait forever.
+- The session path trims only trailing slashes from `HOME`: repeated slashes and `.` segments stay, so a failure
+  names `'/proc//nope'` or `'/proc/./nope'` where Python collapses them to `'/proc/nope'`.
 - The supported-JSON list, `-n` before `--json`, the command word order and the session file format (`indent=2`,
   `ensure_ascii=True`, no trailing newline) are the Python harness's.
 

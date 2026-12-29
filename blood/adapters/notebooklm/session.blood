@@ -6,7 +6,7 @@ struct Session { file: str, data: kit.Value }
 fn default_data() -> kit.Value { kit.dict([("active_notebook", .Null)]) }
 
 /// Path.home() / ".cli-anything-notebooklm" / "session.json": HOME when set (even empty, which Python turns
-/// into "/"), otherwise the user's home directory; repeated slashes go.
+/// into "/"), otherwise the user's home directory; trailing slashes go (repeated ones and "." inside HOME stay).
 fn session_file() -> str needs { std.sys.Env } {
     let home = match std.sys.Env.var("HOME") {
         .Some(h) => if h.is_empty() { "/" } else { h },
