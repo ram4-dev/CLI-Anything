@@ -18,6 +18,10 @@ for name, body, mode in (
     ("badshebang", b"#!/nonexistent/interp\n", 0o755),
     ("badout", b'#!/bin/sh\nprintf "abc\\377def"\n', 0o755),
     ("baderr", b'#!/bin/sh\nprintf ok; printf "\\376" >&2\n', 0o755),
+    ("cut2", b'#!/bin/sh\nprintf "abc\\303"\n', 0o755),
+    ("cut3", b'#!/bin/sh\nprintf "a\\341\\200"\n', 0o755),
+    ("cut4", b'#!/bin/sh\nprintf "\\360\\237\\230"\n', 0o755),
+    ("cutcont", b'#!/bin/sh\nprintf "\\341\\200x"\n', 0o755),
     ("silent", b"#!/bin/sh\nexit 0\n", 0o755),
     ("fails", b"#!/bin/sh\necho boom >&2\nexit 3\n", 0o755),
 ):
@@ -122,6 +126,10 @@ CASES = [
     ("a pm2 that can't be read", [
         ("env", {"PATH": f"{BIN}/badout"}), *both("process", "list"), *both("system", "version"),
         ("env", {"PATH": f"{BIN}/baderr"}), *both("process", "list"),
+    ]),
+    ("a pm2 cut in the middle of a character", [
+        *[step for name in ("cut2", "cut3", "cut4", "cutcont") for step in (
+            ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
     ]),
     ("a pm2 that says nothing or fails", [
         ("env", {"PATH": f"{BIN}/silent"}), *both("process", "list"), *both("system", "version"), *both("system", "save"),

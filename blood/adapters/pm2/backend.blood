@@ -76,7 +76,7 @@ fn undecodable(bytes: Vec<u8>) -> kit.Fail {
         let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
         let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
         for k in 1..need + 1 {
-            if at + k >= n { return bad_byte(bytes, at + k, k, "unexpected end of data") }
+            if at + k >= n { return bad_byte(bytes, at, n - at, "unexpected end of data") }
             let c = bytes[at + k]
             if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { return bad_byte(bytes, at, k, "invalid continuation byte") }
         }
