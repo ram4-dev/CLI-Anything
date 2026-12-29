@@ -1,11 +1,13 @@
 """Every command against parity/fake_dify_workflow.py, found as `dify-workflow` on PATH.
 $HOME/wire.log holds the arguments each version sent to it, so parity.py compares both the output and what was forwarded.
 """
-import atexit, json, pathlib, shlex, shutil, sys, tempfile
+import atexit, json, pathlib, shlex, shutil, sys
+from tmpdir import mkdtemp
+from _checks import interactive_not_ported
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-dify-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-dify-"))
 atexit.register(shutil.rmtree, BIN)
-OK = pathlib.Path(tempfile.mkdtemp(prefix="fake-dify-ok-", dir="/tmp"))
+OK = pathlib.Path(mkdtemp("fake-dify-ok-"))
 atexit.register(shutil.rmtree, OK)
 (OK / "dify-workflow").write_text("#!/bin/sh\necho ok\n")
 (OK / "dify-workflow").chmod(0o755)
@@ -20,6 +22,7 @@ EMPTY = BIN / "empty"
 EMPTY.mkdir()
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-dify-workflow"
 HARNESS = pathlib.Path(__file__).resolve().parents[3] / "dify-workflow" / "agent-harness"
+TOOLS = pathlib.Path(__file__).resolve().parents[2] / "tools"
 UV = shutil.which("uv") or ""
 RUN = BIN / "run-dify"
 RUN.write_text(f"""#!/bin/sh
@@ -53,12 +56,14 @@ import sys
 Path("decoy-ran").write_text("yes")
 sys.stdout.write("desde la carpeta\\n")
 """
-MODULE_CHECK = r'''import os, pathlib, pwd, shlex, shutil, subprocess, sys, tempfile
+MODULE_CHECK = r'''import os, pathlib, pwd, shlex, shutil, subprocess, sys
 BLOOD = __BLOOD__
 REAL = __PYTHON__
 REAL_SH = __REAL_SH__
 UV = __UV__
-root = pathlib.Path(tempfile.mkdtemp(prefix="dify-modcheck-"))
+sys.path.insert(0, __TOOLS__)
+from tmpdir import mkdtemp
+root = pathlib.Path(mkdtemp("dify-modcheck-"))
 try:
     shim = root / "bin"; shim.mkdir()
     py = shim / "python3"
@@ -125,7 +130,7 @@ try:
     assert_clean(work, "py-fallback")
 finally:
     shutil.rmtree(root, ignore_errors=True)
-'''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable))).replace("__UV__", repr(UV))
+'''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable))).replace("__UV__", repr(UV)).replace("__TOOLS__", repr(str(TOOLS)))
 
 both = lambda *a: [list(a), [*a, "--json"]]
 fake = lambda **k: ("write", "fake.json", json.dumps(k))
@@ -261,6 +266,39 @@ CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL
     fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt"),
     fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", "python3 ctrl_raw.py rawclean.txt")]))
 CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
+CASES.append(("interactive", [[], ["repl"]]))
+CASES.append(("--describe", [["--describe"]]))
+
+DESCRIBE_COMMANDS = [
+    "checklist", "config add-question", "config add-tool", "config add-variable", "config remove-tool",
+    "config set-model", "config set-opening", "config set-prompt", "create", "diff",
+    "edit add-edge", "edit add-node", "edit remove-edge", "edit remove-node", "edit set-title",
+    "edit update-node", "export", "guide", "import", "inspect", "layout", "list-node-types", "validate",
+]
+
+def answers_describe(python, blood):
+    """Blood answers its own description; Python has no such option and reads it as an unknown command."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf:
+        return False
+    (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = pl[0], bl[0]
+    if pargs != ["--describe"] or bargs != ["--describe"]:
+        return False
+    if pcode != 2 or pout != "" or "No such command '--describe'" not in perr or "Usage: cli-anything-dify-workflow" not in perr:
+        return False
+    if bcode != 0 or berr != "" or not bout.endswith("\n"):
+        return False
+    try:
+        answer = json.loads(bout)
+    except ValueError:
+        return False
+    return answer.get("mechanism") == "--describe" and answer.get("distribution") == "cli-anything-dify-workflow" \
+        and [c.get("path") for c in answer.get("commands", [])] == DESCRIBE_COMMANDS
+
+ACCEPTED = {
+    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-dify-workflow")),
+    "--describe": ("Blood answers its own description; Python has no such option", answers_describe),
+}
 
 IO = {
     "plain": ["inspect", "x"],
