@@ -298,19 +298,49 @@ def run(*args):
 work = pathlib.Path("guard"); work.mkdir()
 (work / "in.mov").write_text("in\n"); (work / "keep.mov").write_text("keep\n"); (work / "in_compressed.mov").write_text("comp\n")
 abs_in = os.path.abspath("guard/in.mov"); abs_keep = os.path.abspath("guard/keep.mov")
+existing = f"Error: Output file already exists: {abs_keep}. Use --overwrite to replace.\n"
 r = run("compress", "guard/in.mov", "guard/keep.mov")
-assert r.returncode == 1 and r.stdout == "" and r.stderr == f"Error: Output file already exists: {abs_keep}. Use --overwrite to replace.\n", (r.returncode, r.stdout, r.stderr)
+assert r.returncode == 1 and r.stdout == "" and r.stderr == existing, (r.returncode, r.stdout, r.stderr)
 assert (work / "keep.mov").read_text() == "keep\n"
 r = run("compress", "guard/in.mov", "guard/keep")
-assert r.returncode == 1 and r.stderr == f"Error: Output file already exists: {abs_keep}. Use --overwrite to replace.\n", (r.returncode, r.stderr)
+assert r.returncode == 1 and r.stderr == existing, (r.returncode, r.stderr)
 r = run("compress", "guard/in.mov")
 assert r.returncode == 1 and r.stderr == f"Error: Output file already exists: {os.path.abspath('guard/in_compressed.mov')}. Use --overwrite to replace.\n", (r.returncode, r.stderr)
 r = run("compress", "guard/in.mov", "guard/keep.mov", "--overwrite")
 assert r.returncode == 0 and "--overwrite" not in r.stdout and "'guard/keep.mov']" in r.stdout, (r.returncode, r.stdout, r.stderr)
-r = run("compress", "guard/in.mov", "guard/keep.mov", "--replace")
-assert r.returncode == 0 and "'--replace'" in r.stdout, (r.returncode, r.stdout, r.stderr)
+for extra in (("--replace",), ("--replace", "--json")):
+    r = run("compress", "guard/in.mov", "guard/keep.mov", *extra)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == existing, (extra, r.returncode, r.stdout, r.stderr)
+    assert (work / "keep.mov").read_text() == "keep\n", extra
+    assert (work / "in.mov").read_text() == "in\n" and (work / "in_compressed.mov").read_text() == "comp\n", extra
+    assert not (work / "in.mov.quietshrink_backup").exists(), extra
+r = run("compress", "guard/in.mov", "guard/keep.mov", "--replace", "--overwrite")
+assert r.returncode == 0 and "--overwrite" not in r.stdout and "'--replace'" in r.stdout and "'guard/keep.mov']" in r.stdout, (r.returncode, r.stdout, r.stderr)
 r = run("compress", "guard/in.mov", "guard/fresh.mov")
 assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+""".replace("__BLOOD__", repr(str(BLOOD)))
+GUARD_BACKUP = r"""import os, pathlib, subprocess
+BLOOD = __BLOOD__
+def run(*args):
+    return subprocess.run([BLOOD, *args], capture_output=True, text=True, env=dict(os.environ))
+work = pathlib.Path("guard"); work.mkdir()
+(work / "in.mov").write_text("in\n"); (work / "in.mov.quietshrink_backup").write_text("orig\n"); (work / "out.mov").write_text("out\n")
+abs_backup = os.path.abspath("guard/in.mov.quietshrink_backup")
+backup_said = f"Error: Backup file already exists: {abs_backup}. It may be the only copy of the original; remove it first or compress without --replace.\n"
+out_said = f"Error: Output file already exists: {os.path.abspath('guard/out.mov')}. Use --overwrite to replace.\n"
+for extra in (("--replace",), ("--replace", "--json"), ("--replace", "--overwrite"), ("--replace", "--json", "--overwrite")):
+    r = run("compress", "guard/in.mov", *extra)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr == backup_said, (extra, r.returncode, r.stdout, r.stderr)
+    assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n" and (work / "in.mov").read_text() == "in\n", extra
+    assert not (work / "in.mov.quietshrink.mov").exists(), extra
+r = run("compress", "guard/in.mov", "guard/out.mov", "--replace")
+assert r.returncode == 1 and r.stdout == "" and r.stderr == out_said, (r.returncode, r.stdout, r.stderr)
+r = run("compress", "guard/in.mov", "guard/out.mov", "--replace", "--json")
+assert r.returncode == 1 and r.stdout == "" and r.stderr == out_said, (r.returncode, r.stdout, r.stderr)
+assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n" and (work / "out.mov").read_text() == "out\n"
+r = run("compress", "guard/in.mov")
+assert r.returncode == 0 and "'guard/in.mov']" in r.stdout, (r.returncode, r.stdout, r.stderr)
+assert (work / "in.mov.quietshrink_backup").read_text() == "orig\n"
 """.replace("__BLOOD__", repr(str(BLOOD)))
 GUARD_SAME = r"""import os, pathlib, subprocess
 BLOOD = __BLOOD__
@@ -437,12 +467,16 @@ CASES.append(("probe skips a broken ffprobe first on PATH", [
 
 CASES.append(("compress refuses an existing output", [
     ("write", "in.mov", "x\n"), ("write", "keep.mov", "k\n"), ("write", "in_compressed.mov", "c\n"),
+    ("write", "in.quietshrink.mov", "q\n"),
     ("write", "dir/in.mov", "d\n"), ("write", "dir/in_compressed.mov", "e\n"),
     ["compress", "in.mov", "keep.mov"],
     ["compress", "in.mov", "keep.mov", "--json"],
     ["compress", "in.mov", "keep"],
     ["compress", "in.mov", "keep.mov", "--replace"],
+    ["compress", "in.mov", "keep.mov", "--replace", "--json"],
     ["compress", "in.mov"],
+    ["compress", "in.mov", "--replace"],
+    ["compress", "in.mov", "--replace", "--json"],
     ["compress", "in.mov", "keep.mov", "--overwrite"],
     ["compress", "in.mov", "new.mov"],
     ["compress", "in.mov", "new"],
@@ -450,6 +484,19 @@ CASES.append(("compress refuses an existing output", [
     ["compress", "in.mov", "--overwrite"],
     ("write", "guard_existing.py", GUARD_EXISTING),
     ("sh", f'"{sys.executable}" guard_existing.py'),
+]))
+
+CASES.append(("compress refuses an existing backup when --replace would use it", [
+    ("write", "in.mov", "x\n"), ("write", "in.mov.quietshrink_backup", "orig\n"),
+    ("write", "dir/in.mov", "d\n"), ("write", "dir/in.mov.quietshrink_backup", "old\n"),
+    ["compress", "in.mov", "--replace"],
+    ["compress", "in.mov", "--replace", "--json"],
+    ["compress", "in.mov", "--replace", "--overwrite"],
+    ["compress", "in.mov"],
+    ["compress", "dir/in.mov", "--replace"],
+    ["compress", "in.mov", "new.mov", "--replace"],
+    ("write", "guard_backup.py", GUARD_BACKUP),
+    ("sh", f'"{sys.executable}" guard_backup.py'),
 ]))
 
 CASES.append(("compress refuses to write over its input", [
@@ -512,23 +559,40 @@ def usage_overwrite():
 def existing_output(path):
     return (1, "", f"Error: Output file already exists: <WORK>/{path}. Use --overwrite to replace.\n")
 
+def existing_backup(path):
+    return (1, "", f"Error: Backup file already exists: <WORK>/{path}. It may be the only copy of the original; remove it first or compress without --replace.\n")
+
 def same_input(path):
     return (1, "", f"Error: Output file is the same as the input file: <WORK>/{path}. Choose a different output path.\n")
 
 def refuses_existing(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if len(pl) != 10 or len(bl) != 10 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
+    if len(pl) != 13 or len(bl) != 13 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
     py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
     return py[0] == fake_plain(QS_ARGS + ["in.mov", "keep.mov"]) and bb[0] == existing_output("keep.mov") \
         and py[1] == fake_json(QS_ARGS + ["in.mov", "keep.mov"]) and bb[1] == existing_output("keep.mov") \
         and py[2] == fake_plain(QS_ARGS + ["in.mov", "keep"]) and bb[2] == existing_output("keep.mov") \
-        and py[3] == bb[3] == fake_plain(QS_ARGS + ["--replace", "in.mov", "keep.mov"]) \
-        and py[4] == fake_plain(QS_ARGS + ["in.mov"]) and bb[4] == existing_output("in_compressed.mov") \
-        and py[5] == usage_overwrite() and bb[5] == fake_plain(QS_ARGS + ["in.mov", "keep.mov"]) \
-        and py[6] == bb[6] == fake_plain(QS_ARGS + ["in.mov", "new.mov"]) \
-        and py[7] == bb[7] == fake_plain(QS_ARGS + ["in.mov", "new"]) \
-        and py[8] == fake_plain(QS_ARGS + ["dir/in.mov"]) and bb[8] == existing_output("dir/in_compressed.mov") \
-        and py[9] == usage_overwrite() and bb[9] == fake_plain(QS_ARGS + ["in.mov"])
+        and py[3] == fake_plain(QS_ARGS + ["--replace", "in.mov", "keep.mov"]) and bb[3] == existing_output("keep.mov") \
+        and py[4] == fake_json(QS_ARGS + ["--replace", "in.mov", "keep.mov"]) and bb[4] == existing_output("keep.mov") \
+        and py[5] == fake_plain(QS_ARGS + ["in.mov"]) and bb[5] == existing_output("in_compressed.mov") \
+        and py[6] == fake_plain(QS_ARGS + ["--replace", "in.mov"]) and bb[6] == existing_output("in.quietshrink.mov") \
+        and py[7] == fake_json(QS_ARGS + ["--replace", "in.mov"]) and bb[7] == existing_output("in.quietshrink.mov") \
+        and py[8] == usage_overwrite() and bb[8] == fake_plain(QS_ARGS + ["in.mov", "keep.mov"]) \
+        and py[9] == bb[9] == fake_plain(QS_ARGS + ["in.mov", "new.mov"]) \
+        and py[10] == bb[10] == fake_plain(QS_ARGS + ["in.mov", "new"]) \
+        and py[11] == fake_plain(QS_ARGS + ["dir/in.mov"]) and bb[11] == existing_output("dir/in_compressed.mov") \
+        and py[12] == usage_overwrite() and bb[12] == fake_plain(QS_ARGS + ["in.mov"])
+
+def refuses_backup(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 6 or len(bl) != 6 or pf != bf or any(p[0] != b[0] for p, b in zip(pl, bl)): return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    return py[0] == fake_plain(QS_ARGS + ["--replace", "in.mov"]) and bb[0] == existing_backup("in.mov.quietshrink_backup") \
+        and py[1] == fake_json(QS_ARGS + ["--replace", "in.mov"]) and bb[1] == existing_backup("in.mov.quietshrink_backup") \
+        and py[2] == usage_overwrite() and bb[2] == existing_backup("in.mov.quietshrink_backup") \
+        and py[3] == bb[3] == fake_plain(QS_ARGS + ["in.mov"]) \
+        and py[4] == fake_plain(QS_ARGS + ["--replace", "dir/in.mov"]) and bb[4] == existing_backup("dir/in.mov.quietshrink_backup") \
+        and py[5] == fake_plain(QS_ARGS + ["--replace", "in.mov", "new.mov"]) and bb[5] == existing_backup("in.mov.quietshrink_backup")
 
 def refuses_input(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -550,7 +614,8 @@ def refuses_input(python, blood):
 
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python has no such option", answers_describe),
-    "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite or --replace", refuses_existing),
+    "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite is given, also with --replace", refuses_existing),
+    "compress refuses an existing backup when --replace would use it": ("Blood refuses --replace when <input>.quietshrink_backup exists", refuses_backup),
     "compress refuses to write over its input": ("Blood refuses an output that is the input file itself", refuses_input),
 }
 

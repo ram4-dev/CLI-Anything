@@ -273,15 +273,31 @@ fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Refuses an output that is the input file itself (same path, link or hard link) and, unless `--overwrite` or
-/// `--replace` was given, one that already exists.
+/// Any entry at `path`, a link or folder included: `lstat`, so even a link with no target counts.
+fn entry_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path.clone()) catch { _ => return false }
+    let _ = st
+    true
+}
+
+/// Files the bash script writes, moves or removes, checked before it runs: the output it writes
+/// (`ffmpeg ... "$OUTPUT" -y`, the given path, or its default name, or `<input>.quietshrink.mov` with `--replace`),
+/// the input it moves onto `<input>.quietshrink_backup` and then removes with `--replace`, and the input itself,
+/// which `--replace` overwrites. Refuses an output that is the input file itself (same path, link or hard link),
+/// one that already exists unless `--overwrite` is given, and an existing backup whenever `--replace` would use it.
 fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let shown = kit.abspath(output.clone())
     if same_file(input, output.clone()) {
         fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the input file: $shown. Choose a different output path." }
     }
-    if !overwrite && !replace && exists_follow(output.clone()) {
+    if !overwrite && exists_follow(output.clone()) {
         fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $shown. Use --overwrite to replace." }
+    }
+    if replace {
+        let backup = "${input}.quietshrink_backup"
+        if entry_exists(backup.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Backup file already exists: ${kit.abspath(backup)}. It may be the only copy of the original; remove it first or compress without --replace." }
+        }
     }
 }
 
