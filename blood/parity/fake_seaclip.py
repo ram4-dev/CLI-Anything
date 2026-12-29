@@ -13,7 +13,7 @@ def reset():
 
 MODES = {"err500", "status404", "badjson", "badjson2", "emptyjson", "healthlist", "badtype",
          "baditem", "echo", "echobody", "creatednoid", "pipemissing", "pipestring", "slowness",
-         "odd", "empty"}
+         "odd", "empty", "ansi"}
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -76,6 +76,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send_body(200, {"id": "echo", "method": method, "path": path, "query": query,
                                         "body": raw.decode("utf-8", "replace")})
         if path == "/health":
+            if mode == "ansi":
+                return self.send_body(200, {"status": "a\x1b[31mred"})
             if mode == "healthlist":
                 return self.send_body(200, [1, "ñ"])
             if mode == "odd":
@@ -84,6 +86,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                         "ok": True, "none": None, "float": 1.5})
         if path == "/api/issues":
             if method == "GET":
+                if mode == "ansi":
+                    return self.send_body(200, [{"id": "ansi-1", "title": "a\x1b[31mred\x1b[0m", "status": "backlog", "priority": "high"}])
                 if mode == "empty":
                     return self.send_body(200, [])
                 if mode == "odd":

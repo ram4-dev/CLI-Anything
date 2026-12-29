@@ -49,6 +49,37 @@ for path in sys.argv[1:]:
     c.close()
 """
 
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-seaclip"
+HARNESS = pathlib.Path(__file__).resolve().parents[3] / "seaclip" / "agent-harness"
+RUN_CLI = """#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  PYTHONPATH="$PYTHONPATH:__HARNESS__" exec "__PYTHON__" -c "import sys; sys.argv[0]='cli-anything-seaclip'; from cli_anything.seaclip.seaclip_cli import main; main()" "$@"
+else
+  exec "__BLOOD__" "$@"
+fi
+""".replace("__HARNESS__", str(HARNESS)).replace("__BLOOD__", str(BLOOD)).replace("__PYTHON__", sys.executable)
+
+# Runs the CLI with stdout on a pty so ReplSkin thinks it is a terminal, and writes the raw bytes it saw.
+TTY_RUN = r"""import os, pty, subprocess, sys
+out_file = sys.argv[1]
+master, slave = pty.openpty()
+p = subprocess.Popen(["./run-cli.sh", *sys.argv[2:]], stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE)
+os.close(slave)
+chunks = []
+while True:
+    try:
+        data = os.read(master, 65536)
+    except OSError:
+        break
+    if not data:
+        break
+    chunks.append(data)
+err = p.stderr.read()
+rc = p.wait()
+with open(out_file, "wb") as f:
+    f.write(b"rc=%d\n" % rc + b"".join(chunks) + b"\n--err--\n" + err)
+"""
+
 GROUPS = [
     ("--help", [[g, "--help"] for g in ("issue", "agent", "pipeline", "scheduler", "activity", "server")]
         + [[g, c, "--help"] for g, c in (("issue", "list"), ("issue", "create"), ("issue", "move"), ("issue", "status"),
@@ -173,6 +204,18 @@ GROUPS = [
         *both(*M("status404"), "issue", "move", "i", "--column", "c"),
         *both(*M("status404"), "issue", "delete", "i"),
         *both(*M("status404"), "scheduler", "sync", "s"),
+    ]),
+    ("terminal codes from the server", [
+        *both(*M("ansi"), "server", "health"),
+        *both(*M("ansi"), "issue", "list"),
+    ]),
+    ("colored terminal bytes", [
+        ("write", "tty_run.py", TTY_RUN),
+        ("write", "run-cli.sh", RUN_CLI),
+        ("sh", 'chmod +x run-cli.sh && python3 tty_run.py table.out --url "' + P + '" issue list'),
+        ("sh", 'python3 tty_run.py ansi.out --url "' + P + '/ansi" server health'),
+        ("sh", 'python3 tty_run.py ansi-table.out --url "' + P + '/ansi" issue list'),
+        ("sh", 'python3 tty_run.py error.out --url http://127.0.0.1:1 server health'),
     ]),
     ("query strings and request bodies", [
         *both(*M("echo"), "issue", "list", "--status", "backlog", "--priority", "ñ 🗺️", "--search", "a b&c=d/e", "--limit", "2"),

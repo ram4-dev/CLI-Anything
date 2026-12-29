@@ -107,7 +107,7 @@ fn skin_table(headers: Vec<str>, rows: Vec<Vec<str>>, colored: bool) -> str {
     let dashes: Vec<str> = []
     for w in widths { dashes.push(std.text.repeat("─", w)) }
     let scope = std.text.join(dashes, "───")
-    out.push("  ${c(DARK_GRAY, scope, colored)}\n")
+    out.push("${c(DARK_GRAY, "  $scope", colored)}\n")
     for row in rows {
         let cells: Vec<str> = []
         for i in 0..row.len() {
@@ -122,12 +122,22 @@ fn skin_table(headers: Vec<str>, rows: Vec<Vec<str>>, colored: bool) -> str {
 
 fn json_out(v: kit.Value) -> kit.Outcome { kit.Outcome.Done { out: kit.render(v, "", true) } }
 
-fn err_out(message: str, as_json: bool, what: str, colored: bool) -> kit.Outcome {
+/// ReplSkin prints human text with `print()`, which keeps the terminal codes the server sent, even when
+/// stdout is not a terminal; `raw` writes to stdout as it is (`kit.echo` would strip them).
+fn human(out: str) -> kit.Outcome { kit.Outcome.Done { raw: out.clone() } }
+
+/// The same on stderr for `skin.error` (`print(..., file=sys.stderr)`).
+fn human_err(text: str) -> kit.Outcome needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, true) } }
+    kit.Outcome.Done { code: 1 }
+}
+
+fn err_out(message: str, as_json: bool, what: str, colored: bool) -> kit.Outcome needs { std.sys.Stdio } {
     if as_json {
         let d = kit.dict([("error", kit.text(message))])
         kit.Outcome.Done { out: "${kit.dumps(d)}\n", code: 1 }
     } else {
-        kit.Outcome.Done { err: skin_error("$what: $message", colored), code: 1 }
+        human_err(skin_error("$what: $message", colored))
     }
 }
 
@@ -327,7 +337,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                     out.push(skin_status(d.keys[i], kit.show(d.values[i]), colored))
                 }
             }
-            kit.Outcome.Done { out: out }
+            human(out)
         },
         "issue list" => {
             let d = kit.Dict.new()
@@ -347,7 +357,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to list issues", colored),
             }
             if as_json { return json_out(issues) }
-            if !issues.truthy() { return kit.Outcome.Done { out: skin_info("No issues found.", colored) } }
+            if !issues.truthy() { return human(skin_info("No issues found.", colored)) }
             let rows: Vec<Vec<str>> = []
             for item in kit.each(issues)? {
                 rows.push([
@@ -357,7 +367,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                     text_at(item, "priority", "")?,
                 ])
             }
-            kit.Outcome.Done { out: skin_table(["ID", "Title", "Status", "Priority"], rows, colored) }
+            human(skin_table(["ID", "Title", "Status", "Priority"], rows, colored))
         },
         "issue create" => {
             let title = inv.text("title")
@@ -370,7 +380,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             }
             if as_json { return json_out(result) }
             let id = kit.show(kit.get(result, "id", kit.text("unknown"))?)
-            kit.Outcome.Done { out: skin_success("Issue created: $id", colored) }
+            human(skin_success("Issue created: $id", colored))
         },
         "issue move" => {
             let issue_id = inv.text("issue_id")
@@ -381,7 +391,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to move issue", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} moved to $column", colored) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} moved to $column", colored))
         },
         "issue status" => {
             let issue_id = inv.text("issue_id")
@@ -392,7 +402,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to update status", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} status set to $new_status", colored) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} status set to $new_status", colored))
         },
         "issue delete" => {
             let issue_id = inv.text("issue_id")
@@ -401,7 +411,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to delete issue", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Issue ${kit.first_chars(issue_id, 8)} deleted", colored) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} deleted", colored))
         },
         "agent list" => {
             let agents = match (try list_agents()) {
@@ -409,12 +419,12 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to list agents", colored),
             }
             if as_json { return json_out(agents) }
-            if !agents.truthy() { return kit.Outcome.Done { out: skin_info("No agents found.", colored) } }
+            if !agents.truthy() { return human(skin_info("No agents found.", colored)) }
             let rows: Vec<Vec<str>> = []
             for a in kit.each(agents)? {
                 rows.push([text_at(a, "name", "")?, text_at(a, "label", "")?, text_at(a, "status", "")?])
             }
-            kit.Outcome.Done { out: skin_table(["Name", "Label", "Status"], rows, colored) }
+            human(skin_table(["Name", "Label", "Status"], rows, colored))
         },
         "pipeline start" => {
             let issue_id = inv.text("issue_id")
@@ -425,7 +435,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to start pipeline", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Pipeline started for ${kit.first_chars(issue_id, 8)} (mode: $mode)", colored) }
+            human(skin_success("Pipeline started for ${kit.first_chars(issue_id, 8)} (mode: $mode)", colored))
         },
         "pipeline status" => {
             let issue_id = inv.text("issue_id")
@@ -439,7 +449,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
             let status = kit.show(kit.get(result, "status", kit.text("unknown"))?)
             let mode = kit.show(kit.get(result, "mode", kit.text("unknown"))?)
             let pairs: Vec<(str, str)> = [("Issue", iid), ("Stage", stage), ("Status", status), ("Mode", mode)]
-            kit.Outcome.Done { out: skin_status_block(pairs, "Pipeline Status", colored) }
+            human(skin_status_block(pairs, "Pipeline Status", colored))
         },
         "pipeline resume" => {
             let issue_id = inv.text("issue_id")
@@ -448,7 +458,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to resume pipeline", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Pipeline resumed for ${kit.first_chars(issue_id, 8)}", colored) }
+            human(skin_success("Pipeline resumed for ${kit.first_chars(issue_id, 8)}", colored))
         },
         "pipeline stop" => {
             let issue_id = inv.text("issue_id")
@@ -457,7 +467,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to stop pipeline", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Pipeline stopped for ${kit.first_chars(issue_id, 8)}", colored) }
+            human(skin_success("Pipeline stopped for ${kit.first_chars(issue_id, 8)}", colored))
         },
         "scheduler list" => {
             let schedules = match (try list_schedules()) {
@@ -465,7 +475,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to list schedules", colored),
             }
             if as_json { return json_out(schedules) }
-            if !schedules.truthy() { return kit.Outcome.Done { out: skin_info("No schedules configured.", colored) } }
+            if !schedules.truthy() { return human(skin_info("No schedules configured.", colored)) }
             let rows: Vec<Vec<str>> = []
             for s in kit.each(schedules)? {
                 rows.push([
@@ -475,7 +485,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                     text_at(s, "enabled", "")?,
                 ])
             }
-            kit.Outcome.Done { out: skin_table(["ID", "Name", "Cron", "Enabled"], rows, colored) }
+            human(skin_table(["ID", "Name", "Cron", "Enabled"], rows, colored))
         },
         "scheduler add" => {
             let name = inv.text("name")
@@ -492,7 +502,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to add schedule", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Schedule '$name' added", colored) }
+            human(skin_success("Schedule '$name' added", colored))
         },
         "scheduler sync" => {
             let schedule_id = inv.text("schedule_id")
@@ -501,7 +511,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to sync schedule", colored),
             }
             if as_json { return json_out(result) }
-            kit.Outcome.Done { out: skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored) }
+            human(skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored))
         },
         "activity list" => {
             let limit = match inv.opt_int("limit") { .Some(n) => n, .None => 20 }
@@ -510,7 +520,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 .Err(e) => return err_out(e.message, as_json, "Failed to list activity", colored),
             }
             if as_json { return json_out(activities) }
-            if !activities.truthy() { return kit.Outcome.Done { out: skin_info("No activity found.", colored) } }
+            if !activities.truthy() { return human(skin_info("No activity found.", colored)) }
             let rows: Vec<Vec<str>> = []
             for a in kit.each(activities)? {
                 let ts = kit.first_chars(text_at(a, "timestamp", "")?, 19)
@@ -519,7 +529,7 @@ fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs {
                 let detail = kit.first_chars(kit.show(kit.get(a, "detail", msg)?), 50)
                 rows.push([ts, kind, detail])
             }
-            kit.Outcome.Done { out: skin_table(["Time", "Type", "Detail"], rows, colored) }
+            human(skin_table(["Time", "Type", "Detail"], rows, colored))
         },
         "" => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
         _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
