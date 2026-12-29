@@ -3,14 +3,21 @@
 import json
 
 def interactive_not_ported(prog):
-    """Python opens its REPL and leaves 0 (with stdin closed, it prints its banner and Goodbye!); Blood refuses
-    with kit.no_repl and leaves 2, writes nothing on stdout, and doesn't have a `repl` command any more."""
+    """Python opens its REPL: with stdin at /dev/null, on Linux it prints its banner and Goodbye! and leaves 0; on
+    macOS prompt_toolkit crashes in selectors.register, so the banner is printed and it leaves 1 with that OSError.
+    Blood refuses with kit.no_repl and leaves 2, writes nothing on stdout, and doesn't have a `repl` command any more."""
     refusal = f"Error: interactive mode is not available in this build. Run '{prog} --help' for the commands.\n"
+    warning = "Warning: Input is not a terminal (fd=0).\n"
+    macos_crash = "CRASH OSError: [Errno 22] Invalid argument\n"
+    def python_ok(code, out, err):
+        banner = "cli-anything" in out and "Type help for commands, quit to exit" in out
+        if code == 0 and banner and "Goodbye!" in out and err in ("", warning): return True
+        return code == 1 and banner and "Goodbye!" not in out and err == macos_crash
     def check(python, blood):
         (pl, pf), (bl, bf) = python, blood
         if len(pl) != len(bl) or pf != bf: return False
-        for (pargs, pcode, pout, _), (bargs, bcode, bout, berr) in zip(pl, bl):
-            if pargs != bargs or pcode != 0 or "Goodbye!" not in pout or not pout.strip(): return False
+        for (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) in zip(pl, bl):
+            if pargs != bargs or not python_ok(pcode, pout, perr): return False
             if bcode != 2 or bout != "": return False
             if bargs and bargs[-1] == "repl":
                 if f"No such command 'repl'" not in berr: return False
