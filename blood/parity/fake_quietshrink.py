@@ -2,7 +2,9 @@
 
 Environment (raw bytes, so cut UTF-8 can reach the harness):
   QS_OUT, QS_ERR, QS_EXIT   what the program writes to stdout/stderr and exits with; unset means the role's default
-  QS_OP=sleep               sleeps instead of answering; writes its pid to QS_MARKER, ignores SIGINT with QS_IGNORE_INT
+  QS_OP=sleep|close         sleeps instead of answering (close also closes stdout); writes its pid to QS_MARKER,
+                            ignores SIGINT with QS_IGNORE_INT, or catches it with QS_TRAP_INT: sleeps QS_SIGINT_CLEANUP
+                            seconds (0.1 default), writes QS_CLEANUP_MARKER and exits 0
   QS_READ_STDIN             the quietshrink role reads stdin and adds {"stdin": hex} to its JSON answer
   QS_WEIRD                  the quietshrink role adds {"weird": hex of QS_WEIRD} to its JSON answer
 """
@@ -21,12 +23,23 @@ def has_env(name):
 
 
 def run(role, args):
-    if envb("QS_OP").decode("utf8", "replace") == "sleep":
+    op = envb("QS_OP").decode("utf8", "replace")
+    if op in ("sleep", "close"):
         marker = envb("QS_MARKER")
         if marker:
             pathlib.Path(os.fsdecode(marker)).write_bytes(str(os.getpid()).encode())
         if envb("QS_IGNORE_INT"):
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+        elif envb("QS_TRAP_INT"):
+            def caught(signum, frame):
+                time.sleep(float(envb("QS_SIGINT_CLEANUP", b"0.1") or b"0.1"))
+                cleaned = envb("QS_CLEANUP_MARKER")
+                if cleaned:
+                    pathlib.Path(os.fsdecode(cleaned)).write_bytes(b"cleaned\n")
+                os._exit(0)
+            signal.signal(signal.SIGINT, caught)
+        if op == "close":
+            os.close(1)
         time.sleep(float(envb("QS_SLEEP", b"30") or b"30"))
         os._exit(0)
 

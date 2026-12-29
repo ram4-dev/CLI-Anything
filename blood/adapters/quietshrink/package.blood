@@ -2,6 +2,7 @@ Package {
     name: "quietshrink"
     version: "1.0.0"
     entry: "quietshrink.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
     ]

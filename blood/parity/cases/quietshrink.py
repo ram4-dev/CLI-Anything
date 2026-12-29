@@ -335,6 +335,97 @@ USAGE_OVERWRITE = ("Usage: cli-anything-quietshrink compress [OPTIONS] INPUT_PAT
                    "Try 'cli-anything-quietshrink compress --help' for help.\n\n"
                    "Error: No such option: --overwrite\n")
 
+CTRL_GROUP_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+proc = subprocess.Popen([__RUN__, "compress", "in.mov", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path("started").exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path("started").read_text())
+os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+alive = True
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        alive = False
+Path("started").unlink()
+Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive_child={alive}\n")
+"""
+CTRL_GROUP = CTRL_GROUP_SRC.replace("__RUN__", repr(str(RUN)))
+
+TERM_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+sig = int(sys.argv[1]); marker = sys.argv[2]; outname = sys.argv[3]; args = sys.argv[4:]
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path(marker).exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path(marker).read_text())
+os.kill(proc.pid, sig)
+try:
+    proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        break
+left = sorted(p.name for p in Path(os.environ["TMPDIR"]).glob("cli-anything-quietshrink-*.err"))
+Path(outname).write_text(f"rc={proc.returncode}\nleft={left}\n")
+Path(marker).unlink()
+"""
+TERM = TERM_SRC.replace("__RUN__", repr(str(RUN)))
+CASES.append(("ctrl-c aborts after stdout closes", [
+    ("write", "in.mov", "x\n"), ("write", "ctrl_group.py", CTRL_GROUP),
+    ("env", {"QS_OP": "close", "QS_MARKER": "started", "QS_SLEEP": "30", "QS_IGNORE_INT": "1"}),
+    ("sh", f'"{sys.executable}" ctrl_group.py closed.txt'),
+]))
+CASES.append(("ctrl-c gives the child its 0.25 s grace", [
+    ("write", "in.mov", "x\n"), ("write", "ctrl_group.py", CTRL_GROUP),
+    ("env", {"QS_OP": "sleep", "QS_MARKER": "started", "QS_SLEEP": "30", "QS_IGNORE_INT": "", "QS_TRAP_INT": "1",
+             "QS_SIGINT_CLEANUP": "0.1", "QS_CLEANUP_MARKER": "cleaned.txt"}),
+    ("sh", f'"{sys.executable}" ctrl_group.py grace.txt'),
+]))
+CASES.append(("terminate and hangup leave no stderr temp file", [
+    ("write", "in.mov", "x\n"), ("write", "term.py", TERM),
+    ("env", {"QS_OP": "sleep", "QS_MARKER": "started-term", "QS_SLEEP": "30", "QS_IGNORE_INT": "1", "QS_TRAP_INT": ""}),
+    ("sh", f'"{sys.executable}" term.py 15 started-term term.txt compress in.mov --json'),
+    ("env", {"QS_MARKER": "started-hup"}),
+    ("sh", f'"{sys.executable}" term.py 1 started-hup hup.txt probe in.mov --json'),
+    ("env", {"QS_MARKER": "started-doc"}),
+    ("sh", f'"{sys.executable}" term.py 15 started-doc doc.txt doctor --json'),
+]))
+
 CASES.append(("compress refuses an existing output", [
     ("write", "in.mov", "x\n"), ("write", "keep.mov", "k\n"), ("write", "in_compressed.mov", "c\n"),
     ("write", "dir/in.mov", "d\n"), ("write", "dir/in_compressed.mov", "e\n"),

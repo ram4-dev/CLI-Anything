@@ -32,9 +32,13 @@
   started through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, so non-UTF-8 environment values reach
   it byte for byte. `std.sys.Command.env` (text only) is not used.
 - stdin is inherited; stdout is a pipe and stderr a private `0600` temp file in `TMPDIR` (falling back to `/tmp`),
-  removed before returning, so neither stream can deadlock the other.
-- Ctrl-C: a signal watcher for SIGINT kills the child with SIGKILL by its pid, reaps it, removes the temp file and
-  prints `\nAborted!\n` on stderr with exit 1, as Click does around `subprocess.run`.
+  so neither stream can deadlock the other. The temp file is opened `O_EXCL` for reading and writing, unlinked as
+  soon as the child starts, and read through the descriptor the parent keeps open; a SIGTERM or SIGHUP sent to
+  the wrapper while the child runs leaves no `cli-anything-quietshrink-*.err` file (only a signal in the instant
+  between creating the file and starting the child can leave one).
+- Ctrl-C: a signal watcher for SIGINT aborts even after the child closed stdout (the wrapper waits for the child's
+  exit polling signals every 10 ms). On SIGINT the wrapper gives the child up to 0.25 s to finish (like Python's
+  `subprocess.run`), then kills it with SIGKILL by its pid, reaps it and prints `\nAborted!\n` on stderr with exit 1.
 - stdout and stderr are decoded strictly as UTF-8 with CPython's `UnicodeDecodeError` words (`byte 0x.. in
   position ..` / `bytes in position a-b: invalid start byte | invalid continuation byte | unexpected end of
   data`), stdout before stderr, then CRLF and CR become LF.
