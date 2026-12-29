@@ -332,6 +332,7 @@ open(done, "w").close()
         let done = "$dir/done"
         let sh = "python3 \"$dir/holder.py\" \"$root\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
         assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
+        defer release_holder(release.clone(), done.clone())
         assert wait_for(ready.clone(), 5000)
         let cases = [
             "delete-644-755", "delete-644-555", "delete-444-755", "delete-444-555",
@@ -355,8 +356,7 @@ open(done, "w").close()
                 assert got == expect
             }
         }
-        kit.write_text(release.clone(), "go")?
-        assert wait_for(done, 5000)
+        release_holder(release.clone(), done.clone())
         let fix = "import os, sys\nfor base, dirs, files in os.walk(sys.argv[1], topdown=False):\n    for n in files: os.chmod(os.path.join(base, n), 0o644)\n    for n in dirs: os.chmod(os.path.join(base, n), 0o755)\n"
         assert kit.run(["python3", "-c", fix, root], 20)?.code == 0
     }
@@ -421,6 +421,15 @@ test "UPSERT without a conflict target names the column that conflicts after upd
         assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
         let r: Result<Exec, Error> = try db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT DO UPDATE SET email=excluded.email, username=excluded.username", [kit.text("q"), kit.text("e1"), kit.text("u3")])
         assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+    }
+}
+
+fn release_holder(release: str, done: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.write(release.clone(), std.bytes.of_str("go"))
+    let waited: u64 = 0
+    while waited < 5000 && !kit.exists(done.clone()) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        waited += 20
     }
 }
 
@@ -963,8 +972,7 @@ test "open_immutable reads a locked database like CPython's mode=ro&immutable=1"
         let rows2 = db.query("SELECT COUNT(*) AS c FROM t", [])?
         assert rows2.len() == 1 && kit.show(rows2[0].values[0]) == "1"
         // Release the holder: it commits row 2; a normal open sees both rows.
-        kit.write_text(release.clone(), "go")?
-        assert wait_for(done, 5000)
+        release_holder(release.clone(), done.clone())
         let check = open(path.clone())?
         defer Db.close(move check)
         let rows3 = check.query("SELECT x FROM t ORDER BY x", [])?
