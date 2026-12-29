@@ -222,6 +222,13 @@ CASES = [
         step for d in DURATIONS for step in [("env", {"QS_OUT": canned(format={"duration": d})}), ["probe", "rec.mov", "--json"]]
     ] + [
         ("env", {"QS_OUT": canned(format={"duration": "0.125"})}), ["probe", "rec.mov"],
+        ("write", "mkfiles.py", "import pathlib\nfor n, k in (('s1.mov', 5243), ('s2.mov', 5242), ('s3.mov', 15729), ('s4.mov', 15728)):\n    with open(n, 'wb') as f:\n        f.truncate(k)\n"),
+        ("sh", f'"{sys.executable}" mkfiles.py'),
+        ("env", {"QS_OUT": canned()}), ["probe", "s1.mov", "--json"], ["probe", "s2.mov", "--json"], ["probe", "s3.mov", "--json"], ["probe", "s4.mov", "--json"],
+        ("write", "rmfiles.py", "import os\nfor n in ('s1.mov', 's2.mov', 's3.mov', 's4.mov', 'mkfiles.py'):\n    os.unlink(n)\n"),
+        ("sh", f'"{sys.executable}" rmfiles.py'),
+        ("env", {"QS_OUT": canned(), "QS_UNLINK": "1"}), ["probe", "rec.mov"], ["probe", "./rec.mov", "--json"],
+        ("env", {"QS_UNLINK": ""}), ("write", "rec.mov", "x" * 1024),
         ("env", {"QS_OUT": canned(format={"duration": "N/A"})}), ["probe", "rec.mov"],
         ("env", {"QS_OUT": canned(format={"duration": None})}), ["probe", "rec.mov"],
         ("env", {"QS_OUT": canned(format={"duration": []})}), ["probe", "rec.mov"],

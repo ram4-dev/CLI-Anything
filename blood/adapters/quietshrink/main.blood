@@ -374,8 +374,45 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     }
 }
 
+fn option_like(s: str) -> bool { s.starts_with("-") && s.len() > 1 && s != "--" }
+
+/// Click handles `--version` and `--help` eagerly, in the order they appear, before it looks for a command or
+/// checks a subcommand's arguments; and after a leading `--` it parses the rest again when it looks like an
+/// option. 0 means let the common startup parse; 1 is the version; 2 is the root help.
+fn eager(args: Vec<str>) -> u8 {
+    let version_at: Option<u64> = .None
+    let help_at: Option<u64> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let a = args[at].clone()
+        if a == "--version" { if version_at is .None { version_at = .Some(at) }; at += 1; continue }
+        if a == "--help" { if help_at is .None { help_at = .Some(at) }; at += 1; continue }
+        if a == "--" {
+            if at + 1 < args.len() && option_like(args[at + 1].clone()) {
+                if version_at is .Some(v) { return if help_at is .Some(h) { if v < h { 1 } else { 2 } } else { 1 } }
+                if help_at is .Some(_) { return 2 }
+                return eager(args.slice(at + 1, args.len()))
+            }
+            break
+        }
+        if option_like(a) { return 0 }
+        break
+    }
+    if version_at is .Some(v) {
+        if help_at is .Some(h) { return if v < h { 1 } else { 2 } }
+        return 1
+    }
+    if help_at is .Some(_) { return 2 }
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        match eager(std.os.args()) {
+            1 => return kit.leave(kit.Exit { code: 0, out: "cli-anything-quietshrink, version $VERSION\n" }),
+            2 => return kit.leave(kit.Exit { code: 0, out: "${root_help()}\n" }),
+            _ => {},
+        }
         kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

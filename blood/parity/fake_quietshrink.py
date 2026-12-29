@@ -30,6 +30,12 @@ def run(role, args):
         time.sleep(float(envb("QS_SLEEP", b"30") or b"30"))
         os._exit(0)
 
+    if has_env("QS_UNLINK") and args:
+        try:
+            pathlib.Path(args[-1]).unlink()
+        except OSError:
+            pass
+
     if role == "ffprobe":
         want = ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate",
                 "-show_entries", "format=duration,bit_rate,size", "-of", "json"]
