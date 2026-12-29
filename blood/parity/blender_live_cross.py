@@ -5,8 +5,8 @@ Run with the isolated Python that has the harness in PYTHONPATH:
   tools/py.sh --pythonpath "$PWD/../blender/agent-harness" python parity/blender_live_cross.py
 
 A SIGKILL of this script (for example its memory or time cap) skips its cleanup: the `blender-live-cross-*`
-folder under TMPDIR (or the system temp folder) stays, and any poller it started may keep running. A SIGTERM
-cleans both. The script does not sweep folders left by earlier runs.
+folder under TMPDIR (or the system temp folder) stays, and any poller it started may keep running. SIGHUP,
+SIGINT and SIGTERM clean both. The script does not sweep folders left by earlier runs.
 """
 import concurrent.futures, glob, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
@@ -33,12 +33,20 @@ def cleanup_box():
     finally:
         shutil.rmtree(box, ignore_errors=True)
 
-def _on_term(signum, frame):
+_STOP_SIGNALS = [s for s in (getattr(signal, "SIGHUP", None), signal.SIGINT, signal.SIGTERM) if s is not None]
+
+def _on_signal(signum, frame):
+    for s in _STOP_SIGNALS:
+        try:
+            signal.signal(s, signal.SIG_IGN)
+        except Exception:
+            pass
     try:
         cleanup_box()
     finally:
         os._exit(128 + signum)
-signal.signal(signal.SIGTERM, _on_term)
+for _s in _STOP_SIGNALS:
+    signal.signal(_s, _on_signal)
 atexit.register(cleanup_box)
 
 def check(what, ok, detail=""):

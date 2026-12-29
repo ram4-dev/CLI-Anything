@@ -3,7 +3,7 @@
 
 Run with: tools/py.sh python parity/blender_trajectory_cross.py
 """
-import json, os, pathlib, shutil, subprocess, sys, tempfile, time
+import atexit, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOOD = ROOT / "dist" / "cli-anything-blender"
@@ -14,6 +14,36 @@ home = box / "home"; home.mkdir()
 work = box / "work"; work.mkdir()
 children = []
 failed = []
+_cleaned = False
+
+def cleanup_box():
+    global _cleaned
+    if _cleaned: return
+    _cleaned = True
+    try:
+        for c in children:
+            if c.poll() is None:
+                c.terminate()
+                try: c.wait(timeout=2)
+                except subprocess.TimeoutExpired: c.kill(); c.wait()
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+_STOP_SIGNALS = [s for s in (getattr(signal, "SIGHUP", None), signal.SIGINT, signal.SIGTERM) if s is not None]
+
+def _on_signal(signum, frame):
+    for s in _STOP_SIGNALS:
+        try:
+            signal.signal(s, signal.SIG_IGN)
+        except Exception:
+            pass
+    try:
+        cleanup_box()
+    finally:
+        os._exit(128 + signum)
+for _s in _STOP_SIGNALS:
+    signal.signal(_s, _on_signal)
+atexit.register(cleanup_box)
 
 CONTENTS = [
     ("no file", None),
@@ -187,10 +217,5 @@ try:
     for row in deltas:
         print(" -", " / ".join(row))
 finally:
-    for c in children:
-        if c.poll() is None:
-            c.terminate()
-            try: c.wait(timeout=2)
-            except subprocess.TimeoutExpired: c.kill(); c.wait()
-    shutil.rmtree(box, ignore_errors=True)
+    cleanup_box()
 sys.exit(bool(failed))

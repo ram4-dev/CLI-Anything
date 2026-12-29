@@ -4,8 +4,9 @@
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
 # ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs, its io checks included; it ends FAILED with its
 # name. The adapter runs in its own process group: on a timeout, after 10 s, the whole group is killed, and its temporary folder (TMPDIR /
-# verify-adapter-NAME-*) is removed. Ctrl-C, SIGTERM and SIGHUP to verify.sh (alone or its whole group) stop every
-# worker's group the same way and remove its folder. A worker killed with kill -9 is noticed by the parent, which
+# verify-adapter-NAME-*) is removed. The Blender cross scripts run the same way, each in its own group and temporary
+# folder, with the same deadline and cleanup. Ctrl-C, SIGTERM and SIGHUP to verify.sh (alone or its whole group) stop
+# every worker's group the same way and remove its folder. A worker killed with kill -9 is noticed by the parent, which
 # still kills what is left of its group and removes its folder; if verify.sh itself is killed with kill -9, nothing
 # can: the processes and folders of its adapters stay.
 set -euo pipefail
@@ -33,6 +34,12 @@ run_adapter() {
   echo "$f" > "dist/$n.fail"
 }
 if [ "$mode" = "__adapter" ]; then run_adapter "$@"; exit 0; fi
+if [ "$mode" = "__cross" ]; then
+  n="$2"; script="$3"; adir="$4"
+  mkdir -p dist
+  export TMPDIR="$adir"
+  exec tools/py.sh python "parity/$script" > "dist/$n.log" 2>&1
+fi
 if [ "$mode" = "__names" ]; then shift; fi
 
 # BASE may not exist (a push that creates the branch, a force-push): then there is no base to diff
@@ -184,6 +191,35 @@ terminate_group() {
   done
 }
 
+# Runs one Blender cross script like an adapter: its own process group, deadline and temporary folder, tracked in
+# slot 0 so the traps and timeouts stop it and remove its folder too.
+run_cross() {
+  local n="$1" script="$2" adir pid rc=0
+  adir="$(mktemp -d "$tmp_root/verify-adapter-$n-XXXXXX")"
+  adir="$(cd "$adir" && pwd -P)"
+  slot_n[0]="$n"; slot_pid[0]=""; slot_adir[0]="$adir"; slot_deadline[0]=$(( $(date +%s) + ADAPTER_TIMEOUT ))
+  set -m
+  "$BASH" "$self" __cross "$n" "$script" "$adir" &
+  pid=$!
+  set +m
+  slot_pid[0]="$pid"
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$(date +%s)" -ge "${slot_deadline[0]}" ]; then
+      terminate_group "$pid" 50
+      wait "$pid" 2>/dev/null || true
+      remove_adir "$adir"
+      slot_n[0]=""; slot_pid[0]=""; slot_adir[0]=""; slot_deadline[0]=0
+      return 124
+    fi
+    sleep 0.2
+  done
+  rc=0; wait "$pid" || rc=$?
+  terminate_group "$pid" 25
+  remove_adir "$adir"
+  slot_n[0]=""; slot_pid[0]=""; slot_adir[0]=""; slot_deadline[0]=0
+  return "$rc"
+}
+
 slot_n=(); slot_pid=(); slot_adir=(); slot_deadline=()
 for ((s = 0; s < outer; s++)); do
   slot_n[$s]=""; slot_pid[$s]=""; slot_adir[$s]=""; slot_deadline[$s]=0
@@ -289,12 +325,23 @@ for n in "$@"; do
     echo "FAILED: $n"; fail=1
   fi
 done
-if printf '%s\n' "$@" | grep -qx blender; then
+if printf '%s
+' "$@" | grep -qx blender; then
   echo "== blender cross"
-  tools/py.sh python parity/blender_live_cross.py > dist/blender_live_cross.log 2>&1 || { fail=1; echo "blender live cross FAILED"; tail -40 dist/blender_live_cross.log; }
-  grep -E '^[✔✖]' dist/blender_live_cross.log || true
-  tools/py.sh python parity/blender_trajectory_cross.py > dist/blender_trajectory_cross.log 2>&1 || { fail=1; echo "blender trajectory cross FAILED"; tail -40 dist/blender_trajectory_cross.log; }
-  grep -E '^[✖]|^Differences|^ - ' dist/blender_trajectory_cross.log | head -40 || true
+  for cross in blender_live_cross:"blender live cross" blender_trajectory_cross:"blender trajectory cross"; do
+    cname="${cross%%:*}"; clabel="${cross#*:}"
+    crc=0
+    run_cross "$cname" "$cname.py" || crc=$?
+    if [ "$crc" = 124 ]; then
+      fail=1; echo "$clabel FAILED (timed out after ${ADAPTER_TIMEOUT}s)"; tail -40 "dist/$cname.log" || true
+    elif [ "$crc" != 0 ]; then
+      fail=1; echo "$clabel FAILED"; tail -40 "dist/$cname.log" || true
+    fi
+    case "$cname" in
+      blender_live_cross) grep -E '^[✔✖]' "dist/$cname.log" || true ;;
+      *) grep -E '^[✖]|^Differences|^ - ' "dist/$cname.log" | head -40 || true ;;
+    esac
+  done
 fi
 if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
   echo "== io"

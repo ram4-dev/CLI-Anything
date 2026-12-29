@@ -87,6 +87,17 @@ case "$script" in
   *tools/check_sort.py) echo "11891/11891 identical" ;;
   *tools/check_errors.py) echo "78 classes, 632 Naming.label" ;;
   *parity/net_parity.py) echo "net scenarios ok" ;;
+  *parity/blender_live_cross.py|*parity/blender_trajectory_cross.py)
+    cname="$(basename "$script" .py)"
+    if [ -f "$ctl/cross_hang" ] && grep -qxF "$cname" "$ctl/cross_hang"; then
+      mkdir -p "${TMPDIR:?}/blender-cross-left"
+      /bin/sh -c 'sleep 300 & c=$!; printf "%s %s %s\n" "$1" "$$" "$c" > "$2"; wait "$c"' sh "$$" "$ctl/pids-$cname" &
+      wait $!
+    else
+      echo "✔ $cname fake cross"
+      exit 0
+    fi
+    ;;
   *io_test.py)
     n="${1:-}"
     mkdir -p "$ctl"
@@ -108,7 +119,7 @@ case "$script" in
 esac
 EOF
 chmod +x "$blood/tools/py.sh"
-for name in zzhang zzok zzio zzold zztail; do
+for name in zzhang zzok zzio zzold zztail blender; do
   mkdir -p "$blood/adapters/$name"
   printf 'spec\n' > "$blood/adapters/$name/spec.blood"
   printf '# %s\n' "$name" > "$blood/adapters/$name/NOTES.md"
@@ -284,4 +295,76 @@ else
   fi
 fi
 
-[ $fail = 0 ] && echo "✔ verify.sh stops its adapters on signals, cuts hung io checks and does not reuse old binaries" || exit 1
+# 5. Blender cross scripts run in their own process group, with the same deadline and cleanup, and stop on signals.
+for script in blender_live_cross blender_trajectory_cross; do
+  for spec in INT:pid INT:group TERM:pid TERM:group HUP:pid HUP:group; do
+    sig="${spec%%:*}"; mode="${spec#*:}"
+    label="cross-$script-$sig-$mode"
+    ctl="$box/ctl-$label"; rtmp="$box/tmp-$label"; rlog="$box/log-$label"
+    mkdir -p "$ctl" "$rtmp"; printf '%s\n' "$script" > "$ctl/cross_hang"
+    env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=30 JOBS=1 \
+      python3 -c "$launcher" "$BASH" "$blood/verify.sh" blender > "$rlog" 2>&1 &
+    vpid=$!
+    if ! wait_file "$ctl/pids-$script" 15; then
+      bad "$label: cross script did not start"
+      stop_launched "$vpid" ""
+      continue
+    fi
+    read -r worker wrapper child < "$ctl/pids-$script"
+    start=$SECONDS
+    if [ "$mode" = pid ]; then kill -s "$sig" "$vpid" 2>/dev/null || true
+    else kill -s "$sig" -- "-$vpid" 2>/dev/null || true; fi
+    deadline=$(( SECONDS + 6 )); gone=0
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
+      sleep 0.1
+    done
+    if [ "$gone" != 1 ]; then
+      bad "$label: verify.sh still running after 6 s"
+      stop_launched "$vpid" "$worker" "$wrapper" "$child"
+      continue
+    fi
+    rc=0; wait "$vpid" || rc=$?
+    elapsed=$(( SECONDS - start ))
+    left=""
+    if ! wait_gone "$worker" "$wrapper" "$child"; then left="$worker $wrapper $child"; fi
+    folders="$(find "$rtmp" -maxdepth 2 \( -name 'verify-adapter-*' -o -name 'blender-cross-left' \) 2>/dev/null || true)"
+    if [ "$rc" != 0 ] && [ -z "$left" ] && [ -z "$folders" ] && [ "$elapsed" -le 6 ]; then
+      ok "$label: verify.sh exited $rc in ${elapsed}s, no processes or folders left"
+    else
+      bad "$label: rc=$rc elapsed=${elapsed}s left='${left}' folders='${folders}'"
+      stop_launched "" "$worker" "$wrapper" "$child"
+    fi
+  done
+done
+
+# A hanging cross script is cut by ADAPTER_TIMEOUT like an adapter, leaving no process or folder.
+ctl="$box/ctl-cross-timeout"; rtmp="$box/tmp-cross-timeout"; rlog="$box/log-cross-timeout"
+mkdir -p "$ctl" "$rtmp"; printf 'blender_live_cross\n' > "$ctl/cross_hang"
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=2 JOBS=1 \
+  python3 -c "$launcher" "$BASH" "$blood/verify.sh" blender > "$rlog" 2>&1 &
+vpid=$!
+deadline=$(( SECONDS + 15 )); gone=0
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
+  sleep 0.1
+done
+if [ "$gone" != 1 ]; then
+  bad "cross timeout: verify.sh still running after 15 s"
+  stop_launched "$vpid" ""
+else
+  rc=0; wait "$vpid" || rc=$?
+  worker=""; wrapper=""; child=""
+  if [ -f "$ctl/pids-blender_live_cross" ]; then read -r worker wrapper child < "$ctl/pids-blender_live_cross"; fi
+  left=""
+  if [ -n "$worker" ] && ! wait_gone "$worker" "$wrapper" "$child"; then left="$worker $wrapper $child"; fi
+  folders="$(find "$rtmp" -maxdepth 2 \( -name 'verify-adapter-*' -o -name 'blender-cross-left' \) 2>/dev/null || true)"
+  if [ "$rc" != 0 ] && grep -q 'blender live cross FAILED (timed out after 2s)' "$rlog" && [ -z "$left" ] && [ -z "$folders" ]; then
+    ok "cross timeout: blender live cross FAILED with its name, no processes or folders left"
+  else
+    bad "cross timeout: rc=$rc left='${left}' folders='${folders}' log='$(tail -n 5 "$rlog" | tr '\n' ' ')'"
+    if [ -n "$worker" ]; then stop_launched "" "$worker" "$wrapper" "$child"; fi
+  fi
+fi
+
+[ $fail = 0 ] && echo "✔ verify.sh stops its adapters and cross scripts on signals, cuts hung checks and does not reuse old binaries" || exit 1
