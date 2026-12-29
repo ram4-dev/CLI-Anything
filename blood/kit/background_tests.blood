@@ -95,7 +95,7 @@ test "a command line naming this session is a poller; another folder or a simila
         make_dirs(mine)?
         make_dirs(other)?
         let fake = "$dir/cli-anything-blender"
-        write_text(fake, "#!/bin/sh\nsleep 30\n")?
+        write_text(fake, "#!/bin/sh\nmkfifo \"$$0.pipe.$$$$\" || exit 1\nexec /bin/sh -c 'exec 3<>\"$$1\"; read x <&3' sh \"$$0.pipe.$$$$\" \"$$@\"\n")?
         let fd = std.sys.Fs.open(fake, .Read)?
         defer { std.sys.Fs.close_quiet(move fd) }
         std.sys.set_file_mode(fd, 0o755)?
