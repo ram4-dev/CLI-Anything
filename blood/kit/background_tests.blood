@@ -131,26 +131,68 @@ test "a command line naming this session is a poller; another folder or a simila
     }
 }
 
+test "a poller is recognized by its session folder resolved, or by its text when it can't be" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-dir-${uuid_hex()?}"
+        make_dirs("$dir/real/mine")?
+        make_dirs("$dir/real/sub")?
+        make_dirs("$dir/gone")?
+        defer bg_discard(dir)
+        std.sys.Fs.symlink("$dir/real/mine", "$dir/link") catch { e => fail std.sys.io(e.kind, e.path) }
+        let fake = "$dir/fake"
+        write_text(fake, "#!/bin/sh\ncd \"$$1\" || exit 1\nexec /bin/sh -c '${WATCH}' sh \"$$2\" preview live monitor --session-dir \"$$3\"\n")?
+        let fd = std.sys.Fs.open(fake, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let parent = "${std.sys.Process.pid()}"
+        let exact = launch([fake.clone(), "$dir", parent.clone(), "$dir/real/mine"], .Null, .Null)?
+        defer { let c = exact.clone(); quiet_stop(c) }
+        let linked = launch([fake.clone(), "$dir", parent.clone(), "$dir/link"], .Null, .Null)?
+        defer { let c = linked.clone(); quiet_stop(c) }
+        let dotted = launch([fake.clone(), "$dir", parent.clone(), "$dir/real/sub/../mine/"], .Null, .Null)?
+        defer { let c = dotted.clone(); quiet_stop(c) }
+        let relative = launch([fake.clone(), "$dir/real", parent.clone(), "mine"], .Null, .Null)?
+        defer { let c = relative.clone(); quiet_stop(c) }
+        let gone = launch([fake.clone(), "$dir", parent.clone(), "$dir/gone"], .Null, .Null)?
+        defer { let c = gone.clone(); quiet_stop(c) }
+        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Fs.remove("$dir/gone")?
+        assert is_poller_for(linked.pid, "$dir/real/mine")
+        assert is_poller_for(exact.pid, "$dir/link")
+        assert is_poller_for(relative.pid, "$dir/link")
+        assert is_poller_for(dotted.pid, "$dir/real/mine")
+        assert is_poller_for(exact.pid, "$dir/real/sub/../mine/")
+        assert !is_poller_for(exact.pid, "$dir/real/other")
+        assert is_poller_for(gone.pid, "$dir/gone")
+        assert !is_poller_for(gone.pid, "$dir/gone/")
+        let stopped = stop_poller_for(linked.pid, "$dir/real/mine")?
+        assert stopped && Child.wait_gone(linked, 2000)
+        for c in [exact.clone(), dotted.clone(), relative.clone(), gone.clone()] { quiet_stop(c) }
+    }
+}
+
 test "the poller text check matches the folder and refuses what it can't tell apart" {
-    let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
-    let spaced = "Mis Proyectos"
-    let doubled = "Mis  Proyectos"
-    let broken = "Mis\nProyectos"
-    let quoted = "Mis \"Proyectos\""
-    let accented = "Mís Proyéctos"
-    assert is_poller_text("$base$spaced", spaced)
-    assert is_poller_text("$base$doubled", doubled)
-    assert !is_poller_text("$base$broken", broken)
-    assert is_poller_text("$base$quoted", quoted)
-    assert is_poller_text("$base$accented", accented)
-    // Another folder that starts or ends like this one, or a shorter command line, is not matched.
-    assert !is_poller_text("$base${spaced}x", spaced)
-    assert !is_poller_text("$base/x/$spaced", spaced)
-    assert !is_poller_text("$base$spaced x", spaced)
-    assert !is_poller_text("$base", spaced)
-    // Leading or trailing spaces can't be told apart from the joining spaces of `ps`.
-    assert !is_poller_text("$base $spaced", " $spaced")
-    assert !is_poller_text("$base$spaced ", "$spaced ")
-    assert !is_poller_text("$base", "")
-    assert is_poller_text("$base$broken", broken) == false
+    provide { std.sys.Host } {
+        let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
+        let spaced = "Mis Proyectos"
+        let doubled = "Mis  Proyectos"
+        let broken = "Mis\nProyectos"
+        let quoted = "Mis \"Proyectos\""
+        let accented = "Mís Proyéctos"
+        assert is_poller_text("$base$spaced", spaced)
+        assert is_poller_text("$base$doubled", doubled)
+        assert !is_poller_text("$base$broken", broken)
+        assert is_poller_text("$base$quoted", quoted)
+        assert is_poller_text("$base$accented", accented)
+        // Another folder that starts or ends like this one, or a shorter command line, is not matched.
+        assert !is_poller_text("$base${spaced}x", spaced)
+        assert !is_poller_text("$base/x/$spaced", spaced)
+        assert !is_poller_text("$base$spaced x", spaced)
+        assert !is_poller_text("$base", spaced)
+        // Leading or trailing spaces can't be told apart from the joining spaces of `ps`.
+        assert !is_poller_text("$base $spaced", " $spaced")
+        assert !is_poller_text("$base$spaced ", "$spaced ")
+        assert !is_poller_text("$base", "")
+        assert is_poller_text("$base$broken", broken) == false
+    }
 }

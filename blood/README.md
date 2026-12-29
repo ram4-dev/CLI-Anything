@@ -20,12 +20,14 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | State | Record | `status` running | `live start` | `live stop` |
 |---|---|---|---|---|
-| `Ours` | `pid` alive and either its own marker (`process_start_pid` is that pid and `process_start` is its current start) or full command line ending `preview live monitor --session-dir <this folder>` | `true` | doesn't launch | signals it (checks command line again right before) |
+| `Ours` | `pid` alive and either its own marker (`process_start_pid` is that pid and `process_start` is its current start) or full command line ending `preview live monitor --session-dir <this folder>` (the folder resolved on both sides: links, `.`, `..`, trailing slash, relative against `/proc/<pid>/cwd`; exact text when either can't be resolved) | `true` | doesn't launch | signals it (checks command line again right before) |
 | `Unmarked` | `pid` alive without an own marker and not a poller of this session | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
 | `Reused` | own marker for that pid, but the process at the pid has another start and its command line doesn't name this folder | `false` | launches a new one | leaves it, no warning |
 | `Dead` | `pid` not alive | `false` | launches a new one | nothing |
 
 The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat writes both together with `pid`.
+The command-line check compares the options exactly and the session folder as a resolved folder, so a poller whose argv
+went through a link (a `.cli-anything` or `<root-dir>/blender` link, for example) is still this session's poller.
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` and the Python harness don't. Atomic file replacements in
 `kit` use `kit.write_new` (on `std.sys.AtomicFile`), which keeps the existing file's mode; `session.json` and
