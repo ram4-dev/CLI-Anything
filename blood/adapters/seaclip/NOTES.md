@@ -46,7 +46,7 @@ SeaClip-Lite from https://github.com/t4tarzan/seaclip-lite (commit 93e39a0) was 
 
 ## Tried with the stand-in (code at 93374ef)
 
-`parity/fake_seaclip.py` is an HTTP server with state (issues, pipelines, schedules) and mode prefixes for 500/404, bad JSON, odd responses, echo of query/body and slowness; the case also generates SQLite databases (`seed.db`, `empty.db`, `notables.db`, `nocol.db`, a text file and a directory as `SEACLIP_DB`). `blood/parity/run.sh seaclip` passed 13/13 cases, 272 commands compared; `tools/py_test.sh`-style io checks: `tools/py.sh python tools/io_test.py seaclip` passed 14 checks. A refused connection, missing file, directory, bad schema and unicode/emoji inputs are in those cases.
+`parity/fake_seaclip.py` is an HTTP server with state (issues, pipelines, schedules) and mode prefixes for 500/404, bad JSON, odd responses, echo of query/body and slowness; the case also generates SQLite databases (`seed.db`, `empty.db`, `notables.db`, `nocol.db`, a text file and a directory as `SEACLIP_DB`). `blood/parity/run.sh seaclip` passed 13/13 cases, 272 commands compared; `tools/py.sh python tools/io_test.py seaclip` passed 14 checks. A refused connection, missing file, directory, bad schema and unicode/emoji inputs are in those cases.
 
 ## Not tried
 
