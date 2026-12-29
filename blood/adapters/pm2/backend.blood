@@ -37,6 +37,97 @@ fn executable(path: str) -> bool needs { std.sys.Process } {
     match out.status { .Code { code } => code == 0, _ => false }
 }
 
+/// The first `want` bytes of a file, or fewer when it is shorter; `.None` when it can't be opened.
+pub fn read_head(path: str, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let opened: Option<u64> = try {
+        let fd = std.sys.Fs.open(path.clone(), .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let total: u64 = 0
+        while total < want {
+            let chunk = std.bytes.Bytes.with_capacity(want - total)
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+            total += n
+        }
+        .Some(total)
+    } catch { _ => .None }
+    if opened is .None { return .None }
+    .Some(out.into_vec())
+}
+
+/// A little-endian or big-endian 32-bit word of a file head.
+fn word(bytes: Vec<u8>, at: u64, le: bool) -> u64 {
+    if le { bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24) }
+    else { (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64() }
+}
+
+/// Whether a file with a Mach-O magic is shaped like one the kernel will load, from its header and the file size.
+/// `None` when the magic isn't a Mach-O one; otherwise `.Ok` for a plausible binary or `.Err(code)` with the errno
+/// the kernel gave: ENOEXEC (8) for a cut or inconsistent header, EBADMACHO (88) for a fat header that doesn't fit.
+fn macho_check(head: Vec<u8>, size: u64) -> Option<Result<(), i32>> {
+    let hex = std.text.to_hex(head.clone())
+    // Thin: 32/64-bit, either byte order. Header is 28 (32-bit) or 32 (64-bit) bytes; ncmds at 16, sizeofcmds at 20.
+    for (magic, hdr, le) in [("cffaedfe", 32u64, true), ("cefaedfe", 28u64, true), ("feedface", 28u64, false), ("feedfacf", 32u64, false)] {
+        if hex.starts_with(magic) {
+            if head.len() < hdr || size < hdr { return .Some(.Err(8)) }
+            let ncmds = word(head.clone(), 16, le)
+            let sizeofcmds = word(head.clone(), 20, le)
+            if sizeofcmds > size - hdr { return .Some(.Err(8)) }
+            if ncmds * 8 > sizeofcmds { return .Some(.Err(8)) }
+            return .Some(.Ok(()))
+        }
+    }
+    // Fat (universal): nfat_arch at 4; each arch is 20 (32-bit) or 32 (64-bit) bytes from byte 8.
+    for (magic, le, wide) in [("cafebabe", false, false), ("bebafeca", true, false), ("cafebabf", false, true), ("bfbafeca", true, true)] {
+        if hex.starts_with(magic) {
+            if head.len() < 8 { return .Some(.Err(8)) }
+            let n = word(head.clone(), 4, le)
+            let each: u64 = if wide { 32 } else { 20 }
+            if n < 1 || n > 64 || size < 8 + n * each { return .Some(.Err(88)) }
+            return .Some(.Ok(()))
+        }
+    }
+    .None
+}
+
+/// On macOS the kernel (and so std.sys's posix_spawnp, unlike Linux's) reads a file that starts with neither a
+/// Mach-O header nor `#!` as a shell script and runs it with /bin/sh: a broken pm2 exits 0 or 127 there, where
+/// CPython's subprocess raises OSError 8 Exec format error. Look at the head before spawning and refuse what exec
+/// would: anything that is neither a Mach-O nor a script with a runnable interpreter. `.None` lets the spawn answer.
+fn exec_refusal(path: str) -> Option<kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() { return .None }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))
+    let size: u64 = match st { .Some(s) => s.len, .None => return .None }
+    let head = match read_head(path.clone(), 512) { .Some(h) => h, .None => return .None }
+    match macho_check(head.clone(), size) {
+        .Some(.Ok(_)) => return .None,
+        .Some(.Err(code)) => return .Some(spawn_fail(.Other { code }, path.clone())),
+        .None => {}
+    }
+    let hex = std.text.to_hex(head.clone())
+    if !hex.starts_with("2321") { return .Some(spawn_fail(.Other { code: 8 }, path.clone())) }
+    // `#!`: the interpreter is the first word of the rest of the line, after spaces or tabs; none is ENOEXEC.
+    let line: Vec<u8> = []
+    for b in head[2..head.len()].clone() { if b == 10 { break } else { line.push(b) } }
+    let at: u64 = 0
+    while at < line.len() && (line[at] == 32 || line[at] == 9) { at += 1 }
+    let start = at
+    while at < line.len() && line[at] != 32 && line[at] != 9 { at += 1 }
+    if at == start { return .Some(spawn_fail(.Other { code: 8 }, path.clone())) }
+    let interp = try { std.text.from_utf8_slice(line[start..at].clone())? } catch { _ => "" }
+    if interp.is_empty() { return .Some(spawn_fail(.Other { code: 8 }, path.clone())) }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(interp.clone()))
+    if found is .Some(s) {
+        if !(s.kind is .Dir) && (s.mode & 0o111) != 0 && executable(interp.clone()) { return .None }
+        // There but not runnable for this user: CPython answers EACCES on the script (the kernel would run it).
+        return .Some(spawn_fail(.Denied, path.clone()))
+    }
+    // No interpreter there: the spawn raises NotFound, which run_pm2 answers like Python's FileNotFoundError.
+    .None
+}
+
 /// `shutil.which("pm2", path=augmented)`, except that an empty PATH entry is skipped: `shutil.which` reads it as
 /// the current folder, and an augmented PATH always ends with `:` when the PATH it starts from is empty. A file (or
 /// a link to one) that is not a folder and can be executed.
@@ -104,6 +195,7 @@ priv fn none_result(success: bool, returncode: i64, stdout: str, stderr: str) ->
 /// them: a failed result for the first two, an exception for the third.
 fn run_pm2(argv: Vec<str>, capture_json: bool, timeout: u64) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     let pm2 = pm2_bin()?
+    if exec_refusal(pm2.clone()) is .Some(f) { fail f }
     let full: Vec<str> = [pm2.clone()]
     for a in argv { full.push(a.clone()) }
     let cmd = std.sys.command(full[0])
@@ -197,7 +289,7 @@ fn spawn_fail(kind: std.sys.IoKind, pm2: str) -> kit.Fail {
     }
 }
 fn os_text(code: i32) -> str {
-    if code == 8 { "Exec format error".clone() } else if code == 13 { "Permission denied".clone() } else { std.sys.IoKind.message(.Other { code }) }
+    if code == 8 { "Exec format error".clone() } else if code == 13 { "Permission denied".clone() } else if code == 88 { "Malformed Mach-o file".clone() } else { std.sys.IoKind.message(.Other { code }) }
 }
 
 /// `pm2_describe(name)`: the first process whose name or pm_id matches, by text; None when there is none.

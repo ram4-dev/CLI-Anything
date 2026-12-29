@@ -23,6 +23,29 @@
 - An uncaught exception (pm2 missing, output that isn't UTF-8, a broken binary, pm2 too slow) prints Python's
   traceback on stderr and exits 1, also with `--json`: the harness has no `except`.
 
+## A binary that can't start on macOS
+
+**Cause.** std.sys's spawn is posix_spawnp, and macOS's posix_spawnp, unlike Linux's or CPython's fork+exec
+(`os.posix_spawn` from Python raises the same OSError 8), hands any file that starts with neither a Mach-O nor
+`#!` to `/bin/sh` as a fallback. A non-program `pm2` (a plain text file, an empty file, a cut Mach-O, a `#!`
+with no interpreter) is then "run" as a shell script: it exits 127 (or 0 for an empty file) instead of failing, so
+`run_bytes` reports a failed command and `process list` prints "No PM2 processes running." with exit 0. Small
+tests on this Mac: `blood/adapters/pm2/backend.blood`'s `read_head` saw `7f454c466a756e6b0a` in the `badelf`
+file, and `std.sys.run_bytes` still returned a status of code 127.
+
+**What this adapter does.** On macOS only, `exec_refusal` reads the first bytes before spawning: a Mach-O magic
+with a plausible header (or a fat header that fits the file) runs; a `#!` script whose interpreter exists and is
+runnable runs; everything else is refused with CPython's exception (`OSError: [Errno 8] Exec format error: ...`,
+`[Errno 88] Malformed Mach-o file` for a fat header that doesn't fit, `PermissionError` when the interpreter isn't
+executable).
+
+**Other adapters that launch programs.** In this repo the same `std.sys` spawn is reached by `kit.run` and direct
+`spawn_io`/`spawn_stdin` calls. `intelwatch` (`npx`, `spawn_io`), `openscreen` (`ffmpeg`/`ffprobe`, `kit.run`),
+`drawio` (`draw.io`, `kit.run`), `browser` (`npx`, `kit.run`) and `blender` (`blender`, `kit.run`) are built on
+them; `dify-workflow` is not in `blood/adapters/` on this branch. Not probed one by one on macOS: the mechanism is
+the same `posix_spawnp` in `std.sys`, so they have the same hole. The fix belongs in `std.sys` (or `kit.run`),
+which is shared.
+
 ## Tried on the real thing
 
 `pm2` 7.1.4 installed with `npm install --prefix` in a temporary folder, with its own `PM2_HOME` there and a

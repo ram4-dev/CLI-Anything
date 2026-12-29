@@ -22,12 +22,21 @@ for name, body, mode in (
     ("cut3", b'#!/bin/sh\nprintf "a\\341\\200"\n', 0o755),
     ("cut4", b'#!/bin/sh\nprintf "\\360\\237\\230"\n', 0o755),
     ("cutcont", b'#!/bin/sh\nprintf "\\341\\200x"\n', 0o755),
+    ("notaprog", b"just text\n", 0o755),
+    ("machojunk", b"\xcf\xfa\xed\xfejunk\n", 0o755),
+    ("fatjunk", b"\xca\xfe\xba\xbejunk\n", 0o755),
+    ("thin32cut", b"\xcd\xfa\xed\xfe" + b"\x00" * 12, 0o755),
+    ("emptypm2", b"", 0o755),
+    ("bang", b"#!\n", 0o755),
     ("silent", b"#!/bin/sh\nexit 0\n", 0o755),
     ("fails", b"#!/bin/sh\necho boom >&2\nexit 3\n", 0o755),
 ):
     (BIN / name).mkdir()
     (BIN / name / "pm2").write_bytes(body)
     (BIN / name / "pm2").chmod(mode)
+(BIN / "bangto").mkdir()
+(BIN / "bangto" / "pm2").write_bytes(b"#!" + str(BIN / "noexec" / "pm2").encode() + b"\necho hi\n")
+(BIN / "bangto" / "pm2").chmod(0o755)
 (BIN / "owner").mkdir()
 (BIN / "owner" / "pm2").write_text("#!/bin/sh\necho from-owner\n")
 (BIN / "owner" / "pm2").chmod(0o610)
@@ -137,6 +146,13 @@ CASES = [
     ("a pm2 cut in the middle of a character", [
         *[step for name in ("cut2", "cut3", "cut4", "cutcont") for step in (
             ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
+    ]),
+    ("a pm2 that isn't a program", [
+        *[step for name in ("notaprog", "emptypm2", "bang", "machojunk", "fatjunk", "thin32cut") for step in (
+            ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
+    ]),
+    ("a script whose interpreter isn't executable", [
+        ("env", {"PATH": f"{BIN}/bangto"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"],
     ]),
     ("a pm2 that says nothing or fails", [
         ("env", {"PATH": f"{BIN}/silent"}), *both("process", "list"), *both("system", "version"), *both("system", "save"),
