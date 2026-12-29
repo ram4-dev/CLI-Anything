@@ -135,6 +135,14 @@ CASES = [
         ("env", {"PATH": f"{BIN}/silent"}), *both("process", "list"), *both("system", "version"), *both("system", "save"),
         ("env", {"PATH": f"{BIN}/fails"}), *both("process", "list"), *both("lifecycle", "restart", "x"), *both("logs", "view", "x"), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
     ]),
+    ("an empty PATH entry does not run a program from the current folder", [
+        ("write", "pm2", '#!/bin/sh\necho from-cwd\n'), ("sh", "chmod 755 pm2"),
+        ("env", {"PATH": ""}), ["system", "version"], ["--json", "system", "version"],
+        ("env", {"PATH": ":"}), ["system", "version"], ["--json", "system", "version"],
+        ("env", {"PATH": f":{BIN}"}), ["system", "version"], ["--json", "system", "version"],
+        ("env", {"PATH": f"{BIN}:"}), ["system", "version"], ["--json", "system", "version"],
+        ("env", {"PATH": f"{BIN}:{BIN}/silent::"}), ["system", "version"],
+    ]),
     ("--describe", [["--describe"]]),
 ]
 
@@ -202,8 +210,54 @@ def empty_flush(python, blood):
             return False
     return True
 
+def empty_path_entry(python, blood):
+    """shutil.which reads an empty PATH entry as the current folder. _augmented_path always leaves the PATH it builds
+    with a trailing ':' (when PATH is empty), and Python's which then runs the pm2 of the folder the harness was called
+    from before any other. Blood skips empty entries: it runs only a pm2 that is in a named folder of PATH, or reports
+    pm2 missing. The case writes its own pm2 in the folder, which prints "from-cwd", so the answer says which program
+    ran: Python's "from-cwd", the stand-in's "5.4.2", or the missing-pm2 error.
+    Steps 0-1 (PATH ''), 2-3 (':') : Python ran the folder's pm2, Blood found none.
+    Steps 4-5 (':<BIN>')          : Python ran the folder's pm2, Blood skipped the empty entry and ran <BIN>'s pm2.
+    Steps 6-7 ('<BIN>:')          : both ran <BIN>'s pm2, the folder's pm2 ignored.
+    Step 8 ('<BIN>:<BIN>/silent::'): both ran <BIN>'s pm2, not the silent one nor the folder's."""
+    (plog, pfiles), (blog, bfiles) = python, blood
+    if len(plog) != 9 or len(blog) != 9 or pfiles != bfiles:
+        return False
+    missing = "RuntimeError: pm2 not found on this system. Install it with: npm install -g pm2\n"
+    cwd_json = '{\n  "version": "from-cwd"\n}\n'
+    fake_json = '{\n  "version": "5.4.2"\n}\n'
+    for i in range(9):
+        (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = plog[i], blog[i]
+        if pargs != bargs:
+            return False
+        want_json = i % 2 == 1
+        if i <= 3:
+            # Python ran the folder's pm2; Blood did not run any program and reported pm2 missing.
+            if (pcode, pout) != (0, cwd_json if want_json else "from-cwd\n"):
+                return False
+            if (bcode, bout) != (1, "") or berr != "CRASH " + missing:
+                return False
+        elif i <= 5:
+            if (pcode, pout) != (0, cwd_json if want_json else "from-cwd\n"):
+                return False
+            if (bcode, bout) != (0, fake_json if want_json else "5.4.2\n"):
+                return False
+        else:
+            if (pcode, pout) != (0, fake_json if want_json else "5.4.2\n"):
+                return False
+            if (bcode, bout) != (pcode, pout):
+                return False
+        if i <= 5:
+            if perr != "":
+                return False
+        else:
+            if (perr, berr) != ("", ""):
+                return False
+    return True
+
 ACCEPTED = {
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", only_interactive),
     "--describe": ("Blood answers its own description; Python has no such option", only_describe),
     "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush),
+    "an empty PATH entry does not run a program from the current folder": ("Python reads an empty PATH entry as the current folder and runs the pm2 there; Blood skips empty entries", empty_path_entry)
 }

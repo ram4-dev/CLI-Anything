@@ -37,12 +37,14 @@ fn executable(path: str) -> bool needs { std.sys.Process } {
     match out.status { .Code { code } => code == 0, _ => false }
 }
 
-/// `shutil.which("pm2", path=augmented)`: a file (or a link to one) that is not a folder and can be executed.
+/// `shutil.which("pm2", path=augmented)`, except that an empty PATH entry is skipped: `shutil.which` reads it as
+/// the current folder, and an augmented PATH always ends with `:` when the PATH it starts from is empty. A file (or
+/// a link to one) that is not a folder and can be executed.
 fn find_pm2() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let path = augmented_path(std.sys.Env.var("PATH") ?? "")
-    if path.is_empty() { return .None }
     for dir in path.split(":") {
-        let candidate = if dir.is_empty() { "pm2" } else { "$dir/pm2" }
+        if dir.is_empty() { continue }
+        let candidate = "$dir/pm2"
         let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))
         if found is .Some(s) { if !(s.kind is .Dir) && (s.mode & 0o111) != 0 && executable(candidate) { return .Some(candidate) } }
     }

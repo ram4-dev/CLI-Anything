@@ -7,6 +7,7 @@
 | no subcommand (`--json` alone too) | opens the interactive REPL and exits 0 | refuses with `kit.no_repl`: one line on stderr, nothing on stdout, exit 2 |
 | `--describe` | does not exist: exit 2, `No such option: --describe` | prints commands and parameters as JSON, exit 0 |
 | `logs flush ""` | `if name:` reads it as no name: flushes every process' logs, silently | refused with exit 1 and a line on stderr asking for a name or no argument; nothing is flushed. `logs flush` without a name still flushes all |
+| pm2 lookup with an empty `PATH` entry (an empty `PATH`, or one ending in `:`) | `shutil.which` reads an empty entry as the current folder; `_augmented_path` always leaves a trailing `:`, so a `pm2` in the folder the harness was called from runs | `find_pm2` skips empty entries: only a `pm2` in a named folder of `PATH` (or one of the added install folders) runs; otherwise "pm2 not found" |
 
 ## Defects kept for compatibility
 
