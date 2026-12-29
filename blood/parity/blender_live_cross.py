@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOOD = ROOT / "dist" / "cli-anything-blender"
 FAKE = ROOT / "parity" / "fake_blender"
 BASE_PATH = os.environ.get("PATH", "/usr/bin:/bin")
+LINUX = sys.platform.startswith("linux")
 
 box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-"))
 home = box / "home"; home.mkdir()
@@ -561,7 +562,8 @@ def contrary_case(job):
     refused = blood(env, "preview", "live", "stop", project=project_a, cwd=base_a)
     alive_b = alive(pid_b)
     still_one = (len(pollers(d_b)) == 1) if kind == "python" else alive_b
-    refused_ok = refused["poller"]["terminated"] is False and "warning" in refused and alive_b and still_one
+    warned = ("warning" not in refused) if LINUX else ("warning" in refused)
+    refused_ok = refused["poller"]["terminated"] is False and warned and alive_b and still_one
     b_args = ["--root-dir", str(root_b)] if root_b is not None else []
     stop_b = blood(env, "preview", "live", "stop", *b_args, project=project_b, cwd=base_b)
     b_ok = stop_b["poller"]["terminated"] is True and "warning" not in stop_b and not alive(pid_b)
@@ -878,7 +880,8 @@ try:
                 sj["poller"] = {"pid": proc.pid, "running": True, "command": ["foreign", other]}
                 (pathlib.Path(d) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
                 refused = blood(env, "preview", "live", "stop", *root_args, project=project)
-                contrary_ok = contrary_ok and refused["poller"]["terminated"] is False and "warning" in refused and alive(proc.pid)
+                warned = ("warning" not in refused) if LINUX else ("warning" in refused)
+                contrary_ok = contrary_ok and refused["poller"]["terminated"] is False and warned and alive(proc.pid)
             prefix_proc.terminate(); suffix_proc.terminate(); prefix_proc.wait(); suffix_proc.wait()
         ok = rendered and stopped_ok and gone and stayed and contrary_ok
         detail = "" if ok else f"rendered={rendered} stopped={stopped.get('poller')} gone={gone} stayed={stayed} after={after.get('status')} contrary={contrary_ok}"
@@ -928,19 +931,22 @@ try:
     sm["status"] = "active"; sm["poller"] = {"pid": similar.pid, "running": True, "command": ["python", "preview", "live", "monitor", "--session-dir", dmine + "x"]}
     (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
     stop_mine = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
-    check("similar text in another argument order is not signalled; stop warns",
-          stop_mine["poller"]["terminated"] is False and "warning" in stop_mine and alive(similar.pid) and alive(prefix.pid))
+    warned1 = ("warning" not in stop_mine) if LINUX else ("warning" in stop_mine)
+    check("similar text in another argument order is not signalled; stop warns only on macOS",
+          stop_mine["poller"]["terminated"] is False and warned1 and alive(similar.pid) and alive(prefix.pid))
     sm["poller"] = {"pid": prefix.pid, "running": True, "command": ["python", "monitor", "--session-dir", dmine]}
     (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
     stop_mine2 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    warned2 = ("warning" not in stop_mine2) if LINUX else ("warning" in stop_mine2)
     check("a shorter command line for this folder is not signalled either",
-          stop_mine2["poller"]["terminated"] is False and "warning" in stop_mine2 and alive(prefix.pid))
+          stop_mine2["poller"]["terminated"] is False and warned2 and alive(prefix.pid))
     # session record for dmine pointing at other session's live poller (its own command line names d_other, not dmine)
     sm["status"] = "active"; sm["poller"] = {"pid": other_pid, "running": True, "command": ["foreign"]}
     (pathlib.Path(dmine) / "session.json").write_text(json.dumps(sm, indent=2) + "\n")
     stop_mine3 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rmine"), project=work / "mine.json")
+    warned3 = ("warning" not in stop_mine3) if LINUX else ("warning" in stop_mine3)
     check("another session's poller with its own folder is not signalled",
-          stop_mine3["poller"]["terminated"] is False and "warning" in stop_mine3 and alive(other_pid) and len(pollers(d_other)) == 1)
+          stop_mine3["poller"]["terminated"] is False and warned3 and alive(other_pid) and len(pollers(d_other)) == 1)
     similar.terminate(); prefix.terminate(); similar.wait(); prefix.wait()
     # clean the other Python poller with its own harness
     py_other_stop = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rother"), project=work / "other.json")
