@@ -1,0 +1,414 @@
+/// cli-anything-pm2: manages processes through the `pm2` command, printing the harness' tables and JSON envelope.
+namespace pm2
+
+/// `_output(data, as_json)` of pm2_cli.py, as the text `click.echo` prints: one line per call, each with its newline.
+fn output(data: kit.Value, js: bool) -> str fails { kit.Fail } {
+    if js {
+        let body = if data is .Str(s) { kit.dumps(kit.dict([("result", kit.text(s.clone()))]), .{ indent: 2 }) } else { kit.dumps(data, .{ indent: 2 }) }
+        return "$body\n"
+    }
+    if data is .Str(s) { return "${s.clone()}\n" }
+    if data is .Dict(d) {
+        let out = ""
+        if d.has("message") {
+            let prefix = if (kit.get(data, "success", kit.boolean(true))?) .truthy() { "OK" } else { "ERROR" }
+            out.push("[$prefix] ${(kit.get(data, "message", kit.text(""))?).as_text()}\n")
+            let content = kit.get(data, "content", kit.text(""))?
+            if content.truthy() { out.push("${kit.show(content)}\n") }
+            let instructions = kit.get(data, "instructions", kit.text(""))?
+            if instructions.truthy() { out.push("${kit.show(instructions)}\n") }
+            return out
+        }
+        for i in 0..d.len() { out.push("  ${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+        return out
+    }
+    if data is .List(items) {
+        if !items.is_empty() && items[0] is .Dict(_) {
+            let .Dict(first) = items[0] else { return "" }
+            let head: Vec<str> = []
+            for k in first.keys { head.push(pad(k.clone())) }
+            let header = std.text.join(head, "  ")
+            let out = "$header\n${std.text.repeat("-", std.text.char_count(header))}\n"
+            for row in items {
+                let cells: Vec<str> = []
+                for k in first.keys { cells.push(pad(kit.show(kit.get(row, k.clone(), kit.text(""))?))) }
+                out.push("${std.text.join(cells, "  ")}\n")
+            }
+            return out
+        }
+        let out = ""
+        for item in items { out.push("${kit.show(item)}\n") }
+        return out
+    }
+    "${kit.show(data)}\n"
+}
+
+/// `f"{s:<15}"`: pads with spaces up to 15 characters (not bytes).
+fn pad(s: str) -> str {
+    let n = std.text.char_count(s)
+    if n >= 15 { s.clone() } else { "$s${std.text.repeat(" ", 15 - n)}" }
+}
+
+/// `_format_bytes(b)`: 0 is "0 B", the rest through B, KB, MB, GB with one decimal.
+fn format_bytes(b: kit.Value) -> str fails { kit.Fail } {
+    if kit.equal(b, kit.int(0)) { return "0 B" }
+    let units: Vec<str> = ["B", "KB", "MB", "GB"]
+    let i: u64 = 0
+    let val = kit.to_float(b)?
+    while val >= 1024.0 && i < 3 { val = val / 1024.0; i += 1 }
+    "${kit.fixed(val, 1)} ${units[i]}"
+}
+
+/// Python's float `//`: nan for a non-finite left side, floor of the quotient otherwise.
+fn py_floordiv(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { std.f64.floor(a / b) } }
+/// Python's float `%`.
+fn py_mod(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { a - py_floordiv(a, b) * b } }
+
+/// `_format_uptime(pm_uptime)` with `now_ms = int(time.time() * 1000)`. The whole-number and float results differ in
+/// Python (int division for a whole number, float division past 2^53 or for a float timestamp), so both are here.
+fn format_uptime(pm_uptime: kit.Value, now_ms: i64) -> str fails { kit.Fail } {
+    if kit.equal(pm_uptime, kit.int(0)) { return "N/A" }
+    if pm_uptime is .Float(_) { return uptime_float(pm_uptime.as_f64(), now_ms) }
+    if !kit.is_number(pm_uptime) { fail kit.type_error("unsupported operand type(s) for -: 'int' and '${kit.type_name(pm_uptime)}'") }
+    let d = big_sub(now_ms, pm_uptime)
+    if d.starts_with("-") || d == "0" { return "0s" }
+    let diff = big_div(d, 1000)
+    let n = big_compare(diff, "60")
+    if n < 0 { return "${diff}s" }
+    let secs = big_mod(diff, 60)
+    let mins = big_div(diff, 60)
+    if big_compare(diff, "3600") < 0 { return "${mins}m ${secs}s" }
+    let hours = big_div(diff, 3600)
+    let hour_mins = big_div(big_mod(diff, 3600), 60)
+    if big_compare(diff, "86400") < 0 { return "${hours}h ${hour_mins}m" }
+    "${big_div(diff, 86400)}d ${big_div(big_mod(diff, 86400), 3600)}h"
+}
+
+/// The float path: `max(0, now_ms - pm_uptime) // 1000` and float division from there on, so `1e30` gives "0s"
+/// (its floor division is nan, and every comparison against it is false) while `-inf` gives "nand nanh".
+fn uptime_float(pm: f64, now_ms: i64) -> str {
+    let raw = now_ms.to_f64() - pm
+    // `max(0, x)` is the int 0 when x isn't greater than zero, and 0 // 1000 is "0s"; a positive float divides as float.
+    if !(raw > 0.0) { return "0s" }
+    let diff_s = py_floordiv(raw, 1000.0)
+    if diff_s < 60.0 { return "${kit.float_repr(diff_s)}s" }
+    if diff_s < 3600.0 { return "${kit.float_repr(py_floordiv(diff_s, 60.0))}m ${kit.float_repr(py_mod(diff_s, 60.0))}s" }
+    if diff_s < 86400.0 { return "${kit.float_repr(py_floordiv(diff_s, 3600.0))}h ${kit.float_repr(py_floordiv(py_mod(diff_s, 3600.0), 60.0))}m" }
+    "${kit.float_repr(py_floordiv(diff_s, 86400.0))}d ${kit.float_repr(py_floordiv(py_mod(diff_s, 86400.0), 3600.0))}h"
+}
+
+// ── Whole numbers as decimal text, so uptime timestamps past 64 bits work as they do in Python ──
+fn big_compare(a: str, b: str) -> i64 {
+    let na = a.starts_with("-")
+    let nb = b.starts_with("-")
+    if na != nb { return if na { -1 } else { 1 } }
+    let da = if na { a[1..a.len()].clone() } else { a.clone() }
+    let db = if nb { b[1..b.len()].clone() } else { b.clone() }
+    let c = if da.len() != db.len() { if da.len() < db.len() { -1 } else { 1 } } else { match std.text.cmp(da, db) { .Less => -1, .Greater => 1, .Equal => 0 } }
+    let c: i64 = c
+    if na { -c } else { c }
+}
+fn big_sub(a: i64, b: kit.Value) -> str {
+    let x = std.bigint.BigInt.from_i64(a)
+    let y = big_of_py(b)
+    std.bigint.BigInt.to_str(std.bigint.BigInt.sub(x, y))
+}
+fn big_of_py(v: kit.Value) -> std.bigint.BigInt {
+    match v {
+        .Big(d) => std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero(),
+        .Bool(b) => std.bigint.BigInt.from_i64(if b { 1 } else { 0 }),
+        .Int(n) => std.bigint.BigInt.from_i64(n),
+        _ => std.bigint.BigInt.zero(),
+    }
+}
+fn big_div(d: str, by: i64) -> str {
+    let a = std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero()
+    let (q, _) = std.bigint.BigInt.div_rem(a, std.bigint.BigInt.from_i64(by)) catch { std.DivByZero { .. } => return "0" }
+    std.bigint.BigInt.to_str(q)
+}
+fn big_mod(d: str, by: i64) -> str {
+    let a = std.bigint.BigInt.parse(d.clone()) ?? std.bigint.BigInt.zero()
+    let (_, r) = std.bigint.BigInt.div_rem(a, std.bigint.BigInt.from_i64(by)) catch { std.DivByZero { .. } => return "0" }
+    std.bigint.BigInt.to_str(r)
+}
+
+/// `processes.list_processes` for the text output: "No PM2 processes running." or one table row per process.
+fn list_processes_text(procs: kit.Value, now_ms: i64) -> kit.Value fails { kit.Fail } {
+    let items = procs.items()
+    if items.is_empty() { return kit.text("No PM2 processes running.") }
+    let rows: Vec<kit.Value> = []
+    for p in items {
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        rows.push(kit.dict([
+            ("id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+            ("memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+            ("restarts", kit.get(env, "restart_time", kit.int(0))?),
+            ("uptime", kit.text(format_uptime(kit.get(env, "pm_uptime", kit.int(0))?, now_ms)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+/// How the harness names errors: it has no handler of its own, so an exception is an uncaught traceback on stderr
+/// and `--json` never wraps it.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "as_json", traceback: true }
+}
+
+/// The run inside the common startup: the command, then what to print. `kit.Exit` leaves with a code: the
+/// "not found" line of `process describe` goes out on stderr and exits 1, as its `sys.exit(1)` does.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let out = run(inv, js) catch {
+        kit.Fail { kind, message } => return .Err(kit.Fail { kind, message }),
+        // An exit code 1 is the one `sys.exit(1)` of `process describe`: its line goes out on stderr and a closed
+        // pipe still leaves 1 (a full disk 120), where Click's own usage errors leave 120.
+        kit.Exit { code, out, err } => if code == 1 && out.is_empty() { return .Ok(kit.Outcome.Done { code: report_one(err) }) } else { return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }) },
+    }
+    .Ok(kit.Outcome.Done { out })
+}
+
+/// `processes.describe_process` for the text output: the fields the harness prints, in its order.
+fn describe_text(info: kit.Value, now_ms: i64) -> kit.Value fails { kit.Fail } {
+    let env = kit.get(info, "pm2_env", kit.dict([]))?
+    let monit = kit.get(info, "monit", kit.dict([]))?
+    kit.dict([
+        ("Name", kit.get(info, "name", kit.text("unknown"))?),
+        ("ID", kit.text(kit.show(kit.get(info, "pm_id", kit.text("?"))?))),
+        ("Status", kit.get(env, "status", kit.text("unknown"))?),
+        ("Script", kit.get(env, "pm_exec_path", kit.text("N/A"))?),
+        ("CWD", kit.get(env, "pm_cwd", kit.text("N/A"))?),
+        ("Interpreter", kit.get(env, "exec_interpreter", kit.text("N/A"))?),
+        ("CPU", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+        ("Memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+        ("Restarts", kit.text(kit.show(kit.get(env, "restart_time", kit.int(0))?))),
+        ("Uptime", kit.text(format_uptime(kit.get(env, "pm_uptime", kit.int(0))?, now_ms)?)),
+        ("PID", kit.text(kit.show(kit.get(info, "pid", kit.text("N/A"))?))),
+        ("Exec Mode", kit.get(env, "exec_mode", kit.text("N/A"))?),
+        ("Node Version", kit.get(env, "node_version", kit.text("N/A"))?),
+    ])
+}
+
+/// `processes.get_metrics(as_json=True)`: one dict per process, with the human memory too.
+fn metrics_json(procs: kit.Value) -> kit.Value fails { kit.Fail } {
+    let rows: Vec<kit.Value> = []
+    for p in procs.items() {
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        let memory = kit.get(monit, "memory", kit.int(0))?
+        rows.push(kit.dict([
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("pm_id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.get(monit, "cpu", kit.int(0))?),
+            ("memory", memory.clone()),
+            ("memory_human", kit.text(format_bytes(memory)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+/// `processes.get_metrics` for the text output: the same rows as the list, without restarts and uptime.
+fn metrics_text(procs: kit.Value) -> kit.Value fails { kit.Fail } {
+    let rows: Vec<kit.Value> = []
+    for p in procs.items() {
+        let monit = kit.get(p, "monit", kit.dict([]))?
+        let env = kit.get(p, "pm2_env", kit.dict([]))?
+        rows.push(kit.dict([
+            ("id", kit.get(p, "pm_id", kit.text("?"))?),
+            ("name", kit.get(p, "name", kit.text("unknown"))?),
+            ("status", kit.get(env, "status", kit.text("unknown"))?),
+            ("cpu", kit.text("${kit.show(kit.get(monit, "cpu", kit.int(0))?)}%")),
+            ("memory", kit.text(format_bytes(kit.get(monit, "memory", kit.int(0))?)?)),
+        ]))
+    }
+    kit.list(rows)
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    match inv.path {
+        "process list" => {
+            let procs = pm2_jlist()?
+            let data = if js { procs.clone() } else { list_processes_text(procs, now_ms)? }
+            output(data, js)?
+        },
+        "process describe" => {
+            let name = inv.text("name")
+            let info = pm2_describe(name.clone())?
+            if info.is_null() { fail kit.Exit { code: 1, err: "Process '$name' not found.\n" } }
+            let data = if js { info.clone() } else { describe_text(info, now_ms)? }
+            output(data, js)?
+        },
+        "process metrics" => {
+            let procs = pm2_jlist()?
+            let data = if js { metrics_json(procs)? } else if procs.items().is_empty() { kit.text("No PM2 processes running.") } else { metrics_text(procs)? }
+            output(data, js)?
+        },
+        "lifecycle restart" => { let r = pm2_action("restart", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "restart", kit.text(name), js), js)? },
+        "lifecycle stop" => { let r = pm2_action("stop", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "stop", kit.text(name), js), js)? },
+        "lifecycle delete" => { let r = pm2_action("delete", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "delete", kit.text(name), js), js)? },
+        "logs view" => {
+            let name = inv.text("name")
+            // The whole number as given: `--lines` has no range and Python hands the text it was given to pm2.
+            let lines = inv.args.at("lines").clone()
+            let r = pm2_logs(name.clone(), kit.show(lines.clone()))?
+            let data = view_answer(r, name, lines, js)
+            output(data, js)?
+        },
+        "logs flush" => {
+            // Python reads `logs flush ""` as flushing every process' logs (`if name:`); here an empty name is refused.
+            let text = inv.text("name")
+            if inv.given.contains("name") && text.is_empty() {
+                fail kit.Exit { code: 1, err: "Error: logs flush needs a process name; run 'cli-anything-pm2 logs flush' without one to flush every process.\n" }
+            }
+            let name: Option<str> = if inv.given.contains("name") { .Some(text) } else { .None }
+            let r = pm2_flush(name.clone())?
+            output(flush_answer(r, name, js), js)?
+        },
+        "system save" => { let r = pm2_save()?; output(save_answer(r, js), js)? },
+        "system startup" => { let r = pm2_startup()?; output(startup_answer(r, js), js)? },
+        "system version" => { let v = pm2_version()?; output(if js { kit.dict([("version", kit.text(v))]) } else { kit.text(v) }, js)? },
+        "lifecycle start" => {
+            let script = inv.text("script")
+            let given: Option<str> = inv.opt_text("name")
+            let r = pm2_start(script.clone(), given.clone())?
+            output(start_answer(r, script, given, js), js)?
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// `logs.view_logs`: the trimmed stdout, or stderr when stdout is empty; `(no log output)` when both are.
+fn view_answer(r: Answer, name: str, lines: kit.Value, js: bool) -> kit.Value {
+    let shown_lines = kit.show(lines.clone())
+    if js {
+        return kit.dict([
+            ("process", kit.text(name)),
+            ("lines_requested", lines.clone()),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    if r.success {
+        let text = kit.strip(r.stdout)
+        let shown = if text.is_empty() { kit.strip(r.stderr) } else { text }
+        return kit.dict([
+            ("success", kit.boolean(true)),
+            ("message", kit.text("Logs for '$name' (last $shown_lines lines)")),
+            ("content", kit.text(if shown.is_empty() { "(no log output)".clone() } else { shown })),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(false)),
+        ("message", kit.text("Failed to get logs for '$name': ${kit.strip(r.stderr)}")),
+        ("content", kit.text("")),
+    ])
+}
+
+/// `logs.flush_logs`: `--json` calls the target "all" when no name was given.
+fn flush_answer(r: Answer, name: Option<str>, js: bool) -> kit.Value {
+    let target = match name { .Some(n) => "'$n'".clone(), .None => "all processes".clone() }
+    if js {
+        return kit.dict([
+            ("action", kit.text("flush")),
+            ("process", kit.text(match name { .Some(n) => n.clone(), .None => "all".clone() })),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Flushed logs for $target" } else { "Failed to flush logs for $target: ${kit.strip(r.stderr)}" })),
+    ])
+}
+
+fn save_answer(r: Answer, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text("save")),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "PM2 process list saved".clone() } else { "Failed to save: ${kit.strip(r.stderr)}" })),
+    ])
+}
+
+/// `system.startup`: the message is fixed when it works, and the trimmed output is always the instructions.
+fn startup_answer(r: Answer, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text("startup")),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    let out = kit.strip(r.stdout)
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Startup script generated".clone() } else { "Startup command output:\n$out" })),
+        ("instructions", kit.text(out)),
+    ])
+}
+
+/// `lifecycle.restart_process` / `stop_process` / `delete_process`: the raw result in JSON, a [OK]/[ERROR] line
+/// otherwise.
+fn action_answer(r: Answer, action: str, name: kit.Value, js: bool) -> kit.Value {
+    if js {
+        return kit.dict([
+            ("action", kit.text(action)),
+            ("process", name.clone()),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    let verb = if action == "restart" { "Restarted" } else if action == "stop" { "Stopped" } else { "Deleted" }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "$verb '${kit.show(name.clone())}'" } else { "Failed to $action '${kit.show(name.clone())}': ${kit.strip(r.stderr.clone())}" })),
+    ])
+}
+
+/// `lifecycle.start_process`: the display name is `--name` or the script.
+fn start_answer(r: Answer, script: str, name: Option<str>, js: bool) -> kit.Value {
+    let shown = match name { .Some(n) => if n.is_empty() { script.clone() } else { n.clone() }, .None => script.clone() }
+    if js {
+        return kit.dict([
+            ("action", kit.text("start")),
+            ("script", kit.text(script)),
+            ("name", match name { .Some(n) => kit.text(n.clone()), .None => .Null }),
+            ("success", kit.boolean(r.success)),
+            ("stdout", kit.text(r.stdout)),
+            ("stderr", kit.text(r.stderr)),
+        ])
+    }
+    kit.dict([
+        ("success", kit.boolean(r.success)),
+        ("message", kit.text(if r.success { "Started '$shown'" } else { "Failed to start '$shown': ${kit.strip(r.stderr.clone())}" })),
+    ])
+}
+
+/// Writes `err` like `click.echo(err=True)` before `sys.exit(1)` and answers the exit status: 1, or 120 when the
+/// write failed for anything but a closed pipe.
+fn report_one(err: str) -> u8 needs { std.sys.Stdio } {
+    kit.echo_err(err) catch { std.sys.IoError { kind, .. } => return if kind is .BrokenPipe { 1 } else { kit.write_code(kind, true) } }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
