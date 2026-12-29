@@ -34,8 +34,10 @@ fn samples() -> kit.Value {
 fn is_sample(name: str) -> bool { for s in SAMPLES { if s.0 == name { return true } }; false }
 fn sample_code(name: str) -> str { for s in SAMPLES { if s.0 == name { return s.1.clone() } }; "" }
 
-/// `len(text.splitlines())`, counting Python's line breaks.
-fn lines_of(text: str) -> i64 {
+/// `len(text.splitlines())`, counting Python's line breaks. Anything but a str is Python's AttributeError.
+fn lines_of(v: kit.Value) -> i64 fails { kit.Fail } {
+    if !(v is .Str(_)) { fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(v)}' object has no attribute 'splitlines'" } }
+    let text = v.as_text()
     let n: i64 = 0
     let prev_cr = false
     let tail = false
@@ -50,6 +52,12 @@ fn lines_of(text: str) -> i64 {
 }
 
 fn no_project() -> kit.Fail { kit.runtime_error("No project is open") }
+
+/// `session.state[key]`, failing like Python when state isn't a dict or has no such key.
+fn state_of(state: Option<kit.Value>, key: str) -> kit.Value fails { kit.Fail } {
+    let .Some(st) = state else { fail no_project() }
+    kit.member(st, key)?
+}
 
 /// The session of one run: the project state, its path, and the undo/redo stacks.
 struct Session {
@@ -200,7 +208,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let sample = inv.text("sample")
             let theme = inv.text("theme")
             s.new_project(sample.clone(), theme.clone())?
-            let result = kit.dict([("action", kit.text("new_project")), ("sample", kit.text(sample)), ("theme", kit.text(theme)), ("line_count", kit.int(lines_of(sample_code(inv.text("sample")))))])
+            let result = kit.dict([("action", kit.text("new_project")), ("sample", kit.text(sample)), ("theme", kit.text(theme)), ("line_count", kit.int(lines_of(state_of(s.state, "code")?)?))])
             if !inv.text("output_path").is_empty() {
                 s.save_project(.Some(inv.text("output_path")))?
                 let target = match s.path { .Some(p) => p.clone(), .None => "" }
@@ -211,9 +219,8 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
         "project open" => {
             let path = inv.text("path")
             s.open_project(path)?
-            let code = ""
-            if s.state is .Some(st) { code = st.at("code").as_text() }
-            let result = kit.dict([("action", kit.text("open_project")), ("path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(code)))])
+            let code = state_of(s.state, "code")?
+            let result = kit.dict([("action", kit.text("open_project")), ("path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(code)?))])
             emit(result, "Opened Mermaid project", js)
         },
         "project save" => {
@@ -225,9 +232,9 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
         "project info" => {
             let .Some(st) = s.state else { fail no_project() }
             let code = kit.member(st.clone(), "code")?
-            let mermaid = kit.member(st.clone(), "mermaid")?
+            let mermaid = kit.member(st, "mermaid")?
             let result = kit.dict([
-                ("project_path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(kit.show(code)))), ("theme_json", mermaid), ("modified", kit.boolean(s.modified)),
+                ("project_path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(code)?)), ("theme_json", mermaid), ("modified", kit.boolean(s.modified)),
             ])
             emit(result, "Project info", js)
         },
@@ -243,14 +250,14 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             if file is .Some(f) { body = kit.read_text(f)? }
             if text is .Some(t) { body = t.clone() }
             s.set_code(body.clone())?
-            let result = kit.dict([("action", kit.text("set_diagram")), ("line_count", kit.int(lines_of(body)))])
+            let result = kit.dict([("action", kit.text("set_diagram")), ("line_count", kit.int(lines_of(kit.text(body))?))])
             emit(result, "Updated Mermaid source", js)
         },
         "diagram show" => {
             let .Some(st) = s.state else { fail no_project() }
             let code = kit.member(st, "code")?
             let result = kit.dict([("action", kit.text("show_diagram")), ("code", code.clone())])
-            if js { emit(result, "", true) } else { "${kit.show(code)}\n" }
+            if js { emit(result, "", true) } else if code is .Str(c) { "$c\n" } else { "${kit.show(code)}\n" }
         },
         "export render" => {
             let output = inv.text("output_path")
