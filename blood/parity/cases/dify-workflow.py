@@ -5,6 +5,7 @@ import atexit, importlib.util, json, pathlib, shlex, shutil, sys
 from tmpdir import mkdtemp
 from _checks import interactive_not_ported
 
+ENV = {"PYTHONSAFEPATH": "1"}
 
 BIN = pathlib.Path(mkdtemp("fake-dify-"))
 atexit.register(shutil.rmtree, BIN)
@@ -261,7 +262,7 @@ CASES = [
     ("failures", [step for k, a in FAILURES for step in [fake(**k), ["inspect", a[1]], ["inspect", a[1], "--json"]]]),
     ("without upstream", [("env", {"PATH": NO_UPSTREAM}), ["inspect", "x"], ["inspect", "x", "--json"],
         ["edit", "add-node", "-f", "w.yaml"], ["--help"], ["--version"], ["config"], ["nope"]]),
-    ("python module fallback", [("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods", "PYTHONSAFEPATH": "1"}),
+    ("python module fallback", [("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods"}),
         ("write", "dify_workflow/__init__.py", ""), ("write", "dify_workflow/cli.py", LOCAL_MODULE),
         ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
         fake(stdout="desde modulo ñ\n"), ["inspect", "x", "--json"], ["edit", "add-node", "-f", "w.yaml", "-j"],
@@ -369,7 +370,7 @@ CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL
 CASES.append(("environment bytes reach upstream intact", [
     ("env", {"DIFY_ENV_WEIRD": "caf\udce9", "DIFY_ENV_\udcffNAME": "valor"}),
     fake(env_dump="env-hex.txt"), ["inspect", "program-normal"], ["inspect", "caf\udce9.yaml"],
-    ("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods", "PYTHONSAFEPATH": "1"}),
+    ("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods"}),
     ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
     ["inspect", "module-normal"], ["inspect", "caf\udce9.yaml"],
     ("sh", f'"{sys.executable}" -c "from pathlib import Path; ls=Path(\'env-hex.txt\').read_text().splitlines(); assert len(ls)==4 and all(\'444946595f454e565f57454952443d636166e9\' in l and \'444946595f454e565fff4e414d453d76616c6f72\' in l for l in ls)"'),
