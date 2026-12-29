@@ -28,9 +28,12 @@
 
 ## Children, environment and signals
 
-- Every child (`quietshrink`, `ffprobe`, `ffmpeg`) is looked up only in the folders `PATH` names (`kit.which`) and
-  started through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, so non-UTF-8 environment values reach
+- Every child (`quietshrink`, `ffprobe`, `ffmpeg`) is looked up only in the folders `PATH` names and started
+  through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, so non-UTF-8 environment values reach
   it byte for byte. `std.sys.Command.env` (text only) is not used.
+- `probe` looks for `ffprobe` itself along `PATH`, skipping entries that can't start (empty, text, missing or
+  broken `#!`) and trying the next one, as Python's exec search does; if none can start it reports the first broken
+  one's error. `compress` and `doctor` use `kit.which`, which takes the first executable entry.
 - stdin is inherited; stdout is a pipe and stderr a private `0600` temp file in `TMPDIR` (falling back to `/tmp`),
   so neither stream can deadlock the other. The temp file is opened `O_EXCL` for reading and writing, unlinked as
   soon as the child starts, and read through the descriptor the parent keeps open; a SIGTERM or SIGHUP sent to

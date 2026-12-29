@@ -320,9 +320,25 @@ fn file_size(path: str) -> i64 needs { std.sys.Fs } fails { kit.Fail } {
     st.len.to_i64()
 }
 
+/// Looks for `ffprobe` in the folders `PATH` names, skipping entries that can't start (empty, text, missing or
+/// broken `#!`) and trying the next one as Python's exec search does; if none can start, returns the first broken
+/// one so it fails with its error.
+fn which_ffprobe() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let first_bad: Option<str> = .None
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.is_empty() { continue }
+        let cand = "$dir/ffprobe"
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand.clone())) catch { _ => continue }
+        if st.kind is .Dir || (st.mode & 0o111) == 0 { continue }
+        if exec_refusal(cand.clone(), "ffprobe") is .None { return .Some(cand) }
+        if first_bad is .None { first_bad = .Some(cand) }
+    }
+    first_bad
+}
+
 fn probe(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
     let path = posix_path(inv.text("input_path"))
-    let ffprobe = match kit.which("ffprobe") {
+    let ffprobe = match which_ffprobe() {
         .Some(p) => p,
         .None => {
             let payload = emit(kit.dict([("error", kit.text("ffprobe not found")), ("hint", kit.text("brew install ffmpeg"))]), json)?

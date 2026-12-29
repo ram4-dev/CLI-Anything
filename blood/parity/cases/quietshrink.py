@@ -425,6 +425,15 @@ CASES.append(("terminate and hangup leave no stderr temp file", [
     ("env", {"QS_MARKER": "started-doc"}),
     ("sh", f'"{sys.executable}" term.py 15 started-doc doc.txt doctor --json'),
 ]))
+CASES.append(("probe skips a broken ffprobe first on PATH", [
+    ("write", "rec.mov", "x" * 1024),
+    ("env", {"QS_OUT": canned()}),
+    ("env", {"PATH": f"{EMPTY_FILE}:{ALL}"}), ["probe", "rec.mov", "--json"],
+    ("env", {"PATH": f"{TEXT}:{ALL}"}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+    ("env", {"PATH": f"{NO_INTERP}:{ONLY_PROBE}"}), ["probe", "rec.mov", "--json"],
+    ("env", {"PATH": f"{BAD_INTERP}:{ALL}"}), ["probe", "rec.mov", "--json"],
+    ("env", {"PATH": f"{TEXT}"}), ["probe", "rec.mov", "--json"],
+]))
 
 CASES.append(("compress refuses an existing output", [
     ("write", "in.mov", "x\n"), ("write", "keep.mov", "k\n"), ("write", "in_compressed.mov", "c\n"),
