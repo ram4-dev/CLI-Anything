@@ -13,6 +13,15 @@
 - Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr.
 - In Python: the same.
 
+## Environment
+
+- Every child (upstream program, module lookup and module run) is launched through `RawCommand` with
+  `env = .Some(std.sys.Env.snapshot())` (with `PYTHONPATH` cleaned for the module), inside the adapter. `std.sys.Command.env`
+  takes `Vec<str>` and mangles or drops values and names that are not UTF-8, so it is not used. With `EnvMap`,
+  `std` passes non-UTF-8 values and names through intact: a stand-in recording `os.environb` received
+  `WEIRD=caf\xe9` and `DIFY_ENV_\xffNAME=valor` byte for byte on the program normal/raw and module normal/raw paths
+  (parity case `environment bytes reach upstream intact`).
+
 ## Defects kept for compatibility
 
 - The wrapper never interprets forwarded arguments: every upstream failure becomes `Error: <message>` with exit code 1, and when upstream writes both streams on failure only stderr (or stdout if stderr is empty) is kept, trimmed.

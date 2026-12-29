@@ -5,6 +5,7 @@ import atexit, importlib.util, json, pathlib, shlex, shutil, sys
 from tmpdir import mkdtemp
 from _checks import interactive_not_ported
 
+
 BIN = pathlib.Path(mkdtemp("fake-dify-"))
 atexit.register(shutil.rmtree, BIN)
 OK = pathlib.Path(mkdtemp("fake-dify-ok-"))
@@ -12,7 +13,7 @@ atexit.register(shutil.rmtree, OK)
 (OK / "dify-workflow").write_text("#!/bin/sh\necho ok\n")
 (OK / "dify-workflow").chmod(0o755)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_dify_workflow.py"
-(BIN / "dify-workflow").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
+(BIN / "dify-workflow").write_text(f'#!{sys.executable} -I\nimport runpy\nrunpy.run_path({str(FAKE)!r}, run_name="__main__")\n')
 (BIN / "dify-workflow").chmod(0o755)
 # Folders with something called dify-workflow that can't be run.
 for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("folder", lambda p: p.mkdir())):
@@ -24,8 +25,7 @@ TOOLS = pathlib.Path(__file__).resolve().parents[2] / "tools"
 UV = shutil.which("uv") or ""
 PYBIN = BIN / "py"
 PYBIN.mkdir()
-(PYBIN / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-(PYBIN / "python3").chmod(0o755)
+(PYBIN / "python3").symlink_to(sys.executable)
 RUN = BIN / "run-dify"
 RUN.write_text(f"""#!/bin/sh
 if [ -n "$PYTHONPATH" ]; then
@@ -42,7 +42,11 @@ from pathlib import Path
 FAKE = json.loads(Path("fake.json").read_text()) if Path("fake.json").exists() else {}
 HOME = Path(os.environ["HOME"])
 with open(HOME / "wire.log", "a", encoding="utf-8") as f:
-    f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
+    f.write(json.dumps(sys.argv[1:], ensure_ascii=True) + "\\n")
+if "env_dump" in FAKE:
+    entries = sorted(k + b"=" + v for k, v in os.environb.items() if k.startswith(b"DIFY_ENV_"))
+    with open(FAKE["env_dump"], "ab") as f:
+        f.write(b"\\0".join(entries).hex().encode("ascii") + b"\\n")
 def payload(name):
     if name + "_hex" in FAKE:
         return bytes.fromhex(FAKE[name + "_hex"])
@@ -323,6 +327,14 @@ CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL
     fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py ignore.txt'),
     fake(sleep=30, sigint_exit=0, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py exit0.txt'),
     fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", f'"{sys.executable}" ctrl_raw.py rawclean.txt')]))
+CASES.append(("environment bytes reach upstream intact", [
+    ("env", {"DIFY_ENV_WEIRD": "caf\udce9", "DIFY_ENV_\udcffNAME": "valor"}),
+    fake(env_dump="env-hex.txt"), ["inspect", "program-normal"], ["inspect", "caf\udce9.yaml"],
+    ("env", {"PATH": NO_UPSTREAM, "PYTHONPATH": f"{HARNESS}:mods", "PYTHONSAFEPATH": "1"}),
+    ("write", "mods/dify_workflow/__init__.py", ""), ("write", "mods/dify_workflow/cli.py", FAKE_MODULE),
+    ["inspect", "module-normal"], ["inspect", "caf\udce9.yaml"],
+    ("sh", f'"{sys.executable}" -c "from pathlib import Path; ls=Path(\'env-hex.txt\').read_text().splitlines(); assert len(ls)==4 and all(\'444946595f454e565f57454952443d636166e9\' in l and \'444946595f454e565fff4e414d453d76616c6f72\' in l for l in ls)"'),
+]))
 CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
 CASES.append(("interactive", [[], ["repl"]]))
 CASES.append(("--describe", [["--describe"]]))
@@ -359,7 +371,7 @@ except (ImportError, ValueError):
     HOST_MODULE = True
 if HOST_MODULE:
     print("dify-workflow: cases that look for the Python module fallback skipped: this Python finds an installed dify_workflow module", flush=True)
-    CASES = [c for c in CASES if c[0] not in {"without upstream", "python module fallback", "module fallback looks only among installed modules", "upstream lookup"}]
+    CASES = [c for c in CASES if c[0] not in {"without upstream", "python module fallback", "module fallback looks only among installed modules", "upstream lookup", "environment bytes reach upstream intact"}]
 
 ACCEPTED = {
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-dify-workflow")),

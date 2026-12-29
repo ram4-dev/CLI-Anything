@@ -25,6 +25,11 @@ data = sys.stdin.buffer.read() if want_stdin else b""
 with open(HOME / "wire.log", "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "stdin_hex": data.hex() if want_stdin else None}, ensure_ascii=True) + "\n")
 
+if "env_dump" in FAKE:
+    entries = sorted(k + b"=" + v for k, v in os.environb.items() if k.startswith(b"DIFY_ENV_"))
+    with open(FAKE["env_dump"], "ab") as f:
+        f.write(b"\0".join(entries).hex().encode("ascii") + b"\n")
+
 if want_stdin:
     sys.stdout.buffer.write(data)
 if FAKE.get("echo_args"):

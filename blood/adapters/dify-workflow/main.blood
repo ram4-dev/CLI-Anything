@@ -45,15 +45,10 @@ fn clean_pythonpath() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if kept.is_empty() { .None } else { .Some(std.text.join(kept, ":")) }
 }
 
-fn python_env_vars() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let clean = clean_pythonpath()
-    let out: Vec<str> = []
-    for (k, v) in std.sys.Env.vars() {
-        if k == "PYTHONPATH" { continue }
-        out.push("${k}=$v")
-    }
-    if clean is .Some(p) { out.push("PYTHONPATH=$p") }
-    out
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
 }
 
 fn python_env_map() -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
@@ -68,17 +63,18 @@ fn python_env_map() -> std.sys.EnvMap needs { std.sys.Fs, std.sys.Env } {
 
 /// Looks for the `dify_workflow` module among the installed ones in one Python.
 fn python_has_module(py: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let cmd = std.sys.command(py)
-    std.sys.arg(mut cmd, "-S")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, PY_FIND)
-    cmd.env = .Some(python_env_vars())
-    let out = std.sys.run_bytes(cmd, 0) catch { _ => return false }
-    if out.spawn is .Some(_) { return false }
-    match out.status {
-        .Code { code } => code == 0,
-        _ => false,
+    let argv: Vec<std.bytes.Bytes> = [encode(py), encode("-S"), encode("-c"), encode(PY_FIND)]
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(python_env_map())
+    let outs = std.sys.run_bytes_batch([cmd], 1) catch { _ => return false }
+    for out in outs {
+        if out.spawn is .Some(_) { return false }
+        return match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
     }
+    false
 }
 
 /// `python3` on PATH, then `python` if `python3` has no module.
@@ -119,11 +115,6 @@ fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     got is .Some(.Int)
 }
 
-/// Python's `subprocess` waits 0.25 s after SIGINT for the child to finish before killing it.
-fn grace_child(mut child: std.sys.IoChild) needs { std.sys.Process } {
-    let _ = std.sys.IoChild.wait_within(mut child, 250_000_000) catch { _ => .None }
-}
-
 fn grace_raw(mut child: std.sys.ReadPipeChild) needs { std.sys.Process, std.sys.Clock } {
     let sink = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + 250_000_000
@@ -141,36 +132,43 @@ fn grace_raw(mut child: std.sys.ReadPipeChild) needs { std.sys.Process, std.sys.
     }
 }
 
-/// Inherited stdin, captured stdout and stderr, as Python's `subprocess.run(capture_output=True)`, plus Ctrl-C.
-fn run_with_input(argv: Vec<str>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+/// Runs the child through RawCommand: stdout pipe, stderr to a private temp file, stdin inherited, plus Ctrl-C,
+/// always with the environment from `Env.snapshot()`.
+fn run_raw(move argv: Vec<std.bytes.Bytes>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { kit.Fail } {
     let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    if py_module { cmd.env = .Some(python_env_vars()) }
-    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: false }
-    let child = std.sys.spawn_io(cmd, opts) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(if py_module { python_env_map() } else { std.sys.Env.snapshot() })
+    let err_path = private_temp_path() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
+    let stdout = std.bytes.Bytes.new()
+    let done = false
     let stopped = false
-    while true {
+    while !done && !stopped {
         if interrupted(watch) { stopped = true; break }
-        let exited = std.sys.IoChild.wait_within(mut child, 50_000_000) catch { e => { std.sys.IoChild.abort(move child); close_watch(move watch); fail kit.os_fail(e) } }
-        if interrupted(watch) { stopped = true; break }
-        if exited is .Some(_) { break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut stdout, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); close_watch(move watch); discard(err_path); fail kit.os_fail(e) }
+        if timed { continue }
+        if n == 0 { done = true }
     }
+    if !stopped && interrupted(watch) { stopped = true }
     if stopped {
-        grace_child(mut child)
-        std.sys.IoChild.abort(move child)
+        grace_raw(mut child)
+        std.sys.ReadPipeChild.abort(move child)
         close_watch(move watch)
+        discard(err_path)
         return aborted()
     }
-    let out = std.sys.IoChild.close(move child) catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
+    let err_bytes: Vec<u8> = std.sys.Fs.read(err_path) catch { _ => Vec.new() }
+    discard(err_path)
     close_watch(move watch)
-    finish(out.status, out.stdout, out.stderr)?
-}
-
-fn encode(s: str) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s.clone())
-    b
+    finish(status, std.text.from_utf8_lossy(stdout.view_of()), std.text.from_utf8_lossy(err_bytes))?
 }
 
 fn valid_utf8(b: std.bytes.Bytes) -> bool {
@@ -213,44 +211,6 @@ fn private_temp_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.
     first
 }
 
-/// Runs a non-UTF-8 argv through RawCommand: stdout pipe, stderr to a private temp file, stdin inherited.
-fn run_raw(move argv: Vec<std.bytes.Bytes>, py_module: bool) -> kit.Outcome needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { kit.Fail } {
-    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
-    let cmd = std.sys.RawCommand.new(move argv)
-    if py_module { cmd.env = .Some(python_env_map()) }
-    let err_path = private_temp_path() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
-    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
-    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
-    let stdout = std.bytes.Bytes.new()
-    let done = false
-    let stopped = false
-    while !done && !stopped {
-        if interrupted(watch) { stopped = true; break }
-        let timed = false
-        let failure: Option<std.sys.IoError> = .None
-        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut stdout, 50_000_000) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
-            e => { failure = .Some(e); 0 }
-        }
-        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); close_watch(move watch); discard(err_path); fail kit.os_fail(e) }
-        if timed { continue }
-        if n == 0 { done = true }
-    }
-    if !stopped && interrupted(watch) { stopped = true }
-    if stopped {
-        grace_raw(mut child)
-        std.sys.ReadPipeChild.abort(move child)
-        close_watch(move watch)
-        discard(err_path)
-        return aborted()
-    }
-    let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); discard(err_path); fail kit.os_fail(e) } }
-    let err_bytes: Vec<u8> = std.sys.Fs.read(err_path) catch { _ => Vec.new() }
-    discard(err_path)
-    close_watch(move watch)
-    finish(status, std.text.from_utf8_lossy(stdout.view_of()), std.text.from_utf8_lossy(err_bytes))?
-}
-
 /// Runs the upstream CLI for this command and its forwarded arguments.
 fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     if inv.path.is_empty() { fail kit.no_repl(inv.prog) }
@@ -265,8 +225,10 @@ fn run(inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.
         let argv = forward_bytes(base, logical)
         return run_raw(move argv, py_module)?
     }
-    for w in logical { base.push(w.clone()) }
-    run_with_input(base, py_module)?
+    let argv: Vec<std.bytes.Bytes> = []
+    for p in base { argv.push(encode(p)) }
+    for w in logical { argv.push(encode(w)) }
+    run_raw(move argv, py_module)?
 }
 
 /// The run inside the common startup: the version, then the command.
