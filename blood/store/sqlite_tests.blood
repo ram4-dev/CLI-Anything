@@ -362,6 +362,30 @@ open(done, "w").close()
     }
 }
 
+test "UPDATE error probes parenthesize negative literals and render floats" {
+    provide { std.sys.Host } {
+        let tdir = folder("probe-literals")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        let db = open_rw(path)?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE n(id INTEGER PRIMARY KEY, k INTEGER, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO n(id,k,email,username) VALUES(?,?,?,?)", [kit.int(1), kit.int(5), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO n(id,k,email,username) VALUES(?,?,?,?)", [kit.int(2), kit.int(-5), kit.text("e5"), kit.text("u3")])?
+        let _ = db.execute("CREATE TABLE f(id INTEGER PRIMARY KEY, score REAL, email TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO f(id,score,email) VALUES(?,?,?)", [kit.int(1), kit.float(1.5), kit.text("e1")])?
+        let _ = db.execute("INSERT INTO f(id,score,email) VALUES(?,?,?)", [kit.int(2), kit.float(2.5), kit.text("e5")])?
+        db.commit()?
+        // `k - ?` with -5 is `k-(-5)`, not `k--5` where the rest of the clause becomes a comment.
+        let r: Result<Exec, Error> = try db.execute("UPDATE n SET email=?, username=? WHERE k-?=0", [kit.text("e1"), kit.text("u3"), kit.int(-5)])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: n.email")
+        // A Float in the WHERE is written as a numeric literal so the probe still finds the row.
+        let r: Result<Exec, Error> = try db.execute("UPDATE f SET email=? WHERE score=?", [kit.text("e1"), kit.float(2.5)])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: f.email")
+    }
+}
+
 fn wall_utc() -> str needs { std.sys.Process } {
     let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
     r.stdout.trim().clone()

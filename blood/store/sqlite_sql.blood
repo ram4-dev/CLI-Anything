@@ -775,6 +775,7 @@ priv fn sql_literal(v: kit.Value) -> Option<str> {
             out.push("'")
             .Some(out)
         },
+        .Float { value } => if std.f64.is_finite(value) { .Some(kit.float_repr(value)) } else { .None },
         _ => .None,
     }
 }
@@ -793,7 +794,13 @@ priv fn render_sql_range(sql: str, toks: Vec<Tok>, slots: Vec<u64>, params: Vec<
             let slot = slots[i]
             if slot == 0 || slot > params.len() { return .None }
             match sql_literal(params[slot - 1].clone()) {
-                .Some(lit) => out.push(lit),
+                .Some(lit) => {
+                    // Parenthesize every literal so a negative number after an operator like `-`
+                    // cannot form `--` (a comment) and precedence never changes.
+                    out.push("(")
+                    out.push(lit)
+                    out.push(")")
+                },
                 .None => return .None,
             }
         } else {
