@@ -11,6 +11,13 @@
 | a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
 | plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
+### Error names
+
+- JSON flag: `json_mode`.
+- In JSON: `file_not_found`, `validation`, `runtime`.
+- Unknown class in Blood: `unexpected`.
+- In Python: `Unexpected error: ...`.
+
 ## Defects kept for compatibility
 
 - Annotations, quality, gradients, blur, shadow and rounded corners are ignored when rendering; GIF export fails.

@@ -1,7 +1,8 @@
 """Projects are JSON, so most cases leave one behind to compare. Video cases render real clips from synthetic ones."""
 import atexit, json, pathlib, shutil, subprocess, sys, tempfile
+from tmpdir import mkdtemp
 
-V = pathlib.Path(tempfile.mkdtemp(prefix="openscreen-media-", dir="/tmp")).resolve(); atexit.register(shutil.rmtree, V, True)
+V = pathlib.Path(mkdtemp("openscreen-media-")).resolve(); atexit.register(shutil.rmtree, V, True)
 FF = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]; X = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
 for args in (["testsrc=d=2:s=320x180:r=30", "-f", "lavfi", "-i", "sine=d=2", *X, "-c:a", "aac", "v.mp4"], ["testsrc2=d=1:s=180x240:r=12", *X, "mudo ñ.mp4"], ["sine=d=1", "tono.wav"], ["testsrc=d=1:s=64x64:r=1", "-frames:v", "1", "foto.png"]):
     subprocess.run(FF + args, cwd=V, check=True)
@@ -141,3 +142,5 @@ ACCEPTED = {
     "-s saves every change": ("Python forgets to save trim remove, annotation remove and project set-video", saved_all),
     "render fails halfway": ("Python leaves its temporary clips behind", no_leftovers),
 }
+
+IO = {"plain": ["export", "presets"], "json": ["--json", "export", "presets"], "bad": ["nope"]}

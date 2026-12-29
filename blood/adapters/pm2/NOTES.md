@@ -7,6 +7,14 @@
 | no subcommand (`--json` alone too) | opens the interactive REPL and exits 0 | refuses with `kit.no_repl`: one line on stderr, nothing on stdout, exit 2 |
 | `--describe` | does not exist: exit 2, `No such option: --describe` | prints commands and parameters as JSON, exit 0 |
 | `logs flush ""` | `if name:` reads it as no name: flushes every process' logs, silently | refused with exit 1 and a line on stderr asking for a name or no argument; nothing is flushed. `logs flush` without a name still flushes all |
+| pm2 lookup | — | `pm2` is looked up only in the folders `PATH` names (plus the install folders it adds); otherwise it is reported missing |
+
+### Error names
+
+- JSON flag: `--json` (root option `as_json`).
+- In JSON: none (no `except`: a failure is an uncaught traceback).
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr, also with `--json`.
+- In Python: the same.
 
 ## Defects kept for compatibility
 
@@ -21,6 +29,43 @@
   leaves 120.
 - An uncaught exception (pm2 missing, output that isn't UTF-8, a broken binary, pm2 too slow) prints Python's
   traceback on stderr and exits 1, also with `--json`: the harness has no `except`.
+
+## A binary that can't start on macOS
+
+**Cause.** std.sys's spawn is posix_spawnp, and macOS's posix_spawnp, unlike Linux's or CPython's fork+exec
+(`os.posix_spawn` from Python raises the same OSError 8), hands any file that starts with neither a Mach-O nor
+`#!` to `/bin/sh` as a fallback. A non-program `pm2` (a plain text file, an empty file, a cut Mach-O, a `#!`
+with no interpreter) is then "run" as a shell script: it exits 127 (or 0 for an empty file) instead of failing, so
+`run_bytes` reports a failed command and `process list` prints "No PM2 processes running." with exit 0. Small
+tests on this Mac: `blood/adapters/pm2/backend.blood`'s `read_head` saw `7f454c466a756e6b0a` in the `badelf`
+file, and `std.sys.run_bytes` still returned a status of code 127.
+
+**What this adapter does.** On macOS only, `exec_refusal` reads the first bytes before spawning: a Mach-O magic
+with a plausible header (or a fat header that fits the file) runs; a `#!` script whose interpreter exists and is
+runnable runs; everything else is refused with CPython's exception (`OSError: [Errno 8] Exec format error: ...`,
+`[Errno 88] Malformed Mach-o file` for a fat header that doesn't fit, `PermissionError` when the interpreter isn't
+executable).
+
+**Other adapters that launch programs.** In this repo the same `std.sys` spawn is reached by `kit.run` and direct
+`spawn_io`/`spawn_stdin` calls. `intelwatch` (`npx`, `spawn_io`), `openscreen` (`ffmpeg`/`ffprobe`, `kit.run`),
+`drawio` (`draw.io`, `kit.run`), `browser` (`npx`, `kit.run`) and `blender` (`blender`, `kit.run`) are built on
+them; `dify-workflow` is not in `blood/adapters/` on this branch. They were not probed one by one on macOS: the
+mechanism is the same `posix_spawnp` in `std.sys`, so by the code they have the same hole. Probing them and fixing
+it once in `kit` (or `std.sys`) is pending in #95.
+
+**One edge left here.** `exec_refusal` only checks that the interpreter exists and is executable, not that it can be
+loaded: a `#!` whose interpreter exists and is executable but can't be loaded is not detected. Read from the code,
+not probed on macOS; it goes to #95 as well.
+
+## Environment and arguments that aren't UTF-8
+
+- An environment variable whose value isn't UTF-8 (say `PM2_CASE=\xff\xfe`) never reaches the `pm2` child here:
+  `std.sys.Env.vars()` yields only text, so `child_env` drops that variable (Python's `os.environ.copy()` keeps it
+  with surrogates and hands it to the child unchanged). Probed on this Mac with a stand-in printing whether the
+  variable is set: Python "present", Blood "absent". A variable whose *name* isn't UTF-8 is dropped on both sides;
+  `std.sys.Env.vars_bytes` and `EnvMap.set_bytes` exist, but passing them to a spawn is not available to an adapter.
+- An argument with non-UTF-8 bytes (`logs view \xff'\xfe'`) is read as U+FFFD here and reaches `pm2` as such;
+  Python keeps the bytes as surrogates and crashes with `UnicodeEncodeError` when it builds the child's argv.
 
 ## Tried on the real thing
 

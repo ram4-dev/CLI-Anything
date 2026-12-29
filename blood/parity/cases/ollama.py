@@ -23,3 +23,14 @@ CASES = [
         H + ["generate", "text", "-m", "ansi", "-p", "x", "--no-stream"], H + ["model", "show", "ansi"], H + ["model", "pull", "ansi", "--no-stream"]]),
     ("server down", [["--host", "http://127.0.0.1:1", "model", "list"], ["--json", "--host", "http://127.0.0.1:1/", "model", "list"], ["--json", "--host", "http://127.0.0.1:1", "model", "rm", "x"]]),
 ]
+
+HOST = f"http://127.0.0.1:{PORT}"
+IO = {
+    "plain": ["session", "status"], "json": ["--json", "session", "status"], "bad": ["nope"],
+    "own": [
+        {"name": "stream generate stdout /dev/full", "args": ["--host", HOST, "generate", "text", "-m", "x", "-p", "hola"], "out": "full", "exit": 120},
+        {"name": "stream generate stdout closed pipe", "args": ["--host", HOST, "generate", "text", "-m", "x", "-p", "hola"], "out": "closed", "exit": 1},
+        {"name": "stream pull stdout /dev/full", "args": ["--host", HOST, "model", "pull", "pprog"], "out": "full", "exit": 120},
+        {"name": "stream pull stdout closed pipe", "args": ["--host", HOST, "model", "pull", "pprog"], "out": "closed", "exit": 1},
+    ],
+}

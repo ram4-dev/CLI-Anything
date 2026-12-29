@@ -59,11 +59,6 @@ fn format_bytes(b: kit.Value) -> str fails { kit.Fail } {
     "${kit.fixed(val, 1)} ${units[i]}"
 }
 
-/// Python's float `//`: nan for a non-finite left side, floor of the quotient otherwise.
-fn py_floordiv(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { std.f64.floor(a / b) } }
-/// Python's float `%`.
-fn py_mod(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { a - py_floordiv(a, b) * b } }
-
 /// `_format_uptime(pm_uptime)` with `now_ms = int(time.time() * 1000)`. The whole-number and float results differ in
 /// Python (int division for a whole number, float division past 2^53 or for a float timestamp), so both are here.
 fn format_uptime(pm_uptime: kit.Value, now_ms: i64) -> str fails { kit.Fail } {
