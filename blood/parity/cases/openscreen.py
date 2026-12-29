@@ -141,3 +141,5 @@ ACCEPTED = {
     "-s saves every change": ("Python forgets to save trim remove, annotation remove and project set-video", saved_all),
     "render fails halfway": ("Python leaves its temporary clips behind", no_leftovers),
 }
+
+IO = {"plain": ["export", "presets"], "json": ["--json", "export", "presets"], "bad": ["nope"]}

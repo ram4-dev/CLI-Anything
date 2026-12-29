@@ -160,3 +160,5 @@ ACCEPTED = {
     "quotes in names": ("Python pastes names raw: a quote breaks the script or runs code", as_python(raw_names)),
     "only material keyframes": ("Python writes an empty `if` block, a syntax error", as_python(lambda s: s.replace("if obj:\n    pass\n", "if obj:\n"))),
 }
+
+IO = {"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}

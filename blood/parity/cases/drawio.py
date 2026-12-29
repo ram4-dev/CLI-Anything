@@ -96,3 +96,5 @@ ACCEPTED = {
     "an app that isn't a program": "Blood hands it to sh, which fails with other words",
     "interactive mode": "not ported",
 }
+
+IO = {"plain": ["export", "formats"], "json": ["--json", "export", "formats"], "bad": ["nope"]}

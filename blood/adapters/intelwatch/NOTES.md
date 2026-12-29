@@ -10,6 +10,13 @@
 `--json` is not this harness's flag: it is forwarded to `npx intelwatch` like every other argument. The red color
 of the missing-`npx` message follows `click.secho`: kept on a terminal, dropped when stderr isn't one.
 
+### Error names
+
+- JSON flag: none (`--json` goes to npx).
+- In JSON: none (it only forwards).
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr.
+- In Python: the same.
+
 ## Defects kept for compatibility
 
 - When `npx` is on PATH but can't be run (not executable, or a folder), Python crashes with a traceback instead

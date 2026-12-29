@@ -199,3 +199,23 @@ ACCEPTED = {
     "--describe": ("Blood answers its own description; Python has no such option", only_describe),
     "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush),
 }
+
+IO = {
+    "own": [
+        {"name": "plain normal", "args": ["process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
+        {"name": "plain stdout /dev/full", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
+        {"name": "plain stdout closed pipe", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
+        {"name": "--json normal", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
+        {"name": "--json stdout /dev/full", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
+        {"name": "--json stdout closed pipe", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
+        {"name": "missing pm2 normal", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "exit": 1, "contains": "RuntimeError: pm2 not found on this system"},
+        {"name": "missing pm2 stderr /dev/full", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
+        {"name": "missing pm2 stderr closed pipe", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "closed", "exit": 120},
+        {"name": "describe missing normal", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "exit": 1},
+        {"name": "describe missing stderr /dev/full", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
+        {"name": "describe missing stderr closed pipe", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "closed", "exit": 1},
+        {"name": "usage error normal", "args": ["nope"], "env": {"PATH": PATH}, "exit": 2},
+        {"name": "usage error stderr /dev/full", "args": ["nope"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
+        {"name": "usage error stderr closed pipe", "args": ["nope"], "env": {"PATH": PATH}, "err": "closed", "exit": 120},
+    ],
+}
