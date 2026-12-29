@@ -27,6 +27,9 @@ cleanup() {
 }
 trap cleanup EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
+# Start the fake verify in its own process group with default INT/HUP/TERM dispositions, even when this test itself
+# was started in the background (where shells ignore INT and HUP).
+launcher='import os, signal, sys; os.setpgrp(); signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGHUP, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])'
 
 repo="$box/repo"; blood="$repo/blood"
 mkdir -p "$blood/tools" "$blood/parity" "$blood/adapters" "$blood/dist"
@@ -156,10 +159,9 @@ for spec in INT:pid INT:group TERM:pid TERM:group HUP:pid HUP:group; do
   label="$sig-$mode"
   ctl="$box/ctl-sig-$label"; rtmp="$box/tmp-sig-$label"; rlog="$box/log-sig-$label"
   mkdir -p "$ctl" "$rtmp"; printf 'zzhang\n' > "$ctl/parity_hang"
-  set -m
-  env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=30 JOBS=1 "$BASH" "$blood/verify.sh" zzhang > "$rlog" 2>&1 &
+  env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=30 JOBS=1 \
+    python3 -c "$launcher" "$BASH" "$blood/verify.sh" zzhang > "$rlog" 2>&1 &
   vpid=$!
-  set +m
   if ! wait_file "$ctl/pids-zzhang" 15; then
     bad "$label: parity did not start"
     stop_launched "$vpid" ""
@@ -195,10 +197,9 @@ done
 # 2. io checks hang: that adapter ends FAILED by timeout, no child stays, the other adapter runs and passes.
 ctl="$box/ctl-io"; rtmp="$box/tmp-io"; rlog="$box/log-io"
 mkdir -p "$ctl" "$rtmp"; printf 'zzio\n' > "$ctl/io_hang"
-set -m
-env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=3 JOBS=1 "$BASH" "$blood/verify.sh" zzio zzok > "$rlog" 2>&1 &
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=3 JOBS=1 \
+  python3 -c "$launcher" "$BASH" "$blood/verify.sh" zzio zzok > "$rlog" 2>&1 &
 vpid=$!
-set +m
 deadline=$(( SECONDS + 12 )); gone=0
 while [ "$SECONDS" -lt "$deadline" ]; do
   if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
@@ -230,10 +231,9 @@ fi
 # 3. A parity timeout shows the end of what parity wrote.
 ctl="$box/ctl-tail"; rtmp="$box/tmp-tail"; rlog="$box/log-tail"
 mkdir -p "$ctl" "$rtmp"; printf 'zztail\n' > "$ctl/parity_hang"
-set -m
-env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=2 JOBS=1 "$BASH" "$blood/verify.sh" zztail > "$rlog" 2>&1 &
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=2 JOBS=1 \
+  python3 -c "$launcher" "$BASH" "$blood/verify.sh" zztail > "$rlog" 2>&1 &
 vpid=$!
-set +m
 deadline=$(( SECONDS + 10 )); gone=0
 while [ "$SECONDS" -lt "$deadline" ]; do
   if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
@@ -262,10 +262,9 @@ fi
 ctl="$box/ctl-build"; rtmp="$box/tmp-build"; rlog="$box/log-build"
 mkdir -p "$ctl" "$rtmp" "$blood/dist"; printf 'zzold\n' > "$ctl/build_fail"
 printf '#!/bin/sh\nexit 0\n' > "$blood/dist/cli-anything-zzold"; chmod +x "$blood/dist/cli-anything-zzold"
-set -m
-env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=5 JOBS=1 "$BASH" "$blood/verify.sh" zzold > "$rlog" 2>&1 &
+env BASE=HEAD TEST_DIR="$ctl" TMPDIR="$rtmp" ADAPTER_TIMEOUT=5 JOBS=1 \
+  python3 -c "$launcher" "$BASH" "$blood/verify.sh" zzold > "$rlog" 2>&1 &
 vpid=$!
-set +m
 deadline=$(( SECONDS + 10 )); gone=0
 while [ "$SECONDS" -lt "$deadline" ]; do
   if ! kill -0 "$vpid" 2>/dev/null; then gone=1; break; fi
