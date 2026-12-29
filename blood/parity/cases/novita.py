@@ -49,11 +49,16 @@ except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     out, err = proc.communicate()
     out += b"<TIMEOUT>"
+out = out.replace(token.encode(), b'<TOKEN>')
+err = err.replace(token.encode(), b'<TOKEN>')
 Path(outname).write_text(f"started={started}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """
 ACTIVE_URL = BASE.rstrip("/") + "/active"
 CTRL_CHAT = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'chat', '-p', 'hola', '--model', 'slow:__TOKEN__']")
 CTRL_STREAM = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'stream', '-p', 'hola', '--model', 'slowstream:__TOKEN__']")
+IGN_SRC = CTRL_SRC.replace("preexec_fn=default_sigint", "preexec_fn=ignore_sigint").replace("time.sleep(0.3)", "time.sleep(0.1)").replace("timeout=5", "timeout=10").replace("def default_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_DFL)", "def ignore_sigint():\n    signal.signal(signal.SIGINT, signal.SIG_IGN)")
+IGN_CHAT = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'chat', '-p', 'hola', '--model', 'delay:__TOKEN__']")
+IGN_STREAM = IGN_SRC.replace("__RUN__", repr(str(RUN))).replace("__ACTIVE__", repr(ACTIVE_URL)).replace("__ARGS__", "['--api-key', 'sk-test', 'stream', '-p', 'hola', '--model', 'delaystream:__TOKEN__']")
 K = ["--api-key", "sk-test"]
 J = ["--json", *K]
 
@@ -402,6 +407,12 @@ CASES = [
         ("sh", f'"{sys.executable}" ctrl_chat.py chat.txt'),
         ("write", "ctrl_stream.py", CTRL_STREAM),
         ("sh", f'"{sys.executable}" ctrl_stream.py stream.txt'),
+    ]),
+    ("ctrl-c ignored at start does not abort", [
+        ("write", "ign_chat.py", IGN_CHAT),
+        ("sh", f'"{sys.executable}" ign_chat.py ignchat.txt'),
+        ("write", "ign_stream.py", IGN_STREAM),
+        ("sh", f'"{sys.executable}" ign_stream.py ignstream.txt'),
     ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),

@@ -18,9 +18,21 @@ fn serve_command(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail>
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.tasks.Tasks } {
+/// Whether SIGINT was already ignored when this process started (an agent or a script started it in the
+/// background): Click leaves it ignored and does not abort. Asking `signal()` for the old handler and
+/// putting it back works on Linux and macOS.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if prev == std.u64.MAX { return false }
+    if prev == std.sys.SIG_IGN { return true }
+    let _ = std.sys.ProcSys.signal(2, prev)
+    false
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     if inv.path != "chat" && inv.path != "stream" { return serve_command(inv, js) }
+    if sigint_ignored() { return serve_command(inv, js) }
     let stop = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)
     let watch = std.sys.Signals.open([.Int]) catch { _ => return serve_command(inv, js) }
@@ -60,7 +72,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

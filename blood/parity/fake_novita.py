@@ -91,6 +91,16 @@ class H(http.server.BaseHTTPRequestHandler):
             finally:
                 mark(model, -1)
             return
+        if isinstance(model, str) and model.startswith("delay:"):
+            mark(model, 1)
+            try:
+                time.sleep(1.0)
+                self.reply(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "tarde"}}]}))
+            except OSError:
+                pass
+            finally:
+                mark(model, -1)
+            return
         if model == "missing":
             return self.reply(404, '{"error": "model not found"}')
         if model == "nondict":
@@ -153,6 +163,22 @@ class H(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 mark(model, 1)
                 time.sleep(30)
+            except OSError:
+                pass
+            finally:
+                mark(model, -1)
+            return
+        if isinstance(model, str) and model.startswith("delaystream:"):
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.flush()
+                mark(model, 1)
+                time.sleep(1.0)
+                self.wfile.write(self.sse(self.delta("tarde") + "data: [DONE]\n\n"))
+                self.wfile.flush()
             except OSError:
                 pass
             finally:
