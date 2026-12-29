@@ -51,3 +51,66 @@ test "pm2 is looked up only in the folders PATH names" {
         }
     }
 }
+
+/// This test program run from `cwd` with `path` as PATH, writing its answer to `out`.
+fn run_child(me: str, cwd: str, path: str, out: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() { if name != "PATH" { env.push("$name=$value") } }
+    env.push("PATH=$path")
+    env.push("PM2_PROBE_OUT=$out")
+    let c0 = std.sys.command(me.clone())
+    for a in std.os.args() { std.sys.arg(mut c0, a.clone()) }
+    std.sys.in_dir(mut c0, cwd.clone())
+    let cmd = std.sys.Command { program: c0.program.clone(), args: c0.args.clone(), cwd: c0.cwd.clone(), env: .Some(env), stdout: c0.stdout, stderr: c0.stderr, timeout_ns: c0.timeout_ns }
+    let r = std.sys.Process.run_status(cmd) catch { e => return false }
+    match r.status { .Code { code } => code == 0, _ => false }
+}
+
+/// What the child sees of its folder and which pm2 answers there: "here <word>", "there <word>" or "jumped".
+fn probe_answer(me: str, cwd: str, path: str, out: str) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    assert run_child(me.clone(), cwd.clone(), path.clone(), out.clone())
+    let line = std.sys.Fs.read_text(out) catch { _ => "" }
+    let parts = line.split(" ")
+    if parts.len() != 2 { return ("", "") }
+    (parts[0].clone(), parts[1].clone())
+}
+
+test "the program runs from a folder with its own pm2: only the one PATH names runs, or none" {
+    provide { std.sys.Host } {
+        let out = std.sys.Env.var("PM2_PROBE_OUT") ?? ""
+        if !out.is_empty() {
+            // The child: confirms it is standing in the folder with its own pm2, and says which pm2 answers.
+            let mine = std.sys.Fs.read_text("pm2") catch { _ => "" }
+            let where = if mine.contains("echo cwd") { "here" } else if mine.contains("echo other") { "other" } else { "jumped" }
+            let word = match find_pm2() {
+                .Some(_) => pm2_version() catch { _ => "error" },
+                .None => "missing".clone(),
+            }
+            let _ = try std.sys.write_text(out, "${where} ${word}")
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("pm2-cwd-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = std.test.TempDir.path(dir)
+        let here = "$base/cwd"
+        let other = "$base/other"
+        make_pm2(here.clone(), "cwd")
+        make_pm2(other.clone(), "other")
+        let me = std.sys.Process.self_path() catch { _ => "" }
+        assert !me.is_empty()
+        let res = "$base/answer.txt"
+        // Whether any of the install folders it adds has a pm2 of its own (some Macs do).
+        let (where0, word0) = probe_answer(me.clone(), here.clone(), "", res.clone())
+        assert where0 == "here"
+        // The folder's own pm2 never runs: with no install pm2 around, "" and ":" find none and ":<other>" runs other's.
+        for path in ["", ":", ":$other", "::$other"] {
+            let (where, word) = probe_answer(me.clone(), here.clone(), path.clone(), res.clone())
+            assert where == "here"
+            assert word != "cwd"
+            if word0 == "missing" {
+                let want = if path.contains(other.clone()) { "other" } else { "missing" }
+                assert word == want
+            }
+        }
+    }
+}
