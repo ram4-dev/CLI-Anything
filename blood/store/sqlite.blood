@@ -336,7 +336,13 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { Error }
     if !db.in_transaction() { return }
     let res: Result<bsqlite.Outcome, bsqlite.Error> = shared_engine_exec(mut db, "COMMIT")?
     match res {
-        .Ok(_) => db.synthetic_savepoint = .None,
+        .Ok(_) => {
+            db.synthetic_savepoint = .None
+            // A rollback-journal writer can take the whole-file lock again at once after committing.
+            // Leave a short gap so SQLite's busy wait (which backs off up to 100 ms) and other
+            // writers waiting on the lock get a turn instead of starving until their 5 s timeout.
+            if db.rw { std.sys.Clock.sleep(std.time.millis(2)) }
+        },
         .Err(e) => fail map_error(mut db, "COMMIT", [], e, true),
     }
 }
