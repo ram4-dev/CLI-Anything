@@ -117,6 +117,7 @@ own name; any other class would be `unexpected` with the line `Unexpected error:
 | openscreen | `json_mode` | `file_not_found`, `validation`, `runtime` | `unexpected` | `Unexpected error: ...` |
 | blender | `use_json` | `file_not_found`, `file_exists`, `ValueError` (also `EntitiesForbidden`...), `IndexError`, `RuntimeError`, `JSONDecodeError`, `UnicodeDecodeError` | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
 | intelwatch | none (`--json` goes to npx) | none (it only forwards) | `Traceback (most recent call last):` and the class on stderr | the same |
+| pm2 | `--json` (root option `as_json`) | none (no `except`: a failure is an uncaught traceback) | `Traceback (most recent call last):` and the class on stderr, also with `--json` | the same |
 
 `kit.Naming.label` follows Python's `except` with subclasses: a class in `renames` or `keep` also covers its
 subclasses (`JSONDecodeError` and `UnicodeDecodeError` under `ValueError`, `FileNotFoundError`, `PermissionError`

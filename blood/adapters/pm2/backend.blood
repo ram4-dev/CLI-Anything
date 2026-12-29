@@ -1,0 +1,210 @@
+/// `run_pm2` and the `pm2_*` wrappers of Python's pm2_backend.py, over std.sys.run_bytes.
+namespace pm2
+
+const EXTRA_PATH_DIRS: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+const TIMEOUT_SECONDS: u64 = 30
+
+/// `_augmented_path`: PATH with the usual install folders in front of what is missing from it. An empty PATH is not
+/// empty after it: the result is "folder:" and `shutil.which` still looks only in its folders.
+fn augmented_path(base: str) -> str {
+    let path = base.clone()
+    for p in EXTRA_PATH_DIRS { if !path.contains(p) { path = "$p:$path" } }
+    path
+}
+
+/// `_build_env`: this process' environment with the augmented PATH, every variable kept (`pm2 start` hands the
+/// environment of whoever calls it to the program it starts, BLOOD_* included, as Python's copy does).
+fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let seen = false
+    for (name, value) in std.sys.Env.vars() {
+        if name == "PATH" { out.push("PATH=${augmented_path(value)}"); seen = true } else { out.push("$name=$value") }
+    }
+    if !seen { out.push("PATH=${augmented_path("")}") }
+    out
+}
+
+/// `os.access(path, os.X_OK)` for the user running this: asked of the shell's `test -x`, so a file whose owner
+/// has no execute bit (0610, say) is not runnable even when its group or others do. Without a shell, the mode bits.
+fn executable(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "test -x \"$1\"")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path.clone())
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch { _ => return true }
+    if out.spawn is .Some(_) { return true }
+    match out.status { .Code { code } => code == 0, _ => false }
+}
+
+/// `shutil.which("pm2", path=augmented)`: a file (or a link to one) that is not a folder and can be executed.
+fn find_pm2() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = augmented_path(std.sys.Env.var("PATH") ?? "")
+    if path.is_empty() { return .None }
+    for dir in path.split(":") {
+        let candidate = if dir.is_empty() { "pm2" } else { "$dir/pm2" }
+        let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))
+        if found is .Some(s) { if !(s.kind is .Dir) && (s.mode & 0o111) != 0 && executable(candidate) { return .Some(candidate) } }
+    }
+    .None
+}
+
+/// The `_PM2_BIN` that `_find_pm2` caches, or Python's RuntimeError.
+fn pm2_bin() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    match find_pm2() {
+        .Some(p) => p,
+        .None => fail kit.runtime_error("pm2 not found on this system. Install it with: npm install -g pm2"),
+    }
+}
+
+/// What `text=True` does with the bytes a child wrote: UTF-8, then every line end as "\n". Undecodable bytes are
+/// Python's UnicodeDecodeError.
+fn decode(bytes: Vec<u8>) -> str fails { kit.Fail } {
+    let s: Option<str> = try std.text.from_utf8_slice(bytes)
+    if s is .None { fail undecodable(bytes) }
+    let whole = s ?? ""
+    whole.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// CPython's UnicodeDecodeError message for the first byte sequence that isn't UTF-8.
+fn undecodable(bytes: Vec<u8>) -> kit.Fail {
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        let need: u64 = if b < 0x80 { 0 } else if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { return bad_byte(bytes, at, 1, "invalid start byte") }
+        let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        for k in 1..need + 1 {
+            if at + k >= n { return bad_byte(bytes, at + k, k, "unexpected end of data") }
+            let c = bytes[at + k]
+            if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { return bad_byte(bytes, at, k, "invalid continuation byte") }
+        }
+        at += need + 1
+    }
+    kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode byte 0x00 in position 0: invalid start byte" }
+}
+
+fn bad_byte(bytes: Vec<u8>, at: u64, n: u64, why: str) -> kit.Fail {
+    let where = if n == 1 { "byte 0x${std.text.to_hex([bytes[at]])} in position $at" } else { "bytes in position $at-${at + n - 1}" }
+    kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $where: $why" }
+}
+
+/// What `run_pm2` returns: success, returncode, the two streams and, when asked, the parsed JSON.
+struct Answer { success: bool, returncode: i64, stdout: str, stderr: str, data: kit.Value }
+
+priv fn none_result(success: bool, returncode: i64, stdout: str, stderr: str) -> Answer {
+    Answer { success, returncode, stdout: stdout.clone(), stderr: stderr.clone(), data: .Null }
+}
+
+/// `run_pm2(*args, capture_json, timeout)`: spawns pm2 with this process' environment and timeout, and parses
+/// stdout when asked and it exited 0. A timeout, a missing file and an undecodable stream are what Python makes of
+/// them: a failed result for the first two, an exception for the third.
+fn run_pm2(argv: Vec<str>, capture_json: bool, timeout: u64) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let pm2 = pm2_bin()?
+    let full: Vec<str> = [pm2.clone()]
+    for a in argv { full.push(a.clone()) }
+    let cmd = std.sys.command(full[0])
+    for i in 1..full.len() { std.sys.arg(mut cmd, full[i]) }
+    cmd.env = .Some(child_env())
+    if timeout > 0 { std.sys.timeout(mut cmd, timeout * 1_000_000_000) }
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return none_result(false, -1, "", "Command timed out after ${timeout}s: ${std.text.join(full, " ")}"),
+        e => return spawn_answer(e.kind, pm2)?,
+    }
+    if out.spawn is .Some(e) { return spawn_answer(e.kind, pm2)? }
+    if out.timed_out { return none_result(false, -1, "", "Command timed out after ${timeout}s: ${std.text.join(full, " ")}") }
+    let stdout = decode(out.stdout)?
+    let stderr = decode(out.stderr)?
+    let code: i64 = match out.status { .Code { code } => code.to_i64(), .Signal { number } => -(number.to_i64()), .Unknown => -1 }
+    let success = code == 0
+    let data = kit.Value.Null
+    if capture_json && success { data = extract_json(stdout) }
+    Answer { success, returncode: code, stdout, stderr, data }
+}
+
+/// `pm2_action(action, name)`: a lifecycle command on one process; whatever pm2 wrote is raw text.
+fn pm2_action(action: str, name: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    run_pm2([action.clone(), name.clone()], false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_start(script, name)`: `--name` only when a name was given (an empty one is still a name in Python).
+fn pm2_start(script: str, name: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = ["start", script.clone()]
+    if name is .Some(n) { if !n.is_empty() { argv.push("--name"); argv.push(n.clone()) } }
+    run_pm2(argv, false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_logs(name, lines)`: no trailing `--nostream` answers once and returns.
+fn pm2_logs(name: str, lines: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    run_pm2(["logs", name.clone(), "--lines", lines.clone(), "--nostream"], false, TIMEOUT_SECONDS)?
+}
+
+/// `pm2_flush(name)`: with no name it flushes every process.
+fn pm2_flush(name: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let argv: Vec<str> = ["flush"]
+    if name is .Some(n) { argv.push(n.clone()) }
+    run_pm2(argv, false, TIMEOUT_SECONDS)?
+}
+
+fn pm2_save() -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } { run_pm2(["save"], false, TIMEOUT_SECONDS)? }
+fn pm2_startup() -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } { run_pm2(["startup"], false, TIMEOUT_SECONDS)? }
+/// `pm2_version`: `pm2 --version` trimmed, or "unknown" when it fails.
+fn pm2_version() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let r = run_pm2(["--version"], false, TIMEOUT_SECONDS)?
+    if r.success { kit.strip(r.stdout) } else { "unknown".clone() }
+}
+
+/// `json.loads(stdout)`, and when that fails the first array or object inside it, as the backend falls back to.
+fn extract_json(stdout: str) -> kit.Value {
+    let whole: Option<kit.Value> = try kit.loads(stdout)
+    if whole is .Some(v) { return v.clone() }
+    let s = kit.strip(stdout)
+    for (a, b) in [("[", "]"), ("{", "}")] {
+        let start: Option<u64> = try std.text.find_from(s, a, 0)
+        let end: Option<u64> = try std.text.rfind(s, b)
+        if start is .Some(i) && end is .Some(j) && j > i {
+            let part = s[i..j + 1].clone()
+            let inner: Option<kit.Value> = try kit.loads(part)
+            if inner is .Some(x) { return x.clone() }
+        }
+    }
+    .Null
+}
+
+/// `pm2_jlist`: the list of process dicts, or an empty list on failure or when it isn't a list.
+fn pm2_jlist() -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    let r = run_pm2(["jlist"], true, TIMEOUT_SECONDS)?
+    if r.success && r.data is .List(_) { r.data } else { kit.list([]) }
+}
+
+/// What `subprocess.run` makes of an executable that can't be started: a failed result for a missing file (a
+/// dangling link or a shebang whose interpreter isn't there), the exception for the rest.
+fn spawn_answer(kind: std.sys.IoKind, pm2: str) -> Answer fails { kit.Fail } {
+    if kind is .NotFound { return none_result(false, -1, "", "pm2 binary not found at: $pm2") }
+    fail spawn_fail(kind, pm2.clone())
+}
+
+/// The exception `subprocess.run` raises when the executable can't be started: PermissionError for a file that may
+/// be read but not run, and OSError with the errno text for anything else (a broken ELF header is errno 8).
+fn spawn_fail(kind: std.sys.IoKind, pm2: str) -> kit.Fail {
+    let f = kit.os_fail(std.sys.IoError { kind, path: pm2.clone() })
+    match kind {
+        .Other { code } => kit.Fail { kind: "OSError", message: "[Errno $code] ${os_text(code)}: '${pm2.clone()}'" },
+        _ => f,
+    }
+}
+fn os_text(code: i32) -> str {
+    if code == 8 { "Exec format error".clone() } else if code == 13 { "Permission denied".clone() } else { std.sys.IoKind.message(.Other { code }) }
+}
+
+/// `pm2_describe(name)`: the first process whose name or pm_id matches, by text; None when there is none.
+fn pm2_describe(name: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    for p in pm2_jlist()?.items() {
+        let named = kit.get(p, "name", .Null)?
+        if kit.equal(named, kit.text(name.clone())) { return p.clone() }
+        let id = kit.get(p, "pm_id", .Null)?
+        if kit.show(id) == name { return p.clone() }
+    }
+    .Null
+}
