@@ -1,7 +1,7 @@
 """Every command against parity/fake_dify_workflow.py, found as `dify-workflow` on PATH.
 $HOME/wire.log holds the arguments each version sent to it, so parity.py compares both the output and what was forwarded.
 """
-import atexit, json, pathlib, shlex, shutil, sys
+import atexit, importlib.util, json, pathlib, shlex, shutil, sys
 from tmpdir import mkdtemp
 from _checks import interactive_not_ported
 
@@ -18,12 +18,14 @@ FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_dify_workflow.py"
 for name, make in (("denied", lambda p: p.write_text("#!/bin/sh\nexit 0\n")), ("folder", lambda p: p.mkdir())):
     (BIN / name).mkdir()
     make(BIN / name / "dify-workflow")
-EMPTY = BIN / "empty"
-EMPTY.mkdir()
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-dify-workflow"
 HARNESS = pathlib.Path(__file__).resolve().parents[3] / "dify-workflow" / "agent-harness"
 TOOLS = pathlib.Path(__file__).resolve().parents[2] / "tools"
 UV = shutil.which("uv") or ""
+PYBIN = BIN / "py"
+PYBIN.mkdir()
+(PYBIN / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+(PYBIN / "python3").chmod(0o755)
 RUN = BIN / "run-dify"
 RUN.write_text(f"""#!/bin/sh
 if [ -n "$PYTHONPATH" ]; then
@@ -33,8 +35,8 @@ else
 fi
 """)
 RUN.chmod(0o755)
-PATH = f"{BIN}:/usr/bin:/bin"
-NO_UPSTREAM = f"{EMPTY}:/usr/bin:/bin"
+PATH = f"{BIN}:{PYBIN}"
+NO_UPSTREAM = str(PYBIN)
 FAKE_MODULE = """import json, os, sys
 from pathlib import Path
 FAKE = json.loads(Path("fake.json").read_text()) if Path("fake.json").exists() else {}
@@ -56,14 +58,60 @@ import sys
 Path("ran-local").write_text("yes")
 sys.stdout.write("desde la carpeta\\n")
 """
-MODULE_CHECK = r'''import os, pathlib, pwd, shlex, shutil, subprocess, sys
+MODULE_CHECK = r'''import os, pathlib, shlex, shutil, subprocess, sys
+sys.path.insert(0, __TOOLS__)
+from tmpdir import mkdtemp
 BLOOD = __BLOOD__
 REAL = __PYTHON__
 REAL_SH = __REAL_SH__
 UV = __UV__
-sys.path.insert(0, __TOOLS__)
-from tmpdir import mkdtemp
 root = pathlib.Path(mkdtemp("dify-modcheck-"))
+
+def say(text):
+    print("dify-workflow module check: " + text, flush=True)
+
+def has_module(py):
+    env = {"HOME": str(root), "PATH": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        p = subprocess.run([py, "-I", "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('dify_workflow') is not None else 1)"], env=env, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return p.returncode == 0
+
+def uv_env():
+    keep = ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(HOME=str(root / "uvhome"), XDG_DATA_HOME=str(root / "uvdata"), XDG_CACHE_HOME=str(root / "uvcache"),
+               UV_PYTHON_INSTALL_DIR=str(root / "uvpython"), UV_CACHE_DIR=str(root / "uvcache" / "uv"),
+               UV_NO_CONFIG="1", UV_NO_PROGRESS="1")
+    for d in ("uvhome", "uvdata", "uvcache", "uvpython"):
+        (root / d).mkdir(exist_ok=True)
+    return env
+
+def get_p310():
+    if not UV:
+        say("Python older than 3.11 checks skipped: uv is not available")
+        return None
+    env = uv_env()
+    try:
+        made = subprocess.run([UV, "python", "install", "3.10"], env=env, capture_output=True, text=True, timeout=180)
+        if made.returncode != 0:
+            say("Python older than 3.11 checks skipped: uv could not install Python 3.10 in a temporary folder")
+            return None
+        found = subprocess.run([UV, "python", "find", "3.10"], env=env, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        say("Python older than 3.11 checks skipped: uv did not answer")
+        return None
+    p = found.stdout.strip() if found.returncode == 0 else ""
+    if not p:
+        say("Python older than 3.11 checks skipped: uv found no Python 3.10")
+        return None
+    ok = subprocess.run([p, "-c", "import sys; raise SystemExit(0 if sys.version_info < (3, 11) else 1)"], capture_output=True)
+    if ok.returncode != 0:
+        say("Python older than 3.11 checks skipped: the interpreter found is not older than 3.11")
+        return None
+    return p
+
 try:
     shim = root / "bin"; shim.mkdir()
     py = shim / "python3"
@@ -72,21 +120,13 @@ try:
     shim_py = root / "binpy"; shim_py.mkdir()
     (shim_py / "python3").write_text("#!/bin/sh\nexit 1\n"); (shim_py / "python3").chmod(0o755)
     (shim_py / "python").write_text("#!/bin/sh\nexec " + REAL_SH + " \"$@\"\n"); (shim_py / "python").chmod(0o755)
-    uv = UV
-    assert uv, "uv not found in PATH"
-    uv_env = dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
-    found = subprocess.run([uv, "python", "find", "3.10"], env=uv_env, capture_output=True, text=True)
-    if found.returncode != 0 or not found.stdout.strip():
-        made = subprocess.run([uv, "python", "install", "3.10"], env=uv_env, capture_output=True, text=True)
-        assert made.returncode == 0, made.stderr
-        found = subprocess.run([uv, "python", "find", "3.10"], env=uv_env, capture_output=True, text=True)
-    assert found.returncode == 0 and found.stdout.strip(), found.stderr
-    p310 = found.stdout.strip()
-    assert subprocess.run([p310, "-c", "import sys; raise SystemExit(0 if sys.version_info < (3, 11) else 1)"]).returncode == 0, p310
-    shim310 = root / "bin310"; shim310.mkdir()
-    (shim310 / "python3").write_text("#!/bin/sh\nexec " + shlex.quote(p310) + " \"$@\"\n")
-    (shim310 / "python3").chmod(0o755)
-    base_env = {"HOME": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    p310 = get_p310()
+    shim310 = None
+    if p310:
+        shim310 = root / "bin310"; shim310.mkdir()
+        (shim310 / "python3").write_text("#!/bin/sh\nexec " + shlex.quote(p310) + " \"$@\"\n")
+        (shim310 / "python3").chmod(0o755)
+    base_env = {"HOME": str(root), "TMPDIR": str(root), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     def setup(name, with_installed=False):
         work = root / name; work.mkdir()
         for mod in ("os", "site", "runpy", "stat", "posixpath", "genericpath", "abc", "io"):
@@ -112,22 +152,40 @@ try:
     def assert_clean(work, label):
         bad = sorted(p.name for p in work.glob("ran-*"))
         assert not bad, (label, bad)
-    for label, bin_dir, pp in (("empty", shim, ""), ("colon", shim, ":"), ("old310-empty", shim310, ""), ("old310-colon", shim310, ":")):
-        work, _ = setup("no-" + label)
-        rc, out, err = run(work, bin_dir, pp, "inspect", "x")
-        assert rc == 1 and out == "" and "dify-workflow command not found" in err, (label, rc, out, err)
-        assert_clean(work, label)
-    for label, bin_dir, ppf in (("plain", shim, lambda s: str(s)), ("leading", shim, lambda s: ":" + str(s)), ("trailing", shim, lambda s: str(s) + ":"), ("old310-mod", shim310, lambda s: ":" + str(s) + ":")):
-        work, site = setup("mod-" + label, with_installed=True)
-        rc, out, err = run(work, bin_dir, ppf(site), "inspect", "x")
-        assert rc == 0 and out == "desde instalado\n" and err == "", (label, rc, out, err)
-        assert (work / "installed-ran").exists(), label
-        assert_clean(work, label)
-    work, site = setup("py-fallback", with_installed=True)
-    rc, out, err = run(work, shim_py, str(site), "inspect", "x")
-    assert rc == 0 and out == "desde instalado\n" and err == "", ("py-fallback", rc, out, err)
-    assert (work / "installed-ran").exists(), "py-fallback"
-    assert_clean(work, "py-fallback")
+    real_ok = not has_module(REAL)
+    if not real_ok:
+        say("checks for the current Python skipped: it finds an installed dify_workflow module")
+    if real_ok:
+        for label, bin_dir, pp in (("empty", shim, ""), ("colon", shim, ":")):
+            work, _ = setup("no-" + label)
+            rc, out, err = run(work, bin_dir, pp, "inspect", "x")
+            assert rc == 1 and out == "" and "dify-workflow command not found" in err, (label, rc, out, err)
+            assert_clean(work, label)
+        for label, bin_dir, ppf in (("plain", shim, lambda s: str(s)), ("leading", shim, lambda s: ":" + str(s)), ("trailing", shim, lambda s: str(s) + ":")):
+            work, site = setup("mod-" + label, with_installed=True)
+            rc, out, err = run(work, bin_dir, ppf(site), "inspect", "x")
+            assert rc == 0 and out == "desde instalado\n" and err == "", (label, rc, out, err)
+            assert (work / "installed-ran").exists(), label
+            assert_clean(work, label)
+        work, site = setup("py-fallback", with_installed=True)
+        rc, out, err = run(work, shim_py, str(site), "inspect", "x")
+        assert rc == 0 and out == "desde instalado\n" and err == "", ("py-fallback", rc, out, err)
+        assert (work / "installed-ran").exists(), "py-fallback"
+        assert_clean(work, "py-fallback")
+    if p310:
+        if has_module(p310):
+            say("Python 3.10 checks skipped: it finds an installed dify_workflow module")
+        else:
+            for label, pp in (("old310-empty", ""), ("old310-colon", ":")):
+                work, _ = setup("no-" + label)
+                rc, out, err = run(work, shim310, pp, "inspect", "x")
+                assert rc == 1 and out == "" and "dify-workflow command not found" in err, (label, rc, out, err)
+                assert_clean(work, label)
+            work, site = setup("mod-old310-mod", with_installed=True)
+            rc, out, err = run(work, shim310, ":" + str(site) + ":", "inspect", "x")
+            assert rc == 0 and out == "desde instalado\n" and err == "", ("old310-mod", rc, out, err)
+            assert (work / "installed-ran").exists(), "old310-mod"
+            assert_clean(work, "old310-mod")
 finally:
     shutil.rmtree(root, ignore_errors=True)
 '''.replace("__BLOOD__", repr(str(BLOOD))).replace("__PYTHON__", repr(sys.executable)).replace("__REAL_SH__", repr(shlex.quote(sys.executable))).replace("__UV__", repr(UV)).replace("__TOOLS__", repr(str(TOOLS)))
@@ -207,8 +265,8 @@ CASES = [
         fake(code=4, stderr="falla modulo\n"), ["validate", "w.yaml"]]),
     ("module fallback looks only among installed modules", [("write", "check.py", MODULE_CHECK), ("sh", f'"{sys.executable}" check.py')]),
     ("upstream lookup", [("write", "fake.json", "{}"),
-        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}:/usr/bin:/bin"}), ["inspect", "lookup"],
-        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}:/usr/bin:/bin"}), ["inspect", "lookup"]]),
+        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{BIN}:{PYBIN}"}), ["inspect", "lookup"],
+        ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{PYBIN}"}), ["inspect", "lookup"]]),
 ]
 
 CASES.append(("stderr on success is dropped", [fake(stdout="ok\n", stderr="aviso ñ\n"), ["inspect", "w1"],
@@ -258,13 +316,13 @@ Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', 'x']")
 CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['inspect', os.fsdecode(b'caf\\xe9.yaml')]")
 CASES.append(("ctrl-c aborts and kills upstream", [("write", "ctrl.py", CTRL),
-    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl.py"),
-    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-normal"), ("sh", "python3 ctrl.py clean-normal.txt")]))
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py'),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-normal"), ("sh", f'"{sys.executable}" ctrl.py clean-normal.txt')]))
 CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL_RAW),
-    fake(sleep=30, die_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py die.txt"),
-    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", "python3 ctrl_raw.py ignore.txt"),
-    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt"),
-    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", "python3 ctrl_raw.py rawclean.txt")]))
+    fake(sleep=30, die_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py die.txt'),
+    fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py ignore.txt'),
+    fake(sleep=30, sigint_exit=0, marker="started"), ("sh", f'"{sys.executable}" ctrl_raw.py exit0.txt'),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", f'"{sys.executable}" ctrl_raw.py rawclean.txt')]))
 CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
 CASES.append(("interactive", [[], ["repl"]]))
 CASES.append(("--describe", [["--describe"]]))
@@ -295,6 +353,14 @@ def answers_describe(python, blood):
     return answer.get("mechanism") == "--describe" and answer.get("distribution") == "cli-anything-dify-workflow" \
         and [c.get("path") for c in answer.get("commands", [])] == DESCRIBE_COMMANDS
 
+try:
+    HOST_MODULE = importlib.util.find_spec("dify_workflow") is not None
+except (ImportError, ValueError):
+    HOST_MODULE = True
+if HOST_MODULE:
+    print("dify-workflow: cases that look for the Python module fallback skipped: this Python finds an installed dify_workflow module", flush=True)
+    CASES = [c for c in CASES if c[0] not in {"without upstream", "python module fallback", "module fallback looks only among installed modules", "upstream lookup"}]
+
 ACCEPTED = {
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-dify-workflow")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe),
@@ -304,5 +370,5 @@ IO = {
     "plain": ["inspect", "x"],
     "json": ["inspect", "x", "--json"],
     "bad": ["nope"],
-    "env": {"PATH": f"{OK}:/usr/bin:/bin"},
+    "env": {"PATH": str(OK)},
 }
