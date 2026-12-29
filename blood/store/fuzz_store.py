@@ -298,18 +298,20 @@ def gen_constraint_ops():
     return ops
 
 
-def gen_sqlite_ops():
+def gen_sqlite_ops(include_unique_repro=True):
     ops = [{"kind": "sql", "sql": SQLITE_SCHEMA, "params": []}]
     for stmt in SQLITE_EXTRA_SCHEMA:
         ops.append({"kind": "sql", "sql": stmt, "params": []})
-    # Leave a UNIQUE column at its own value while another collides: the error must name the
-    # column that actually conflicts (issue #91).
-    ops.extend([
-        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["a", "e1", "u1"]},
-        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["p", "e5", "u3"]},
-        {"kind": "sql", "sql": "UPDATE u SET email = ?, username = ? WHERE id = ?", "params": ["e1", "u3", "p"]},
-        {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = excluded.email, username = excluded.username", "params": ["p", "e5", "u1"]},
-    ])
+    if include_unique_repro:
+        # Leave a UNIQUE column at its own value while another collides: the error must name the
+        # column that actually conflicts (issue #91). Half the cases leave table u empty.
+        ops.extend([
+            {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["a", "e1", "u1"]},
+            {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?)", "params": ["p", "e5", "u3"]},
+            {"kind": "sql", "sql": "UPDATE u SET email = ?, username = ? WHERE id = ?", "params": ["e1", "u3", "p"]},
+            {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET email = excluded.email, username = excluded.username", "params": ["p", "e5", "u1"]},
+            {"kind": "sql", "sql": "INSERT INTO u(id,email,username) VALUES(?,?,?) ON CONFLICT DO UPDATE SET email = excluded.email, username = excluded.username", "params": ["q", "e1", "u3"]},
+        ])
     ops.extend(gen_constraint_ops())
     bad = [
         ("SELECT * FROM nope", []),
@@ -433,7 +435,7 @@ def run_py_sqlite(path, ops, ro=False):
 
 def add_sqlite_cases():
     for idx in range(N):
-        ops = gen_sqlite_ops()
+        ops = gen_sqlite_ops(include_unique_repro=(idx % 2 == 0))
         exp_path = os.path.join(tmp, f"sqlite-exp-{idx}.db")
         blood_path = os.path.join(tmp, f"sqlite-blood-{idx}.db")
         expected = run_py_sqlite(exp_path, ops)
