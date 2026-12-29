@@ -3,7 +3,7 @@ from _server import start
 import json
 PORT = start("fake_mermaid.py")
 URL = f"http://127.0.0.1:{PORT}"
-RENDER = f"{URL}/renders"
+RENDER = URL
 LIVE = f"{URL}/live"
 ENV = {"MERMAID_RENDERER_URL": RENDER, "MERMAID_LIVE_URL": LIVE}
 
@@ -56,7 +56,10 @@ CASES = [
         + pr("d.json", "export", "render", "sub/dir/b.png", "--format", "png") + pr("d.json", "export", "render", "o.png", "-f", "png")
         + [("write", "dir/x", "x"), ("write", "ya.json", "x")] + pr("d.json", "export", "render", "dir")
         + pr("d.json", "export", "render", "dir/x/y.svg") + pr("d.json", "export", "render", "")
-        + [("sh", "cat o.svg > svg.txt; od -An -tx1 o.png | head -2 > png.txt")]),
+        + [["project", "new", "-o", "same.json"], ["--json", "--project", "same.json", "export", "render", "l.svg"],
+           ("sh", "ln -s same.json link.json"), ["--json", "--project", "same.json", "export", "render", "link.json", "--overwrite"],
+           ["--json", "--project", "same.json", "export", "render", "same.json", "--overwrite"],
+           ("sh", "head -c 40 same.json > same-head.txt; head -c 40 l.svg > svg-head.txt")]),
     ("render at a dead server", [("env", {"MERMAID_RENDERER_URL": "http://127.0.0.1:1"}), ["project", "new", "-o", "d.json"]]
         + pr("d.json", "export", "render", "x.svg") + [["--project", "d.json", "export", "render", "x.svg", "-f", "png"]]),
     ("server says no", [("env", {"MERMAID_RENDERER_URL": f"{URL}/nada"}), ["project", "new", "-o", "d.json"]]
