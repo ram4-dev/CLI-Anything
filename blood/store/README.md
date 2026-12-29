@@ -86,7 +86,7 @@ Everything below fails; the ones store can recognise from the SQL or the databas
 
 ## Using store from an adapter
 
-An adapter needs no `ffi`, no `std.os.Libc` and no extra `provide`: `store` declares no FFI layer of its own, so its public functions only ask for `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random`. This package and `main` were checked, built and run in a copy of the workspace with nothing else (create a database, insert a row, commit, read it back):
+An adapter needs no `ffi`, no `std.os.Libc` and no extra `provide`: `store` declares no FFI layer of its own, so its public functions only ask for `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random` (`std.sys.Env` is also needed for `zip.write` and `zip.extract`). This package and `main` were checked, built and run in a copy of the workspace with nothing else (create a database, insert a row, commit, read it back):
 
 ```blood
 Package {
@@ -103,8 +103,9 @@ Package {
 ```blood
 namespace minadapter
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let dir = "/tmp/minadapter"
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "${base}/minadapter-${std.sys.Clock.now()}"
     let path = "$dir/app.db"
     std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("mkdir err ${e}"); return 1 } }
     match (try store.sqlite.open_rw(path)) {
