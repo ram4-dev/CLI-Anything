@@ -123,8 +123,9 @@ CASES = [
     ("system", [
         *both("system", "version"), *both("system", "save"), *both("system", "startup"),
         ("write", "pm2-state.json", "[]\n"), *both("system", "save"),
+    ]),
+    ("system without pm2", [
         ("env", {"PATH": "/nonexistent"}), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
-        ("env", {"PATH": f"{BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}),
     ]),
     ("logs flush with an empty name", [
         ("write", "pm2-state.json", '[{"name": "a", "pm_id": 0}, {"name": "b", "pm_id": 1}]\n'),
@@ -245,23 +246,32 @@ def runnable(path):
         return False
     return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(path, os.X_OK)
 
-def reaches_installed(steps, installed):
-    """The installed pm2 a command of this case would find before this file's stand-ins, or None. The search is the
-    one both sides do: PATH with the extra folders it doesn't name added in front, empty entries skipped, and the
-    first runnable pm2 answers. When in doubt, the case is taken out."""
-    path = PATH
-    for step in steps:
-        if step and step[0] == "env": path = step[1].get("PATH", path)
+def command_reaches(path, installed):
+    """The pm2 one command of the harness would run with `path` in effect, or None: the search is the one both sides
+    do, PATH with the extra folders it doesn't name added in front, empty entries skipped, and the first runnable pm2
+    answers. A stand-in of this file answering first makes the command safe; anything else is taken out."""
+    aug = path
     for d in EXTRA_DIRS:
-        if d not in path: path = f"{d}:{path}"
-    for d in path.split(":"):
+        if d not in aug: aug = f"{d}:{aug}"
+    for d in aug.split(":"):
         if not d: continue
         cand = f"{d}/pm2"
         if not runnable(cand): continue
-        real = os.path.realpath(cand)
-        if real in installed: return installed[real]
         if cand.startswith(f"{BIN}/"): return None   # a stand-in of this file answers first
-        return cand
+        return installed.get(os.path.realpath(cand), cand)
+    return None
+
+def reaches_installed(steps, installed):
+    """The installed pm2 a command of this case would find ahead of this file's stand-ins, or None. Each command is
+    judged with the PATH in effect when it runs: every `env` step updates it, and the steps that aren't a command of
+    the harness (write, call, sh: tuples) leave it alone. When in doubt, the case is taken out."""
+    path = PATH
+    for step in steps:
+        if isinstance(step, tuple):
+            if step[0] == "env": path = step[1].get("PATH", path)
+            continue
+        hit = command_reaches(path, installed)
+        if hit: return hit
     return None
 
 installed = {os.path.realpath(f"{d}/pm2"): f"{d}/pm2" for d in EXTRA_DIRS if runnable(f"{d}/pm2")}
