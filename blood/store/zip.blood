@@ -1,0 +1,397 @@
+/// ZIP archives through `zip`: ordered entries, STORED and DEFLATED, CPython-compatible UTF-8 names, fixed
+/// deterministic timestamps (DOS 1980-01-01), and extraction that refuses paths outside the folder.
+namespace store.zip
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Method { Stored, Deflated }
+
+/// A ZIP failure with Python's class name in `kind` ("BadZipFile", "LargeZipFile", "KeyError", "ValueError"...).
+pub struct Error { pub kind: str, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.kind}: ${e.message}" }
+
+pub struct Info {
+    pub name: str,
+    pub method: Method,
+    pub size: u64,
+    pub crc32: u32,
+}
+
+pub const MAX_ENTRIES: u64 = 100_000
+pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024
+pub const MAX_INFLATE_BYTES: u64 = 512 * 1024 * 1024
+
+/// Limits for opening an archive. The `zip` package checks them eagerly.
+pub struct Limits {
+    pub max_entries: u64 = MAX_ENTRIES,
+    pub max_archive_bytes: u64 = MAX_ARCHIVE_BYTES,
+    pub max_entry_bytes: u64 = MAX_ENTRY_BYTES,
+    pub max_inflated_bytes: u64 = MAX_INFLATED_BYTES,
+    pub max_inflate_bytes: u64 = MAX_INFLATE_BYTES,
+}
+
+pub fn Limits.default() -> Limits { Limits {} }
+
+priv fn zip_options(l: Limits) -> zip.Options {
+    zip.Options {
+        max_entries: l.max_entries,
+        max_archive_bytes: l.max_archive_bytes,
+        max_entry_bytes: l.max_entry_bytes,
+        max_inflated_bytes: l.max_inflated_bytes,
+        max_inflate_bytes: l.max_inflate_bytes,
+    }
+}
+
+/// The DOS timestamp every entry this writer writes carries: 1980-01-01 00:00:00.
+pub const FIXED_DATE: (u16, u16, u16, u16, u16, u16) = (1980, 1, 1, 0, 0, 0)
+
+pub struct Archive {
+    priv inner: zip.Archive,
+    /// The limits this archive was read (or created) with; `bytes`, `bytes_at` and `extract` use them.
+    pub limits: Limits,
+}
+
+priv fn to_zip_method(m: Method) -> zip.Method {
+    match m { .Stored => .Stored, .Deflated => .Deflated }
+}
+
+priv fn from_zip_method(m: zip.Method) -> Method {
+    match m { .Stored => .Stored, .Deflated => .Deflated }
+}
+
+priv fn map_error(e: zip.Error, name: str) -> Error {
+    match e {
+        .Missing => Error { kind: "KeyError", message: "There is no item named '$name' in the archive" },
+        .CrcMismatch => Error { kind: "BadZipFile", message: "Bad CRC-32 for file '$name'" },
+        .SizeMismatch => Error { kind: "BadZipFile", message: "Bad size for file '$name'" },
+        .Unsupported { feature } => match feature {
+            .CompressionMethod { method } => {
+                let what = if method == 12 { "bzip2" } else if method == 14 { "lzma" } else { "method $method" }
+                Error { kind: "NotImplementedError", message: "ZIP compression $what is not supported by pkg/zip (only STORED and DEFLATED)" }
+            },
+            .Encrypted => Error { kind: "NotImplementedError", message: "encrypted ZIP entries are not supported by pkg/zip" },
+            .EnhancedDeflate => Error { kind: "NotImplementedError", message: "enhanced DEFLATE ZIP entries are not supported by pkg/zip" },
+            .PatchedData => Error { kind: "NotImplementedError", message: "compressed patched ZIP data is not supported by pkg/zip" },
+            .SplitArchive => Error { kind: "NotImplementedError", message: "split or multi-disk ZIP archives are not supported by pkg/zip" },
+            .UnsupportedFlags { .. } => Error { kind: "NotImplementedError", message: "ZIP flags this entry uses are not supported by pkg/zip" },
+        },
+        .TooManyEntries { count, limit } => Error { kind: "LargeZipFile", message: "ZIP has $count entries; pkg/zip reads at most $limit" },
+        .ArchiveTooLarge { size, limit } => Error { kind: "LargeZipFile", message: "ZIP is $size bytes; pkg/zip reads at most $limit" },
+        .EntryTooLarge { size, limit } => Error { kind: "LargeZipFile", message: "ZIP entry declares $size bytes; pkg/zip reads entries up to $limit" },
+        .AggregateTooLarge { size, limit, .. } => Error { kind: "LargeZipFile", message: "ZIP entries declare $size bytes in total; pkg/zip reads up to $limit" },
+        .InflatedTooLarge { limit } => Error { kind: "LargeZipFile", message: "ZIP entry inflates past $limit bytes; pkg/zip caps an entry at that" },
+        .Truncated => Error { kind: "BadZipFile", message: "File is not a zip file" },
+        .Malformed => Error { kind: "BadZipFile", message: "File is not a zip file (or has data before the archive, which pkg/zip does not read)" },
+        .InvalidName { len } => if len == 0 {
+            Error { kind: "BadZipFile", message: "File is not a zip file" }
+        } else {
+            Error { kind: "BadZipFile", message: "ZIP entry names must be UTF-8; CP437 names are not supported by pkg/zip" }
+        },
+        .DuplicateEntry => Error { kind: "BadZipFile", message: "duplicate ZIP entry names are not supported by pkg/zip" },
+        .Overlap => Error { kind: "BadZipFile", message: "File is not a zip file (overlapping entries)" },
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    let f = kit.os_fail(e)
+    Error { kind: f.kind, message: f.message }
+}
+
+pub fn new() -> Archive { Archive { inner: zip.Archive.new(), limits: Limits.default() } }
+
+pub fn from_bytes(data: Vec<u8>) -> Archive fails { Error } {
+    from_bytes_with(data, Limits.default())?
+}
+
+pub fn from_bytes_with(data: Vec<u8>, limits: Limits) -> Archive fails { Error } {
+    let inner = zip.Archive.from_bytes_with(data.view_of(), zip_options(limits)) catch { e => fail map_error(e, "") }
+    Archive { inner, limits: limits.clone() }
+}
+
+pub fn read(path: str) -> Archive needs { std.sys.Fs } fails { Error } {
+    read_with(path, Limits.default())?
+}
+
+pub fn read_with(path: str, limits: Limits) -> Archive needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read(path) catch { e => fail io_error(e) }
+    from_bytes_with(data, limits)?
+}
+
+pub fn Archive.to_bytes(a: Archive) -> Vec<u8> { zip.Archive.to_bytes(a.inner) }
+
+priv fn follow_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn write_in_place(full: str, shown: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(full, .Truncate) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of()) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+}
+
+/// Saves bytes the way `kit.save_project` saves text: resolve a link and write its target, refuse a
+/// read-only target without touching it, keep the mode, and replace atomically when the folder allows
+/// a new file. A hard-linked file (nlink > 1) or a file in a folder that takes no new files is written
+/// in place, which keeps the links and still succeeds like CPython, at the cost of a possible partial
+/// file if the process dies mid-write.
+priv fn write_bytes_saved(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full = kit.resolve(path)
+    let shown = kit.abspath(path)
+    kit.make_dirs(kit.parent(shown))?
+    if kit.is_dir(full) { fail std.sys.io(.IsDir, shown) }
+    let old = follow_stat(full.clone())
+    let exists = old.is_some()
+    let is_regular = match old {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+    if !exists || is_regular {
+        if exists {
+            let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        if exists {
+            match old {
+                .Some(st) => if st.nlink > 1u64 {
+                    write_in_place(full.clone(), shown.clone(), data.clone())?
+                    return
+                },
+                .None => (),
+            }
+        }
+        try {
+            let new = std.sys.AtomicFile.create(full.clone(), match old {
+                .Some(st) => st.mode.to_u32() & 0o777,
+                .None => 0o666,
+            })?
+            std.sys.AtomicFile.write_all(new, data.view_of()) catch { std.sys.IoError { kind, path } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, path) } }
+            match old {
+                .Some(st) => {
+                    let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+                    let _ = try std.sys.set_file_mode(fd, st.mode.to_u32() & 0o777)
+                    std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full.clone())) catch { std.sys.IoError { kind, path } => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(kind, path) } }
+                },
+                .None => { std.sys.AtomicFile.commit(move new)?; }
+            }
+            return
+        } catch {
+            // The folder may take no new files: write the existing file in place then.
+            std.sys.IoError { kind, .. } => if !(kind is .Denied && exists) { fail std.sys.io(kind, shown) },
+        }
+    }
+    write_in_place(full, shown, data.clone())?
+}
+
+/// Rewriting an archive keeps names, order, methods, CRC-32, compressed payloads, `version_made_by` and
+/// `external_attrs`. Entry comments, extra fields, timestamps and the archive comment are not kept.
+pub fn Archive.write(a: Archive, path: str) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let data = a.to_bytes()
+    write_bytes_saved(path, data) catch { e => fail io_error(e) }
+}
+
+/// Writes one extracted entry: an existing file is truncated in place (so its mode and hard links stay,
+/// like CPython's `open(path, "wb")`, and a read-only file fails untouched); a new file is created
+/// whole with an atomic commit.
+priv fn write_extracted(target: str, data: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    match follow_stat(target.clone()) {
+        .Some(st) => {
+            if st.kind is .Dir { fail io_error(std.sys.io(.IsDir, target)) }
+            let fd = std.sys.Fs.open(target.clone(), .Truncate) catch { e => fail io_error(e) }
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data.view_of()) catch { e => fail io_error(e) }
+        },
+        .None => {
+            let new = std.sys.AtomicFile.create(target.clone(), 0o666) catch { e => fail io_error(e) }
+            std.sys.AtomicFile.write_all(new, data.view_of()) catch { e => { std.sys.AtomicFile.abort(move new); fail io_error(e) } }
+            std.sys.AtomicFile.commit(move new) catch { e => fail io_error(e) }
+        },
+    }
+}
+
+pub fn Archive.names(a: Archive) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in zip.Archive.entries(a.inner) { out.push(e.path.clone()) }
+    out
+}
+
+pub fn Archive.infos(a: Archive) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for e in zip.Archive.entries(a.inner) {
+        out.push(Info { name: e.path.clone(), method: from_zip_method(e.method), size: e.uncompressed_size, crc32: e.crc32 })
+    }
+    out
+}
+
+pub fn Archive.has(a: Archive, name: str) -> bool {
+    zip.Archive.find(a.inner, name).is_some()
+}
+
+pub fn Archive.method(a: Archive, name: str) -> Option<Method> {
+    let .Some(i) = zip.Archive.find(a.inner, name) else { return .None }
+    let entries = zip.Archive.entries(a.inner)
+    return .Some(from_zip_method(entries[i].method))
+}
+
+pub fn Archive.put(mut a: Archive, name: str, data: Vec<u8>, method: Method) -> () fails { Error } {
+    zip.Archive.put(mut a.inner, name, data.view_of(), to_zip_method(method)) catch { e => fail map_error(e, name) }
+}
+
+pub fn Archive.put_text(mut a: Archive, name: str, text: str, method: Method) -> () fails { Error } {
+    let data = std.bytes.of_str(text)
+    zip.Archive.put(mut a.inner, name, data.view_of(), to_zip_method(method)) catch { e => fail map_error(e, name) }
+}
+
+pub fn Archive.remove(mut a: Archive, name: str) -> bool {
+    zip.Archive.remove(mut a.inner, name)
+}
+
+pub fn Archive.bytes(a: Archive, name: str) -> Vec<u8> fails { Error } {
+    zip.Archive.bytes(a.inner, name, zip_options(a.limits)) catch { e => fail map_error(e, name) }
+}
+
+pub fn Archive.bytes_at(a: Archive, index: u64) -> Vec<u8> fails { Error } {
+    let entries = zip.Archive.entries(a.inner)
+    let name = if index < entries.len() { entries[index].path.clone() } else { "" }
+    zip.Archive.bytes_at(a.inner, index, zip_options(a.limits)) catch { e => fail map_error(e, name) }
+}
+
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Safe relative path: no absolute path, drive letter, `..` component, NUL byte or symlink entry.
+priv fn safe_entry(name: str, external_attrs: u32) -> bool {
+    if name.is_empty() { return false }
+    if name.byte(0) == '/' || name.byte(0) == '\\' { return false }
+    if name.len() >= 2 && is_alpha(name.byte(0)) && name.byte(1) == ':' { return false }
+    let mode = (external_attrs >> 16) & 0xFFFF
+    if (mode & 0o170000) == 0o120000 { return false }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= name.len() {
+        let at_end = i == name.len()
+        let b: u8 = if at_end { '/' } else { name.byte(i) }
+        if b == 0 { return false }
+        if b == '/' || b == '\\' || at_end {
+            let part = name[start..i].clone()
+            if part == ".." { return false }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = dir.clone()
+    if !out.ends_with("/") { out.push("/") }
+    out.push(name)
+    out
+}
+
+priv fn make_parents(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let parent = kit.parent(path)
+    if !parent.is_empty() && !kit.is_dir(parent) {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail io_error(e) }
+    }
+}
+
+/// The real path of `path`, or of its deepest existing ancestor with the rest appended. A component
+/// that doesn't exist yet can't be a symlink; one that does is resolved, so a symlink already in the
+/// destination folder can't lead outside it.
+priv fn real_target(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = kit.abspath(path)
+    let head = full.clone()
+    let tail = ""
+    while true {
+        match (try std.sys.Fs.resolve(head)) {
+            .Ok(real) => {
+                if tail.is_empty() { return real.clone() }
+                if real == "/" { return tail.clone() }
+                return "${real}${tail}"
+            },
+            .Err(_) => {
+                if head == "/" || head.is_empty() { return full.clone() }
+                tail = "/${kit.basename(head)}${tail}"
+                head = kit.parent(head)
+            },
+        }
+    }
+    full
+}
+
+priv fn is_inside(base: str, path: str) -> bool {
+    path == base || path.starts_with("${base}/")
+}
+
+/// Whether `path` is a link (not what it points to). `std.sys.Fs.stat` describes the link itself.
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .Symlink,
+        .Err(_) => false,
+    }
+}
+
+/// Which of `name`'s components come before a link already in `dir`: the first one that is a link.
+priv fn has_link_on_way(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            let part = name[0..i].clone()
+            if !part.is_empty() && is_link(join_path(dir, part)) { return true }
+        }
+        i += 1
+    }
+    if !name.ends_with("/") && !name.ends_with("\\") && is_link(join_path(dir, name)) { return true }
+    false
+}
+
+pub fn Archive.extract(a: Archive, dir: str) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let names: Vec<str> = []
+    let attrs: Vec<u32> = []
+    for e in zip.Archive.entries(a.inner) {
+        names.push(e.path.clone())
+        attrs.push(e.external_attrs)
+    }
+    let root = real_target(dir)
+    // Refuse every unsafe name or pre-existing link before writing anything.
+    for i in 0..names.len() {
+        if !safe_entry(names[i], attrs[i]) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
+        }
+        let target = join_path(dir, names[i])
+        // The destination itself, or a folder on the way, may be a link that leads outside `dir`.
+        let real = real_target(target)
+        if !is_inside(root, real) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
+        }
+        if has_link_on_way(dir, names[i]) || is_link(target) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]} (a link already exists there)" }
+        }
+    }
+    if !kit.is_dir(dir) { std.sys.Fs.make_dir_all(dir) catch { e => fail io_error(e) } }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let target = join_path(dir, name)
+        // Check again before each write in case a link appeared after the first pass.
+        let real = real_target(target)
+        if !is_inside(root, real) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]}" }
+        }
+        if has_link_on_way(dir, name) || is_link(target) {
+            fail Error { kind: "ValueError", message: "Unsafe ZIP entry rejected: ${names[i]} (a link already exists there)" }
+        }
+        if name.ends_with("/") {
+            std.sys.Fs.make_dir_all(target) catch { e => fail io_error(e) }
+            continue
+        }
+        make_parents(target)?
+        let data = zip.Archive.bytes_at(a.inner, i, zip_options(a.limits)) catch { e => fail map_error(e, name) }
+        write_extracted(target, data)?
+    }
+}

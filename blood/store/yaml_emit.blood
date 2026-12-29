@@ -1,0 +1,659 @@
+/// PyYAML's block-style `safe_dump` emitter: sorted keys, scalar style choice, single/double quoting and line
+/// folding at width 80.
+namespace store.yaml
+
+priv struct Analysis {
+    priv empty: bool,
+    priv multiline: bool,
+    priv allow_flow_plain: bool,
+    priv allow_block_plain: bool,
+    priv allow_single_quoted: bool,
+    priv allow_double_quoted: bool,
+    priv allow_block: bool,
+}
+
+priv struct Plan { priv text: str, priv tag: str, priv implicit: bool }
+
+priv struct EmitState {
+    priv out: str,
+    priv column: u64,
+    priv whitespace: bool,
+    priv indention: bool,
+    priv indent: Option<u64>,
+    priv allow_unicode: bool,
+    priv width: u64,
+    priv open_ended: bool,
+    priv root_context: bool,
+    priv sequence_context: bool,
+    priv mapping_context: bool,
+    priv simple_key_context: bool,
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let v: u32 = c; out.push(v) }
+    out
+}
+
+priv fn is_break_char(c: u32) -> bool { c == 10 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+priv fn is_ws_char(c: u32) -> bool { c == 0 || c == 32 || c == 9 || c == 13 || c == 10 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+priv fn write_indicator(mut s: EmitState, indicator: str, need_ws: bool, whitespace: bool, indention: bool) {
+    let data = if s.whitespace || !need_ws {
+        indicator.clone()
+    } else {
+        let d = " "
+        d.push(indicator)
+        d
+    }
+    s.out.push(data)
+    s.column += data.char_count()
+    s.whitespace = whitespace
+    s.indention = s.indention && indention
+    s.open_ended = false
+}
+
+priv fn write_line_break(mut s: EmitState, data: str) {
+    s.out.push(data)
+    s.whitespace = true
+    s.indention = true
+    s.column = 0
+}
+
+priv fn write_indent(mut s: EmitState) {
+    let ind: u64 = match s.indent { .Some(v) => v, .None => 0 }
+    if !s.indention || s.column > ind || (s.column == ind && !s.whitespace) {
+        write_line_break(mut s, "\n")
+    }
+    if s.column < ind {
+        s.whitespace = true
+        let pad = std.text.repeat(" ", ind - s.column)
+        s.out.push(pad)
+        s.column = ind
+    }
+}
+
+priv fn increase_indent(mut s: EmitState, flow: bool, indentless: bool) -> Option<u64> {
+    let saved = s.indent
+    match s.indent {
+        .None => s.indent = .Some(if flow { 2 } else { 0 }),
+        .Some(v) => if !indentless { s.indent = .Some(v + 2) },
+    }
+    saved
+}
+
+priv fn write_chars(mut s: EmitState, cs: Vec<u32>, a: u64, b: u64) {
+    if a >= b { return }
+    for i in a..b { std.text.push_scalar(mut s.out, cs[i]) }
+    s.column += b - a
+}
+
+priv fn hex_upper(n: u32, width: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..width {
+        let shift = (width - 1 - i) * 4
+        let d = (n >> shift.to_u32()) & 15u32
+        out.push(digits[d.to_u64()..d.to_u64() + 1])
+    }
+    out
+}
+
+priv fn escape_for(c: u32) -> str {
+    match c {
+        0 => "\\0",
+        7 => "\\a",
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        11 => "\\v",
+        12 => "\\f",
+        13 => "\\r",
+        27 => "\\e",
+        34 => "\\\"",
+        92 => "\\\\",
+        0x85 => "\\N",
+        0xA0 => "\\_",
+        0x2028 => "\\L",
+        0x2029 => "\\P",
+        _ => {
+            let out = "\\"
+            if c <= 0xFF { out.push("x"); out.push(hex_upper(c, 2)) }
+            else if c <= 0xFFFF { out.push("u"); out.push(hex_upper(c, 4)) }
+            else { out.push("U"); out.push(hex_upper(c, 8)) }
+            out
+        },
+    }
+}
+
+priv fn write_plain(mut s: EmitState, text: str, split: bool) {
+    if s.root_context { s.open_ended = true }
+    if text.is_empty() { return }
+    if !s.whitespace {
+        s.out.push(" ")
+        s.column += 1
+    }
+    s.whitespace = false
+    s.indention = false
+    let cs = chars_of(text)
+    let n = cs.len()
+    let spaces = false
+    let breaks = false
+    let start: u64 = 0
+    let end: u64 = 0
+    while end <= n {
+        let has = end < n
+        let c: u32 = if has { cs[end] } else { 0 }
+        if spaces {
+            if !has || c != 32 {
+                if start + 1 == end && s.column > s.width && split {
+                    write_indent(mut s)
+                    s.whitespace = false
+                    s.indention = false
+                } else {
+                    write_chars(mut s, cs, start, end)
+                }
+                start = end
+            }
+        } else if breaks {
+            if !has || !is_break_char(c) {
+                if start < n && cs[start] == 10 { write_line_break(mut s, "\n") }
+                for i in start..end {
+                    let br = cs[i]
+                    if br == 10 { write_line_break(mut s, "\n") } else { write_line_break(mut s, std.text.from_scalar(br)) }
+                }
+                write_indent(mut s)
+                s.whitespace = false
+                s.indention = false
+                start = end
+            }
+        } else {
+            if !has || c == 32 || is_break_char(c) {
+                if start < end {
+                    write_chars(mut s, cs, start, end)
+                    start = end
+                }
+            }
+        }
+        if has {
+            spaces = c == 32
+            breaks = is_break_char(c)
+        }
+        end += 1
+    }
+}
+
+priv fn write_single_quoted(mut s: EmitState, text: str, split: bool) {
+    write_indicator(mut s, "'", true, false, false)
+    let cs = chars_of(text)
+    let n = cs.len()
+    let spaces = false
+    let breaks = false
+    let start: u64 = 0
+    let end: u64 = 0
+    while end <= n {
+        let has = end < n
+        let c: u32 = if has { cs[end] } else { 0 }
+        if spaces {
+            if !has || c != 32 {
+                if start + 1 == end && s.column > s.width && split && start != 0 && end != n {
+                    write_indent(mut s)
+                } else {
+                    write_chars(mut s, cs, start, end)
+                }
+                start = end
+            }
+        } else if breaks {
+            if !has || !is_break_char(c) {
+                if start < n && cs[start] == 10 { write_line_break(mut s, "\n") }
+                for i in start..end {
+                    let br = cs[i]
+                    if br == 10 { write_line_break(mut s, "\n") } else { write_line_break(mut s, std.text.from_scalar(br)) }
+                }
+                write_indent(mut s)
+                start = end
+            }
+        } else {
+            if !has || c == 32 || is_break_char(c) || c == 39 {
+                if start < end {
+                    write_chars(mut s, cs, start, end)
+                    start = end
+                }
+            }
+        }
+        if has && c == 39 {
+            s.out.push("''")
+            s.column += 2
+            start = end + 1
+        }
+        if has {
+            spaces = c == 32
+            breaks = is_break_char(c)
+        }
+        end += 1
+    }
+    write_indicator(mut s, "'", false, false, false)
+}
+
+priv fn write_double_quoted(mut s: EmitState, text: str, split: bool) {
+    write_indicator(mut s, "\"", true, false, false)
+    let cs = chars_of(text)
+    let n = cs.len()
+    let start: u64 = 0
+    let end: u64 = 0
+    while end <= n {
+        let has = end < n
+        let c: u32 = if has { cs[end] } else { 0 }
+        let special = !has || c == 34 || c == 92 || c == 0x85 || c == 0x2028 || c == 0x2029 || c == 0xFEFF ||
+            !((c >= 0x20 && c <= 0x7E) || (s.allow_unicode && ((c >= 0xA0 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD))))
+        if special {
+            if start < end {
+                write_chars(mut s, cs, start, end)
+                start = end
+            }
+            if has {
+                let esc = escape_for(c)
+                s.out.push(esc)
+                s.column += esc.char_count()
+                start = end + 1
+            }
+        }
+        let diff: i64 = end.to_i64() - start.to_i64()
+        if end > 0 && end < n - 1 && (c == 32 || start >= end) && s.column.to_i64() + diff > s.width.to_i64() && split {
+            let a = start
+            let b = end
+            if a < b { write_chars(mut s, cs, a, b) }
+            s.out.push("\\")
+            s.column += 1
+            if a < b { start = end }
+            write_indent(mut s)
+            s.whitespace = false
+            s.indention = false
+            if start < n && cs[start] == 32 {
+                s.out.push("\\")
+                s.column += 1
+            }
+        }
+        end += 1
+    }
+    write_indicator(mut s, "\"", false, false, false)
+}
+
+priv fn analyze_scalar(text: str, allow_unicode: bool) -> Analysis {
+    let cs = chars_of(text)
+    let n = cs.len()
+    if n == 0 {
+        return Analysis { empty: true, multiline: false, allow_flow_plain: false, allow_block_plain: true, allow_single_quoted: true, allow_double_quoted: true, allow_block: false }
+    }
+    let block_indicators = false
+    let flow_indicators = false
+    let line_breaks = false
+    let special_characters = false
+    let leading_space = false
+    let leading_break = false
+    let trailing_space = false
+    let trailing_break = false
+    let break_space = false
+    let space_break = false
+    if text.starts_with("---") || text.starts_with("...") { block_indicators = true; flow_indicators = true }
+    let previous_space = false
+    let previous_break = false
+    for i in 0..n {
+        let c = cs[i]
+        let followed = i + 1 >= n || is_ws_char(cs[i + 1])
+        let preceded = i == 0 || is_ws_char(cs[i - 1])
+        if i == 0 {
+            if c == 35 || c == 44 || c == 91 || c == 93 || c == 123 || c == 125 || c == 38 || c == 42 || c == 33 || c == 124 || c == 62 || c == 39 || c == 34 || c == 37 || c == 64 || c == 96 {
+                flow_indicators = true
+                block_indicators = true
+            }
+            if c == 63 || c == 58 {
+                flow_indicators = true
+                if followed { block_indicators = true }
+            }
+            if c == 45 && followed { flow_indicators = true; block_indicators = true }
+        } else {
+            if c == 44 || c == 63 || c == 91 || c == 93 || c == 123 || c == 125 { flow_indicators = true }
+            if c == 58 { flow_indicators = true; if followed { block_indicators = true } }
+            if c == 35 && preceded { flow_indicators = true; block_indicators = true }
+        }
+        let lb = is_break_char(c)
+        if lb { line_breaks = true }
+        if c != 10 && !(c >= 0x20 && c <= 0x7E) {
+            let allowed_uni = c == 0x85 || (c >= 0xA0 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) || (c >= 0x10000 && c < 0x10FFFF)
+            if allowed_uni && c != 0xFEFF {
+                if !allow_unicode { special_characters = true }
+            } else {
+                special_characters = true
+            }
+        }
+        if c == 32 {
+            if i == 0 { leading_space = true }
+            if i + 1 == n { trailing_space = true }
+            if previous_break { break_space = true }
+            previous_space = true
+            previous_break = false
+        } else if lb {
+            if i == 0 { leading_break = true }
+            if i + 1 == n { trailing_break = true }
+            if previous_space { space_break = true }
+            previous_space = false
+            previous_break = true
+        } else {
+            previous_space = false
+            previous_break = false
+        }
+    }
+    let allow_flow_plain = true
+    let allow_block_plain = true
+    let allow_single_quoted = true
+    let allow_double_quoted = true
+    let allow_block = true
+    if leading_space || leading_break || trailing_space || trailing_break {
+        allow_flow_plain = false
+        allow_block_plain = false
+    }
+    if trailing_space { allow_block = false }
+    if break_space {
+        allow_flow_plain = false
+        allow_block_plain = false
+        allow_single_quoted = false
+    }
+    if space_break || special_characters {
+        allow_flow_plain = false
+        allow_block_plain = false
+        allow_single_quoted = false
+        allow_block = false
+    }
+    if line_breaks {
+        allow_flow_plain = false
+        allow_block_plain = false
+    }
+    if flow_indicators { allow_flow_plain = false }
+    if block_indicators { allow_block_plain = false }
+    Analysis { empty: false, multiline: line_breaks, allow_flow_plain, allow_block_plain, allow_single_quoted, allow_double_quoted, allow_block }
+}
+
+priv fn scalar_plan(v: Value) -> Plan {
+    match v {
+        .Null => Plan { text: "null", tag: "null", implicit: true },
+        .Bool { value } => Plan { text: if value { "true" } else { "false" }, tag: "bool", implicit: true },
+        .Int { value } => Plan { text: "$value", tag: "int", implicit: true },
+        .Big { digits } => Plan { text: digits.clone(), tag: "int", implicit: true },
+        .Float { value } => {
+            let text = if std.f64.is_nan(value) { ".nan" }
+                else if std.f64.is_infinite(value) { if value > 0.0 { ".inf" } else { "-.inf" } }
+                else {
+                    let t = std.text.lower(kit.float_repr(value))
+                    if !t.contains(".") && t.contains("e") { t.replace("e", ".0e") } else { t }
+                }
+            Plan { text, tag: "float", implicit: true }
+        },
+        .Str { value } => {
+            let t = value.clone()
+            Plan { text: t.clone(), tag: "str", implicit: plain_tag(t) == "str" }
+        },
+        .Date { text } => Plan { text: text.clone(), tag: "timestamp", implicit: true },
+        .DateTime { text } => Plan { text: text.clone(), tag: "timestamp", implicit: true },
+        _ => Plan { text: "", tag: "str", implicit: false },
+    }
+}
+
+priv fn emit_scalar(mut s: EmitState, v: Value, simple_key: bool) {
+    let plan = scalar_plan(v)
+    let analysis = analyze_scalar(plan.text, s.allow_unicode)
+    let plain_ok = plan.implicit && analysis.allow_block_plain && !(simple_key && (analysis.empty || analysis.multiline))
+    let style: u8 = if plain_ok { 0 }
+        else if analysis.allow_single_quoted && !(simple_key && analysis.multiline) { 1 }
+        else { 2 }
+    let split = !simple_key
+    let saved = increase_indent(mut s, true, false)
+    if style == 0 { write_plain(mut s, plan.text, split) }
+    else if style == 1 { write_single_quoted(mut s, plan.text, split) }
+    else { write_double_quoted(mut s, plan.text, split) }
+    s.indent = saved
+}
+
+priv fn tag_suffix(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Int { .. } | .Big { .. } => "int",
+        .Float { .. } => "float",
+        .Date { .. } | .DateTime { .. } => "timestamp",
+        _ => "str",
+    }
+}
+
+priv fn simple_key_allowed(v: Value) -> bool {
+    match v {
+        .List { items } => items.is_empty(),
+        .Map { entries } => entries.is_empty(),
+        _ => {
+            let plan = scalar_plan(v)
+            let analysis = analyze_scalar(plan.text, true)
+            let length = plan.text.char_count() + 2 + tag_suffix(v).len()
+            !analysis.empty && !analysis.multiline && length < 128
+        },
+    }
+}
+
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Int { .. } | .Big { .. } => "int",
+        .Float { .. } => "float",
+        .Str { .. } => "str",
+        .Date { .. } => "datetime.date",
+        .DateTime { .. } => "datetime.datetime",
+        .List { .. } => "list",
+        .Map { .. } => "dict",
+    }
+}
+
+priv fn is_num_key(v: Value) -> bool {
+    v is .Bool { .. } || v is .Int { .. } || v is .Big { .. } || v is .Float { .. }
+}
+
+priv fn int_key_text(v: Value) -> str {
+    match v {
+        .Bool { value } => if value { "1" } else { "0" },
+        .Int { value } => "$value",
+        .Big { digits } => digits.clone(),
+        _ => "0",
+    }
+}
+
+priv fn signed_dec_cmp(x: str, y: str) -> Ordering {
+    let nx = x.starts_with("-")
+    let ny = y.starts_with("-")
+    if nx != ny { return if nx { .Less } else { .Greater } }
+    let ax = if nx { x[1..x.len()].clone() } else { x.clone() }
+    let ay = if ny { y[1..y.len()].clone() } else { y.clone() }
+    let c: Ordering = if ax.len() == ay.len() { std.text.cmp(ax, ay) } else if ax.len() < ay.len() { Ordering.Less } else { Ordering.Greater }
+    if nx {
+        match c { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+    } else { c }
+}
+
+priv fn val_as_f64(v: Value) -> f64 {
+    match v {
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Int { value } => value.to_f64(),
+        .Float { value } => value,
+        _ => 0.0,
+    }
+}
+
+priv fn numeric_cmp(a: Value, b: Value) -> Ordering {
+    let a_float = a is .Float { .. }
+    let b_float = b is .Float { .. }
+    if !a_float && !b_float { return signed_dec_cmp(int_key_text(a), int_key_text(b)) }
+    if a_float && b_float {
+        let x = match a { .Float { value } => value, _ => 0.0 }
+        let y = match b { .Float { value } => value, _ => 0.0 }
+        if x < y { return Ordering.Less }
+        if x > y { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    if a_float {
+        let .Float { value: f } = a else { return Ordering.Equal }
+        if integer_bigint(b) is .Some(n) {
+            let c = bigint_float_cmp(n, f)
+            return match c { .Less => Ordering.Greater, .Greater => Ordering.Less, .Equal => Ordering.Equal }
+        }
+        return Ordering.Equal
+    }
+    let .Float { value: f } = b else { return Ordering.Equal }
+    if integer_bigint(a) is .Some(n) { return bigint_float_cmp(n, f) }
+    Ordering.Equal
+}
+
+/// Compares two keys the way Python's sorted() does; `.None` when they are not comparable (TypeError).
+priv fn key_cmp(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Str { value: x }, .Str { value: y }) => .Some(std.text.cmp(x, y)),
+        (.Bool { value: x }, .Bool { value: y }) => {
+            if x == y { .Some(.Equal) } else if !x && y { .Some(.Less) } else { .Some(.Greater) }
+        },
+        (.Date { text: x }, .Date { text: y }) => .Some(std.text.cmp(x, y)),
+        (.DateTime { text: x }, .DateTime { text: y }) => .Some(std.text.cmp(x, y)),
+        _ => {
+            if is_num_key(a) && is_num_key(b) { return .Some(numeric_cmp(a, b)) }
+            .None
+        },
+    }
+}
+
+priv fn numeric_value(v: Value) -> bool {
+    v is .Bool { .. } || v is .Int { .. } || v is .Big { .. } || v is .Float { .. }
+}
+
+/// Python's `sorted(mapping)` raises TypeError when two keys can't be compared; PyYAML then leaves the
+/// mapping in insertion order. Keys are comparable when both are numbers, or both are of the same kind.
+priv fn keys_comparable(a: Value, b: Value) -> bool {
+    if numeric_value(a) && numeric_value(b) { return true }
+    match (a, b) {
+        (.Str { .. }, .Str { .. }) => true,
+        (.Null, .Null) => true,
+        (.Date { .. }, .Date { .. }) => true,
+        (.DateTime { .. }, .DateTime { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn sort_tree(v: Value, sort_keys: bool) -> Value {
+    match v {
+        .List { items } => {
+            let out: Vec<Value> = []
+            for item in items { out.push(sort_tree(item.clone(), sort_keys)) }
+            Value.List { items: out }
+        },
+        .Map { entries } => {
+            let out: Vec<(Value, Value)> = []
+            for pair in entries {
+                let k = sort_tree(pair.0.clone(), sort_keys)
+                let val = sort_tree(pair.1.clone(), sort_keys)
+                out.push((k, val))
+            }
+            let comparable = true
+            if sort_keys {
+                for i in 0..out.len() {
+                    for j in i + 1..out.len() {
+                        if !keys_comparable(out[i].0, out[j].0) { comparable = false }
+                    }
+                }
+            }
+            if sort_keys && comparable && out.len() > 1 {
+                let i: u64 = 1
+                while i < out.len() {
+                    let j = i
+                    while j > 0 {
+                        match key_cmp(out[j - 1].0, out[j].0) {
+                            .Some(.Greater) => {
+                                let tmp = out[j - 1].clone()
+                                out[j - 1] = out[j].clone()
+                                out[j] = tmp
+                                j -= 1
+                            },
+                            _ => break,
+                        }
+                    }
+                    i += 1
+                }
+            }
+            Value.Map { entries: out }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn emit_node(mut s: EmitState, v: Value, root: bool, sequence: bool, mapping: bool, simple_key: bool) fails { Error } {
+    s.root_context = root
+    s.sequence_context = sequence
+    s.mapping_context = mapping
+    s.simple_key_context = simple_key
+    match v {
+        .List { items } => {
+            if items.is_empty() {
+                write_indicator(mut s, "[", true, true, false)
+                write_indicator(mut s, "]", false, false, false)
+            } else {
+                let indentless = mapping && !s.indention
+                let saved = increase_indent(mut s, false, indentless)
+                for i in 0..items.len() {
+                    write_indent(mut s)
+                    write_indicator(mut s, "-", true, false, true)
+                    emit_node(mut s, items[i].clone(), false, true, false, false)?
+                }
+                s.indent = saved
+            }
+        },
+        .Map { entries } => {
+            if entries.is_empty() {
+                write_indicator(mut s, "{", true, true, false)
+                write_indicator(mut s, "}", false, false, false)
+            } else {
+                let saved = increase_indent(mut s, false, false)
+                for i in 0..entries.len() {
+                    write_indent(mut s)
+                    let key = entries[i].0.clone()
+                    let val = entries[i].1.clone()
+                    if simple_key_allowed(key) {
+                        emit_node(mut s, key, false, false, true, true)?
+                        write_indicator(mut s, ":", false, false, false)
+                        emit_node(mut s, val, false, false, true, false)?
+                    } else {
+                        write_indicator(mut s, "?", true, false, true)
+                        emit_node(mut s, key, false, false, true, false)?
+                        write_indent(mut s)
+                        write_indicator(mut s, ":", true, false, true)
+                        emit_node(mut s, val, false, false, true, false)?
+                    }
+                }
+                s.indent = saved
+            }
+        },
+        _ => emit_scalar(mut s, v, simple_key),
+    }
+}
+
+/// Writes YAML as `yaml.safe_dump(..., default_flow_style=False, sort_keys=opts.sort_keys,
+/// allow_unicode=opts.allow_unicode, width=opts.width)`.
+pub fn dump(v: Value, move opts: Dump = Dump {}) -> str fails { Error } {
+    let tree = sort_tree(v, opts.sort_keys)
+    let width = if opts.width > 4 { opts.width } else { 80 }
+    let s = EmitState {
+        out: "", column: 0, whitespace: true, indention: true, indent: .None,
+        allow_unicode: opts.allow_unicode, width,
+        open_ended: false, root_context: false, sequence_context: false, mapping_context: false, simple_key_context: false,
+    }
+    emit_node(mut s, tree, true, false, false, false)?
+    write_indent(mut s)
+    if s.open_ended {
+        write_indicator(mut s, "...", true, false, false)
+        write_indent(mut s)
+    }
+    s.out
+}

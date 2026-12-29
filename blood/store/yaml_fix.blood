@@ -1,0 +1,342 @@
+/// Folding of YAML's special line breaks (NEL, LS, PS) in the source text, before the `yaml` package decodes it.
+/// NEL behaves like LF everywhere, so it becomes LF. LS and PS are kept by PyYAML as themselves: inside quoted
+/// scalars they are decoded here with PyYAML's folding rules and re-emitted as escaped double-quoted strings, so
+/// escapes like `\L` or `\N` in the source are never folded again.
+namespace store.yaml
+
+priv fn hex_nibble(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let v = (n & 15u32).to_u64()
+    digits[v..v + 1].clone()
+}
+
+priv fn hex_width(n: u32, width: u64) -> str {
+    let out = ""
+    let i = width
+    while i > 0 {
+        i -= 1
+        out.push(hex_nibble(n >> (i * 4).to_u32()))
+    }
+    out
+}
+
+pub fn emit_escaped(mut out: str, cp: u32) {
+    if cp == 34 { out.push("\\\"") }
+    else if cp == 92 { out.push("\\\\") }
+    else if cp == 10 { out.push("\\n") }
+    else if cp == 9 { out.push("\\t") }
+    else if cp == 13 { out.push("\\r") }
+    else if cp == 0x85 { out.push("\\N") }
+    else if cp == 0x2028 { out.push("\\L") }
+    else if cp == 0x2029 { out.push("\\P") }
+    else if cp < 0x20 || cp == 0x7F { out.push("\\x"); out.push(hex_width(cp, 2)) }
+    else if cp < 0x7F { std.text.push_scalar(mut out, cp) }
+    else if cp <= 0xFFFF { out.push("\\u"); out.push(hex_width(cp, 4)) }
+    else { out.push("\\U"); out.push(hex_width(cp, 8)) }
+}
+
+/// Decodes one UTF-8 scalar at `at`, returning the code point and its byte width.
+priv fn decode_at(s: str, at: u64) -> (u32, u64) {
+    let b = s.byte(at)
+    if b < 0x80 { return (b.to_u32(), 1) }
+    if b >= 0xC2 && b < 0xE0 && at + 1 < s.len() {
+        return ((((b & 0x1F).to_u32()) << 6) | (s.byte(at + 1) & 0x3F).to_u32(), 2)
+    }
+    if b >= 0xE0 && b < 0xF0 && at + 2 < s.len() {
+        return ((((b & 0x0F).to_u32()) << 12) | (((s.byte(at + 1) & 0x3F).to_u32()) << 6) | (s.byte(at + 2) & 0x3F).to_u32(), 3)
+    }
+    if b >= 0xF0 && at + 3 < s.len() {
+        return ((((b & 0x07).to_u32()) << 18) | (((s.byte(at + 1) & 0x3F).to_u32()) << 12) | (((s.byte(at + 2) & 0x3F).to_u32()) << 6) | (s.byte(at + 3) & 0x3F).to_u32(), 4)
+    }
+    (0xFFFD, 1)
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+/// Reads `count` hex digits at `at`; None when they aren't there.
+priv fn read_hex(src: str, at: u64, count: u64) -> Option<u32> {
+    if at + count > src.len() { return .None }
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < count {
+        match hex_val(src.byte(at + i)) {
+            .Some(d) => { v = (v << 4) | d },
+            .None => return .None,
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+/// One break at `at`: the byte width consumed and its PyYAML `scan_line_break` text (`\n` for CR, LF, CRLF).
+/// LS and PS stay themselves.
+priv fn break_at(s: str, at: u64) -> Option<(str, u64)> {
+    let b = s.byte(at)
+    if b == '\r' {
+        if at + 1 < s.len() && s.byte(at + 1) == '\n' { return .Some(("\n", 2)) }
+        return .Some(("\n", 1))
+    }
+    if b == '\n' { return .Some(("\n", 1)) }
+    if b == 0xE2 && at + 2 < s.len() && s.byte(at + 1) == 0x80 {
+        if s.byte(at + 2) == 0xA8 { return .Some(("\u{2028}", 3)) }
+        if s.byte(at + 2) == 0xA9 { return .Some(("\u{2029}", 3)) }
+    }
+    .None
+}
+
+/// PyYAML's `scan_flow_scalar_spaces` after `at` is known to hold spaces, tabs or a break:
+/// returns the text to append and the index of the first non-space, non-break character.
+priv fn fold_quoted_run(s: str, at: u64) -> (str, u64) {
+    let i = at
+    let spaces = ""
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        spaces.push(s[i..i + 1].clone())
+        i += 1
+    }
+    let .Some(first) = break_at(s, i) else {
+        return (spaces, i)
+    }
+    i += first.1
+    let rest = ""
+    while i < s.len() {
+        if s.byte(i) == ' ' || s.byte(i) == '\t' { i += 1; continue }
+        let .Some(br) = break_at(s, i) else { break }
+        rest.push(br.0)
+        i += br.1
+    }
+    let out = ""
+    if first.0 != "\n" { out.push(first.0) }
+    else if rest.is_empty() { out.push(" ") }
+    out.push(rest)
+    (out, i)
+}
+
+priv fn escape_value(c: u8) -> Option<u32> {
+    match c {
+        '0' => .Some(0),
+        'a' => .Some(7),
+        'b' => .Some(8),
+        't' => .Some(9),
+        'n' => .Some(10),
+        'v' => .Some(11),
+        'f' => .Some(12),
+        'r' => .Some(13),
+        'e' => .Some(27),
+        ' ' => .Some(32),
+        '"' => .Some(34),
+        '/' => .Some(47),
+        '\\' => .Some(92),
+        'N' => .Some(0x85),
+        '_' => .Some(0xA0),
+        'L' => .Some(0x2028),
+        'P' => .Some(0x2029),
+        _ => .None,
+    }
+}
+
+/// Decodes a quoted scalar whose opening quote is at `start` (single when `single`), applying PyYAML's folding
+/// over CR, LF, CRLF, LS and PS. Returns None when the scalar is unterminated or has an unknown escape.
+priv fn decode_quoted(s: str, start: u64, single: bool) -> Option<(str, u64)> {
+    let n = s.len()
+    let out = ""
+    let i = start + 1
+    while i < n {
+        let b = s.byte(i)
+        if single {
+            if b == '\'' {
+                if i + 1 < n && s.byte(i + 1) == '\'' {
+                    out.push("'")
+                    i += 2
+                    continue
+                }
+                return .Some((out, i + 1))
+            }
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || (b == 0xE2 && i + 2 < n && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9)) {
+                let (piece, next) = fold_quoted_run(s, i)
+                out.push(piece)
+                i = next
+                continue
+            }
+            let (cp, w) = decode_at(s, i)
+            std.text.push_scalar(mut out, cp)
+            i += w
+            continue
+        }
+        if b == '"' { return .Some((out, i + 1)) }
+        if b == '\\' {
+            if i + 1 >= n { return .None }
+            let e = s.byte(i + 1)
+            let .Some(first_br) = break_at(s, i + 1) else {
+                if e == 'x' || e == 'u' || e == 'U' {
+                    let count: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }
+                    let .Some(cp) = read_hex(s, i + 2, count) else { return .None }
+                    std.text.push_scalar(mut out, cp)
+                    i += 2 + count
+                    continue
+                }
+                let .Some(cp) = escape_value(e) else { return .None }
+                std.text.push_scalar(mut out, cp)
+                i += 2
+                continue
+            }
+            // Escaped line break: the first break is dropped, leading spaces and further breaks are kept.
+            i += 1 + first_br.1
+            while i < n {
+                if s.byte(i) == ' ' || s.byte(i) == '\t' { i += 1; continue }
+                let .Some(br) = break_at(s, i) else { break }
+                out.push(br.0)
+                i += br.1
+            }
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || (b == 0xE2 && i + 2 < n && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9)) {
+            let (piece, next) = fold_quoted_run(s, i)
+            out.push(piece)
+            i = next
+            continue
+        }
+        let (cp, w) = decode_at(s, i)
+        std.text.push_scalar(mut out, cp)
+        i += w
+    }
+    .None
+}
+
+/// Where a quoted scalar ends, for scanning it verbatim (returns the index after the closing quote).
+priv fn scan_quoted_end(s: str, start: u64, single: bool) -> Option<u64> {
+    let n = s.len()
+    let i = start + 1
+    while i < n {
+        let b = s.byte(i)
+        if single {
+            if b == '\'' {
+                if i + 1 < n && s.byte(i + 1) == '\'' { i += 2; continue }
+                return .Some(i + 1)
+            }
+            i += 1
+            continue
+        }
+        if b == '"' { return .Some(i + 1) }
+        if b == '\\' {
+            if i + 1 >= n { return .None }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_ls_ps(s: str, from: u64, to: u64) -> bool {
+    let i = from
+    while i + 2 < to {
+        if s.byte(i) == 0xE2 && s.byte(i + 1) == 0x80 && (s.byte(i + 2) == 0xA8 || s.byte(i + 2) == 0xA9) { return true }
+        i += 1
+    }
+    false
+}
+
+fn is_break_byte(b: u8) -> bool { b == '\n' || b == '\r' }
+
+fn space_or_tab(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Prepares a YAML source for the `yaml` package: NEL becomes LF, and quoted scalars that hold raw LS or PS are
+/// decoded with PyYAML's rules and written as escaped double-quoted scalars. Other text is copied as is.
+pub fn fold_nel(text: str) -> str {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0x85 {
+            out.push(10)
+            i += 2
+            continue
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(out.view_of())
+    b.to_str() ?? text.clone()
+}
+
+pub fn preprocess(text: str) -> str {
+    let src = fold_nel(text)
+    let text = src
+    let out: Vec<u8> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line_start = true
+    let can_start = true
+    while i < n {
+        let b = text.byte(i)
+        if b == 10 {
+            out.push(10)
+            i += 1
+            line_start = true
+            can_start = true
+            continue
+        }
+        if space_or_tab(b) { out.push(b); i += 1; continue }
+        if b == 35 && (line_start || (i > 0 && space_or_tab(text.byte(i - 1)))) {
+            while i < n && !is_break_byte(text.byte(i)) && text.byte(i) != 0xC2 {
+                out.push(text.byte(i))
+                i += 1
+            }
+            continue
+        }
+        if (b == 39 || b == 34) && can_start {
+            let single = b == 39
+            match scan_quoted_end(text, i, single) {
+                .Some(end) => {
+                    if has_ls_ps(text, i, end) {
+                        match decode_quoted(text, i, single) {
+                            .Some(decoded) => {
+                                let value = decoded.0
+                                let escaped = "\""
+                                for c in value.chars() {
+                                    let cp: u32 = c
+                                    emit_escaped(mut escaped, cp)
+                                }
+                                escaped.push("\"")
+                                out.push_bytes(std.bytes.of_str(escaped).view_of())
+                                i = end
+                            },
+                            .None => {
+                                for k in i..end { out.push(text.byte(k)) }
+                                i = end
+                            },
+                        }
+                    } else {
+                        for k in i..end { out.push(text.byte(k)) }
+                        i = end
+                    }
+                    line_start = false
+                    can_start = false
+                    continue
+                },
+                .None => {
+                    out.push(b)
+                    i += 1
+                    line_start = false
+                    can_start = false
+                    continue
+                },
+            }
+        }
+        out.push(b)
+        if b == 58 || b == 44 || b == 91 || b == 123 || b == 63 { can_start = true }
+        else if b == 45 && i + 1 < n && space_or_tab(text.byte(i + 1)) { can_start = true }
+        else { can_start = false }
+        line_start = false
+        i += 1
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(out.view_of())
+    bytes.to_str() ?? ""
+}

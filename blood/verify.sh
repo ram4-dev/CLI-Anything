@@ -2,12 +2,39 @@
 # verify.sh [NAME...]  everything a change must pass. Without names: the adapters changed since the base branch, or all
 # of them when something shared changed. BASE (default origin/blood) is what it compares with.
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
-set -euo pipefail; cd "$(dirname "$0")"; . ./env.sh
+# ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name.
+set -euo pipefail
+self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"; cd "$(dirname "$0")"; . ./env.sh
 # Keep temporary files out of a small or quota-limited /tmp unless TMPDIR is already set.
 if [ -z "${TMPDIR:-}" ]; then tmp_base="$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || true)"; [ -n "$tmp_base" ] && export TMPDIR="$tmp_base"; fi
+
+run_adapter() {
+  n="$1"; section="dist/$n.verify.log"; f=0
+  mkdir -p dist
+  : > "$section"
+  if ! ./build.sh "$n" >> "$section" 2>&1; then echo 1 > "dist/$n.fail"; return; fi
+  cp "adapters/$n/spec.blood" "dist/$n.spec"
+  if tools/spec.sh "$n" >> "$section" 2>&1; then
+    if ! cmp -s "adapters/$n/spec.blood" "dist/$n.spec"; then echo "spec.blood was edited or is stale" >> "$section"; cp "dist/$n.spec" "adapters/$n/spec.blood"; f=1; fi
+  else f=1; fi
+  if [ ! -f "adapters/$n/NOTES.md" ]; then echo "missing adapters/$n/NOTES.md" >> "$section"; f=1; fi
+  if ! parity/run.sh "$n" -j "$inner" > "dist/$n.log" 2>&1; then f=1; echo "parity FAILED: $n" >> "$section"; fi
+  grep -vE '^✔' "dist/$n.log" >> "$section" || true
+  echo "$f" > "dist/$n.fail"
+}
+if [ "${1:-}" = "__adapter" ]; then inner="$3"; run_adapter "$2"; exit 0; fi
+
+# BASE may not exist (a push that creates the branch, a force-push): then there is no base to diff
+# against, every adapter runs when no names are given, and the store fuzz still runs.
+base="$(git merge-base HEAD "${BASE:-origin/blood}" 2>/dev/null)" || base=""
+changed=""
+if [ -n "$base" ]; then
+  changed="$(git diff --name-only "$base" -- . ; git ls-files --others --exclude-standard -- .)"
+fi
+store_changed=0
+if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store/|package\.lock$|workspace\.blood$)'; then store_changed=1; fi
 if [ $# -eq 0 ]; then
-  base="$(git merge-base HEAD "${BASE:-origin/blood}")"; changed="$(git diff --name-only "$base" -- . ; git ls-files --others --exclude-standard -- .)"
-  if printf '%s\n' "$changed" | grep -qE '^blood/(kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
+  if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store|kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
   else set -- $(printf '%s\n' "$changed" | sed -nE 's#^blood/adapters/([^/]+)/.*#\1#p; s#^blood/parity/cases/([^_/][^/]*)\.py#\1#p' | sort -u); fi
 fi
 b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
@@ -17,6 +44,13 @@ echo "== test";  b test
 echo "== python"; tools/py_test.sh
 echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log
+if [ "$store_changed" = 1 ]; then
+  echo "== store fuzz"; b build store.fuzzcheck.main -o dist/storecheck
+  for seed in "${SEED:-1}" 27; do
+    tools/py.sh --with store/requirements.txt python store/fuzz_store.py dist/storecheck "$seed" "${STORE_FUZZ_N:-400}" > "dist/store_fuzz_$seed.log" 2>&1 || { tail -40 "dist/store_fuzz_$seed.log"; echo "store fuzz FAILED (seed $seed)"; exit 1; }
+    echo "seed $seed: $(tail -1 "dist/store_fuzz_$seed.log")"
+  done
+fi
 echo "== sort"; tools/py.sh python tools/check_sort.py dist/kitcheck > dist/sort.log 2>&1 || { tail -40 dist/sort.log; echo "sort FAILED"; exit 1; }
 tail -1 dist/sort.log
 echo "== errors"; tools/py.sh python tools/check_errors.py dist/kitcheck > dist/errors.log 2>&1 || { tail -40 dist/errors.log; echo "errors FAILED"; exit 1; }
@@ -47,30 +81,36 @@ case "$mem_mb" in ''|*[!0-9]*) mem_mb=2048 ;; esac
 slots="$(( mem_mb / 512 ))"; [ "$slots" -gt "$cores" ] && slots="$cores"; [ "$slots" -lt 1 ] && slots=1
 if [ -n "${JOBS:-}" ]; then inner="$JOBS"; outer="$(( slots / inner ))"; [ "$outer" -lt 1 ] && outer=1
 else inner=2; [ "$inner" -gt "$slots" ] && inner="$slots"; outer="$(( slots / inner ))" ; fi
+ADAPTER_TIMEOUT="${ADAPTER_TIMEOUT:-1800}"
+case "$ADAPTER_TIMEOUT" in ''|*[!0-9]*|0) echo "ADAPTER_TIMEOUT must be a positive number of seconds"; exit 64 ;; esac
 
-run_adapter() {
-  n="$1"; section="dist/$n.verify.log"; f=0
-  : > "$section"
-  if ! ./build.sh "$n" >> "$section" 2>&1; then echo 1 > "dist/$n.fail"; return; fi
-  cp "adapters/$n/spec.blood" "dist/$n.spec"
-  if tools/spec.sh "$n" >> "$section" 2>&1; then
-    if ! cmp -s "adapters/$n/spec.blood" "dist/$n.spec"; then echo "spec.blood was edited or is stale" >> "$section"; cp "dist/$n.spec" "adapters/$n/spec.blood"; f=1; fi
-  else f=1; fi
-  if [ ! -f "adapters/$n/NOTES.md" ]; then echo "missing adapters/$n/NOTES.md" >> "$section"; f=1; fi
-  if ! parity/run.sh "$n" -j "$inner" > "dist/$n.log" 2>&1; then f=1; echo "parity FAILED: $n" >> "$section"; fi
-  grep -vE '^✔' "dist/$n.log" >> "$section" || true
-  echo "$f" > "dist/$n.fail"
-}
 for n in "$@"; do [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }; done
 for n in "$@"; do
   while [ "$(jobs -pr | wc -l)" -ge "$outer" ]; do sleep 0.2; done
-  run_adapter "$n" &
+  rm -f "dist/$n.fail" "dist/$n.status"
+  (
+    rc=0
+    if command -v timeout >/dev/null 2>&1; then
+      timeout -k 10 "$ADAPTER_TIMEOUT" "$BASH" "$self" __adapter "$n" "$inner" || rc=$?
+    else
+      perl -e 'alarm shift; exec @ARGV or exit 127' "$ADAPTER_TIMEOUT" "$BASH" "$self" __adapter "$n" "$inner" || rc=$?
+    fi
+    echo "$rc" > "dist/$n.status"
+  ) &
 done
 wait || true
 for n in "$@"; do
   echo "== $n"
-  cat "dist/$n.verify.log"
-  [ "$(cat "dist/$n.fail" 2>/dev/null || echo 1)" = 0 ] || fail=1
+  cat "dist/$n.verify.log" 2>/dev/null || true
+  rc="$(cat "dist/$n.status" 2>/dev/null || echo '?')"
+  f="$(cat "dist/$n.fail" 2>/dev/null || echo '')"
+  if [ "$rc" = 124 ]; then
+    echo "FAILED: $n (timed out after ${ADAPTER_TIMEOUT}s)"; fail=1
+  elif [ "$rc" != 0 ]; then
+    echo "FAILED: $n (worker exited $rc)"; fail=1
+  elif [ "$f" != 0 ]; then
+    echo "FAILED: $n"; fail=1
+  fi
 done
 if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
   echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }

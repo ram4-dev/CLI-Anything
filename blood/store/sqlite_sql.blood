@@ -1,0 +1,769 @@
+/// Tokenizing a SQL statement and reading the schema back when bsqlite only reports `Error.NotFound` or a
+/// constraint kind. bsqlite keeps no message string, so Python's usual sqlite3 texts are built here from the SQL.
+namespace store.sqlite
+
+priv const TK_WORD: u8 = 0
+priv const TK_STR: u8 = 1
+priv const TK_IDQ: u8 = 2
+priv const TK_NUM: u8 = 3
+priv const TK_SYM: u8 = 4
+priv const TK_PARAM: u8 = 5
+priv const TK_NAMED: u8 = 6
+
+priv struct Tok {
+    priv text: str,
+    priv upper: str,
+    priv kind: u8,
+    priv start: u64,
+    priv end: u64,
+    priv slot: u64 = 0,
+}
+
+const KEYWORDS: str = " SELECT FROM WHERE AND OR NOT NULL IS IN LIKE GLOB MATCH REGEXP BETWEEN CASE WHEN THEN ELSE END AS ON JOIN LEFT RIGHT FULL INNER OUTER CROSS NATURAL USING GROUP BY ORDER HAVING LIMIT OFFSET ASC DESC DISTINCT ALL UNION INTERSECT EXCEPT VALUES INSERT INTO UPDATE SET DELETE CREATE TABLE INDEX VIEW TRIGGER DROP ALTER ADD COLUMN PRIMARY KEY UNIQUE CHECK DEFAULT REFERENCES FOREIGN CONSTRAINT IF EXISTS REPLACE CONFLICT DO NOTHING RETURNING WITH RECURSIVE COLLATE NOCASE BINARY RTRIM CAST CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP TRUE FALSE ABORT FAIL IGNORE ROLLBACK COMMIT BEGIN TRANSACTION SAVEPOINT RELEASE TO PRAGMA VACUUM ANALYZE ATTACH DETACH TEMP TEMPORARY INTEGER TEXT REAL BLOB NUMERIC VARCHAR INT FLOAT DOUBLE BOOLEAN DATE DATETIME COUNT SUM AVG MIN MAX COALESCE IFNULL LENGTH LOWER UPPER SUBSTR SUBSTRING TRIM LTRIM ABS ROUND TYPEOF HEX RANDOM INTEGER PRIMARY WITHOUT ROWID STRICT GENERATED ALWAYS STORED VIRTUAL OVER FILTER PARTITION RANGE GROUPS ROWS PRECEDING FOLLOWING CURRENT ROW UNBOUNDED NULLS FIRST LAST "
+
+fn is_keyword(u: str) -> bool {
+    if u.is_empty() { return false }
+    let needle = " $u "
+    KEYWORDS.contains(needle)
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ident_start(b: u8) -> bool { b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 0x80 }
+priv fn is_ident_cont(b: u8) -> bool { is_ident_start(b) || is_digit(b) || b == '$' }
+
+priv fn lex(sql: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    let n = sql.len()
+    while i < n {
+        let b = sql.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 { i += 1; continue }
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i += 2
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') { i += 1 }
+            i = std.num.min(i + 2, n)
+            continue
+        }
+        let start = i
+        if b == '\'' || b == '"' || b == '`' {
+            let q = b
+            i += 1
+            while i < n {
+                if sql.byte(i) == q {
+                    if i + 1 < n && sql.byte(i + 1) == q { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            let kind: u8 = if q == '\'' { TK_STR } else { TK_IDQ }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind, start, end: i })
+            continue
+        }
+        if b == '[' {
+            i += 1
+            while i < n && sql.byte(i) != ']' { i += 1 }
+            if i < n { i += 1 }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_IDQ, start, end: i })
+            continue
+        }
+        if b == '?' {
+            i += 1
+            let digits = i
+            while i < n && is_digit(sql.byte(i)) { i += 1 }
+            let slot: u64 = if i > digits {
+                let num = sql[digits..i]
+                std.num.parse_u64(num) ?? 1
+            } else {
+                0
+            }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_PARAM, start, end: i, slot })
+            continue
+        }
+        if (b == ':' || b == '$' || b == '@') && i + 1 < n && is_ident_start(sql.byte(i + 1)) {
+            i += 2
+            while i < n && is_ident_cont(sql.byte(i)) { i += 1 }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_NAMED, start, end: i })
+            continue
+        }
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
+            if b == '0' && i + 1 < n && (sql.byte(i + 1) == 'x' || sql.byte(i + 1) == 'X') {
+                i += 2
+                while i < n && (is_digit(sql.byte(i)) || (sql.byte(i) >= 'a' && sql.byte(i) <= 'f') || (sql.byte(i) >= 'A' && sql.byte(i) <= 'F') || sql.byte(i) == '_') { i += 1 }
+            } else {
+                i += 1
+                while i < n {
+                    let c = sql.byte(i)
+                    if is_digit(c) || c == '.' || c == '_' { i += 1; continue }
+                    if (c == 'e' || c == 'E') && i + 1 < n && (is_digit(sql.byte(i + 1)) || sql.byte(i + 1) == '+' || sql.byte(i + 1) == '-') { i += 2; continue }
+                    break
+                }
+            }
+            out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_NUM, start, end: i })
+            continue
+        }
+        if is_ident_start(b) {
+            i += 1
+            while i < n && is_ident_cont(sql.byte(i)) { i += 1 }
+            let text = sql[start..i].clone()
+            out.push(Tok { text: text.clone(), upper: std.text.upper(text), kind: TK_WORD, start, end: i })
+            continue
+        }
+        i += 1
+        out.push(Tok { text: sql[start..i].clone(), upper: "", kind: TK_SYM, start, end: i })
+    }
+    out
+}
+
+pub struct ParamPlan {
+    pub required: u64,
+    pub named: Option<(u64, str)>,
+    pub named_count: u64,
+}
+
+/// Numbers the parameters the way CPython's sqlite3 module does: `?` fills the next slot, `?N` fixes its
+/// slot, and each distinct named parameter (":x", "$a", "@b") takes the next slot. `named` is the first
+/// named parameter's binding number and text.
+pub fn plan_params(toks: Vec<Tok>) -> ParamPlan {
+    let next: u64 = 1
+    let names: Vec<str> = []
+    let slots: Vec<u64> = []
+    let named: Option<(u64, str)> = .None
+    let named_count: u64 = 0
+    for t in toks {
+        if t.kind == TK_PARAM {
+            if t.slot == 0 {
+                next += 1
+            } else if t.slot >= next {
+                next = t.slot + 1
+            }
+            continue
+        }
+        if t.kind == TK_NAMED {
+            let found: Option<u64> = .None
+            for i in 0..names.len() { if names[i] == t.text { found = .Some(slots[i]) } }
+            if found is .Some(_) { continue }
+            let slot = next
+            names.push(t.text.clone())
+            slots.push(slot)
+            named_count += 1
+            if named is .None { named = .Some((slot, t.text.clone())) }
+            next += 1
+        }
+    }
+    ParamPlan { required: next - 1, named, named_count }
+}
+
+/// The binding slot of every parameter token (0 for non-parameters), numbered like `plan_params`:
+/// each `?` takes the next slot, `?N` its own, and each distinct named parameter the next slot.
+priv fn param_slots(toks: Vec<Tok>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..toks.len() { out.push(0u64) }
+    let next: u64 = 1
+    let names: Vec<str> = []
+    let slots: Vec<u64> = []
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind == TK_PARAM {
+            let s: u64 = if t.slot == 0 {
+                let cur = next
+                next += 1
+                cur
+            } else {
+                if t.slot >= next { next = t.slot + 1 }
+                t.slot
+            }
+            out[i] = s
+            continue
+        }
+        if t.kind == TK_NAMED {
+            let found: Option<u64> = .None
+            for j in 0..names.len() { if names[j] == t.text { found = .Some(slots[j]) } }
+            if found is .Some(s) {
+                out[i] = s
+            } else {
+                let s = next
+                names.push(t.text.clone())
+                slots.push(s)
+                out[i] = s
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn is_only_semicolons(toks: Vec<Tok>) -> bool {
+    for t in toks { if !(t.kind == TK_SYM && t.text == ";") { return false } }
+    true
+}
+
+priv fn has_extra_statement(toks: Vec<Tok>) -> bool {
+    for i in 0..toks.len() {
+        if toks[i].kind == TK_SYM && toks[i].text == ";" {
+            return i + 1 < toks.len()
+        }
+    }
+    false
+}
+
+priv fn first_word(toks: Vec<Tok>) -> str {
+    if toks.is_empty() { return "" }
+    toks[0].upper.clone()
+}
+
+/// The name of a `SAVEPOINT name`, `RELEASE [SAVEPOINT] name` statement, unquoted when possible.
+priv fn savepoint_name(toks: Vec<Tok>) -> Option<str> {
+    if toks.is_empty() { return .None }
+    let first = if toks[0].kind == TK_WORD { toks[0].upper.clone() } else { "".clone() }
+    if first == "SAVEPOINT" { return ident_at(toks, 1) }
+    if first == "RELEASE" {
+        if toks.len() > 1 && toks[1].kind == TK_WORD && toks[1].upper == "SAVEPOINT" { return ident_at(toks, 2) }
+        return ident_at(toks, 1)
+    }
+    .None
+}
+
+priv fn word_at(toks: Vec<Tok>, i: u64) -> str {
+    if i >= toks.len() { return "" }
+    toks[i].upper.clone()
+}
+
+priv fn is_sym(t: Tok, s: str) -> bool { t.kind == TK_SYM && t.text == s }
+
+priv fn has_pair(toks: Vec<Tok>, a: str, b: str) -> bool {
+    if toks.len() < 2 { return false }
+    for i in 0..toks.len() - 1 {
+        if toks[i].kind == TK_WORD && toks[i].upper == a && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == b { return true }
+    }
+    false
+}
+
+/// `KIND JOIN` or `KIND OUTER JOIN`.
+priv fn has_join(toks: Vec<Tok>, kind: str) -> bool {
+    for i in 0..toks.len() {
+        if toks[i].kind != TK_WORD || toks[i].upper != kind { continue }
+        if i + 1 < toks.len() && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "JOIN" { return true }
+        if i + 2 < toks.len() && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "OUTER" && toks[i + 2].kind == TK_WORD && toks[i + 2].upper == "JOIN" { return true }
+    }
+    false
+}
+
+/// A keyword word outside parentheses (so a `FROM` inside a subquery does not count).
+priv fn has_word_depth0(toks: Vec<Tok>, w: str) -> bool {
+    let depth: u64 = 0
+    for t in toks {
+        if t.kind == TK_SYM && t.text == "(" { depth += 1; continue }
+        if t.kind == TK_SYM && t.text == ")" { if depth > 0 { depth -= 1 }; continue }
+        if depth == 0 && t.kind == TK_WORD && t.upper == w { return true }
+    }
+    false
+}
+
+priv fn has_word(toks: Vec<Tok>, w: str) -> bool {
+    for t in toks { if t.kind == TK_WORD && t.upper == w { return true } }
+    false
+}
+
+priv fn unquote_ident(t: Tok) -> str {
+    if t.kind == TK_WORD { return t.text.clone() }
+    if t.kind != TK_IDQ || t.text.len() < 2 { return t.text.clone() }
+    let open = t.text.byte(0)
+    let inner = t.text[1..t.text.len() - 1].clone()
+    if open == '[' { return inner }
+    let q = std.text.from_scalar(open.to_u32())
+    inner.replace("$q$q", q)
+}
+
+priv fn ident_at(toks: Vec<Tok>, i: u64) -> Option<str> {
+    if i >= toks.len() { return .None }
+    let t = toks[i]
+    if t.kind == TK_WORD {
+        if is_keyword(t.upper) { return .None }
+        return .Some(t.text.clone())
+    }
+    if t.kind == TK_IDQ { return .Some(unquote_ident(t)) }
+    .None
+}
+
+/// Reads a possibly schema-qualified name at `i`, returning its name and the index after it.
+priv fn qualified_at(toks: Vec<Tok>, i: u64) -> Option<(str, u64)> {
+    let .Some(first) = ident_at(toks, i) else { return .None }
+    if i + 2 < toks.len() && is_sym(toks[i + 1], ".") {
+        if ident_at(toks, i + 2) is .Some(second) {
+            return .Some((second, i + 3))
+        }
+    }
+    .Some((first, i + 1))
+}
+
+priv fn quote_ident(name: str) -> str {
+    let out = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+priv fn column_named(t: TableCols, name: str) -> Option<u64> {
+    for i in 0..t.cols.len() { if same_name(t.cols[i], name) { return .Some(i) } }
+    .None
+}
+
+priv fn raw_rows(mut db: Db, sql: str) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } {
+    raw_rows_params(mut db, sql, [])
+}
+
+priv fn raw_rows_params(mut db: Db, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } {
+    let out: Vec<Vec<bsqlite.OwnedVal>> = []
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try db.inner.query_params(sql, params.view_of())
+    match res {
+        .Ok(rs) => {
+            for r in rs.rows { out.push(r.vals.clone()) }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+priv struct TableCols {
+    priv name: str,
+    priv cols: Vec<str>,
+    priv not_null: Vec<bool>,
+    priv defaults: Vec<Option<str>>,
+    priv pk: Vec<u64>,
+    priv pk_rowid: bool,
+    priv create_sql: str,
+}
+
+priv fn load_tables(mut db: Db) -> Vec<TableCols> needs { std.sys.Fs } {
+    let out: Vec<TableCols> = []
+    let rows = raw_rows(mut db, "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')")
+    for r in rows {
+        if r.len() < 2 { continue }
+        let .Some(name) = r[0].as_str() else { continue }
+        let create_sql = r[1].as_str() ?? ""
+        let info = raw_rows(mut db, "PRAGMA table_info(${quote_ident(name)})")
+        let cols: Vec<str> = []
+        let types: Vec<str> = []
+        let not_null: Vec<bool> = []
+        let defaults: Vec<Option<str>> = []
+        let pk: Vec<u64> = []
+        for ir in info {
+            if ir.len() < 6 { continue }
+            let .Some(cn) = ir[1].as_str() else { continue }
+            cols.push(cn)
+            types.push(ir[2].as_str() ?? "")
+            not_null.push((ir[3].as_i64() ?? 0) != 0)
+            defaults.push(ir[4].as_str())
+            pk.push((ir[5].as_i64() ?? 0).to_u64())
+        }
+        let pk_n: u64 = 0
+        let pk_idx: u64 = 0
+        for i in 0..pk.len() {
+            if pk[i] > 0 {
+                pk_n += 1
+                pk_idx = i
+            }
+        }
+        let pk_rowid = pk_n == 1 && std.text.upper(types[pk_idx].clone()) == "INTEGER" && !std.text.upper(create_sql.clone()).contains("WITHOUT ROWID")
+        out.push(TableCols { name, cols, not_null, defaults, pk, pk_rowid, create_sql })
+    }
+    out
+}
+
+priv fn find_table(tables: Vec<TableCols>, name: str) -> Option<u64> {
+    for i in 0..tables.len() { if same_name(tables[i].name, name) { return .Some(i) } }
+    .None
+}
+
+priv fn same_set(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_name(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn unique_sets(mut db: Db, t: TableCols) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = []
+    let maxpk: u64 = 0
+    for p in t.pk.clone() { if p > maxpk { maxpk = p } }
+    let ordered: Vec<str> = []
+    if maxpk > 0 {
+        for ord in 1..=maxpk {
+            for i in 0..t.pk.len() { if t.pk[i] == ord { ordered.push(t.cols[i].clone()) } }
+        }
+    }
+    // An INTEGER PRIMARY KEY is the rowid: SQLite checks its conflict before secondary unique
+    // indexes. Other primary keys appear in index_list with the other unique indexes.
+    if t.pk_rowid && !ordered.is_empty() { out.push(ordered.clone()) }
+    let idx = raw_rows(mut db, "PRAGMA index_list(${quote_ident(t.name)})")
+    for r in idx {
+        if r.len() < 3 { continue }
+        if (r[2].as_i64() ?? 0) == 0 { continue }
+        let .Some(ix) = r[1].as_str() else { continue }
+        let info = raw_rows(mut db, "PRAGMA index_info(${quote_ident(ix)})")
+        let cols: Vec<str> = []
+        for ir in info {
+            if ir.len() < 3 { continue }
+            let .Some(cn) = ir[2].as_str() else { continue }
+            cols.push(cn)
+        }
+        if cols.is_empty() { continue }
+        let dup = false
+        for s in out { if same_set(s.clone(), cols.clone()) { dup = true } }
+        if !dup { out.push(cols) }
+    }
+    if !ordered.is_empty() && !t.pk_rowid {
+        let dup = false
+        for s in out { if same_set(s.clone(), ordered.clone()) { dup = true } }
+        if !dup { out.push(ordered) }
+    }
+    out
+}
+
+priv enum ExprVal { Null, Int { value: i64 }, Float { value: f64 }, Text { value: str }, Other }
+
+priv struct Assign { priv col: str, priv val: ExprVal }
+
+priv fn expr_owned(v: ExprVal) -> Option<bsqlite.OwnedVal> {
+    match v {
+        .Null => .Some(bsqlite.OwnedVal.Null),
+        .Int { value } => .Some(bsqlite.OwnedVal.Int(value)),
+        .Float { value } => .Some(bsqlite.OwnedVal.Real(value)),
+        .Text { value } => .Some(bsqlite.OwnedVal.text(value)),
+        .Other => .None,
+    }
+}
+
+priv fn param_expr(v: kit.Value) -> ExprVal {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Int { value: if value { 1 } else { 0 } },
+        .Int { value } => .Int { value },
+        .Float { value } => .Float { value },
+        .Str { value } => .Text { value: value.clone() },
+        .Big { digits } => {
+            let parsed: Option<i64> = try std.num.parse_i64(digits)
+            match parsed { .Some(n) => .Int { value: n }, .None => .Other }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn unquote_string(raw: str) -> str {
+    if raw.len() < 2 { return raw.clone() }
+    raw[1..raw.len() - 1].clone().replace("''", "'")
+}
+
+priv fn parse_number(tok: Tok) -> ExprVal {
+    let t = tok.text.replace("_", "")
+    if t.contains(".") || t.contains("e") || t.contains("E") {
+        let x: Option<f64> = try std.num.parse_f64(t)
+        return match x { .Some(v) => .Float { value: v }, .None => .Other }
+    }
+    let neg = t.starts_with("-")
+    let body = if neg || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    if body.starts_with("0x") || body.starts_with("0X") {
+        let hex_str = body[2..body.len()].clone()
+        let n: Option<u64> = try std.num.parse_u64_radix(hex_str, 16)
+        match n {
+            .Some(v) => if v <= std.i64.MAX.to_u64() { .Int { value: if neg { 0 - v.to_i64() } else { v.to_i64() } } } else { .Other },
+            .None => .Other,
+        }
+    } else {
+        let signed = if t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+        let n: Option<i64> = try std.num.parse_i64(signed)
+        match n { .Some(v) => .Int { value: v }, .None => .Other }
+    }
+}
+
+priv fn eval_range(toks: Vec<Tok>, slots: Vec<u64>, from: u64, to: u64, params: Vec<kit.Value>) -> ExprVal {
+    let start = from
+    let end = to
+    while start + 1 < end && toks[start].kind == TK_SYM && toks[start].text == "(" && find_close(toks.clone(), start) == end - 1 {
+        let s = start + 1
+        let e = end - 1
+        start = s
+        end = e
+    }
+    if start >= end { return .Other }
+    if end - start == 1 {
+        let t = toks[start]
+        if t.kind == TK_NUM { return parse_number(t) }
+        if t.kind == TK_STR { return .Text { value: unquote_string(t.text) } }
+        if t.kind == TK_PARAM {
+            let slot = if start < slots.len() { slots[start] } else { 0u64 }
+            if slot >= 1 && slot <= params.len() { return param_expr(params[slot - 1]) }
+            return .Other
+        }
+        if t.kind == TK_WORD {
+            if t.upper == "NULL" { return .Null }
+            if t.upper == "TRUE" { return .Int { value: 1 } }
+            if t.upper == "FALSE" { return .Int { value: 0 } }
+        }
+        return .Other
+    }
+    if end - start == 2 && toks[start].kind == TK_SYM && (toks[start].text == "-" || toks[start].text == "+") && toks[start + 1].kind == TK_NUM {
+        let n = parse_number(toks[start + 1])
+        if toks[start].text == "+" { return n }
+        return match n {
+            .Int { value } => .Int { value: 0 - value },
+            .Float { value } => .Float { value: -value },
+            _ => .Other,
+        }
+    }
+    .Other
+}
+
+/// Evaluates a column DEFAULT expression from `PRAGMA table_info`; literals (NULL, numbers, strings,
+/// TRUE/FALSE) become known values and anything else stays Other (unknown).
+priv fn eval_default(text: str) -> ExprVal {
+    let toks = lex(text.clone())
+    if toks.is_empty() { return .Other }
+    let slots = param_slots(toks.clone())
+    eval_range(toks, slots, 0, toks.len(), [])
+}
+
+/// A column's DEFAULT as `ExprVal`; None when the column has no DEFAULT clause.
+priv fn default_expr(t: TableCols, col: str) -> Option<ExprVal> {
+    match column_named(t.clone(), col) {
+        .Some(i) => match t.defaults[i] {
+            .Some(text) => .Some(eval_default(text.clone())),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The value an INSERT gets for an omitted column: its DEFAULT, or NULL without one.
+priv fn insert_default(t: TableCols, col: str) -> ExprVal {
+    match default_expr(t, col) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+priv fn expr_ranges(toks: Vec<Tok>, open: u64, close: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let from = open + 1
+    if open >= close { return out }
+    for i in open + 1..close {
+        let t = toks[i]
+        if t.kind == TK_SYM && t.text == "(" { depth += 1; continue }
+        if t.kind == TK_SYM && t.text == ")" { if depth > 0 { depth -= 1 }; continue }
+        if t.kind == TK_SYM && t.text == "," && depth == 0 {
+            out.push((from, i))
+            from = i + 1
+        }
+    }
+    out.push((from, close))
+    out
+}
+
+priv fn find_close(toks: Vec<Tok>, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..toks.len() {
+        if toks[i].kind == TK_SYM && toks[i].text == "(" { depth += 1; continue }
+        if toks[i].kind == TK_SYM && toks[i].text == ")" {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    toks.len()
+}
+
+priv fn target_table(toks: Vec<Tok>) -> Option<str> {
+    let first = first_word(toks)
+    if first == "INSERT" {
+        for i in 0..toks.len() {
+            if toks[i].kind == TK_WORD && (toks[i].upper == "INTO" || toks[i].upper == "OR") { continue }
+            if toks[i].kind == TK_WORD && is_keyword(toks[i].upper) { continue }
+            if toks[i].kind == TK_WORD || toks[i].kind == TK_IDQ {
+                if qualified_at(toks, i) is .Some(pair) { return .Some(pair.0) }
+            }
+            break
+        }
+        return .None
+    }
+    if first == "UPDATE" {
+        let .Some((name, _)) = qualified_at(toks, 1) else { return .None }
+        return .Some(name)
+    }
+    if first == "DELETE" {
+        for i in 0..toks.len() { if toks[i].kind == TK_WORD && toks[i].upper == "FROM" {
+            let .Some((name, _)) = qualified_at(toks, i + 1) else { return .None }
+            return .Some(name)
+        } }
+    }
+    .None
+}
+
+priv fn trimmed_range(toks: Vec<Tok>, from: u64, to: u64) -> (u64, u64) {
+    let s = from
+    let e = to
+    while s + 1 < e && is_sym(toks[s], "(") && find_close(toks.clone(), s) == e - 1 {
+        s += 1
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn is_default_word(toks: Vec<Tok>, from: u64, to: u64) -> bool {
+    let (s, e) = trimmed_range(toks.clone(), from, to)
+    e - s == 1 && toks[s].kind == TK_WORD && toks[s].upper == "DEFAULT"
+}
+
+priv fn eval_expr(toks: Vec<Tok>, slots: Vec<u64>, from: u64, to: u64, params: Vec<kit.Value>, excluded: Vec<Assign>) -> ExprVal {
+    let (s, e) = trimmed_range(toks.clone(), from, to)
+    if excluded.len() > 0 && e - s == 3 && toks[s].kind == TK_WORD && toks[s].upper == "EXCLUDED" && is_sym(toks[s + 1], ".") {
+        if ident_at(toks.clone(), s + 2) is .Some(name) {
+            if assigned(excluded.clone(), name) is .Some(ev) { return ev }
+        }
+    }
+    eval_range(toks, slots, from, to, params)
+}
+
+/// Parses `col = expr, ...` from `start` (an UPDATE SET list or an UPSERT `DO UPDATE SET` list).
+/// `excluded` maps `excluded.col` to the INSERT values in an UPSERT.
+priv fn parse_set_assignments(toks: Vec<Tok>, start: u64, params: Vec<kit.Value>, table: TableCols, excluded: Vec<Assign>) -> Vec<Assign> {
+    let out: Vec<Assign> = []
+    let slots = param_slots(toks.clone())
+    let i: u64 = start
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == TK_WORD && (t.upper == "WHERE" || t.upper == "RETURNING" || t.upper == "ORDER" || t.upper == "LIMIT" || t.upper == "ON") { break }
+        if is_sym(t, ",") { i += 1; continue }
+        let .Some(pair) = qualified_at(toks.clone(), i) else { i += 1; continue }
+        let col = pair.0.clone()
+        let after = pair.1
+        if after >= toks.len() || !is_sym(toks[after], "=") { i = if after > i { after } else { i + 1 }; continue }
+        let expr_start = after + 1
+        let depth: u64 = 0
+        let j = expr_start
+        while j < toks.len() {
+            let tj = toks[j]
+            if is_sym(tj, "(") { depth += 1; j += 1; continue }
+            if is_sym(tj, ")") { if depth > 0 { depth -= 1 }; j += 1; continue }
+            if depth == 0 && is_sym(tj, ",") { break }
+            if depth == 0 && tj.kind == TK_WORD && (tj.upper == "WHERE" || tj.upper == "RETURNING" || tj.upper == "ORDER" || tj.upper == "LIMIT" || tj.upper == "ON") { break }
+            j += 1
+        }
+        let mut_val = eval_expr(toks.clone(), slots.clone(), expr_start, j, params.clone(), excluded.clone())
+        if mut_val is .Other && is_default_word(toks.clone(), expr_start, j) {
+            mut_val = match default_expr(table.clone(), col.clone()) { .Some(v) => v, .None => .Null }
+        }
+        let replaced = false
+        for k in 0..out.len() {
+            if same_name(out[k].col.clone(), col.clone()) {
+                out[k] = Assign { col: col.clone(), val: mut_val.clone() }
+                replaced = true
+                break
+            }
+        }
+        if !replaced { out.push(Assign { col, val: mut_val }) }
+        i = j
+    }
+    out
+}
+
+priv fn parse_assignments(toks: Vec<Tok>, params: Vec<kit.Value>, first: str, table: TableCols) -> Vec<Assign> {
+    let slots = param_slots(toks.clone())
+    if first == "UPDATE" {
+        let set: u64 = toks.len()
+        for i in 0..toks.len() { if toks[i].kind == TK_WORD && toks[i].upper == "SET" { set = i; break } }
+        if set == toks.len() { return [] }
+        return parse_set_assignments(toks, set + 1, params, table, [])
+    }
+    let out: Vec<Assign> = []
+    if first == "INSERT" {
+        let into: u64 = toks.len()
+        for i in 0..toks.len() { if toks[i].kind == TK_WORD && toks[i].upper == "INTO" { into = i; break } }
+        if into == toks.len() { return out }
+        let .Some(pair) = qualified_at(toks.clone(), into + 1) else { return out }
+        let at: u64 = pair.1
+        let cols: Vec<str> = []
+        if at < toks.len() && is_sym(toks[at], "(") {
+            let close = find_close(toks.clone(), at)
+            let ranges = expr_ranges(toks.clone(), at, close)
+            for rg in ranges {
+                if rg.0 < rg.1 {
+                    if ident_at(toks.clone(), rg.0) is .Some(name) { cols.push(name) }
+                }
+            }
+            at = close + 1
+        }
+        while at < toks.len() && !(toks[at].kind == TK_WORD && toks[at].upper == "VALUES") { at += 1 }
+        if at >= toks.len() { return out }
+        at += 1
+        if at >= toks.len() || !is_sym(toks[at], "(") { return out }
+        let close = find_close(toks.clone(), at)
+        let ranges = expr_ranges(toks.clone(), at, close)
+        for k in 0..ranges.len() {
+            let col = if k < cols.len() {
+                cols[k].clone()
+            } else if k < table.cols.len() {
+                table.cols[k].clone()
+            } else {
+                ""
+            }
+            if col.is_empty() { continue }
+            let rg = ranges[k]
+            let mut_val = eval_expr(toks.clone(), slots.clone(), rg.0, rg.1, params.clone(), [])
+            if mut_val is .Other && is_default_word(toks.clone(), rg.0, rg.1) {
+                mut_val = match default_expr(table.clone(), col.clone()) { .Some(v) => v, .None => .Null }
+            }
+            out.push(Assign { col, val: mut_val })
+        }
+    }
+    out
+}
+
+/// The token after `DO UPDATE SET` in an UPSERT, when present.
+priv fn upsert_set_start(toks: Vec<Tok>) -> Option<u64> {
+    for i in 0..toks.len() {
+        if i + 2 < toks.len() && toks[i].kind == TK_WORD && toks[i].upper == "DO" && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "UPDATE" && toks[i + 2].kind == TK_WORD && toks[i + 2].upper == "SET" {
+            return .Some(i + 3)
+        }
+    }
+    .None
+}
+
+/// The conflict target columns of `ON CONFLICT (cols)` (empty when absent or not a column list).
+priv fn upsert_target_cols(toks: Vec<Tok>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..toks.len() {
+        if i + 1 < toks.len() && toks[i].kind == TK_WORD && toks[i].upper == "ON" && toks[i + 1].kind == TK_WORD && toks[i + 1].upper == "CONFLICT" {
+            let j = i + 2
+            if j < toks.len() && is_sym(toks[j], "(") {
+                let close = find_close(toks.clone(), j)
+                let ranges = expr_ranges(toks.clone(), j, close)
+                for rg in ranges {
+                    if rg.0 < rg.1 {
+                        if ident_at(toks.clone(), rg.0) is .Some(name) { out.push(name) }
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn parse_upsert_set(toks: Vec<Tok>, params: Vec<kit.Value>, table: TableCols, insert_assigns: Vec<Assign>) -> Vec<Assign> {
+    match upsert_set_start(toks.clone()) {
+        .Some(start) => parse_set_assignments(toks, start, params, table, insert_assigns),
+        .None => [],
+    }
+}
+
+priv fn assigned(assigns: Vec<Assign>, col: str) -> Option<ExprVal> {
+    for i in 0..assigns.len() { if same_name(assigns[i].col, col) { return .Some(assigns[i].val.clone()) } }
+    .None
+}
