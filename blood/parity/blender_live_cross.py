@@ -449,6 +449,93 @@ try:
     check("Python slow render: session stays stopped after the render would have finished and no process is left",
           after_sr["status"] == "stopped" and after_sr["poller"]["running"] is False and len(pollers(dsr)) == 0 and len(blender_left) == 0)
 
+    # Folders with a space, two spaces, a line break, quotes and non-ASCII letters: a Python poller is unmarked,
+    # and Blood stops it by its command line during a slow render, in --root-dir and in the project path. A job for
+    # another folder that starts or ends like this one is never signalled.
+    weird_names = [
+        ("space", "Mis Proyectos"),
+        ("two spaces", "Mis  Proyectos"),
+        ("line break", "Mis\nProyectos"),
+        ("quotes", "Mis \"Pro'yectos\""),
+        ("non-ASCII", "Mís Proyéctos ñ"),
+    ]
+    odd_jobs = [(i, label, name, place) for i, (label, name) in enumerate(weird_names) for place in ("root", "project")]
+
+    def odd_case(job):
+        i, label, name, placement = job
+        where = f"{label} in --root-dir" if placement == "root" else f"{label} in project path"
+        idx = i * 2 + (0 if placement == "root" else 1)
+        slow_dir = box / f"odd-slow-{idx}"
+        slow_dir.mkdir()
+        marker = box / f"odd-slow-{idx}.started"
+        script = slow_dir / "blender"
+        script.write_text(f"#!{sys.executable}\n"
+                          "import ast, pathlib, sys, time\n"
+                          "if sys.argv[1:2] == ['--version']:\n    print('Blender 5.3.1'); sys.exit(0)\n"
+                          f"pathlib.Path({str(marker)!r}).touch()\n"
+                          "time.sleep(2)\n"
+                          "body = pathlib.Path(sys.argv[3]).read_text()\n"
+                          "line = [l for l in body.splitlines() if l.startswith('scene.render.filepath = ')][0]\n"
+                          "pathlib.Path(ast.literal_eval(line.split(' = ', 1)[1])).write_text(body)\n")
+        script.chmod(0o755)
+        env = env_with(slow_dir, FAKE)
+        if placement == "root":
+            root = box / f"odd-root-{idx}" / name
+            projdir = work / f"odd-projdir-root-{idx}"
+            projdir.mkdir(exist_ok=True)
+            project = projdir / "scene.json"
+            root_args = ["--root-dir", str(root)]
+        else:
+            projdir = box / f"odd-projdir-{idx}" / name
+            projdir.mkdir(parents=True, exist_ok=True)
+            project = projdir / "scene.json"
+            root_args = []
+        blood(env, "scene", "new", "-n", f"ODD{idx}", "-o", str(project))
+        started = python_cli(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", *root_args, project=project)
+        d = started["_session_dir"]; sessions.append(d)
+        pid = read_session(d)["poller"]["pid"]
+        obj = json.loads(project.read_text()); obj["name"] = f"ODD{idx} changed"; project.write_text(json.dumps(obj))
+        deadline = time.time() + 12
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        rendered = marker.exists()
+        stopped = blood(env, "preview", "live", "stop", *root_args, project=project)
+        stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
+        gone = not alive(pid)
+        end = time.time() + 8
+        while time.time() < end:
+            ps_out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
+            if str(slow_dir) not in ps_out:
+                break
+            time.sleep(0.05)
+        time.sleep(0.4)
+        after = blood(env, "preview", "live", "status", *root_args, project=project)
+        sess = read_session(d)
+        stayed = (after["status"] == "stopped" and after["poller"]["running"] is False
+                  and sess.get("status") == "stopped" and not alive(pid))
+        contrary_ok = True
+        if not alive(pid):
+            args_line = [sys.executable, "-c", "import time; time.sleep(30)", "preview", "live", "monitor", "--session-dir"]
+            prefix_proc = subprocess.Popen(args_line + [d + "x"]); temps.append(prefix_proc)
+            suffix_proc = subprocess.Popen(args_line + ["/x" + d]); temps.append(suffix_proc)
+            time.sleep(0.15)
+            sj = read_session(d)
+            sj["status"] = "active"; sj["live_mode"] = "poll"
+            for proc, other in ((prefix_proc, d + "x"), (suffix_proc, "/x" + d)):
+                sj["poller"] = {"pid": proc.pid, "running": True, "command": ["foreign", other]}
+                (pathlib.Path(d) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
+                refused = blood(env, "preview", "live", "stop", *root_args, project=project)
+                contrary_ok = contrary_ok and refused["poller"]["terminated"] is False and "warning" in refused and alive(proc.pid)
+            prefix_proc.terminate(); suffix_proc.terminate(); prefix_proc.wait(); suffix_proc.wait()
+        ok = rendered and stopped_ok and gone and stayed and contrary_ok
+        detail = "" if ok else f"rendered={rendered} stopped={stopped.get('poller')} gone={gone} stayed={stayed} after={after.get('status')} contrary={contrary_ok}"
+        return where, ok, detail
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        odd_results = list(pool.map(odd_case, odd_jobs))
+    for where, ok, detail in odd_results:
+        check(f"Python slow render stopped by Blood, and no similar folder signalled: {where}", ok, detail)
+
     # A process with another session folder or a similar text never receives a signal.
     env = env_with(FAKE)
     python_cli(env, "scene", "new", "-n", "OTHER", "-o", "other.json")

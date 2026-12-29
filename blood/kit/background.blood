@@ -100,46 +100,47 @@ pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs }
     false
 }
 
-/// The full command line of `pid` split into arguments, or Null when it can't be read.
-fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
-    if std.os.linux() {
-        let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
-        let line = std.text.from_utf8_lossy(bytes.view_of())
-        let args: Vec<str> = []
-        for p in line.split("\x00") { if !p.is_empty() { args.push(p.clone()) } }
-        if args.is_empty() { return .None }
-        return .Some(args)
-    }
-    if std.os.windows() { return .None }
-    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return .None }
-    if ran.code != 0 { return .None }
-    let line = ran.stdout.trim()
-    if line.is_empty() { return .None }
+/// The full command line of `pid` from `/proc/<pid>/cmdline`, split into arguments at the NUL bytes. Null elsewhere
+/// or when it can't be read.
+fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
+    let line = std.text.from_utf8_lossy(bytes.view_of())
     let args: Vec<str> = []
-    for p in line.split(" ") { if !p.is_empty() { args.push(p.clone()) } }
+    for p in line.split("\x00") { if !p.is_empty() { args.push(p.clone()) } }
+    if args.is_empty() { return .None }
     .Some(args)
 }
 
-/// Whether `pid`'s full command line ends, argument by argument, in `preview live monitor --session-dir <dir>`.
+/// Whether a command line read from `ps` (macOS joins its arguments with spaces) ends in
+/// `preview live monitor --session-dir <dir>`. The joined text can't tell a folder with a line break, or one beginning
+/// or ending with a space, from other arguments, so those are never matched and get no signal.
+pub fn is_poller_text(line: str, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    if dir.contains("\n") || dir.contains("\r") || dir.starts_with(" ") || dir.ends_with(" ") { return false }
+    let tail = " preview live monitor --session-dir $dir"
+    if !line.ends_with(tail) { return false }
+    let head = line[0..line.len() - tail.len()].clone()
+    !head.is_empty() && !head.ends_with(" ")
+}
+
+/// Whether `pid`'s full command line ends, argument by argument, in `preview live monitor --session-dir <dir>`. On
+/// Linux the arguments come from `/proc/<pid>/cmdline` (NUL separated), whatever characters the folder has. On macOS
+/// `ps` joins them with spaces and the trailing text is matched by `is_poller_text`.
 pub fn is_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if dir.is_empty() { return false }
-    if dir.contains(" ") {
-        // A path with spaces can't be split from `ps` output; read the raw line and match the exact trailing text with
-        // a word boundary before it.
-        if std.os.linux() { return false }
-        if std.os.windows() { return false }
-        let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return false }
-        if ran.code != 0 { return false }
-        let line = ran.stdout.trim()
-        let tail = " preview live monitor --session-dir $dir"
-        if !line.ends_with(tail) { return false }
-        let head = line[0..line.len() - tail.len()].clone()
-        return !head.is_empty() && !head.ends_with(" ")
+    if std.os.linux() {
+        let .Some(args) = command_line(pid) else { return false }
+        let n = args.len()
+        if n < 5 { return false }
+        return args[n - 5] == "preview" && args[n - 4] == "live" && args[n - 3] == "monitor" && args[n - 2] == "--session-dir" && args[n - 1] == dir
     }
-    let .Some(args) = command_line(pid) else { return false }
-    let n = args.len()
-    if n < 5 { return false }
-    args[n - 5] == "preview" && args[n - 4] == "live" && args[n - 3] == "monitor" && args[n - 2] == "--session-dir" && args[n - 1] == dir
+    if std.os.windows() { return false }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return false }
+    if ran.code != 0 { return false }
+    let line = ran.stdout.trim()
+    if line.is_empty() { return false }
+    is_poller_text(line, dir)
 }
 
 /// Classifies a session's poller record into the four states above. `dir` is the session folder whose poller an

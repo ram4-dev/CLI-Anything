@@ -124,3 +124,27 @@ test "a command line naming this session is a poller; another folder or a simila
         assert ours_stopped && ours_gone
     }
 }
+
+test "the poller text check matches the folder and refuses what it can't tell apart" {
+    let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
+    let spaced = "Mis Proyectos"
+    let doubled = "Mis  Proyectos"
+    let broken = "Mis\nProyectos"
+    let quoted = "Mis \"Proyectos\""
+    let accented = "Mís Proyéctos"
+    assert is_poller_text("$base$spaced", spaced)
+    assert is_poller_text("$base$doubled", doubled)
+    assert !is_poller_text("$base$broken", broken)
+    assert is_poller_text("$base$quoted", quoted)
+    assert is_poller_text("$base$accented", accented)
+    // Another folder that starts or ends like this one, or a shorter command line, is not matched.
+    assert !is_poller_text("$base${spaced}x", spaced)
+    assert !is_poller_text("$base/x/$spaced", spaced)
+    assert !is_poller_text("$base$spaced x", spaced)
+    assert !is_poller_text("$base", spaced)
+    // Leading or trailing spaces can't be told apart from the joining spaces of `ps`.
+    assert !is_poller_text("$base $spaced", " $spaced")
+    assert !is_poller_text("$base$spaced ", "$spaced ")
+    assert !is_poller_text("$base", "")
+    assert is_poller_text("$base$broken", broken) == false
+}
