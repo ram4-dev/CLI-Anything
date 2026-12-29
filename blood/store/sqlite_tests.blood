@@ -185,6 +185,28 @@ test "UPDATE and UPSERT name the column that conflicts, not one left at its own 
     }
 }
 
+test "UPDATE of several rows names no column when more than one unique set can conflict" {
+    provide { std.sys.Host } {
+        let tdir = folder("unique-multirow")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let db = open_rw("$dir/app.db")?
+        defer Db.close(move db)
+        let _ = db.execute("CREATE TABLE u(id TEXT PRIMARY KEY, email TEXT UNIQUE, username TEXT UNIQUE)", [])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("a"), kit.text("e1"), kit.text("u1")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("p"), kit.text("e5"), kit.text("u3")])?
+        let _ = db.execute("INSERT INTO u(id,email,username) VALUES(?,?,?)", [kit.text("z"), kit.text("e9"), kit.text("u9")])?
+        db.commit()?
+        // Both updated rows take email e1 and username u3: more than one unique set conflicts, so
+        // the message names no column instead of picking the one that was not really the cause.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=?, username=? WHERE id IN (?,?)", [kit.text("e1"), kit.text("u3"), kit.text("p"), kit.text("z")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed")
+        // Only one unique set is touched, so it is still named.
+        let r: Result<Exec, Error> = try db.execute("UPDATE u SET email=? WHERE id IN (?,?)", [kit.text("e1"), kit.text("p"), kit.text("z")])
+        assert err_is(r, "IntegrityError", "UNIQUE constraint failed: u.email")
+    }
+}
+
 fn norm_exec(r: Result<Exec, Error>) -> str {
     match r {
         .Err(e) => "ERR ${e.kind}: ${e.message}",

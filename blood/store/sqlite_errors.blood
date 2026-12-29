@@ -502,6 +502,7 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
     } else {
         .None
     }
+    let multiple_rows = match matched.clone() { .Some(ids) => ids.len() >= 2, .None => false }
     let known: Vec<Vec<str>> = []
     let uncertain: Vec<Vec<str>> = []
     let unresolved_count: u64 = 0
@@ -581,7 +582,14 @@ priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>,
         if known.is_empty() && uncertain.len() == 1 { return unique_message(t.name, uncertain[0].clone()) }
         return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
     }
-    if !known.is_empty() { return unique_message(t.name, known[0].clone()) }
+    if !known.is_empty() {
+        // An UPDATE that touches several rows can start conflicts in more than one unique set at
+        // once (including between the updated rows); do not pick one, name none.
+        if multiple_rows && known.len() > 1 {
+            return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+        }
+        return unique_message(t.name, known[0].clone())
+    }
     Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
 }
 
