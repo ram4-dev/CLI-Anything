@@ -175,10 +175,8 @@ def integer_range_wording(python, blood):
     return True
 
 def key_only_to_requested_server(python, blood):
-    """Python's requests resends x-api-key on any redirect; Blood sends the key only to the requested server
-    (`net.Request.own_headers`). On the same-server redirect both match. On the hops to another port Python gets
-    200 with the key echoed and Blood gets the reply without it (a 401 from the stand-in's /requirekey, or the
-    keyecho page with no key); every other part of the output and the exit codes are unchanged."""
+    """The key is sent only to the requested server (`net.Request.own_headers`). On the same-server redirect both
+    sides match; on the hops to another port the replies differ only in the stand-in's key echo."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != 14 or len(bl) != 14: return False
     reason = 'Request failed with status code 401: {"error": "missing key"}'
