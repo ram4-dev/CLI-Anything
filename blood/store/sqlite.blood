@@ -185,7 +185,25 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None }
 }
 
+/// Whether the folder of `path` takes a new file: SQLite creates its rollback journal there at the
+/// first write, so a writable database in a read-only folder behaves as read-only, as in CPython.
+priv fn dir_takes_new_files(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let parent = kit.parent(path)
+    let dir = if parent.is_empty() { ".".clone() } else { parent }
+    let probe = "$dir/.store-write-probe-${std.sys.Clock.now()}"
+    match (try std.sys.Fs.open(probe.clone(), .CreateNew)) {
+        .Ok(fd) => {
+            std.sys.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(probe)
+            true
+        },
+        .Err(e) => !(e.kind is .Denied || e.kind is .NotPermitted || e.kind is .NotDir),
+    }
+}
+
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
+/// A database file that is read-only, or lives in a folder that cannot take its journal, opens
+/// read-only instead: reads work and the first write fails as a readonly database, like CPython.
 pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let timeout = clamp_timeout(timeout_ms)
     if path == ":memory:" {
@@ -208,19 +226,40 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
             .Ok(fd) => std.sys.close_quiet(move fd),
             .Err(_) => (),
         }
+        if !kit.exists(path) {
+            fail Error { kind: "OperationalError", message: "unable to open database file" }
+        }
     }
+    let read_only = kit.is_file(path) && !dir_takes_new_files(path)
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
         let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
-        let attempt = try bsqlite.Database.open_rw(path)
+        let attempt = if read_only {
+            try bsqlite.Database.open(path)
+        } else {
+            try bsqlite.Database.open_rw(path)
+        }
         release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
             },
             .Err(e) => {
-                if !(e is .Busy) { fail open_error_at(path, e, true) }
+                // A readable database that cannot be opened for writing (a 0444 file) opens
+                // read-only as SQLite does: reads work and the first write fails as readonly.
+                if !read_only && e is .Io && kit.is_file(path) {
+                    let attempt_ro = try bsqlite.Database.open(path)
+                    match attempt_ro {
+                        .Ok(inner) => {
+                            inner.set_busy_timeout(std.time.millis(timeout))
+                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None }
+                        },
+                        .Err(re) => if !(re is .Busy) { fail open_error_at(path, re, true) },
+                    }
+                } else if !(e is .Busy) {
+                    fail open_error_at(path, e, true)
+                }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },

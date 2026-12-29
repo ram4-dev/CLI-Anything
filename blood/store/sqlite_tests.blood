@@ -79,6 +79,82 @@ test "opens read-only and read-write, binds parameters, and returns rows as kit 
     }
 }
 
+fn schmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "open_rw on a read-only file or folder reads and fails writes like CPython" {
+    provide { std.sys.Host } {
+        let tdir = folder("readonly-mode")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        // A 0444 database file: connect succeeds, reads work, writes fail as readonly.
+        let rofile = "$dir/ro.db"
+        {
+            let db = open_rw(rofile.clone())?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(rofile.clone(), 0o444)?
+        {
+            let db = open_rw(rofile.clone()) catch { e => {
+                schmod(rofile.clone(), 0o644) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            assert db.is_readonly()
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        schmod(rofile.clone(), 0o644)?
+        // A writable database in a 0555 folder: connect and reads work, writes fail as readonly.
+        let rodir = "$dir/locked"
+        std.sys.Fs.make_dir_all(rodir.clone())?
+        let inside = "$rodir/app.db"
+        {
+            let db = open_rw(inside.clone())?
+            defer Db.close(move db)
+            let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
+            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
+            db.commit()?
+        }
+        schmod(inside.clone(), 0o666)?
+        schmod(rodir.clone(), 0o555)?
+        {
+            let db = open_rw(inside.clone()) catch { e => {
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "none" && e.message == "none"
+                return
+            } }
+            defer Db.close(move db)
+            let rows = db.query("SELECT x FROM t", [])?
+            assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
+            let refused: Result<Exec, Error> = try db.execute("INSERT INTO t(x) VALUES(2)", [])
+            assert err_is(refused, "OperationalError", "attempt to write a readonly database")
+        }
+        // A new database in a 0555 folder cannot be created.
+        let newdb = "$rodir/new.db"
+        match (try open_rw(newdb)) {
+            .Ok(db) => {
+                Db.close(move db)
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert false
+            },
+            .Err(e) => {
+                schmod(rodir.clone(), 0o755) catch { _ => () }
+                assert e.kind == "OperationalError" && e.message == "unable to open database file"
+            },
+        }
+    }
+}
+
 fn wall_utc() -> str needs { std.sys.Process } {
     let r = kit.run(["python3", "-c", "import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))"], 20) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
     r.stdout.trim().clone()
