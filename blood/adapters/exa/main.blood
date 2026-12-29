@@ -353,14 +353,21 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
 }
 
 /// `_handle_errors` of the Python harness: RuntimeError prints its message directly, anything else says
-/// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json.
-fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome {
+/// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json. A failed write there is
+/// uncaught in Python: a closed pipe leaves 1 and a full disk 120, the same code as writing to stdout.
+fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
-    if js { return kit.Outcome.Done { out: "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n", code: 1 } }
-    kit.Outcome.Done { err: "Error: $msg\n", code: 1 }
+    if js {
+        let line = "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n"
+        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
+        return kit.Outcome.Done { code: 1 }
+    }
+    let line = "Error: $msg\n"
+    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
+    kit.Outcome.Done { code: 1 }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let result = try { run(inv, js)? } catch {
         e => error_outcome(e, js),

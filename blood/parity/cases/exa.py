@@ -64,4 +64,15 @@ ACCEPTED = {
 
 IO = {
     "plain": ["server", "status"], "json": ["--json", "server", "status"], "bad": ["nope"], "env": ENV,
+    "own": [
+        {"name": "missing key plain", "args": ["search", "q"], "env": {"EXA_API_KEY": ""}, "exit": 1, "contains": "Error: EXA_API_KEY environment variable is not set."},
+        {"name": "missing key plain stderr /dev/full", "args": ["search", "q"], "env": {"EXA_API_KEY": ""}, "err": "full", "exit": 120},
+        {"name": "missing key plain stderr closed pipe", "args": ["search", "q"], "env": {"EXA_API_KEY": ""}, "err": "closed", "exit": 1},
+        {"name": "missing key --json", "args": ["--json", "search", "q"], "env": {"EXA_API_KEY": ""}, "exit": 1, "contains": "\"error\": \"EXA_API_KEY"},
+        {"name": "missing key --json stdout /dev/full", "args": ["--json", "search", "q"], "env": {"EXA_API_KEY": ""}, "out": "full", "exit": 120},
+        {"name": "missing key --json stdout closed pipe", "args": ["--json", "search", "q"], "env": {"EXA_API_KEY": ""}, "out": "closed", "exit": 1},
+        {"name": "bad json error stderr closed pipe", "args": ["search", "badjson"], "env": ENV, "err": "closed", "exit": 1},
+        {"name": "search result stdout /dev/full", "args": ["--json", "search", "q"], "env": ENV, "out": "full", "exit": 120},
+        {"name": "search result stdout closed pipe", "args": ["--json", "search", "q"], "env": ENV, "out": "closed", "exit": 1},
+    ],
 }
