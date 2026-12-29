@@ -864,8 +864,11 @@ priv fn update_matched_rowids(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<
     } else {
         quote_ident(table)
     }
+    // Only enough matched rowids to tell "one row" from "several" are read, unless the statement
+    // carries its own LIMIT (a SELECT rendering takes it at the end, so a second one would clash).
+    let cap = if has_word_depth0(toks.clone(), "LIMIT") { "" } else { " LIMIT 2" }
     if where_at == toks.len() {
-        let q = "SELECT rowid FROM $from_table"
+        let q = "SELECT rowid FROM $from_table$cap"
         match query_rows_owned(mut db, q, []) {
             .Some(rows) => return rowids_of(rows),
             .None => return .None,
@@ -883,7 +886,7 @@ priv fn update_matched_rowids(mut db: Db, sql: str, toks: Vec<Tok>, params: Vec<
         k += 1
     }
     let clause = render_sql_range(sql, toks.clone(), slots, params, where_at + 1, end)?
-    let q = "SELECT rowid FROM $from_table WHERE $clause"
+    let q = "SELECT rowid FROM $from_table WHERE $clause$cap"
     match query_rows_owned(mut db, q, []) {
         .Some(rows) => rowids_of(rows),
         .None => .None,
