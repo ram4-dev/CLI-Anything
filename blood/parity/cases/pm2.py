@@ -64,6 +64,13 @@ CASES = [
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "frac", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 1699999874999.9}}]\n'), *both("process", "list"),
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "x", "monit": {"cpu": 1, "memory": 1048576}, "pm2_env": {"status": "online", "restart_time": 1, "pm_uptime": 5}}]\n'), *both("process", "list"),
     ]),
+    ("uptime floats past 2^53 follow Python's division", [
+        *[step for v in ("-1e20", "-1e25", "-1e30", "-1e31", "-1e100", "-1e17", "-123456.789", "-1.152921504606847e18", "-9e15", "-1e300", "-5e-324", "1e-300", "-1e16", "-1e15", "-1e12", "-1e10", "-0.5")
+          for step in (
+            ("write", "pm2-state.json", '[{"pm_id": 1, "name": "u", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": %s}}]\n' % v),
+            *both("process", "list"),
+            *both("process", "describe", "u"))],
+    ]),
     ("without pm2", [
         ("env", {"PATH": str(EMPTY)}), ["process", "list"], ["--json", "process", "list"],
         ("env", {"PATH": f"{BIN}/folder:{BIN}/denied:{EMPTY}"}), ["process", "list"],
