@@ -84,6 +84,63 @@ Everything below fails; the ones store can recognise from the SQL or the databas
 
 `set_value` takes a raw TOML literal, so `set_value(text, "title", "'ship'")` keeps a literal string's single quotes like tomlkit. `set_string` writes a string the way tomlkit does: a key is matched case-sensitively (TOML's rule), an item that was a single-line single-quoted literal stays literal when the value allows it (no apostrophe, no control characters other than a tab), otherwise (including a triple-quoted multiline literal) a basic string with tomlkit's escapes (`\b \t \n \f \r \" \\`, lower-case `\u00xx` for control characters).
 
+## Using store from an adapter
+
+An adapter needs no `ffi`, no `std.os.Libc` and no extra `provide`: `store` declares no FFI layer of its own, so its public functions only ask for `std.sys.Fs`, `std.sys.Clock` and `std.sys.Random`. This package and `main` were checked, built and run in a copy of the workspace with nothing else (create a database, insert a row, commit, read it back):
+
+```blood
+Package {
+    name: "minadapter"
+    version: "0.1.0"
+    entry: "minadapter.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
+```
+
+```blood
+namespace minadapter
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let dir = "/tmp/minadapter"
+    let path = "$dir/app.db"
+    std.sys.Fs.make_dir_all(dir) catch { e => { std.sys.Stdio.eprintln("mkdir err ${e}"); return 1 } }
+    match (try store.sqlite.open_rw(path)) {
+        .Ok(db) => {
+            match (try db.execute("CREATE TABLE t(x INTEGER)", [])) {
+                .Err(e) => { std.sys.Stdio.eprintln("create err ${e.message}"); store.sqlite.Db.close(move db); return 1 },
+                .Ok(_) => (),
+            }
+            match (try db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(7)])) {
+                .Ok(ins) => std.sys.Stdio.eprintln("inserted changes=${ins.changes} rowid=${ins.last_insert_rowid}"),
+                .Err(e) => { std.sys.Stdio.eprintln("insert err ${e.message}"); store.sqlite.Db.close(move db); return 1 },
+            }
+            match (try db.commit()) {
+                .Ok(_) => (),
+                .Err(e) => { std.sys.Stdio.eprintln("commit err ${e.message}"); store.sqlite.Db.close(move db); return 1 },
+            }
+            store.sqlite.Db.close(move db)
+        },
+        .Err(e) => { std.sys.Stdio.eprintln("open err ${e.message}"); return 1 },
+    }
+    match (try store.sqlite.open(path)) {
+        .Ok(db) => {
+            match (try db.query("SELECT x FROM t", [])) {
+                .Ok(rows) => std.sys.Stdio.eprintln("rows=${rows.len()} first=${kit.show(rows[0].values[0])}"),
+                .Err(e) => std.sys.Stdio.eprintln("query err ${e.message}"),
+            }
+            store.sqlite.Db.close(move db)
+        },
+        .Err(e) => { std.sys.Stdio.eprintln("open ro err ${e.message}"); return 1 },
+    }
+    0
+}
+```
+
+It printed `inserted changes=1 rowid=1` and `rows=1 first=7` (run in that copy, since the repo has no place for a package that is not a port).
+
 ## Verification
 
 `store/*_tests.blood` covers each layer, including CPython interop, the real clock, WAL with another process, locking, busy waiting, concurrent creation of a database (two Blood writers at once) and unsafe ZIP paths. Its temp folders come from `std.test.TempDir` (under `TMPDIR`, or `/tmp` when unset) and are closed with a `defer`, so they are removed whether the test passes or fails. `store/fuzz_store.py` is a differential fuzz against CPython's `sqlite3`, `zipfile`, PyYAML and tomlkit; it also reopens every database Blood wrote with CPython and compares schema, rows and `PRAGMA integrity_check`, compares TOML string edits through `set_string` for both quote styles and missing-path insertions where tomlkit inserts the same way, replays `begin`/`commit`/`rollback` among the SQLite ops, and opens every third database read-only (`ro`) to compare reads and readonly write errors. Tests and the fuzz create their files under `TMPDIR`, and the fuzz removes its temp folder in a `finally`:
