@@ -23,9 +23,9 @@ pub linear struct Db {
     priv path: str,
     priv immutable: bool,
     priv synthetic_savepoint: Option<str>,
-    /// After this monotonic time a lock conflict was seen on this connection; a commit in a
-    /// file-backed rollback-journal database then pauses 2 ms before the next statement.
-    priv busy_until: u64,
+    /// A lock conflict was seen since the last commit on this connection; that commit pauses 2 ms
+    /// once in a file-backed rollback-journal database before the next statement.
+    priv pause_commit: bool,
     /// A WAL database in a folder that takes no new files and has no writable -wal/-shm pair:
     /// CPython's first statements fail as readonly, so this connection does the same.
     priv blocked_readonly: bool,
@@ -136,7 +136,7 @@ pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, s
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
+                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
             },
             .Err(e) => {
                 if !(e is .Busy) { fail open_failure(path, e, false) }
@@ -188,7 +188,7 @@ pub fn open_immutable(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let data = std.sys.Fs.read(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let image = if data.len() == 0 { empty_db_image() } else { data }
     let inner = bsqlite.Database.open_memory(image.view_of(), .Reader) catch { e => fail open_error_at(path, e, false) }
-    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
+    Db { inner, rw: false, timeout_ms: DEFAULT_TIMEOUT_MS, path: path.clone(), immutable: true, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
 }
 
 /// Whether the folder of `path` may take a new file, asked to the OS for the real permission of
@@ -238,7 +238,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     if path == ":memory:" {
         let inner = bsqlite.Database.open_memory_rw() catch { e => fail open_error(e) }
         inner.set_busy_timeout(std.time.millis(timeout))
-        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: false }
+        return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: false }
     }
     if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
     let parent = kit.parent(path)
@@ -278,7 +278,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: blocked }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: blocked }
             },
             .Err(e) => {
                 // A readable database that cannot be opened for writing (a 0444 file) opens
@@ -288,7 +288,7 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
                     match attempt_ro {
                         .Ok(inner) => {
                             inner.set_busy_timeout(std.time.millis(timeout))
-                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, busy_until: 0, blocked_readonly: blocked }
+                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, pause_commit: false, blocked_readonly: blocked }
                         },
                         .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) },
                     }
@@ -451,11 +451,8 @@ priv fn rows_to_dicts(rs: bsqlite.RowSet) -> Vec<kit.Dict> fails { Error } {
     out
 }
 
-/// How long a lock conflict marks the connection as contended for the post-commit pause.
-priv const BUSY_RECENT_NS: u64 = 1_000_000_000
-
-priv fn note_busy(mut db: Db) needs { std.sys.Clock } {
-    db.busy_until = std.sys.Clock.now() + BUSY_RECENT_NS
+priv fn note_busy(mut db: Db) {
+    db.pause_commit = true
 }
 
 /// Whether the database header says WAL mode (write/read format version 2).
@@ -470,17 +467,18 @@ priv fn header_is_wal(path: str) -> bool needs { std.sys.Fs } {
     b[18] == 2u8 && b[19] == 2u8
 }
 
-/// After a successful commit: only a file-backed rollback-journal writer that hit a lock conflict
-/// in the last second pauses 2 ms, so SQLite's busy wait gets a turn; memory databases, WAL and
-/// writers that had no recent conflict are not delayed.
+/// After a successful commit: a file-backed rollback-journal writer that hit a lock conflict since
+/// its last commit pauses 2 ms once, so SQLite's busy wait gets a turn; memory databases, WAL and
+/// writers with no conflict are not delayed.
 priv fn after_commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } {
+    if !db.pause_commit { return }
+    db.pause_commit = false
     if !db.rw || db.immutable || db.path == ":memory:" { return }
-    if db.busy_until == 0 || std.sys.Clock.now() >= db.busy_until { return }
     if header_is_wal(db.path.clone()) { return }
     std.sys.Clock.sleep(std.time.millis(2))
 }
 
-/// Sleep while retrying a busy statement and mark a recent conflict for the post-commit pause.
+/// Sleep while retrying a busy statement and mark one pause after the next commit.
 priv fn wait_busy(mut db: Db, tries: u64, deadline: u64) needs { std.sys.Clock, std.sys.Random } {
     note_busy(mut db)
     retry_sleep(tries, deadline)
