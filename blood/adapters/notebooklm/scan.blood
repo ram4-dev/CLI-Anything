@@ -1,0 +1,61 @@
+/// The original OS bytes of values the user wrote on the command line, so non-UTF-8 arguments reach the wrapped
+/// program untouched, like Python's os.fsencode of a surrogateescape string.
+namespace notebooklm
+
+struct Sel { at: u64, from: u64 }
+
+fn tok_text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+fn copy_sel(raw: Vec<std.bytes.Bytes>, sel: Option<Sel>) -> Option<std.bytes.Bytes> {
+    let .Some(s) = sel else { return .None }
+    let out = std.bytes.Bytes.new()
+    if s.at < raw.len() {
+        let b = raw[s.at]
+        if s.from < b.len() { out.push_bytes(b.view_range(s.from, b.len())) }
+    }
+    .Some(out)
+}
+
+/// The value of the subcommand's --notebook option and its positional argument, if any, as raw bytes.
+fn cmd_raw(raw: Vec<std.bytes.Bytes>, path: str) -> (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) {
+    let n = raw.len()
+    let i: u64 = 0
+    // Root options before the command word.
+    while i < n {
+        let t = tok_text(raw[i])
+        if t == "--" { i += 1; break }
+        if t == "--json" || t == "--help" { i += 1; continue }
+        if t == "--notebook" { i += 2; continue }
+        if t.starts_with("--notebook=") { i += 1; continue }
+        break
+    }
+    let words = path.split(" ")
+    for w in words { if i < n { i += 1 } }
+    let nb: Option<Sel> = .None
+    let arg: Option<Sel> = .None
+    while i < n {
+        let t = tok_text(raw[i])
+        if t == "--" {
+            i += 1
+            while i < n {
+                if arg is .None { arg = .Some(Sel { at: i, from: 0 }) }
+                i += 1
+            }
+            break
+        }
+        if t == "--notebook" {
+            if i + 1 < n { nb = .Some(Sel { at: i + 1, from: 0 }) }
+            i += 2
+            continue
+        }
+        if t.starts_with("--notebook=") {
+            nb = .Some(Sel { at: i, from: 11 })
+            i += 1
+            continue
+        }
+        if t.starts_with("-") && t != "-" { i += 1; continue }
+        if arg is .None { arg = .Some(Sel { at: i, from: 0 }) }
+        i += 1
+    }
+    (copy_sel(raw, nb), copy_sel(raw, arg))
+}

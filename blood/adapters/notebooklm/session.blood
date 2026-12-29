@@ -1,0 +1,40 @@
+/// The active-notebook file: ~/.cli-anything-notebooklm/session.json, with Python's Session class behavior.
+namespace notebooklm
+
+struct Session { file: str, data: kit.Value }
+
+fn default_data() -> kit.Value { kit.dict([("active_notebook", .Null)]) }
+
+/// Path.home() / ".cli-anything-notebooklm" / "session.json": HOME when set (even empty, which Python turns
+/// into "/"), otherwise the user's home directory; repeated slashes go.
+fn session_file() -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { "/" } else { h },
+        .None => std.sys.home_dir() ?? "",
+    }
+    let base = home.clone()
+    while base.len() > 1 && base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if base.ends_with("/") { "${base}.cli-anything-notebooklm/session.json" }
+    else if base.is_empty() { ".cli-anything-notebooklm/session.json" }
+    else { "$base/.cli-anything-notebooklm/session.json" }
+}
+
+fn Session.open() -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let file = session_file()
+    let dir = kit.parent(file)
+    kit.make_dirs(dir) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
+    if !kit.exists(file) { return Session { file: file, data: default_data() } }
+    let text = kit.read_text(file)?
+    let data = kit.loads(text) catch { kit.BadJson { .. } => default_data() }
+    Session { file: file, data: data }
+}
+
+fn Session.active(s: Session) -> kit.Value fails { kit.Fail } { kit.get(s.data, "active_notebook")? }
+
+fn Session.set_active(s: Session, id: str) -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let data = s.data.clone()
+    kit.put(mut data, "active_notebook", kit.text(id))?
+    let body = kit.dumps(data, .{ indent: 2, ascii: true })
+    kit.save_project(s.file, body) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
+    Session { file: s.file.clone(), data: data }
+}

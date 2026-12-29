@@ -1,0 +1,110 @@
+/// Runs the wrapped notebooklm program with inherited stdin, captured stdout and stderr, Ctrl-C like Python,
+/// and the parent's environment bytes through Env.snapshot().
+namespace notebooklm
+
+struct RawRun { aborted: bool, status: std.sys.Exit, out: str, err: str }
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+    got is .Some(.Int)
+}
+
+fn child_exited(pid: u32) -> bool needs { std.sys.ProcSys } {
+    let got = std.sys.peek_child_exit(pid.to_i32()) catch { _ => return true }
+    got is .Some(_)
+}
+
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// A private temp file for stderr, opened for reading and writing and kept for reading after it is unlinked; falls
+/// back to /tmp when TMPDIR has no usable folder.
+fn private_temp_file() -> (str, std.os.Fd) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let name = "cli-anything-notebooklm-${pid}-${nonce}.err"
+    let first = "${std.sys.temp_dir()}/$name"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .ReadWriteCreateNew, 0o600) catch {
+        _ => {
+            let second = "/tmp/$name"
+            let fallback = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(second), .ReadWriteCreateNew, 0o600)?
+            return (second, fallback)
+        }
+    }
+    (first, made)
+}
+
+/// The Python exception a failed spawn raises: FileNotFoundError for a missing interpreter, OSError for a file the
+/// kernel can't execute, PermissionError when it can't be run.
+fn spawn_fail(e: std.sys.IoError, prog: str) -> kit.Fail {
+    let kind = match e.kind {
+        .NotFound => "FileNotFoundError",
+        .Denied | .NotPermitted => "PermissionError",
+        .IsDir => "IsADirectoryError",
+        .NotDir => "NotADirectoryError",
+        .Exists => "FileExistsError",
+        _ => "OSError",
+    }
+    let what = match e.kind {
+        .Other(8) => "[Errno 8] Exec format error",
+        .NotFound => "[Errno 2] No such file or directory",
+        .Denied => "[Errno 13] Permission denied",
+        .NotPermitted => "[Errno 1] Operation not permitted",
+        .IsDir => "[Errno 21] Is a directory",
+        .NotDir => "[Errno 20] Not a directory",
+        .Exists => "[Errno 17] File exists",
+        .Other(code) => "[Errno $code] ${std.sys.IoKind.message(e.kind)}",
+        k => std.sys.IoKind.message(k),
+    }
+    kit.Fail { kind: kind, message: "$what: ${kit.str_repr(prog)}" }
+}
+
+fn run_child(move argv: Vec<std.bytes.Bytes>, prog: str) -> RawRun needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(std.sys.Env.snapshot())
+    let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); discard(err_path); fail spawn_fail(e, prog) } }
+    discard(err_path)
+    let pid = std.sys.ReadPipeChild.pid(child)
+    let stdout = std.bytes.Bytes.new()
+    let done = false
+    let stopped = false
+    while !done && !stopped {
+        if interrupted(watch) { stopped = true; break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut stdout, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); std.sys.Fs.close_quiet(move err_fd); close_watch(move watch); fail kit.os_fail(e) }
+        if timed { continue }
+        if n == 0 { done = true }
+    }
+    // stdout reached EOF; wait for the child without blocking signals (it may close stdout and stay alive).
+    let exited = false
+    while done && !stopped && !exited {
+        if interrupted(watch) { stopped = true; break }
+        if child_exited(pid) { exited = true } else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+    }
+    if !stopped && interrupted(watch) { stopped = true }
+    if stopped {
+        // Python's subprocess.run kills the child when KeyboardInterrupt interrupts communicate, so no grace.
+        std.sys.ReadPipeChild.abort(move child)
+        std.sys.Fs.close_quiet(move err_fd)
+        close_watch(move watch)
+        return RawRun { aborted: true, status: .Code { code: 1 }, out: "", err: "" }
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { std.sys.Fs.close_quiet(move err_fd); close_watch(move watch); fail kit.os_fail(e) } }
+    let err_buf = std.sys.Fs.read_regular_bounded_fd(err_fd, std.sys.MAX_FILE_LEN) catch { _ => std.bytes.Bytes.new() }
+    std.sys.Fs.close_quiet(move err_fd)
+    close_watch(move watch)
+    // subprocess text=True decodes stdout first, then stderr, as UTF-8 with Python's error messages.
+    let out_text = kit.decode_text(std.bytes.Bytes.into_vec(stdout))?
+    let err_text = kit.decode_text(std.bytes.Bytes.into_vec(err_buf))?
+    RawRun { aborted: false, status: status, out: out_text, err: err_text }
+}
