@@ -72,8 +72,8 @@ These come from `kit` or `tools/gen_spec.py`, not from this adapter, and are lef
 - Arguments that aren't UTF-8: Blood gives the adapter text with U+FFFD in place of the bad bytes (Linux; pm2 notes
   the same), so a path that doesn't exist can become another name and an output path can be renamed before it
   reaches the script. The port uses the decoded strings, as every other adapter does.
-- `kit.which` (used by `compress` and `doctor`, and followed by `probe`'s own `PATH` scan): an empty entry in
-  `PATH` is the current folder in Python and is skipped here; without `PATH`, Python uses `/bin:/usr/bin` and
+- `kit.which` (used by `compress` and `doctor`, and followed by `probe`'s own `PATH` scan): programs are looked up only in
+  the folders `PATH` names; without `PATH`, Python uses `/bin:/usr/bin` and
   here nothing is found; a folder ending in `//` leaves a double slash in the path. The port doesn't change
   `PATH` lookup.
 - JSON read and written with `kit.loads`, `kit.dumps` and `std.json`: a lone surrogate such as `\ud800` becomes
