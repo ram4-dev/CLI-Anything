@@ -1,7 +1,15 @@
 /// The configuration and chat session files of novita, under the home folder, as Python keeps them.
 namespace novita
 
-fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+fn home_dir() -> str needs { std.sys.Env } {
+    let raw = match std.sys.Env.var("HOME") {
+        .Some(v) => v,
+        .None => match std.sys.home_dir() { .Some(h) => h, .None => "".clone() },
+    }
+    let trimmed = raw
+    while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1u64].clone() }
+    trimmed
+}
 fn config_path() -> str needs { std.sys.Env } { "${home_dir()}/.config/cli-anything-novita/config.json" }
 fn session_path() -> str needs { std.sys.Env } { "${home_dir()}/.cli-anything-novita/session.json" }
 

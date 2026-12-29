@@ -236,6 +236,11 @@ CASES = [
         cfg("delete", "api_key"), cfg("get"), cfgj("get"),
         cfg("set", "api_key", "a"),
     ]),
+    ("home trailing slash", [
+        ("sh", f'HOME="$HOME/" "{RUN}" config path > slash-path.txt 2>&1; echo rc=$? >> slash-path.txt'),
+        ("sh", f'HOME="$HOME/" "{RUN}" session status > slash-status.txt 2>&1; echo rc=$? >> slash-status.txt'),
+        ("sh", f'HOME="$HOME/" "{RUN}" config set api_key x > slash-set.txt 2>&1; echo rc=$? >> slash-set.txt'),
+    ]),
     ("config file permissions", [
         cfg("set", "api_key", "sk-new"),
         mode_600(".config/cli-anything-novita/config.json"),

@@ -11,13 +11,31 @@
 
 ### Known differences from the shared `net`
 
-- A streamed line that is not valid UTF-8: Python's `line.decode("utf-8")` raises `UnicodeDecodeError`
-  (`handle_error` prints `Error: 'utf-8' codec can't decode ...`), while `net.stream_lines` decodes lines with
-  U+FFFD replacement and the stream continues. Not fixed here because `net/` is shared; reported to the Captain.
+- A stream that is not UTF-8 (including one in UTF-16) or a streamed line that is not valid UTF-8: Python's
+  `line.decode("utf-8")` raises `UnicodeDecodeError` (`handle_error` prints `Error: 'utf-8' codec can't decode
+  ...`), while `net.stream_lines` decodes lines with U+FFFD replacement and the stream continues. Not fixed here
+  because `net/` is shared; reported to the Captain.
 - When the server cannot be reached, `stream` and `models` include requests/urllib3's sentence in the error
   (`HTTPConnectionPool(host=..., port=...): Max retries exceeded ...`), while `net.Error` gives Blood only its own
   detail (`Connection refused`). `chat` and `test` match exactly (`Novita API error: ` with nothing after the
   colon, as Python builds it with `resp = None`), and those cases are compared in parity.
+- A server that never answers: `net` reports only its own detail (`timed out`), so `stream` prints
+  `Streaming Novita API error: timed out` and `models` prints `Failed to list models: timed out`, without
+  requests' longer sentence.
+- A stream cut off mid-way leaves the chunks that already arrived on stdout, with Blood's own
+  `Streaming Novita API error: ...` text instead of requests' error text.
+- `HTTP(S)_PROXY` is ignored by `net`: behind a proxy Python reaches the server and Blood does not.
+
+### Known differences not fixed here
+
+- With `HOME` unset, Blood uses `/.config/...` and `/.cli-anything-novita/...` instead of the account's home
+  directory (it does not look it up in passwd), so it does not find the key there and `config set` can fail with
+  `PermissionError`. A trailing slash in `HOME` is normalized as Python does (parity case `home trailing slash`).
+- Creating the config folder for the first time with two processes at once (for example `config set` and `chat`)
+  can make one of them fail with `FileExistsError` from the shared `kit.make_dirs`; the other run writes the
+  files correctly and no data is lost. The fix is tracked in issue #4.
+- A lone surrogate (`\ud800`) in text: Python fails while printing it; Blood replaces it with U+FFFD on output
+  and in `session.json`.
 
 ### Error names
 
@@ -58,8 +76,7 @@
 - Streamed chunks with no `choices`, `choices: []`, a non-string truthy `content`, or invalid JSON lines follow
   Python: invalid JSON lines are skipped, the others raise (already printed chunks stay on stdout).
 - `session.json` is still created with the process umask.
-- The harness launches no programs: there is no PATH lookup, child environment, Ctrl-C forwarding or cut-output
-  case to compare.
+- The harness launches no programs: there is no PATH lookup, child environment or cut-output case to compare.
 
 ## Tried on the real thing
 
@@ -70,13 +87,19 @@ implementations, serves plain and streamed answers (SSE with CRLF, CR, invalid J
 choices), HTTP 401/404/500, junk bodies, big integers and nested usage, and the config commands use the real files
 under the temporary `HOME` (permissions, read-only files, links, broken and non-UTF-8 files, directory in place of
 a file). The config file's mode (0600) is checked by the parity case with `stat` on a new file, on a previous
-0644 file and through a link.
+0644 file and through a link. Other parity cases cover a non-finite `--temperature` (nan, inf, 1e400) refused
+before any request, `--max-tokens` outside 64 bits sent with its exact digits, an unwritable-but-readable session
+file left untouched, a trailing slash in `HOME`, and Ctrl-C during `chat` and `stream` (`Aborted!`, exit 1, no
+session saved).
 
-Ran on macOS at the HEAD of this branch (full sha in the PR): `blood/build.sh novita`, `blood/parity/run.sh
-novita` (30 cases, all green; `--describe` and the interactive mode under `ACCEPTED`), and `tools/py.sh python
-blood/tools/io_test.py novita`. `blood/verify.sh novita` stops earlier in `store`'s tests because macOS has no
-`setsid` (#94), as expected; on this Mac `/dev/full` is absent so `io_test.py` ran the closed-pipe checks only.
+Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
+novita` (36 cases, all green; `--describe` and the interactive mode under `ACCEPTED`).
 
-Not tested: the 60-second request timeout (parity can't wait a minute per case); a server that is reachable but
-never answers; TLS to the real host (Blood's TLS is unaudited and TLS 1.3 only); redirects (the stand-in returns
-none); `HOME` unset or with a trailing slash.
+Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
+novita` (30 cases, all green) and `tools/py.sh python blood/tools/io_test.py novita`; `blood/verify.sh novita`
+stopped earlier in `store`'s tests because macOS has no `setsid` (#94), as expected, and `/dev/full` is absent so
+`io_test.py` ran the closed-pipe checks only. This revision was not re-run on macOS.
+
+Not tested: the 60-second request timeout (parity can't wait a minute per case); TLS to the real host (Blood's TLS
+is unaudited and TLS 1.3 only); redirects (the stand-in returns none); `HOME` unset (the known difference
+above).
