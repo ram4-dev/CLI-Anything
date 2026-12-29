@@ -1,0 +1,8 @@
+Package {
+    name: "quietshrink"
+    version: "1.0.0"
+    entry: "quietshrink.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

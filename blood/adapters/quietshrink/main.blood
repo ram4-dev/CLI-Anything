@@ -1,0 +1,381 @@
+/// cli-anything-quietshrink: wraps the quietshrink bash CLI and ffprobe/ffmpeg for screen recordings.
+namespace quietshrink
+
+const VERSION: str = "1.0.0"
+const BASH_MISSING: str = "quietshrink bash CLI not found on $$PATH. Install it with:\n  curl -fsSL https://raw.githubusercontent.com/achiya-automation/quietshrink/main/install.sh | bash\nOr download a release from https://github.com/achiya-automation/quietshrink/releases"
+
+/// A child process the harness ran and captured.
+struct Ran { code: i64, out: Vec<u8>, err: Vec<u8> }
+/// Ctrl-C reached Click, which prints `\nAborted!` and leaves with 1.
+struct Aborted {}
+
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
+}
+
+/// `str(Path(s))` for a POSIX path: doubled slashes and `.` parts go, `..` stays.
+fn posix_path(s: str) -> str {
+    if s.is_empty() { return "." }
+    let absolute = s.starts_with("/")
+    let doubled = s.starts_with("//") && !s.starts_with("///")
+    let parts: Vec<str> = []
+    for p in s.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+    got is .Some(.Int)
+}
+
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// A private temp file for stderr; falls back to /tmp when TMPDIR has no usable folder.
+fn private_temp_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let name = "cli-anything-quietshrink-${pid}-${nonce}.err"
+    let first = "${std.sys.temp_dir()}/$name"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .CreateNew, 0o600) catch {
+        _ => {
+            let second = "/tmp/$name"
+            let fallback = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(second), .CreateNew, 0o600)?
+            std.sys.Fs.close_quiet(move fallback)
+            return second
+        }
+    }
+    std.sys.Fs.close_quiet(move made)
+    first
+}
+
+fn spawn_fail(e: std.sys.IoError, display: str) -> kit.Fail {
+    match e.kind {
+        .Other { code: 8 } => kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(display)}" },
+        .NotFound => kit.Fail { kind: "FileNotFoundError", message: "[Errno 2] No such file or directory: ${kit.str_repr(display)}" },
+        .Denied | .NotPermitted => kit.Fail { kind: "PermissionError", message: "[Errno 13] Permission denied: ${kit.str_repr(display)}" },
+        _ => kit.os_fail(std.sys.IoError { kind: e.kind, path: display.clone() }),
+    }
+}
+
+fn exec_format(display: str) -> kit.Fail {
+    kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(display)}" }
+}
+
+fn read_head(path: str, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let opened: Option<u64> = try {
+        let fd = std.sys.Fs.open(path.clone(), .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let total: u64 = 0
+        while total < want {
+            let chunk = std.bytes.Bytes.with_capacity(want - total)
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+            total += n
+        }
+        .Some(total)
+    } catch { _ => .None }
+    if opened is .None { return .None }
+    .Some(out.into_vec())
+}
+
+fn starts_with_bytes(head: Vec<u8>, magic: [u8]) -> bool {
+    if head.len() < magic.len() { return false }
+    for i in 0..magic.len() { if head[i] != magic[i] { return false } }
+    true
+}
+
+/// On macOS and Linux the spawn falls back to `/bin/sh` for a file that is neither a real binary nor a `#!`
+/// script; CPython's fork+exec refuses it with the OSError below, so refuse it the same way here.
+fn exec_refusal(program: str, display: str) -> Option<kit.Fail> needs { std.sys.Fs } {
+    let head = match read_head(program.clone(), 512) { .Some(h) => h, .None => return .None }
+    if head.is_empty() { return .Some(exec_format(display)) }
+    if std.os.target() is .MacOs {
+        // Mach-O thin and fat, either byte order.
+        for magic in [[0xcfu8, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xce], [0xfe, 0xed, 0xfa, 0xcf],
+            [0xca, 0xfe, 0xba, 0xbe], [0xbe, 0xba, 0xfe, 0xca], [0xca, 0xfe, 0xba, 0xbf], [0xbf, 0xba, 0xfe, 0xca]] {
+            if starts_with_bytes(head.clone(), magic) { return .None }
+        }
+    } else if std.os.target() is .Linux {
+        if starts_with_bytes(head.clone(), [0x7f, 'E', 'L', 'F']) { return .None }
+    }
+    if head.len() >= 2 && head[0] == '#' && head[1] == '!' {
+        let at: u64 = 2
+        while at < head.len() && (head[at] == ' ' || head[at] == '\t') { at += 1 }
+        let start = at
+        while at < head.len() && head[at] != ' ' && head[at] != '\t' && head[at] != '\n' && head[at] != '\r' { at += 1 }
+        if at == start { return .Some(exec_format(display)) }
+        let interp = std.text.from_utf8_slice(head[start..at].clone()) catch { _ => return .Some(exec_format(display)) }
+        let interp = interp.clone()
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(interp)) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Some(kit.Fail { kind: "FileNotFoundError", message: "[Errno 2] No such file or directory: ${kit.str_repr(display)}" }),
+            _ => return .None,
+        }
+        if st.kind is .Dir || (st.mode & 0o111) == 0 {
+            return .Some(kit.Fail { kind: "PermissionError", message: "[Errno 13] Permission denied: ${kit.str_repr(display)}" })
+        }
+        return .None
+    }
+    .Some(exec_format(display))
+}
+
+/// Runs `program` (already looked up on PATH) with the environment snapshot, capturing stdout and stderr as
+/// Python's `subprocess.run(capture_output=True, text=True, check=True)` does; Ctrl-C kills the child like
+/// `subprocess.run` and reports how Click aborts.
+fn run_program(program: str, display: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted } {
+    if exec_refusal(program.clone(), display.clone()) is .Some(f) { fail f }
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail spawn_fail(e, display) }
+    let err_path = private_temp_path() catch { e => { close_watch(move watch); fail spawn_fail(e, display) } }
+    let argv: Vec<std.bytes.Bytes> = [encode(program.clone())]
+    for a in args { argv.push(encode(a)) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(std.sys.Env.snapshot())
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); discard(err_path); fail spawn_fail(e, display) } }
+    let pid = std.sys.ReadPipeChild.pid(child)
+    let out = std.bytes.Bytes.new()
+    let done = false
+    let stopped = false
+    while !done && !stopped {
+        if interrupted(watch) { stopped = true; break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut out, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); close_watch(move watch); discard(err_path); fail spawn_fail(e, display) }
+        if timed { continue }
+        if n == 0 { done = true }
+    }
+    if !stopped && interrupted(watch) { stopped = true }
+    if stopped {
+        let _ = std.sys.Process.kill(pid.to_u64(), 9) catch { _ => () }
+        let _ = std.sys.ReadPipeChild.close(move child) catch { _ => std.sys.Exit.Unknown }
+        close_watch(move watch)
+        discard(err_path)
+        fail Aborted {}
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); discard(err_path); fail spawn_fail(e, display) } }
+    let err_bytes: Vec<u8> = std.sys.Fs.read(err_path) catch { _ => Vec.new() }
+    discard(err_path)
+    close_watch(move watch)
+    let code: i64 = match status { .Code { code } => code.to_i64(), .Signal { number } => -(number.to_i64()), .Unknown => -1 }
+    Ran { code, out: out.into_vec(), err: err_bytes }
+}
+
+fn decode_fail(byte: u8, start: u64, end: u64, why: str) -> kit.Fail {
+    let hex = std.text.to_hex([byte])
+    let where = if end <= start + 1 { "byte 0x$hex in position $start" } else { "bytes in position $start-${end - 1}" }
+    kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $where: $why" }
+}
+
+/// `bytes.decode("utf-8")` strict, with CPython's message on a cut character, then universal newlines.
+fn decode(input: Vec<u8>) -> str fails { kit.Fail } {
+    let n = input.len()
+    let at: u64 = 0
+    while at < n {
+        let b = input[at]
+        if b < 0x80 { at += 1; continue }
+        let need: u64 = if b >= 0xc2 && b <= 0xdf { 1 } else if b >= 0xe0 && b <= 0xef { 2 } else if b >= 0xf0 && b <= 0xf4 { 3 } else { fail decode_fail(b, at, at + 1, "invalid start byte") }
+        let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        let k: u64 = 1
+        while k <= need {
+            if at + k >= n { fail decode_fail(b, at, n, "unexpected end of data") }
+            let c = input[at + k]
+            let low = if k == 1 { lo } else { 0x80u8 }
+            let high = if k == 1 { hi } else { 0xbfu8 }
+            if c < low || c > high { fail decode_fail(b, at, at + k, "invalid continuation byte") }
+            k += 1
+        }
+        at += need + 1
+    }
+    let text = std.bytes.Bytes.from_vec(input.clone()).into_str() catch { _ => fail kit.Fail { kind: "UnicodeDecodeError", message: "bad utf-8" } }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn emit(v: kit.Value, json: bool) -> str fails { kit.Fail } {
+    if json { return "${kit.dumps(v, .{ indent: 2 })}\n" }
+    let .Dict(d) = v else { fail kit.no_attribute(v, "items") }
+    let out = ""
+    for i in 0..d.len() { out.push("${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+    out
+}
+
+fn find_bash_cli() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if kit.which("quietshrink") is .Some(p) { return p.clone() }
+    fail kit.Fail { kind: "ClickException", message: BASH_MISSING.clone() }
+}
+
+fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted } {
+    let bash_cli = find_bash_cli()?
+    let quality = inv.text("quality")
+    let gop = inv.args.at("gop")
+    let audio = inv.text("audio")
+    let input = posix_path(inv.text("input_path"))
+    let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
+    if inv.flag("replace") { args.push("--replace") }
+    args.push(input)
+    let output = inv.opt_text("output_path")
+    if output is .Some(p) { args.push(posix_path(p)) }
+    let ran = run_program(bash_cli.clone(), bash_cli, args)?
+    let stdout = decode(ran.out)?
+    let stderr = decode(ran.err)?
+    if ran.code != 0 {
+        let payload = emit(kit.dict([("error", kit.text("compression_failed")), ("stderr", kit.text(kit.strip(stderr)))]), json)?
+        return .Done { out: payload, code: 1 }
+    }
+    let data = kit.loads(stdout) catch { kit.BadJson { message } => {
+        let payload = emit(kit.dict([("error", kit.text("invalid_output")), ("raw", kit.text(stdout.clone())), ("detail", kit.text(message.clone()))]), json)?
+        return .Done { out: payload, code: 1 }
+    } }
+    .Done { out: emit(data, json)? }
+}
+
+fn file_size(path: str) -> i64 needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) catch {
+        e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }),
+    }
+    st.len.to_i64()
+}
+
+fn probe(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted } {
+    let path = posix_path(inv.text("input_path"))
+    let ffprobe = match kit.which("ffprobe") {
+        .Some(p) => p,
+        .None => {
+            let payload = emit(kit.dict([("error", kit.text("ffprobe not found")), ("hint", kit.text("brew install ffmpeg"))]), json)?
+            return .Done { out: payload, code: 2 }
+        },
+    }
+    let args: Vec<str> = ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate",
+        "-show_entries", "format=duration,bit_rate,size", "-of", "json", path.clone()]
+    let ran = run_program(ffprobe, "ffprobe", args)?
+    let stdout = decode(ran.out)?
+    let stderr = decode(ran.err)?
+    if ran.code != 0 {
+        let payload = emit(kit.dict([("error", kit.text("probe_failed")), ("stderr", kit.text(kit.strip(stderr)))]), json)?
+        return .Done { out: payload, code: 1 }
+    }
+    let probe_data = kit.loads(stdout) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    let size = file_size(path.clone())?
+    let streams = kit.get(probe_data, "streams", kit.list([]))?
+    let video = kit.dict([])
+    let picked = false
+    for s in kit.each(streams)? {
+        if picked { continue }
+        let codec = kit.get(s, "codec_name")?
+        if !(kit.equal(codec, kit.text("aac")) || kit.equal(codec, kit.text("mp3"))) { video = s.clone(); picked = true }
+    }
+    let format = kit.get(probe_data, "format", kit.dict([]))?
+    let duration = kit.to_float(kit.get(format, "duration", kit.int(0))?)?
+    let info = kit.dict([
+        ("path", kit.text(path)),
+        ("size_bytes", kit.int(size)),
+        ("size_mb", kit.float(kit.round(size.to_f64() / 1024.0 / 1024.0, 2))),
+        ("codec", kit.get(video, "codec_name")?),
+        ("width", kit.get(video, "width")?),
+        ("height", kit.get(video, "height")?),
+        ("framerate", kit.get(video, "r_frame_rate")?),
+        ("duration_seconds", kit.float(kit.round(duration, 2))),
+    ])
+    .Done { out: emit(info, json)? }
+}
+
+fn pad(s: str, width: u64) -> str {
+    if s.len() >= width { s.clone() } else { "${s}${std.text.repeat(" ", width - s.len())}" }
+}
+
+fn presets(json: bool) -> str {
+    let items: Vec<kit.Value> = [
+        kit.dict([("name", kit.text("tiny")), ("q_value", kit.int(50)), ("typical_reduction", kit.text("~90%")), ("ssim", kit.text("~0.95")), ("use_case", kit.text("chat / email"))]),
+        kit.dict([("name", kit.text("balanced")), ("q_value", kit.int(55)), ("typical_reduction", kit.text("~88%")), ("ssim", kit.text("~0.99")), ("use_case", kit.text("docs / sharing"))]),
+        kit.dict([("name", kit.text("transparent")), ("q_value", kit.int(60)), ("typical_reduction", kit.text("~87%")), ("ssim", kit.text("~0.99+")), ("use_case", kit.text("default — visually lossless"))]),
+        kit.dict([("name", kit.text("pristine")), ("q_value", kit.int(70)), ("typical_reduction", kit.text("~84%")), ("ssim", kit.text("~0.997")), ("use_case", kit.text("archival / editing"))]),
+    ]
+    if json { return "${kit.dumps(kit.dict([("presets", kit.list(items))]), .{ indent: 2 })}\n" }
+    let out = ""
+    for p in items {
+        out.push("  ${pad(p.at("name").as_text(), 13)} q=${pad(kit.show(p.at("q_value")), 3)} ${pad(p.at("typical_reduction").as_text(), 6)} ssim=${pad(p.at("ssim").as_text(), 8)} — ${p.at("use_case").as_text()}\n")
+    }
+    out
+}
+
+fn doctor(json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted } {
+    let checks: Vec<kit.Value> = []
+    let ffmpeg = kit.which("ffmpeg")
+    checks.push(kit.dict([
+        ("check", kit.text("ffmpeg installed")),
+        ("ok", kit.boolean(ffmpeg.is_some())),
+        ("path", kit.text(match ffmpeg { .Some(p) => p.clone(), .None => "not found".clone() })),
+    ]))
+    if ffmpeg is .Some(exe) {
+        let ran = run_program(exe.clone(), exe, ["-hide_banner", "-encoders"])?
+        let stdout = decode(ran.out)?
+        let _stderr = decode(ran.err)?
+        let has_vt = ran.code == 0 && stdout.contains("hevc_videotoolbox")
+        checks.push(kit.dict([("check", kit.text("hevc_videotoolbox available")), ("ok", kit.boolean(has_vt))]))
+    }
+    checks.push(kit.dict([("check", kit.text("quietshrink bash CLI")), ("ok", kit.boolean(kit.which("quietshrink").is_some()))]))
+    let is_mac = std.os.target() is .MacOs
+    let is_arm = std.os.host_arch() is .Some(.Aarch64)
+    checks.push(kit.dict([("check", kit.text("Apple Silicon Mac")), ("ok", kit.boolean(is_mac && is_arm))]))
+    let all_ok = true
+    for c in checks { if !c.at("ok").truthy() { all_ok = false } }
+    let out = ""
+    if json { out.push("${kit.dumps(kit.dict([("checks", kit.list(checks)), ("ready", kit.boolean(all_ok))]), .{ indent: 2 })}\n") }
+    else {
+        for c in checks {
+            out.push("  ${if c.at("ok").truthy() { "✓" } else { "✗" }} ${c.at("check").as_text()}\n")
+        }
+        out.push("\n")
+        out.push(if all_ok { "Ready\n" } else { "Setup incomplete\n" })
+    }
+    .Done { out, code: if all_ok { 0 } else { 1 } }
+}
+
+fn root_help() -> str {
+    let spec = std.json.decode<kit.Spec>(SPEC) catch { std.json.Bad { .. } => return "" }
+    spec.nodes[0].help_text.clone()
+}
+
+fn run(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { kit.Fail, Aborted, kit.Exit } {
+    match inv.path {
+        "" => .Done { out: "${root_help()}\n" },
+        "compress" => compress(inv, json)?,
+        "probe" => probe(inv, json)?,
+        "presets" => .Done { out: presets(json) },
+        "doctor" => doctor(json)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "json_mode", keep: ["ClickException"], traceback: true }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-quietshrink, version $VERSION\n" }) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let json = inv.flag("json_mode")
+    try { .Ok(run(inv, json)?) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        Aborted {} => .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

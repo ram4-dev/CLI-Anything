@@ -1,0 +1,321 @@
+"""quietshrink wraps the `quietshrink` bash CLI and ffprobe/ffmpeg; all three here are parity/fake_quietshrink.py,
+found only in temporary folders on PATH, so no installed program is run and no real home is used."""
+import atexit, json, pathlib, shutil, sys
+from tmpdir import mkdtemp
+
+PARITY = pathlib.Path(__file__).resolve().parent.parent
+BIN = pathlib.Path(mkdtemp("fake-quietshrink-"))
+atexit.register(shutil.rmtree, BIN, True)
+
+
+def folder(name):
+    d = BIN / name
+    d.mkdir()
+    return d
+
+
+def wrap(path, role):
+    path.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(PARITY)!r})\nfrom fake_quietshrink import run\nrun({role!r}, sys.argv[1:])\n")
+    path.chmod(0o755)
+
+
+ALL = folder("all")
+for role in ("quietshrink", "ffprobe", "ffmpeg"):
+    wrap(ALL / role, role)
+
+
+def only(*roles):
+    d = BIN / ("only-" + "-".join(roles))
+    d.mkdir()
+    for role in roles:
+        wrap(d / role, role)
+    return d
+
+
+ONLY_QS = only("quietshrink")
+ONLY_PROBE = only("ffprobe")
+ONLY_FF = only("ffmpeg")
+EMPTY = folder("empty")
+
+# Lookup skips what is not a runnable program, as shutil.which does.
+SKIP = folder("skip")
+(SKIP / "quietshrink").write_text("#!/bin/sh\nexit 9\n")
+(SKIP / "quietshrink").chmod(0o644)
+(SKIP / "ffprobe").mkdir()
+(SKIP / "ffmpeg").write_text("#!/bin/sh\nexit 9\n")
+(SKIP / "ffmpeg").chmod(0o644)
+
+
+def broken(name, body, mode=0o755):
+    d = folder(name)
+    for role in ("quietshrink", "ffprobe", "ffmpeg"):
+        p = d / role
+        p.write_text(body)
+        p.chmod(mode)
+    return d
+
+
+TEXT = broken("text", "not a program\n")
+EMPTY_FILE = broken("empty-file", "")
+NO_INTERP = broken("no-interp", "#!/no/such/interpreter\nexit 0\n")
+NOEXEC = BIN / "noexec-interp"
+NOEXEC.write_text("#!/bin/sh\n")
+NOEXEC.chmod(0o644)
+BAD_INTERP = broken("bad-interp", f"#!{NOEXEC}\nexit 0\n")
+
+# The artisanal wrapper that runs the Python CLI when parity.py gave it PYTHONPATH (its boot folder), else Blood.
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-quietshrink"
+RUN = BIN / "run-qs"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-quietshrink'; from cli_anything.quietshrink.quietshrink_cli import cli; sys.exit(cli())" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+
+CTRL_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+n = sys.argv[1]
+args = [["compress", "in.mov", "--json"], ["compress", "in.mov"], ["probe", "in.mov", "--json"]][int(n) - 1]
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 5
+while not Path("started").exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+pid = int(Path("started").read_text())
+proc.send_signal(signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+alive = True
+fin = time.time() + 2
+while time.time() < fin:
+    try:
+        os.kill(pid, 0)
+        time.sleep(0.02)
+    except ProcessLookupError:
+        alive = False
+        break
+if alive:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        alive = False
+Path("started").unlink()
+Path(f"result{n}.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nalive_child={alive}\n")
+"""
+CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN)))
+
+
+def canned(**changes):
+    data = {"streams": [{"codec_name": "h264", "width": 1920, "height": 1080, "r_frame_rate": "60/1"}],
+            "format": {"duration": "12.5", "bit_rate": "5000000", "size": "1024"}}
+    data.update(changes)
+    return json.dumps(data)
+
+
+DURATIONS = ["0.005", "0.015", "2.675", "1.005", "12.345", "-0.005", "1e-3", "123456.789", "nan", "inf", "-inf", "1E2", " 7 ", "1_0"]
+
+CASES = [
+    ("help and version", [
+        ("write", "x.mov", "x\n"),
+        ["--help"], ["compress", "--help"], ["probe", "--help"], ["presets", "--help"], ["doctor", "--help"],
+        ["--version"], ["--version", "compress", "x.mov"], ["--version", "--help"], ["--help", "--version"],
+        ["--version", "nope"], ["--version=1"], ["--version="],
+        [], ["--json"], ["-h"], ["nope"], [""], ["compress"],
+        ["compress", "--help=x"], ["probe", "--help=1"], ["presets", "extra"], ["doctor", "x"],
+        ["presets", "--bogus"], ["compress", "--bogus"], ["compress", "x.mov", "--quality", "nope"],
+        ["compress", "x.mov", "-q"], ["compress", "x.mov", "--gop", "x"], ["compress", "x.mov", "--gop", "1.5"],
+        ["compress", "x.mov", "--audio"], ["compress", "x.mov", "a", "b"], ["compress", "missing.mov"],
+        ["probe"], ["probe", "missing.mov"], ["probe", "a", "b"], ["compress", ".", "--json"], ["probe", "."],
+        ["presets", "--json", "extra"], ["--json", "presets"],
+    ]),
+    ("presets", [
+        ["presets"], ["presets", "--json"], ["presets", "-h"], ["presets", "--json", "--help"], ["presets", "--", "x"],
+        ["presets", "--json=true"],
+    ]),
+    ("compress answers", [
+        ("write", "in.mov", "x\n"), ("write", "a/b.mov", "y\n"), ("write", "á/in.mov", "z\n"),
+        ("write", "ñ 🗺.mov", "z\n"), ("write", "dir/in.mov", "d\n"), ("write", "-in.mov", "n\n"),
+        ["compress", "in.mov"], ["compress", "in.mov", "--json"], ["compress", "in.mov", "out.mov"],
+        ["compress", "in.mov", "out.mov", "--json"], ["compress", "in.mov", "-q", "tiny", "--json"],
+        ["compress", "in.mov", "-q", "balanced", "-g", "12", "-a", "128k", "--replace", "--json"],
+        ["compress", "in.mov", "--quality", "pristine", "--gop", "0", "--audio", "", "--json"],
+        ["compress", "in.mov", "--gop", "-5", "--json"], ["compress", "in.mov", "--gop", "1_0", "--json"],
+        ["compress", "./in.mov", "--json"], ["compress", "a//b.mov", "--json"], ["compress", "á//in.mov", "--json"],
+        ["compress", "./ñ 🗺.mov", "out//x.mov", "--json"], ["compress", "dir/../in.mov", "--json"],
+        ["compress", "in.mov", "-q", "TINY"], ["compress", "in.mov", "--json=true"],
+        ["compress", "--replace", "in.mov", "--json"], ["compress", "--", "-in.mov"],
+        ["compress", "in.mov", "in.mov", "--json"], ["compress", "in.mov", "dir"], ["compress", "in.mov", ""],
+        ["compress", "in.mov", "--gop", "99999999999999999999", "--json"],
+        ["compress", "in.mov", "--audio", "--json"],
+        ["compress", "in.mov", "--audio", "-a", "--json"],
+    ]),
+    ("compress answers from the bash CLI", [
+        ("write", "in.mov", "x\n"),
+        ("env", {"QS_OUT": "not json\n"}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": ""}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "[1, 2]"}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "5"}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "\"hola\""}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "null"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "true"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "{\"a\": true, \"b\": null, \"c\": [1, 2.5, \"ñ\\n\"], \"d\": -0.0, \"e\": 1e308, \"f\": 99999999999999999999, \"g\": \"it's \\\"q\\\"\"}"}),
+        ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "{\r\n\"a\": 1,\r\"b\": 2\r\n}"}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "{\"ñ 🗺\": \"á\"}"}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "1", "QS_ERR": "  ffmpeg crashed \n\n"}),
+        ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "2", "QS_ERR": "falla ñ 🗺\n"}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "1", "QS_ERR": ""}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+    ]),
+    ("compress cut characters and bad text", [
+        ("write", "in.mov", "x\n"),
+        ("env", {"QS_OUT": "caf\udcc3"}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "caf\udce2\udc82"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "caf\udce2(\udca1"}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "\udcff"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "\udcc0\udcaf"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "\udced\udca0\udc80"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "{\"a\":1}", "QS_ERR": "\udcff", "QS_EXIT": "0"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "{\"a\":1}", "QS_ERR": "caf\udcc3", "QS_EXIT": "1"}), ["compress", "in.mov", "--json"],
+        ("env", {"QS_OUT": "\udcff", "QS_ERR": "\udcfe", "QS_EXIT": "0"}), ["compress", "in.mov"],
+        ("env", {"QS_OUT": "{\"a\":1}", "QS_ERR": "", "QS_EXIT": "0"}), ["compress", "in.mov", "--json"],
+    ]),
+    ("stdin and environment bytes", [
+        ("write", "in.mov", "x\n"),
+        ("stdin", "hola ñ\nsegunda 🗺\n"),
+        ("env", {"QS_READ_STDIN": "1"}), ["compress", "in.mov"], ["compress", "in.mov", "--json"],
+        ("stdin", ""), ["compress", "in.mov", "--json"],
+        ("stdin", None),
+        ("env", {"QS_READ_STDIN": "", "QS_WEIRD": "caf\udce9"}),
+        ["compress", "in.mov", "--json"], ["compress", "in.mov"],
+    ]),
+    ("probe answers", [
+        ("write", "rec.mov", "x" * 1024), ("write", "a/b.mov", "y" * 100), ("write", "ñ 🗺.mov", "z" * 5),
+        ("write", "dir/rec.mov", "w"),
+        ["probe", "rec.mov"], ["probe", "rec.mov", "--json"], ["probe", "./rec.mov", "--json"],
+        ["probe", "a//b.mov"], ["probe", "./ñ 🗺.mov", "--json"], ["probe", "dir/../rec.mov", "--json"],
+        ["probe", "missing.mov"], ["probe", "missing.mov", "--json"], ["probe", "dir"],
+        ["probe", "rec.mov", "x"], ["probe", "rec.mov", "--json=x"], ["probe", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"codec_name": "aac", "width": 1}, {"codec_name": "hevc", "width": 320, "height": 180, "r_frame_rate": "30/1"}])}),
+        ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"codec_name": "aac"}, {"codec_name": "mp3"}])}),
+        ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[])}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": json.dumps({"format": {"duration": 7}})}), ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": json.dumps({})}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"width": 10}, {"codec_name": ["aac"], "width": 20}])}),
+        ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"codec_name": "h264", "width": "1920", "height": None, "r_frame_rate": [30, "1"]}])}),
+        ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"codec_name": "h264"}, "x"])}), ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": canned(streams=[{"codec_name": "aac"}, "x"])}), ["probe", "rec.mov", "--json"],
+    ] + [
+        step for d in DURATIONS for step in [("env", {"QS_OUT": canned(format={"duration": d})}), ["probe", "rec.mov", "--json"]]
+    ] + [
+        ("env", {"QS_OUT": canned(format={"duration": "0.125"})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(format={"duration": "N/A"})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(format={"duration": None})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(format={"duration": []})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(format=5)}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(format={})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(streams=5)}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(streams={"a": 1})}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(streams=[1])}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": canned(streams=[None])}), ["probe", "rec.mov"],
+    ]),
+    ("probe errors and odd output", [
+        ("write", "rec.mov", "x" * 1024),
+        ("env", {"QS_OUT": "[]"}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": "5"}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": "\"x\""}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": "null"}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": "not json"}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "1", "QS_ERR": "no such file\n"}), ["probe", "rec.mov"], ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "2", "QS_ERR": ""}), ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": "caf\udcc3", "QS_EXIT": "0", "QS_ERR": ""}), ["probe", "rec.mov", "--json"],
+        ("env", {"QS_OUT": "{}", "QS_ERR": "caf\udce2\udc82", "QS_EXIT": "0"}), ["probe", "rec.mov"],
+        ("env", {"QS_OUT": "{}", "QS_ERR": "", "QS_EXIT": "0"}),
+    ]),
+    ("program lookup", [
+        ("write", "rec.mov", "x" * 1024),
+        ("env", {"PATH": f"{SKIP}:{ALL}"}), ["compress", "rec.mov", "--json"], ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": str(SKIP)}), ["compress", "rec.mov", "--json"], ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": str(EMPTY)}), ["compress", "rec.mov", "--json"], ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": ""}), ["compress", "rec.mov", "--json"], ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": str(ONLY_QS)}), ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": str(ONLY_FF)}), ["compress", "rec.mov", "--json"], ["probe", "rec.mov", "--json"], ["doctor", "--json"],
+        ("env", {"PATH": str(ONLY_PROBE)}), ["compress", "rec.mov", "--json"], ["doctor", "--json"],
+    ]),
+    ("programs that can't start", [
+        ("write", "in.mov", "x\n"),
+        ("env", {"PATH": str(TEXT)}), ["compress", "in.mov"], ["compress", "in.mov", "--json"], ["probe", "in.mov"], ["doctor"],
+        ("env", {"PATH": str(EMPTY_FILE)}), ["compress", "in.mov", "--json"], ["probe", "in.mov", "--json"],
+        ("env", {"PATH": str(NO_INTERP)}), ["compress", "in.mov", "--json"], ["probe", "in.mov", "--json"],
+        ("env", {"PATH": str(BAD_INTERP)}), ["compress", "in.mov", "--json"], ["probe", "in.mov", "--json"],
+    ]),
+    ("doctor", [
+        ["doctor"], ["doctor", "--json"],
+        ("env", {"QS_OUT": "V....D hevc_videotoolbox VideoToolbox\n"}), ["doctor"], ["doctor", "--json"],
+        ("env", {"QS_OUT": "V....D libx264\n"}), ["doctor"], ["doctor", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "1", "QS_ERR": "boom\n"}), ["doctor"], ["doctor", "--json"],
+        ("env", {"QS_OUT": "", "QS_EXIT": "0", "QS_ERR": ""}), ["doctor", "--json"],
+        ("env", {"QS_OUT": "hevc_videotoolbox but failed\n", "QS_EXIT": "2", "QS_ERR": ""}), ["doctor", "--json"],
+        ("env", {"QS_OUT": "hevc_videotoolbox \udcc3", "QS_EXIT": "0"}), ["doctor"],
+        ("env", {"QS_OUT": "hevc_videotoolbox", "QS_ERR": "\udcff", "QS_EXIT": "0"}), ["doctor"],
+    ]),
+    ("ctrl-c aborts and kills the child", [
+        ("write", "ctrl.py", CTRL), ("write", "in.mov", "x\n"),
+        ("env", {"QS_OP": "sleep", "QS_MARKER": "started", "QS_SLEEP": "30", "QS_IGNORE_INT": "1"}),
+        ("sh", f'"{sys.executable}" ctrl.py 1'),
+        ("sh", f'"{sys.executable}" ctrl.py 2'),
+        ("env", {"QS_IGNORE_INT": ""}),
+        ("sh", f'"{sys.executable}" ctrl.py 3'),
+    ]),
+    ("--describe", [["--describe"], ["--describe", "presets"]]),
+]
+
+PATH = str(ALL)
+ENV = {}
+MASKS = []
+
+
+def answers_describe(python, blood):
+    """Blood answers --describe with its own description; Python has no such option."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2 or pf != bf:
+        return False
+    (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = pl[0], bl[0]
+    if pargs != ["--describe"] or bargs != ["--describe"] or pcode != 2 or pout != "" or "No such option: --describe" not in perr:
+        return False
+    if bcode != 0 or berr != "":
+        return False
+    try:
+        answer = json.loads(bout)
+    except ValueError:
+        return False
+    if answer.get("mechanism") != "--describe" or answer.get("distribution") != "cli-anything-quietshrink":
+        return False
+    if [c.get("path") for c in answer.get("commands", [])] != ["compress", "doctor", "presets", "probe"]:
+        return False
+    (pargs2, pcode2, pout2, perr2), (bargs2, bcode2, bout2, berr2) = pl[1], bl[1]
+    return pargs2 == bargs2 == ["--describe", "presets"] and pcode2 == bcode2 == 2 and pout2 == bout2 == "" and perr2 == berr2
+
+
+ACCEPTED = {
+    "--describe": ("Blood answers --describe with its own description; Python has no such option", answers_describe),
+}
+
+IO = {
+    "plain": ["presets"],
+    "json": ["presets", "--json"],
+    "bad": ["presets", "extra"],
+}
