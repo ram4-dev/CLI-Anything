@@ -6,6 +6,13 @@
 |---|---|---|
 | upstream found as a Python module | asks the interpreter running the wrapper | asks `python3` on PATH whether `dify_workflow` is installed, then `python` if `python3` has no module; lookup and execution only use installed modules; otherwise the same install guidance |
 
+### Error names
+
+- JSON flag: none (`--json` goes to upstream).
+- In JSON: none (it only forwards).
+- Unknown class in Blood: `Traceback (most recent call last):` and the class on stderr.
+- In Python: the same.
+
 ## Defects kept for compatibility
 
 - The wrapper never interprets forwarded arguments: every upstream failure becomes `Error: <message>` with exit code 1, and when upstream writes both streams on failure only stderr (or stdout if stderr is empty) is kept, trimmed.

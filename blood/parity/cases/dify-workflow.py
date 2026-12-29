@@ -5,6 +5,10 @@ import atexit, json, pathlib, shlex, shutil, sys, tempfile
 
 BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-dify-", dir="/tmp"))
 atexit.register(shutil.rmtree, BIN)
+OK = pathlib.Path(tempfile.mkdtemp(prefix="fake-dify-ok-", dir="/tmp"))
+atexit.register(shutil.rmtree, OK)
+(OK / "dify-workflow").write_text("#!/bin/sh\necho ok\n")
+(OK / "dify-workflow").chmod(0o755)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_dify_workflow.py"
 (BIN / "dify-workflow").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
 (BIN / "dify-workflow").chmod(0o755)
@@ -257,3 +261,10 @@ CASES.append(("ctrl-c aborts with raw arguments", [("write", "ctrl_raw.py", CTRL
     fake(sleep=30, sigint_exit=0, marker="started"), ("sh", "python3 ctrl_raw.py exit0.txt"),
     fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned-raw"), ("sh", "python3 ctrl_raw.py rawclean.txt")]))
 CASES.append(("raw temp dir missing", [("env", {"TMPDIR": "/nonexistent-dify-tmp"}), fake(stdout="ok\n"), ["inspect", "caf\udce9.yaml"]]))
+
+IO = {
+    "plain": ["inspect", "x"],
+    "json": ["inspect", "x", "--json"],
+    "bad": ["nope"],
+    "env": {"PATH": f"{OK}:/usr/bin:/bin"},
+}
