@@ -95,7 +95,8 @@ test "a command line naming this session is a poller; another folder or a simila
         make_dirs(mine)?
         make_dirs(other)?
         let fake = "$dir/cli-anything-blender"
-        write_text(fake, "#!/bin/sh\nmkfifo \"$$0.pipe.$$$$\" || exit 1\nexec /bin/sh -c 'exec 3<>\"$$1\"; read x <&3' sh \"$$0.pipe.$$$$\" \"$$@\"\n")?
+        // The watch loop keeps the argv (the session folder stays its last argument) and dies with the test process.
+        write_text(fake, "#!/bin/sh\nexec /bin/sh -c '${WATCH}' sh \"${std.sys.Process.pid()}\" \"$$@\"\n")?
         let fd = std.sys.Fs.open(fake, .Read)?
         defer { std.sys.Fs.close_quiet(move fd) }
         std.sys.set_file_mode(fd, 0o755)?
@@ -107,6 +108,8 @@ test "a command line naming this session is a poller; another folder or a simila
         defer { quiet_stop(prefix) }
         let extra = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone(), "x"], .Null, .Null)?
         defer { quiet_stop(extra) }
+        let empty_last = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone(), ""], .Null, .Null)?
+        defer { quiet_stop(empty_last) }
         std.sys.Clock.sleep(std.time.millis(150))
         let ours_when_ok = is_poller_for(exact.pid, mine)
         let stale_exact = dict([("pid", uint(exact.pid)), ("process_start", text("old-start")), ("process_start_pid", uint(exact.pid)), ("command", texts(["old"]))])
@@ -117,16 +120,18 @@ test "a command line naming this session is a poller; another folder or a simila
         let other_folder = is_poller_for(sibling.pid, mine)
         let fewer_args = is_poller_for(prefix.pid, mine)
         let extra_arg = is_poller_for(extra.pid, mine)
+        let empty_arg = is_poller_for(empty_last.pid, mine)
         let only_prefix_text = is_poller_for(exact.pid, "$dir/min")
         let stopped_other = stop_poller_for(sibling.pid, mine.clone())?
         let stopped_extra = stop_poller_for(extra.pid, mine.clone())?
+        let stopped_empty = stop_poller_for(empty_last.pid, mine.clone())?
         let stopped_prefix = stop_poller_for(prefix.pid, mine.clone())?
-        let other_alive = Child.alive(sibling)
+        let other_alive = Child.alive(sibling) && Child.alive(empty_last)
         let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
         let ours_gone = Child.wait_gone(exact, 2000)
         assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args
-        assert !other_folder && !fewer_args && !extra_arg && !only_prefix_text
-        assert !stopped_other && !stopped_extra && !stopped_prefix && other_alive
+        assert !other_folder && !fewer_args && !extra_arg && !empty_arg && !only_prefix_text
+        assert !stopped_other && !stopped_extra && !stopped_empty && !stopped_prefix && other_alive
         assert ours_stopped && ours_gone
     }
 }

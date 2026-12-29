@@ -107,8 +107,14 @@ fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
     if !std.os.linux() { return .None }
     let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
     let line = std.text.from_utf8_lossy(bytes.view_of())
+    // `/proc/<pid>/cmdline` ends in a NUL after the last argument: drop one trailing empty piece, no more.
+    let pieces = line.split("\x00")
+    let n = pieces.len()
     let args: Vec<str> = []
-    for p in line.split("\x00") { if !p.is_empty() { args.push(p.clone()) } }
+    for i in 0..n {
+        if i == n - 1 && pieces[i].is_empty() { continue }
+        args.push(pieces[i].clone())
+    }
     if args.is_empty() { return .None }
     .Some(args)
 }
