@@ -24,6 +24,12 @@ fn append_message(messages: kit.Value, role: str, content: kit.Value) -> kit.Val
     out
 }
 
+/// An integer option as Click parsed it: a value outside 64 bits keeps its exact digits.
+fn opt_int_value(inv: kit.Invocation, name: str) -> Option<kit.Value> {
+    let v = inv.args.at(name)
+    if v.is_null() { .None } else { .Some(v.clone()) }
+}
+
 fn pick_model(inv: kit.Invocation) -> str {
     if inv.opt_text("model_opt") is .Some(m) && !m.is_empty() { return m.clone() }
     let root = inv.root.at("model_opt")
@@ -178,7 +184,7 @@ fn do_chat(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs
     let prompt = inv.text("prompt")
     let sent = copy_for_extend(messages.clone())?
     sent.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt.clone()))]))
-    let result = chat_completion(key, model.clone(), kit.list(move sent), inv.opt_float("temperature"), inv.opt_int("max_tokens"))?
+    let result = chat_completion(key, model.clone(), kit.list(move sent), inv.opt_float("temperature"), opt_int_value(inv, "max_tokens"))?
     let content = choice_content(result)?
     let with_user = append_message(messages, "user", kit.text(prompt))?
     save_session(with_user.clone(), history.clone())?
@@ -194,7 +200,7 @@ fn do_test(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs
     let key = api_key(kit.Value.Null)?
     let model = if inv.opt_text("model_opt") is .Some(m) && !m.is_empty() { m.clone() } else { DEFAULT_MODEL.clone() }
     let messages = kit.list([kit.dict([("role", kit.text("user")), ("content", kit.text("Say 'ok'"))])])
-    let result = chat_completion(key, model.clone(), messages, .None, .Some(5))?
+    let result = chat_completion(key, model.clone(), messages, .None, .Some(kit.int(5)))?
     let content = choice_content(result)?
     let data = kit.dict([("status", kit.text("ok")), ("model", kit.text(model)), ("response", content)])
     render(data, "✓ Novita API test passed", js)
@@ -220,8 +226,11 @@ fn do_stream(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.
     let sent = copy_for_extend(messages.clone())?
     sent.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt.clone()))]))
     let body = kit.dict([("model", kit.text(model)), ("messages", kit.list(move sent)), ("stream", kit.boolean(true))])
-    if inv.opt_float("temperature") is .Some(t) { body.set("temperature", kit.float(t)) }
-    if inv.opt_int("max_tokens") is .Some(n) { body.set("max_tokens", kit.int(n)) }
+    if inv.opt_float("temperature") is .Some(t) {
+        if !std.f64.is_finite(t) { fail kit.runtime_error("Streaming Novita API error: Out of range float values are not JSON compliant: ${kit.float_repr(t)}") }
+        body.set("temperature", kit.float(t))
+    }
+    if opt_int_value(inv, "max_tokens") is .Some(n) { body.set("max_tokens", n) }
     let k = require_key(key)?
     let url = "${api_base()}/chat/completions"
     let full = ""

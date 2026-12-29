@@ -30,11 +30,14 @@ fn require_key(key: Option<kit.Value>) -> str fails { kit.Fail } {
 
 /// `chat_completion`: one request. A request that fails before an answer and an answer that isn't JSON
 /// both come out as `Novita API error: ` (with, for a response, its first 500 characters).
-fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<i64>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
     let k = require_key(key)?
     let body = kit.dict([("model", kit.text(model)), ("messages", messages.clone())])
-    if temperature is .Some(t) { body.set("temperature", kit.float(t)) }
-    if max_tokens is .Some(n) { body.set("max_tokens", kit.int(n)) }
+    if temperature is .Some(t) {
+        if !std.f64.is_finite(t) { fail kit.runtime_error("Novita API error: ") }
+        body.set("temperature", kit.float(t))
+    }
+    if max_tokens is .Some(n) { body.set("max_tokens", n.clone()) }
     let reply = net.send(net.Request {
         method: "POST".clone(), url: "${api_base()}/chat/completions",
         headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
