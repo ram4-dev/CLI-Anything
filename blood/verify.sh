@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # verify.sh [NAME...]  everything a change must pass. Without names: the adapters changed since the base branch, or all
-# of them when something shared changed. BASE (default origin/blood) is what it compares with. JOBS runs parity in parallel.
+# of them when something shared changed. BASE (default origin/blood) is what it compares with.
+# Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
 set -euo pipefail; cd "$(dirname "$0")"; . ./env.sh
 if [ $# -eq 0 ]; then
   base="$(git merge-base HEAD "${BASE:-origin/blood}")"; changed="$(git diff --name-only "$base" -- . ; git ls-files --others --exclude-standard -- .)"
@@ -23,14 +24,51 @@ echo "== net"
 fail=0
 tools/py.sh python parity/net_parity.py dist/netcheck > dist/net.log 2>&1 || { cat dist/net.log; fail=1; }
 grep -vE '^✔' dist/net.log || true
+
+# Cores and memory decide how many adapters run at once; each adapter runs JOBS cases at once (2 by default).
+cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+mem_mb=""
+if [ "$(uname -s)" = Darwin ]; then
+  mem_mb="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))"
+elif [ -r /proc/meminfo ]; then
+  read -r total avail < <(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {printf "%d %d\n", t / 1024, a / 1024}' /proc/meminfo)
+  mem_mb="$avail"
+  group="$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true)"
+  for f in "/sys/fs/cgroup$group/memory.max" /sys/fs/cgroup/memory.max; do
+    if [ -r "$f" ]; then
+      v="$(cat "$f" 2>/dev/null || true)"
+      case "$v" in ''|max|*[!0-9]*) ;; *) v="$(( v / 1048576 ))"; [ "$v" -lt "$mem_mb" ] && mem_mb="$v"; break ;; esac
+    fi
+  done
+fi
+case "$mem_mb" in ''|*[!0-9]*) mem_mb=2048 ;; esac
+slots="$(( mem_mb / 512 ))"; [ "$slots" -gt "$cores" ] && slots="$cores"; [ "$slots" -lt 1 ] && slots=1
+if [ -n "${JOBS:-}" ]; then inner="$JOBS"; outer="$(( slots / inner ))"; [ "$outer" -lt 1 ] && outer=1
+else inner=2; [ "$inner" -gt "$slots" ] && inner="$slots"; outer="$(( slots / inner ))" ; fi
+
+run_adapter() {
+  n="$1"; section="dist/$n.verify.log"; f=0
+  : > "$section"
+  if ! ./build.sh "$n" >> "$section" 2>&1; then echo 1 > "dist/$n.fail"; return; fi
+  cp "adapters/$n/spec.blood" "dist/$n.spec"
+  if tools/spec.sh "$n" >> "$section" 2>&1; then
+    if ! cmp -s "adapters/$n/spec.blood" "dist/$n.spec"; then echo "spec.blood was edited or is stale" >> "$section"; cp "dist/$n.spec" "adapters/$n/spec.blood"; f=1; fi
+  else f=1; fi
+  if [ ! -f "adapters/$n/NOTES.md" ]; then echo "missing adapters/$n/NOTES.md" >> "$section"; f=1; fi
+  if ! parity/run.sh "$n" -j "$inner" > "dist/$n.log" 2>&1; then f=1; echo "parity FAILED: $n" >> "$section"; fi
+  grep -vE '^✔' "dist/$n.log" >> "$section" || true
+  echo "$f" > "dist/$n.fail"
+}
+for n in "$@"; do [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }; done
 for n in "$@"; do
-  [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }
-  echo "== $n"; ./build.sh "$n"
-  cp "adapters/$n/spec.blood" "dist/$n.spec"; tools/spec.sh "$n"
-  cmp -s "adapters/$n/spec.blood" "dist/$n.spec" || { echo "spec.blood was edited or is stale"; cp "dist/$n.spec" "adapters/$n/spec.blood"; fail=1; }
-  [ -f "adapters/$n/NOTES.md" ] || { echo "missing adapters/$n/NOTES.md"; fail=1; }
-  parity/run.sh "$n" -j "${JOBS:-2}" > "dist/$n.log" 2>&1 || { fail=1; echo "parity FAILED: $n"; }
-  grep -vE '^✔' "dist/$n.log" || true
+  while [ "$(jobs -pr | wc -l)" -ge "$outer" ]; do sleep 0.2; done
+  run_adapter "$n" &
+done
+wait || true
+for n in "$@"; do
+  echo "== $n"
+  cat "dist/$n.verify.log"
+  [ "$(cat "dist/$n.fail" 2>/dev/null || echo 1)" = 0 ] || fail=1
 done
 if [ $# -gt 0 ] && [ "$1" != "no adapters changed" ]; then
   echo "== io"; tools/py.sh python tools/io_test.py "$@" > dist/io.log 2>&1 || { cat dist/io.log; fail=1; echo "io FAILED"; }
