@@ -1,6 +1,21 @@
 /// cli-anything-mermaid: Mermaid Live Editor state files and renderer share URLs.
 namespace mermaid
 
+/// libz's compress2, so the pako payload is the same bytes Python's zlib.compress(payload, 9) writes.
+extern service Zlib {
+    fn compress_bound(n: u64) -> u64 = "compressBound"
+    fn compress2(@ptr mut out: [u8], @ptr mut len: [u64], @ptr src: [u8], src_len: u64, level: i32) -> i32 = "compress2"
+}
+
+fn zlib_compress9_b64(input: [u8]) -> str needs { Zlib } fails { kit.Fail } {
+    let bound = Zlib.compress_bound(input.len())
+    let out = std.bytes.Bytes.zeroed(bound)
+    let len: [u64; 1] = [bound]
+    let rc = Zlib.compress2(mut out.slice_mut(0u64, bound), mut len, input, input.len(), 9)
+    if rc != 0 { fail kit.runtime_error("zlib compression failed: $rc") }
+    std.enc.base64_str(out.view_range(0u64, len[0]), .UrlNoPad)
+}
+
 const RENDER_DEFAULT: str = "https://mermaid.ink"
 const LIVE_DEFAULT: str = "https://mermaid.live"
 
@@ -23,12 +38,14 @@ fn sample_code(name: str) -> str { for s in SAMPLES { if s.0 == name { return s.
 fn lines_of(text: str) -> i64 {
     let n: i64 = 0
     let prev_cr = false
+    let tail = false
     for c in text.chars() {
-        if c == '\r' { n += 1; prev_cr = true; continue }
-        if c == '\n' { if !prev_cr { n += 1 }; prev_cr = false; continue }
+        if c == '\r' { n += 1; prev_cr = true; tail = false; continue }
+        if c == '\n' { if !prev_cr { n += 1 }; prev_cr = false; tail = false; continue }
         if prev_cr { prev_cr = false }
-        if c == 0x0b || c == 0x0c || c == 0x1c || c == 0x1d || c == 0x1e || c == 0x85 || c == 0x2028 || c == 0x2029 { n += 1 }
+        if c == 0x0b || c == 0x0c || c == 0x1c || c == 0x1d || c == 0x1e || c == 0x85 || c == 0x2028 || c == 0x2029 { n += 1; tail = false } else { tail = true }
     }
+    if tail { n += 1 }
     n
 }
 
@@ -76,7 +93,7 @@ fn Session.save_project(mut s: Session, path: Option<str>) needs { std.sys.Fs, s
     let from_path = match s.path { .Some(p) => p.clone(), .None => "" }
     let target = kit.abspath(if !given.is_empty() { given.clone() } else if !from_path.is_empty() { from_path.clone() } else { "diagram.mermaid.json" })
     let body = kit.dumps(state, .{ indent: 2 })
-    kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, target)) }
+    kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, path: blamed } => fail kit.os_fail(std.sys.io(kind, blamed)) }
     s.path = .Some(target)
     s.modified = false
 }
@@ -135,11 +152,9 @@ fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 /// `serialize_state`: compact JSON, zlib level 9, URL-safe base64 without padding, prefixed `pako:`.
-fn serialize_state(state: kit.Value) -> str {
+fn serialize_state(state: kit.Value) -> str needs { Zlib } fails { kit.Fail } {
     let payload = std.bytes.of_str(kit.dumps(state, .{ tight: true }))
-    let compressed = std.compress.deflate.deflate_zlib_level(payload, 9u8)
-    let encoded = std.enc.base64_str(compressed, .UrlNoPad)
-    "pako:$encoded"
+    "pako:${zlib_compress9_b64(payload.view_of())?}"
 }
 
 fn render_url(base: str, serialized: str, fmt: str) -> str fails { kit.Fail } {
@@ -169,7 +184,17 @@ fn emit(data: kit.Value, message: str, js: bool) -> str {
 
 fn click_error(message: str) -> kit.Exit { kit.Exit { code: 1, err: "Error: $message\n" } }
 
-fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, http.Client } fails { kit.Fail, kit.Exit } {
+/// The OSError words urllib puts inside `<urlopen error ...>`: net's detail, with Python's errno when known.
+fn urllib_reason(detail: str) -> str {
+    if detail.contains("Connection refused") { return "[Errno 111] Connection refused" }
+    if detail.contains("cannot resolve") { return "[Errno -2] Name or service not known" }
+    if detail.contains("Network is unreachable") { return "[Errno 101] Network is unreachable" }
+    if detail.contains("No route to host") { return "[Errno 113] No route to host" }
+    if detail.contains("Connection reset") { return "[Errno 104] Connection reset by peer" }
+    detail.clone()
+}
+
+fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client, Zlib } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "project new" => {
             let sample = inv.text("sample")
@@ -208,7 +233,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
         },
         "project samples" => emit(samples(), "Available samples", js),
         "diagram set" => {
-            if !s.is_open() { fail kit.runtime_error("No project is open") }
+            if !s.is_open() { fail click_error("No project is open") }
             let text = inv.opt_text("text")
             let file = inv.opt_text("file_path")
             let has_text = if text is .Some(t) { !t.is_empty() } else { false }
@@ -233,11 +258,11 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let overwrite = inv.flag("overwrite")
             let .Some(st) = s.state else { fail no_project() }
             if kit.exists(output) && !overwrite { fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $output" } }
-            let serialized = serialize_state(st)
+            let serialized = serialize_state(st)?
             let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)
             let url = render_url(base, serialized, fmt.clone())?
             let reply = net.send(net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }) catch {
-                net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error $detail>" },
+                net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${urllib_reason(detail)}>" },
                 net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
                 net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: detail },
             }
@@ -258,7 +283,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
         "export share" => {
             let mode = inv.text("mode")
             let .Some(st) = s.state else { fail no_project() }
-            let serialized = serialize_state(st)
+            let serialized = serialize_state(st)?
             let base = base_of("MERMAID_LIVE_URL", LIVE_DEFAULT)
             let url = live_url(base, serialized, mode)?
             let result = kit.dict([("action", kit.text("share")), ("mode", kit.text(mode)), ("url", kit.text(url))])
@@ -282,7 +307,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
 fn naming() -> kit.Naming { kit.Naming { json_flag: "json_mode", traceback: true } }
 
 /// The root callback opens `--project`, the command runs, then `--dry-run`-less runs save a modified project.
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client, Zlib } {
     let given = inv.root.at("project_path").as_text()
     let dry_run = inv.root.at("dry_run").truthy()
     let s = Session { state: .None, path: .None, modified: false, undo: [], redo: [] }
@@ -312,7 +337,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Zlib, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }
