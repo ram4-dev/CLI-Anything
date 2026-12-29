@@ -74,6 +74,8 @@ like Click in Python (plain and `--json`; also `server status`).
 
 ## Tried on the real thing
 
+Compared with the Python harness at commit `a4256bd`, the last change to the code; only this note came after it.
+
 Only against `parity/fake_exa.py` (a Python stand-in speaking the API's JSON), a closed local port and a reserved
 unresolvable name (`nonexistent.invalid`): every command with and without `--json` matches the Python harness
 through `exa-py` 2.31.0. Wire-level edge cases tried by hand on a local stand-in: 204 no content,
