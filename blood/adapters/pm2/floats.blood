@@ -1,0 +1,78 @@
+/// Python's float `//` and `%` for the uptime formatter: CPython's `float_divmod`, over the remainder C's `fmod`
+/// gives, computed on whole numbers so that no mantissa bit is lost.
+namespace pm2
+
+priv struct DivMod { q: f64, r: f64 }
+
+/// Python's float `//`.
+fn py_floordiv(a: f64, b: f64) -> f64 { float_divmod(a, b).q }
+/// Python's float `%`.
+fn py_mod(a: f64, b: f64) -> f64 { float_divmod(a, b).r }
+
+/// `math.fmod(x, y)`: the difference between `x` and the multiple of `y` nearest zero, with the sign of `x`. CPython
+/// takes it from C, whose `fmod` is exact (`x - trunc(x/y) * y`), not `a - floor(a/b) * b`, which loses bits once the
+/// quotient passes 2^53. Here the two mantissas are shifted to a common exponent and one whole-number division gives
+/// the rest.
+fn py_fmod(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_infinite(x) || y == 0.0 { return std.f64.NAN }
+    if std.f64.is_infinite(y) || x == 0.0 { return x }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    if ax < ay { return x }
+    let zero = std.f64.copysign(0.0, x)
+    if ax == ay { return zero }
+    let (mx, ex) = float_parts(ax)
+    let (my, ey) = float_parts(ay)
+    // ax > ay: ex >= ey.
+    let x_big = std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(mx), (ex - ey).to_u64())
+    let (_, rest) = std.bigint.BigInt.div_rem(x_big, std.bigint.BigInt.from_u64(my)) catch { std.DivByZero { .. } => return zero }
+    if std.bigint.BigInt.is_zero(rest) { return zero }
+    // rest < my <= 2^53 - 1: it fits in 64 bits. Take out its trailing zeros and rebuild the double.
+    let low = std.bigint.BigInt.to_u64_checked(rest) catch { std.Overflow { .. } => 0 }
+    let tz = std.u64.trailing_zeros(low)
+    let odd = low >> tz
+    let k = ey + tz.to_i64()
+    let bits = double_bits(odd, k)
+    if (std.f64.to_bits(x) >> 63) == 1 { std.f64.from_bits(bits | (1u64 << 63)) } else { std.f64.from_bits(bits) }
+}
+
+/// `mantissa * 2^exponent` of a finite double, with the mantissa a whole number (CPython's `float_parts`).
+fn float_parts(x: f64) -> (u64, i64) {
+    let bits = std.f64.to_bits(x)
+    let expf = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0xfffffffffffff
+    if expf == 0 { (frac, -1074) } else { (frac | (1u64 << 52), expf - 1075) }
+}
+
+/// The bits of `odd * 2^k`, for an odd positive mantissa `odd` under 2^53 that fits a finite double: normal when
+/// `k + bits(odd) - 1 >= -1022`, subnormal below that.
+fn double_bits(odd: u64, k: i64) -> u64 {
+    let l = 64 - std.u64.leading_zeros(odd)
+    let top = k + l.to_i64() - 1
+    if top >= -1022 {
+        let exp = top + 1023
+        let frac = (odd << (53 - l)) - (1u64 << 52)
+        (exp.to_u64() << 52) | frac
+    } else {
+        odd << (k + 1074).to_u64()
+    }
+}
+
+/// CPython's `float_divmod`: the exact remainder, then the floor of the quotient with its rounding fix-up past 2^53.
+fn float_divmod(vx: f64, wx: f64) -> DivMod {
+    if !std.f64.is_finite(vx) || !std.f64.is_finite(wx) || wx == 0.0 { return DivMod { q: std.f64.NAN, r: std.f64.NAN } }
+    let rem = py_fmod(vx, wx)
+    let div = (vx - rem) / wx
+    if rem != 0.0 {
+        if (wx < 0.0) != (rem < 0.0) { rem = rem + wx; div = div - 1.0 }
+    } else {
+        rem = std.f64.copysign(0.0, wx)
+    }
+    let q = if div != 0.0 {
+        let floordiv = std.f64.floor(div)
+        if div - floordiv > 0.5 { floordiv + 1.0 } else { floordiv }
+    } else {
+        std.f64.copysign(0.0, vx / wx)
+    }
+    DivMod { q, r: rem }
+}

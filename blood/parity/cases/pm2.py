@@ -1,6 +1,6 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
-import atexit, json, pathlib, shutil, sys, tempfile
+import atexit, json, os, pathlib, shutil, stat, sys
 from tmpdir import mkdtemp
 from _checks import answers_describe, interactive_not_ported
 
@@ -20,12 +20,25 @@ for name, body, mode in (
     ("badshebang", b"#!/nonexistent/interp\n", 0o755),
     ("badout", b'#!/bin/sh\nprintf "abc\\377def"\n', 0o755),
     ("baderr", b'#!/bin/sh\nprintf ok; printf "\\376" >&2\n', 0o755),
+    ("cut2", b'#!/bin/sh\nprintf "abc\\303"\n', 0o755),
+    ("cut3", b'#!/bin/sh\nprintf "a\\341\\200"\n', 0o755),
+    ("cut4", b'#!/bin/sh\nprintf "\\360\\237\\230"\n', 0o755),
+    ("cutcont", b'#!/bin/sh\nprintf "\\341\\200x"\n', 0o755),
+    ("notaprog", b"just text\n", 0o755),
+    ("machojunk", b"\xcf\xfa\xed\xfejunk\n", 0o755),
+    ("fatjunk", b"\xca\xfe\xba\xbejunk\n", 0o755),
+    ("thin32cut", b"\xcd\xfa\xed\xfe" + b"\x00" * 12, 0o755),
+    ("emptypm2", b"", 0o755),
+    ("bang", b"#!\n", 0o755),
     ("silent", b"#!/bin/sh\nexit 0\n", 0o755),
     ("fails", b"#!/bin/sh\necho boom >&2\nexit 3\n", 0o755),
 ):
     (BIN / name).mkdir()
     (BIN / name / "pm2").write_bytes(body)
     (BIN / name / "pm2").chmod(mode)
+(BIN / "bangto").mkdir()
+(BIN / "bangto" / "pm2").write_bytes(b"#!" + str(BIN / "noexec" / "pm2").encode() + b"\necho hi\n")
+(BIN / "bangto" / "pm2").chmod(0o755)
 (BIN / "owner").mkdir()
 (BIN / "owner" / "pm2").write_text("#!/bin/sh\necho from-owner\n")
 (BIN / "owner" / "pm2").chmod(0o610)
@@ -61,6 +74,13 @@ CASES = [
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "big", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 1e30}}]\n'), *both("process", "list"),
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "frac", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 1699999874999.9}}]\n'), *both("process", "list"),
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "x", "monit": {"cpu": 1, "memory": 1048576}, "pm2_env": {"status": "online", "restart_time": 1, "pm_uptime": 5}}]\n'), *both("process", "list"),
+    ]),
+    ("uptime floats past 2^53 follow Python's division", [
+        *[step for v in ("-1e20", "-1e25", "-1e30", "-1e31", "-1e100", "-1e17", "-123456.789", "-1.152921504606847e18", "-9e15", "-1e300", "-5e-324", "1e-300", "-1e16", "-1e15", "-1e12", "-1e10", "-0.5")
+          for step in (
+            ("write", "pm2-state.json", '[{"pm_id": 1, "name": "u", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": %s}}]\n' % v),
+            *both("process", "list"),
+            *both("process", "describe", "u"))],
     ]),
     ("without pm2", [
         ("env", {"PATH": str(EMPTY)}), ["process", "list"], ["--json", "process", "list"],
@@ -105,8 +125,9 @@ CASES = [
     ("system", [
         *both("system", "version"), *both("system", "save"), *both("system", "startup"),
         ("write", "pm2-state.json", "[]\n"), *both("system", "save"),
+    ]),
+    ("system without pm2", [
         ("env", {"PATH": "/nonexistent"}), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
-        ("env", {"PATH": f"{BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}),
     ]),
     ("logs flush with an empty name", [
         ("write", "pm2-state.json", '[{"name": "a", "pm_id": 0}, {"name": "b", "pm_id": 1}]\n'),
@@ -124,6 +145,17 @@ CASES = [
     ("a pm2 that can't be read", [
         ("env", {"PATH": f"{BIN}/badout"}), *both("process", "list"), *both("system", "version"),
         ("env", {"PATH": f"{BIN}/baderr"}), *both("process", "list"),
+    ]),
+    ("a pm2 cut in the middle of a character", [
+        *[step for name in ("cut2", "cut3", "cut4", "cutcont") for step in (
+            ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
+    ]),
+    ("a pm2 that isn't a program", [
+        *[step for name in ("notaprog", "emptypm2", "bang", "machojunk", "fatjunk", "thin32cut") for step in (
+            ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
+    ]),
+    ("a script whose interpreter isn't executable", [
+        ("env", {"PATH": f"{BIN}/bangto"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"],
     ]),
     ("a pm2 that says nothing or fails", [
         ("env", {"PATH": f"{BIN}/silent"}), *both("process", "list"), *both("system", "version"), *both("system", "save"),
@@ -187,3 +219,54 @@ IO = {
         {"name": "usage error stderr closed pipe", "args": ["nope"], "env": {"PATH": PATH}, "err": "closed", "exit": 120},
     ],
 }
+
+
+# The folders the harness adds ahead of PATH (backend.blood's EXTRA_PATH_DIRS and Python's _EXTRA_PATH_DIRS). A pm2
+# installed in one of them is found before this file's stand-in whenever PATH doesn't already name that folder, so a
+# case whose PATH would reach it is taken out before it runs, for both sides. Only stat is used: the installed pm2 is
+# never started.
+EXTRA_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+
+def runnable(path):
+    """What the harness takes for a pm2 it can run: a non-folder whose execute bit this user can use."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(path, os.X_OK)
+
+def command_reaches(path, installed):
+    """The pm2 one command of the harness would run with `path` in effect, or None: the search is the one both sides
+    do, PATH with the extra folders it doesn't name added in front, empty entries skipped, and the first runnable pm2
+    answers. A stand-in of this file answering first makes the command safe; anything else is taken out."""
+    aug = path
+    for d in EXTRA_DIRS:
+        if d not in aug: aug = f"{d}:{aug}"
+    for d in aug.split(":"):
+        if not d: continue
+        cand = f"{d}/pm2"
+        if not runnable(cand): continue
+        if cand.startswith(f"{BIN}/"): return None   # a stand-in of this file answers first
+        return installed.get(os.path.realpath(cand), cand)
+    return None
+
+def reaches_installed(steps, installed):
+    """The installed pm2 a command of this case would find ahead of this file's stand-ins, or None. Each command is
+    judged with the PATH in effect when it runs: every `env` step updates it, and the steps that aren't a command of
+    the harness (write, call, sh: tuples) leave it alone. When in doubt, the case is taken out."""
+    path = PATH
+    for step in steps:
+        if isinstance(step, tuple):
+            if step[0] == "env": path = step[1].get("PATH", path)
+            continue
+        hit = command_reaches(path, installed)
+        if hit: return hit
+    return None
+
+installed = {os.path.realpath(f"{d}/pm2"): f"{d}/pm2" for d in EXTRA_DIRS if runnable(f"{d}/pm2")}
+for title, steps in list(CASES):
+    hit = reaches_installed(steps, installed) if installed else None
+    if hit:
+        CASES.remove((title, steps))
+        print(f"NOT RUN: {title} — this machine has a pm2 at {hit}, found ahead of the stand-in by the case's PATH; it is "
+              "not run, neither with Python nor with Blood", file=sys.stderr, flush=True)
