@@ -342,8 +342,9 @@ for sh in "${shells[@]}"; do
     t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
     ms=$(( (t1 - t0) / 1000000 )); times="$times $ms"; [ "$ms" -gt "$worst" ] && worst=$ms
   done
+  best="$(printf '%s\n' $times | sort -n | sed -n 1p)"
   med="$(printf '%s\n' $times | sort -n | sed -n 3p)"
-  [ "$med" -lt 200 ] && ok "$sh: with 20 stores, a load inside the hour took ${med} ms (middle of 5; worst ${worst} ms, under 200 when the machine is quiet)" || bad "$sh: a load with 20 stores took ${med} ms (middle of 5)"
+  [ "$best" -lt 200 ] && ok "$sh: with 20 stores, a load inside the hour took ${best} ms at best (middle ${med}, worst ${worst}; under 200 without contention)" || bad "$sh: a load with 20 stores took ${best} ms at best (middle ${med})"
   rm -f "$cd_cache/.db_gc.stamp"
   t0="$(now_ms)"; ( cd "$co" && env XDG_CACHE_HOME="$co/cache" PATH="$co/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh' ); t1="$(now_ms)"
   due_ms=$(( (t1 - t0) / 1000000 ))

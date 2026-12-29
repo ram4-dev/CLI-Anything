@@ -9,7 +9,7 @@ _ver=0.0.24; _uv=0.12.1
 # README.md. The limits compare wall-clock times: a clock that jumps forward by more than the limit makes fresh stores
 # look old, and one that jumps back keeps them; the next load with a right clock puts .used back in place.
 _blood_env() {
-  local here cache tool host sum uvhost uvsum c n
+  local here cache tool host sum uvhost uvsum c n st t
   here="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" && pwd -P)" || return 1
   cache="${XDG_CACHE_HOME:-$HOME/.cache}/cli-anything-blood"; tool="$cache/toolchain/$_ver"
   case "$(uname -sm)" in
@@ -56,6 +56,16 @@ _blood_env() {
   # The other stores are trimmed by tools/db_gc in a process of its own, with an empty environment: no option,
   # variable or function of this shell reaches it, it sees no BASH_ENV or exported function, and nothing it does
   # can make this load fail. Only the two limits pass, and an empty string there means the default.
+  # Inside the hour the stamp is enough: the program is not even started.
+  st=""; t=""
+  if [ -f "$cache/.db_gc.stamp" ]; then IFS= read -r st < "$cache/.db_gc.stamp" 2>/dev/null || st=""; fi
+  case "$st" in ''|0*|*[!0-9]*) st="" ;; esac
+  if [ -n "$st" ] && [ "${#st}" -le 12 ]; then
+    t="${EPOCHSECONDS:-}"
+    case "$t" in ''|*[!0-9]*) t="$(date +%s 2>/dev/null || :)";; esac
+    case "$t" in ''|*[!0-9]*) t="" ;; esac
+    if [ -n "$t" ] && [ "$st" -le "$t" ] && [ $(( t - st )) -lt 3600 ]; then return 0; fi
+  fi
   c="$(command -v bash 2>/dev/null || :)"
   case "$c" in
     /*) if [ -f "$here/tools/db_gc" ]; then
