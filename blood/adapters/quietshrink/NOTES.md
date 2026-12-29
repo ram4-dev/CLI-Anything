@@ -5,9 +5,11 @@
 | Command | Python | Blood |
 |---|---|---|
 | `--describe` as the only argument | usage error (`No such option: --describe`) | answers Blood's own description, like every adapter; `--describe` with another word is the same usage error |
-| `compress` to an output that already exists | runs the script, which overwrites it | refuses with `Error: Output file already exists: <path>. Use --overwrite to replace.` and exit 1, unless `--overwrite` or `--replace` is given (with `--replace` alone, as before) |
-| `compress` to the input file itself (same path, link or hard link) | runs the script, which can truncate the input and, with `--replace`, leave only `<input>.quietshrink_backup` | refuses always, also with `--replace` or `--overwrite`: `Error: Output file is the same as the input file: <path>. Choose a different output path.` |
-| `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script; `--help` keeps Python's text, so it isn't listed there |
+| `compress` to an output that already exists (given, default `<input>_compressed.<ext>`, or `<input>.quietshrink.mov` with `--replace`) | — | refuses with `Error: Output file already exists: <path>. Use --overwrite to replace.` and exit 1, unless `--overwrite` is given; `--replace` alone does not skip the check |
+| `compress --replace` when `<input>.quietshrink_backup` exists | — | refuses with `Error: Backup file already exists: <path>. It may be the only copy of the original; remove it first or compress without --replace.` and exit 1, also with `--overwrite`; the backup is checked with `lstat`, so any entry counts |
+| `compress` to the input file itself | — | refuses always, also with `--replace` or `--overwrite`: `Error: Output file is the same as the input file: <path>. Choose a different output path.` |
+| two `compress` runs on the same input at once | — | the wrapper holds an exclusive `flock` on the input from before its checks until the script finishes; the second exits 1 with `Error: Another compress is running on the input file: <path>. Wait for it to finish and try again.` Where locking is unavailable the run goes on unchecked |
+| `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script. `--help` keeps the generated text, so `--overwrite` is not listed there; it appears in `--describe` and in the error message |
 | `probe`'s ffprobe child | `argv[0]` is the bare `"ffprobe"` | `argv[0]` is the path found on PATH; a script sees the same resolved `$0` on both sides (the kernel passes the script path) and ffprobe doesn't print a binary's `argv[0]` |
 
 `compress` and `doctor` pass the path found by `which` on both sides, so their children get the same `argv[0]`.
