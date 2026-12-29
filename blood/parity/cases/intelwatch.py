@@ -29,6 +29,11 @@ CASES = [
         ["--stderr"], ["--both"], ["--ansi"], ["--big", "1000"], ["--cwd"], ["--env"],
         ["--write", "out.txt", "hola ñ\nlinea 2"], ["--write", "sub/dir/f.txt", "x"],
     ]),
+    ("stdin is inherited", [
+        ("stdin", "hola ñ\nsegunda línea 🗺️\n"), ["--query", "x"], ["--json"],
+        ("stdin", ""), ["--query", "y"],
+        ("stdin", None), ["--query", "z"],
+    ]),
     ("a walk of several steps", [
         ["--list"], ["--add", "primera"], ["--list"], ["--add", "segunda ñ 🗺️"], ["--add", ""], ["--list"],
     ]),

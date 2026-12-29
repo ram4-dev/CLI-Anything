@@ -3,8 +3,8 @@
 every file they leave. Each case is a list of steps run in one fresh folder per implementation.
 
   parity.py NAME [-k TEXT] [-v] [-j N]   cases come from cases/NAME.py: a list CASES of (title, [steps])
-A step is a list of arguments, or ("write", path, text), ("env", {..}) for the following steps, ("sh", command) in the case's folder, or
-("call", function).
+A step is a list of arguments, or ("write", path, text), ("env", {..}) or ("stdin", text) for the following steps,
+("sh", command) in the case's folder, or ("call", function). ("stdin", None) goes back to no input (DEVNULL).
 Values that change on every run are masked by the module's MASKS [(regex, replacement)], applied to both sides.
 Generated ids that other places refer to are matched by its IDS [regex] instead: the first one seen in a case becomes
 "<id 1>" wherever it appears, and a later step can use it as "{id 1}".
@@ -54,17 +54,21 @@ def main():
                 s = s.replace(str(work), "<WORK>").replace(str(box), "<BOX>").replace(str(harness), "<HARNESS>")
                 for pat, to in COMMON + getattr(m, "MASKS", []): s = re.sub(pat, to, s)
                 return drop_repl(s)
-            log = []
+            log = []; stdin_text = None
+            def stdinkw():
+                if stdin_text is None: return {"stdin": subprocess.DEVNULL}
+                return {"input": stdin_text if isinstance(stdin_text, bytes) else stdin_text.encode()}
             for step in script:
                 kind = step[0] if step else None
                 if kind == "write": (work / step[1]).parent.mkdir(parents=True, exist_ok=True); (work / step[1]).write_bytes(step[2] if isinstance(step[2], bytes) else step[2].encode()); continue
                 if kind == "call": step[1](); continue
-                if kind == "sh": subprocess.run(step[1], shell=True, cwd=work, env=env, check=True, stdin=subprocess.DEVNULL); continue
+                if kind == "sh": subprocess.run(step[1], shell=True, cwd=work, env=env, check=True, **stdinkw()); continue
                 if kind == "env": env.update(step[1]); continue
+                if kind == "stdin": stdin_text = step[1]; continue
                 args = [str(x).replace("{WORK}", str(work)) for x in step]
                 for real, name in ids.items(): args = [x.replace("{" + name[1:-1] + "}", real) for x in args]
                 t = time.perf_counter()
-                p = subprocess.run(cmd + args, cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=getattr(m, "TIMEOUT", 300))
+                p = subprocess.run(cmd + args, cwd=work, env=env, capture_output=True, timeout=getattr(m, "TIMEOUT", 300), **stdinkw())
                 spent[impl] += time.perf_counter() - t
                 err = p.stderr.decode("utf8", "replace")
                 # A Python traceback is a crash, not a contract: only its last line counts.
