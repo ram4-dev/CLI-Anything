@@ -5,6 +5,7 @@
 # ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name.
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"; cd "$(dirname "$0")"; . ./env.sh
+mode="${1:-}"
 # Keep temporary files out of a small or quota-limited /tmp unless TMPDIR is already set.
 if [ -z "${TMPDIR:-}" ]; then tmp_base="$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || true)"; [ -n "$tmp_base" ] && export TMPDIR="$tmp_base"; fi
 
@@ -22,7 +23,8 @@ run_adapter() {
   grep -vE '^✔' "dist/$n.log" >> "$section" || true
   echo "$f" > "dist/$n.fail"
 }
-if [ "${1:-}" = "__adapter" ]; then inner="$3"; run_adapter "$2"; exit 0; fi
+if [ "$mode" = "__adapter" ]; then inner="$3"; run_adapter "$2"; exit 0; fi
+if [ "$mode" = "__names" ]; then shift; fi
 
 # BASE may not exist (a push that creates the branch, a force-push): then there is no base to diff
 # against, every adapter runs when no names are given, and the store fuzz still runs.
@@ -34,9 +36,28 @@ fi
 store_changed=0
 if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store/|package\.lock$|workspace\.blood$)'; then store_changed=1; fi
 if [ $# -eq 0 ]; then
-  if [ -z "$base" ] || printf '%s\n' "$changed" | grep -qE '^blood/(store|kit|net|mcp|tools|parity/parity\.py|parity/run\.sh|workspace\.blood|package\.lock|build\.sh|env\.sh|verify\.sh)'; then set -- $(ls adapters)
-  else set -- $(printf '%s\n' "$changed" | sed -nE 's#^blood/adapters/([^/]+)/.*#\1#p; s#^blood/parity/cases/([^_/][^/]*)\.py#\1#p' | sort -u); fi
+  # A change in one adapter's own files runs that adapter: blood/adapters/NAME/, blood/parity/cases/NAME.py,
+  # blood/parity/cases/_NAME.py (an optional module for adapter NAME) and blood/parity/fake_NAME.py (its
+  # stand-in), the last two only when adapters/NAME exists. Documentation alone runs nothing. Anything else
+  # under blood/ is shared and runs every adapter, also files and folders added later: when in doubt, all.
+  all=0
+  if [ -z "$base" ]; then all=1; fi
+  for f in $changed; do
+    [ "$all" = 1 ] && break
+    case "$f" in
+      blood/adapters/*/*) continue ;;
+      blood/README.md|blood/AGENTS.md|blood/DIFFERENCES.md|blood/PILOT.md|blood/SUMMARY.md) continue ;;
+      blood/parity/cases/_*.py) own="$(basename "$f" .py)"; own="${own#_}"; [ -d "adapters/$own" ] && continue ;;
+      blood/parity/cases/*.py) own="$(basename "$f" .py)"; [ -d "adapters/$own" ] && continue ;;
+      blood/parity/fake_*.py) own="$(basename "$f" .py)"; own="${own#fake_}"; [ -d "adapters/$own" ] && continue ;;
+      # The test of this script and the selection it proves: in blood/tools/, and running every adapter is right.
+    esac
+    all=1
+  done
+  if [ "$all" = 1 ]; then set -- $(ls adapters)
+  else set -- $(printf '%s\n' "$changed" | sed -nE 's#^blood/adapters/([^/]+)/.*#\1#p; s#^blood/parity/cases/_?([^_/][^/]*)\.py#\1#p; s#^blood/parity/fake_([^_/][^/]*)\.py#\1#p' | sort -u); fi
 fi
+if [ "$mode" = "__names" ]; then printf '%s\n' "$@"; exit 0; fi
 b() { "$BLOOD" --db "$BLOOD_DB_DIR" "$@"; }
 echo "== lock";  "$BLOOD" pkg lock; git diff --exit-code --stat -- package.lock || { echo "package.lock is stale: commit it"; exit 1; }
 echo "== check"; b check --all-errors
