@@ -1,8 +1,10 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
 import atexit, json, pathlib, shutil, sys, tempfile
+from tmpdir import mkdtemp
+from _checks import answers_describe, interactive_not_ported
 
-BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-pm2-", dir="/tmp"))
+BIN = pathlib.Path(mkdtemp("fake-pm2-"))
 atexit.register(shutil.rmtree, BIN)
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "fake_pm2.py"
 (BIN / "pm2").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{FAKE}" "$@"\n')
@@ -130,43 +132,6 @@ CASES = [
     ("--describe", [["--describe"]]),
 ]
 
-def only_interactive(python, blood):
-    """Python opens the REPL when there is no command and leaves 0; Blood refuses with kit.no_repl and leaves 2."""
-    (plog, pfiles), (blog, bfiles) = python, blood
-    if len(plog) != 3 or len(blog) != 3 or pfiles != bfiles:
-        return False
-    for (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) in zip(plog, blog):
-        if pargs != bargs or pargs not in ([], ["--json"], ["--json", "--json"]):
-            return False
-        if pcode != 0 or "cli-anything · Pm2" not in pout or "Goodbye!" not in pout:
-            return False
-        if bcode != 2 or bout != "" or berr != "Error: interactive mode is not available in this build. Run 'cli-anything-pm2 --help' for the commands.\n":
-            return False
-    return True
-
-def only_describe(python, blood):
-    """Python has no --describe and leaves 2 with its usage on stderr; Blood answers its own description."""
-    (plog, pfiles), (blog, bfiles) = python, blood
-    if len(plog) != 1 or len(blog) != 1 or pfiles != bfiles:
-        return False
-    (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = plog[0], blog[0]
-    if pargs != ["--describe"] or bargs != ["--describe"]:
-        return False
-    if pcode != 2 or pout != "" or "No such option: --describe" not in perr or "Usage: cli-anything-pm2" not in perr:
-        return False
-    if bcode != 0 or berr != "" or not bout.endswith("\n"):
-        return False
-    try:
-        answer = json.loads(bout)
-    except ValueError:
-        return False
-    return answer.get("mechanism") == "--describe" and answer.get("distribution") == "cli-anything-pm2" \
-        and [c["path"] for c in answer.get("commands", [])] == [
-            "lifecycle delete", "lifecycle restart", "lifecycle start", "lifecycle stop",
-            "logs flush", "logs view", "process describe", "process list", "process metrics",
-            "system save", "system startup", "system version",
-        ]
-
 def empty_flush(python, blood):
     """Python's `if name:` reads `logs flush ""` as flushing every process; Blood refuses the empty name and flushes none.
     The other flushes, `logs flush api` and `logs flush`, are the same on both sides, and nothing else differs."""
@@ -195,7 +160,30 @@ def empty_flush(python, blood):
     return True
 
 ACCEPTED = {
-    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", only_interactive),
-    "--describe": ("Blood answers its own description; Python has no such option", only_describe),
+    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-pm2")),
+    "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-pm2", [
+        "lifecycle delete", "lifecycle restart", "lifecycle start", "lifecycle stop",
+        "logs flush", "logs view", "process describe", "process list", "process metrics",
+        "system save", "system startup", "system version"])),
     "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush),
+}
+
+IO = {
+    "own": [
+        {"name": "plain normal", "args": ["process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
+        {"name": "plain stdout /dev/full", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
+        {"name": "plain stdout closed pipe", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
+        {"name": "--json normal", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
+        {"name": "--json stdout /dev/full", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
+        {"name": "--json stdout closed pipe", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
+        {"name": "missing pm2 normal", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "exit": 1, "contains": "RuntimeError: pm2 not found on this system"},
+        {"name": "missing pm2 stderr /dev/full", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
+        {"name": "missing pm2 stderr closed pipe", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "closed", "exit": 120},
+        {"name": "describe missing normal", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "exit": 1},
+        {"name": "describe missing stderr /dev/full", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
+        {"name": "describe missing stderr closed pipe", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "closed", "exit": 1},
+        {"name": "usage error normal", "args": ["nope"], "env": {"PATH": PATH}, "exit": 2},
+        {"name": "usage error stderr /dev/full", "args": ["nope"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
+        {"name": "usage error stderr closed pipe", "args": ["nope"], "env": {"PATH": PATH}, "err": "closed", "exit": 120},
+    ],
 }
