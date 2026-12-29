@@ -20,7 +20,7 @@
 - No timeout on the upstream command: if it never exits, both versions wait forever.
 - When the module fallback crashes, its traceback adds one leading `File "<string>", line 1, in <module>` frame before the `runpy` frames (the last line, message and exit code match `python -m`).
 - Root `--version` with another argument the shared kit parser rejects (`--version --bad`, `--version nope`) exits 2 as that error, and `--version --help` prints help, instead of printing the version like Click's eager option; `--help=value` is treated as help instead of Click's `Option '--help' does not take a value.` That is the shared kit's parsing, not fixed here.
-- Shared `kit` differences seen through this adapter, pending #4 and not touched here: `kit.which` misses `dify-workflow` in the current folder when `PATH` has an empty entry (Python's `shutil.which` finds it) and accepts a file executable only by others, which then fails as `PermissionError` where Python says the command is not found; an ENOEXEC upstream says `[Errno 8] Unknown error 8` instead of Python's `[Errno 8] Exec format error`.
+- Shared `kit` differences seen through this adapter, pending #4 and not touched here: `dify-workflow` is looked up only in the folders named by `PATH`; `kit.which` accepts a file executable only by others, which then fails as `PermissionError` where Python says the command is not found; an ENOEXEC upstream says `[Errno 8] Unknown error 8` instead of Python's `[Errno 8] Exec format error`.
 
 ## Tried on the real thing
 
