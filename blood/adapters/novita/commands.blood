@@ -74,7 +74,10 @@ fn slice_tail(v: kit.Value, limit: i64) -> kit.Value fails { kit.Fail } {
             for i in start..n { out.push(all[i].as_text()) }
             kit.text(out)
         },
-        .Dict(_) => fail kit.type_error("unhashable type: 'slice'"),
+        .Dict(_) => {
+            let at = if limit == std.i64.MIN { "9223372036854775808".clone() } else { "${-limit}" }
+            fail kit.Fail { kind: "KeyError", message: "slice($at, None, None)" }
+        },
         _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
     }
 }

@@ -19,16 +19,41 @@ fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail
     kit.loads(text) catch { kit.BadJson { .. } => kit.dict([]) }
 }
 
-/// `save_config`: JSON with indent 2, following links and refusing a read-only file, and the file is 0600
-/// before the key is written (Python writes it with the umask's mode and chmods it afterwards).
+/// `save_config`: JSON with indent 2, following links and refusing a read-only file. Replaces the file whole
+/// (a reader never sees half of it) and is 0600 from the moment it is created (Python writes it with the
+/// umask's mode and chmods it afterwards).
 fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = config_path()
-    let body = kit.dumps(cfg, .{ indent: 2 })
-    kit.make_dirs(kit.parent(path)) catch { e => fail kit.os_fail(e) }
-    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail io_fail(e.kind, path.clone()) }
+    save_private(config_path(), kit.dumps(cfg, .{ indent: 2 }))?
+}
+
+/// Writes `path` whole with mode 0600, respecting links (the link stays and its target is written),
+/// read-only files and a folder that takes no new files (then it writes in place).
+fn save_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let full = kit.resolve(path)
+    let shown = kit.abspath(path)
+    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
+    if kit.is_dir(full) { fail io_fail(.IsDir, shown.clone()) }
+    if !kit.exists(full) || kit.is_file(full) {
+        if kit.exists(full) {
+            let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        try {
+            let new = std.sys.AtomicFile.create(full, 0o600) catch { e => fail std.sys.IoError { kind: e.kind, path: shown.clone() } }
+            std.sys.AtomicFile.write_all(new, body) catch { e => { std.sys.AtomicFile.abort(move new); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+            std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { e => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            return
+        } catch {
+            e => if !(e.kind is .Denied && kit.exists(full)) { fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) },
+        }
+    }
+    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail io_fail(e.kind, shown.clone()) }
     defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, path.clone()) }
-    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, path.clone()) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, shown.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, shown.clone()) }
 }
 
 /// `ChatSession.__init__`: a missing, unreadable or broken file is an empty session; a valid JSON that isn't
@@ -44,16 +69,11 @@ fn load_session() -> (kit.Value, kit.Value) needs { std.sys.Fs, std.sys.Env } fa
     (messages, history)
 }
 
-/// `_locked_save_json`: JSON with indent 2 and no trailing newline, through the existing file when there is
-/// one (so a read-only file or a link behaves as Python's `open("r+")`).
+/// `_locked_save_json`: JSON with indent 2 and no trailing newline. Replaces the whole file (a concurrent
+/// reader sees the old or the new one, never half), keeping Python's refusal of a read-only file and its
+/// handling of links.
 fn save_session(messages: kit.Value, history: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let path = session_path()
     let body = kit.dumps(kit.dict([("messages", messages.clone()), ("history", history.clone())]), .{ indent: 2 })
-    let there = kit.exists(path)
-    if !there { kit.make_dirs(kit.parent(path)) catch { e => fail kit.os_fail(e) } }
-    let how: std.sys.OpenHow = if there { .ReadWrite } else { .ReadWriteCreate }
-    let fd = std.sys.Fs.open(path, how) catch { e => fail io_fail(e.kind, path.clone()) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.Fs.truncate(fd, 0u64) catch { e => fail io_fail(e.kind, path.clone()) }
-    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, path.clone()) }
+    kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
 }

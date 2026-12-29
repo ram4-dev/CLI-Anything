@@ -101,6 +101,9 @@ class H(http.server.BaseHTTPRequestHandler):
         elif model == "rich":
             content = {"x": [1, "ñ", None], "b": True}
             usage = {"total_tokens": 1}
+        elif model == "bigint":
+            content = "big"
+            usage = {"big": 123456789012345678901234567890, "neg": -9223372036854775809, "f": 1.0}
         elif model == "echo":
             summary = {"path": self.path, "auth": self.headers.get("Authorization"),
                        "content_type": self.headers.get("Content-Type"), "body": body}
