@@ -63,7 +63,7 @@ test "an auto-poll publish can't turn a stopped session active again" {
     }
 }
 
-test "stopping a session with a live pid that isn't its poller leaves a warning and doesn't signal" {
+test "stopping a session with another program's pid doesn't signal it and warns only when Linux can't rule it out" {
     provide { std.sys.Host } {
         let root = test_dir("warning")?
         defer remove_dir(root)
@@ -75,11 +75,12 @@ test "stopping a session with a live pid that isn't its poller leaves a warning 
             ("status", kit.text("active")), ("live_mode", kit.text("poll")),
             ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("command", kit.texts(["foreign"]))]))]))?
         let stopped = live_stop(s, "quick", .Some(root.clone()))?
-        let warning = stopped.at("warning").as_text().contains("not signalled")
+        let warning = stopped.has("warning") && stopped.at("warning").as_text().contains("not signalled")
+        let expected = if std.os.linux() { !stopped.has("warning") } else { warning }
         let not_terminated = !stopped.at("poller").at("terminated").truthy()
         let status = stopped.at("status").as_text()
         remove_dir(root)
-        assert warning && not_terminated && status == "stopped"
+        assert expected && not_terminated && status == "stopped"
     }
 }
 

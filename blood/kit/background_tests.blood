@@ -117,6 +117,9 @@ test "a command line naming this session is a poller; another folder or a simila
         let reused_is_poller = process_state(stale_exact, mine) is .Ours
         let reused_other = process_state(stale_exact, other) is .Reused
         let reused_fewer_args = process_state(stale_prefix, mine) is .Reused
+        // On Linux a readable command line that names another folder proves the pid is another program's.
+        let other_program = dict([("pid", uint(sibling.pid)), ("running", boolean(true)), ("command", texts(["/bin/sleep", "30"]))])
+        let inherited = if std.os.linux() { process_state(other_program, mine) is .Reused } else { process_state(other_program, mine) is .Unmarked }
         // A valid marker copied with the session folder belongs to the poller of the original folder, not this one.
         let marked = dict([("pid", uint(exact.pid)), ("process_start", text(start_of(exact.pid) ?? "")), ("process_start_pid", uint(exact.pid))])
         let marked_mine = process_state(marked, mine) is .Ours
@@ -134,7 +137,7 @@ test "a command line naming this session is a poller; another folder or a simila
         let other_alive = Child.alive(sibling) && Child.alive(empty_last)
         let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
         let ours_gone = Child.wait_gone(exact, 2000)
-        assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args
+        assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args && inherited
         assert marked_mine && marked_copy && marked_no_dir
         assert !other_folder && !fewer_args && !extra_arg && !empty_arg && !only_prefix_text
         assert !stopped_other && !stopped_extra && !stopped_empty && !stopped_prefix && other_alive

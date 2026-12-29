@@ -649,6 +649,37 @@ try:
           and sp_stale["poller"]["terminated"] is True and not pollers(dst) and alive(foreign.pid))
     foreign.terminate(); foreign.wait()
 
+    if sys.platform.startswith("linux"):
+        # A session record without a marker whose pid now belongs to a foreign process with a readable command
+        # line: an inherited pid number, not a busy one. start launches its own poller, stop neither warns nor
+        # signals the foreign process.
+        env = env_with(FAKE)
+        blood(env, "scene", "new", "-n", "INHERITED", "-o", "inherited.json")
+        in0 = blood(env, "preview", "live", "start", "--mode", "manual", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        dinh = in0["_session_dir"]; sessions.append(dinh)
+        foreign = subprocess.Popen(["/bin/sleep", "120"]); temps.append(foreign)
+        sj = read_session(dinh)
+        sj["status"] = "active"; sj["live_mode"] = "poll"
+        sj["poller"] = {"pid": foreign.pid, "running": False, "spawned_at": "2026-01-01T00:00:00Z",
+                        "command": ["/bin/sleep", "120"], "log_path": str(pathlib.Path(dinh) / "poller.log")}
+        (pathlib.Path(dinh) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
+        st_inh0 = blood(env, "preview", "live", "status", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        stop_inh = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        foreign_ok = (alive(foreign.pid) and stop_inh["poller"]["terminated"] is False
+                      and "warning" not in stop_inh and st_inh0["poller"]["running"] is False)
+        sj["status"] = "active"; sj["live_mode"] = "poll"
+        (pathlib.Path(dinh) / "session.json").write_text(json.dumps(sj, indent=2) + "\n")
+        started_inh = blood(env, "preview", "live", "start", "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        time.sleep(0.3)
+        st_inh = blood(env, "preview", "live", "status", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        stop_inh2 = blood(env, "preview", "live", "stop", "--root-dir", str(box / "rinh"), project=work / "inherited.json")
+        time.sleep(0.2)
+        check("inherited pid with a readable foreign command line (Linux): start launches its own poller, stop doesn't warn or signal the foreign process",
+              foreign_ok and started_inh["poller"].get("launched") is True and st_inh["poller"]["running"] is True
+              and stop_inh2["poller"]["terminated"] is True and "warning" not in stop_inh2
+              and alive(foreign.pid) and not pollers(dinh))
+        foreign.terminate(); foreign.wait()
+
     # 12 simultaneous starts on a fresh root-dir, 40 rounds: every start succeeds and one poller remains.
     env = env_with(FAKE)
     blood(env, "scene", "new", "-n", "RACE", "-o", "race.json")
