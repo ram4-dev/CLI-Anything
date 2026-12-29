@@ -150,6 +150,7 @@ for name in names:
             for what, args in (("plain", ["process", "list"]), ("--json", ["--json", "process", "list"])):
                 rc, out = run_in(binary, args, str(box), env_extra=ep)
                 expect(name, f"{what} normal", rc, 0, out)
+                if not out.strip(): problems.append(f"✖ {name} {what} normal: wrote nothing")
                 if FULL.exists():
                     rc, out = run_in(binary, args, str(box), out="full", env_extra=ep)
                     expect(name, f"{what} stdout /dev/full", rc, 120, out)
@@ -165,6 +166,14 @@ for name in names:
                 expect(name, "missing pm2 stderr /dev/full", rc, 120, out)
             rc, out = run_in(binary, ["process", "list"], str(box), err="closed", env_extra=nop)
             expect(name, "missing pm2 stderr closed pipe", rc, 120, out)
+            # `process describe` of a missing process prints its line on stderr and exits 1 (`sys.exit(1)`).
+            rc, out = run_in(binary, ["process", "describe", "x"], str(box), env_extra=ep)
+            expect(name, "describe missing normal", rc, 1, out)
+            if FULL.exists():
+                rc, out = run_in(binary, ["process", "describe", "x"], str(box), err="full", env_extra=ep)
+                expect(name, "describe missing stderr /dev/full", rc, 120, out)
+            rc, out = run_in(binary, ["process", "describe", "x"], str(box), err="closed", env_extra=ep)
+            expect(name, "describe missing stderr closed pipe", rc, 1, out)
             rc, out = run_in(binary, ["nope"], str(box), env_extra=ep)
             expect(name, "usage error normal", rc, 2, out)
             if FULL.exists():

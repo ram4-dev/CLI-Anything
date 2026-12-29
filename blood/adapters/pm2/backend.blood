@@ -12,34 +12,45 @@ fn augmented_path(base: str) -> str {
     path
 }
 
-/// `_build_env`: this process' environment with the augmented PATH. What carries Blood's profiling channel is left
-/// out, as a child with no environment of its own would not get it.
+/// `_build_env`: this process' environment with the augmented PATH, every variable kept (`pm2 start` hands the
+/// environment of whoever calls it to the program it starts, BLOOD_* included, as Python's copy does).
 fn child_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let seen = false
     for (name, value) in std.sys.Env.vars() {
-        if name == "PATH" { out.push("PATH=${augmented_path(value)}"); seen = true }
-        else if name.starts_with("BLOOD_") || name.starts_with("BLOODPROF") { continue }
-        else { out.push("$name=$value") }
+        if name == "PATH" { out.push("PATH=${augmented_path(value)}"); seen = true } else { out.push("$name=$value") }
     }
     if !seen { out.push("PATH=${augmented_path("")}") }
     out
 }
 
-/// `shutil.which("pm2", path=augmented)`: a regular file (or a link to one) with an execute bit.
-fn find_pm2() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+/// `os.access(path, os.X_OK)` for the user running this: asked of the shell's `test -x`, so a file whose owner
+/// has no execute bit (0610, say) is not runnable even when its group or others do. Without a shell, the mode bits.
+fn executable(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "test -x \"$1\"")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path.clone())
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch { _ => return true }
+    if out.spawn is .Some(_) { return true }
+    match out.status { .Code { code } => code == 0, _ => false }
+}
+
+/// `shutil.which("pm2", path=augmented)`: a file (or a link to one) that is not a folder and can be executed.
+fn find_pm2() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let path = augmented_path(std.sys.Env.var("PATH") ?? "")
     if path.is_empty() { return .None }
     for dir in path.split(":") {
         let candidate = if dir.is_empty() { "pm2" } else { "$dir/pm2" }
         let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))
-        if found is .Some(s) { if !(s.kind is .Dir) && (s.mode & 0o111) != 0 { return .Some(candidate) } }
+        if found is .Some(s) { if !(s.kind is .Dir) && (s.mode & 0o111) != 0 && executable(candidate) { return .Some(candidate) } }
     }
     .None
 }
 
 /// The `_PM2_BIN` that `_find_pm2` caches, or Python's RuntimeError.
-fn pm2_bin() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn pm2_bin() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     match find_pm2() {
         .Some(p) => p,
         .None => fail kit.runtime_error("pm2 not found on this system. Install it with: npm install -g pm2"),
@@ -125,8 +136,8 @@ fn pm2_start(script: str, name: Option<str>) -> Answer needs { std.sys.Fs, std.s
 }
 
 /// `pm2_logs(name, lines)`: no trailing `--nostream` answers once and returns.
-fn pm2_logs(name: str, lines: i64) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
-    run_pm2(["logs", name.clone(), "--lines", "$lines", "--nostream"], false, TIMEOUT_SECONDS)?
+fn pm2_logs(name: str, lines: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+    run_pm2(["logs", name.clone(), "--lines", lines.clone(), "--nostream"], false, TIMEOUT_SECONDS)?
 }
 
 /// `pm2_flush(name)`: with no name it flushes every process.

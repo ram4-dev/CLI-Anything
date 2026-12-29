@@ -1,6 +1,6 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
-import atexit, pathlib, shutil, sys, tempfile
+import atexit, json, pathlib, shutil, sys, tempfile
 
 BIN = pathlib.Path(tempfile.mkdtemp(prefix="fake-pm2-", dir="/tmp"))
 atexit.register(shutil.rmtree, BIN)
@@ -24,6 +24,9 @@ for name, body, mode in (
     (BIN / name).mkdir()
     (BIN / name / "pm2").write_bytes(body)
     (BIN / name / "pm2").chmod(mode)
+(BIN / "owner").mkdir()
+(BIN / "owner" / "pm2").write_text("#!/bin/sh\necho from-owner\n")
+(BIN / "owner" / "pm2").chmod(0o610)
 (BIN / "dangling").mkdir()
 (BIN / "dangling" / "pm2").symlink_to("/nonexistent/interp")
 # An empty folder: only the machine's own /usr/bin and /bin remain.
@@ -49,6 +52,12 @@ CASES = [
         ("write", "pm2-state.json", '[{}]\n'), *both("process", "list"),
         ("write", "pm2-state.json", SOLO + "\n"), *both("process", "list"),
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "x", "monit": {"cpu": NaN, "memory": 1023.9}, "pm2_env": {"status": "online", "restart_time": 1, "pm_uptime": 0}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "y", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 9000000000000}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "nan", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": NaN}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "inf", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": Infinity}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "ninf", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": -Infinity}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "big", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 1e30}}]\n'), *both("process", "list"),
+        ("write", "pm2-state.json", '[{"pm_id": 1, "name": "frac", "monit": {"cpu": 0, "memory": 0}, "pm2_env": {"status": "online", "restart_time": 0, "pm_uptime": 1699999874999.9}}]\n'), *both("process", "list"),
         ("write", "pm2-state.json", '[{"pm_id": 1, "name": "x", "monit": {"cpu": 1, "memory": 1048576}, "pm2_env": {"status": "online", "restart_time": 1, "pm_uptime": 5}}]\n'), *both("process", "list"),
     ]),
     ("without pm2", [
@@ -86,8 +95,10 @@ CASES = [
         *both("logs", "view", "api"), *both("logs", "view", "api", "--lines", "3"), *both("logs", "view", "api", "--lines", "0"),
         *both("logs", "view", "api", "--lines", "-2"), *both("logs", "view", "nologs"), *both("logs", "view", "badlogs"),
         *both("logs", "view", "api", "--lines", "x"), *both("logs", "view", "api", "--lines", "1.5"), *both("logs", "view", "api", "--lines"),
+        *both("logs", "view", "api", "--lines", "99999999999999999999"), *both("logs", "view", "api", "--lines", "9223372036854775808"),
+        *both("logs", "view", "api", "--lines", "-99999999999999999999"), *both("logs", "view", "api", "--lines", "007"),
         *both("logs", "view", "ñandú 🗺️", "--lines", "1"), *both("logs", "view"),
-        *both("logs", "flush"), *both("logs", "flush", "api"), *both("logs", "flush", ""), *both("logs", "flush", "a", "b"),
+        *both("logs", "flush"), *both("logs", "flush", "api"), *both("logs", "flush", "a", "b"),
     ]),
     ("system", [
         *both("system", "version"), *both("system", "save"), *both("system", "startup"),
@@ -95,6 +106,15 @@ CASES = [
         ("env", {"PATH": "/nonexistent"}), *both("system", "version"), *both("system", "save"), *both("system", "startup"),
         ("env", {"PATH": f"{BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}),
     ]),
+    ("logs flush with an empty name", [
+        ("write", "pm2-state.json", '[{"name": "a", "pm_id": 0}, {"name": "b", "pm_id": 1}]\n'),
+        *both("logs", "flush", ""), *both("logs", "flush", " "), *both("logs", "flush", "api"), *both("logs", "flush"),
+        ["system", "save"],
+    ]),
+    ("the environment reaches pm2", [
+        ("env", {"PM2_CASE": "ñ 🗺️", "BLOOD_EXTRA": "7"}), *both("system", "version"), *both("lifecycle", "start", "app.js"),
+    ]),
+    ("a pm2 only its group may run", [("env", {"PATH": f"{BIN}/owner"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"]]),
     ("a pm2 that can't start", [
         *[step for name in ("noexec", "badelf", "badshebang", "dangling") for step in (
             ("env", {"PATH": f"{BIN}/{name}"}), ["process", "list"], ["--json", "process", "list"], ["system", "version"])],
@@ -110,7 +130,72 @@ CASES = [
     ("--describe", [["--describe"]]),
 ]
 
+def only_interactive(python, blood):
+    """Python opens the REPL when there is no command and leaves 0; Blood refuses with kit.no_repl and leaves 2."""
+    (plog, pfiles), (blog, bfiles) = python, blood
+    if len(plog) != 3 or len(blog) != 3 or pfiles != bfiles:
+        return False
+    for (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) in zip(plog, blog):
+        if pargs != bargs or pargs not in ([], ["--json"], ["--json", "--json"]):
+            return False
+        if pcode != 0 or "cli-anything · Pm2" not in pout or "Goodbye!" not in pout:
+            return False
+        if bcode != 2 or bout != "" or berr != "Error: interactive mode is not available in this build. Run 'cli-anything-pm2 --help' for the commands.\n":
+            return False
+    return True
+
+def only_describe(python, blood):
+    """Python has no --describe and leaves 2 with its usage on stderr; Blood answers its own description."""
+    (plog, pfiles), (blog, bfiles) = python, blood
+    if len(plog) != 1 or len(blog) != 1 or pfiles != bfiles:
+        return False
+    (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = plog[0], blog[0]
+    if pargs != ["--describe"] or bargs != ["--describe"]:
+        return False
+    if pcode != 2 or pout != "" or "No such option: --describe" not in perr or "Usage: cli-anything-pm2" not in perr:
+        return False
+    if bcode != 0 or berr != "" or not bout.endswith("\n"):
+        return False
+    try:
+        answer = json.loads(bout)
+    except ValueError:
+        return False
+    return answer.get("mechanism") == "--describe" and answer.get("distribution") == "cli-anything-pm2" \
+        and [c["path"] for c in answer.get("commands", [])] == [
+            "lifecycle delete", "lifecycle restart", "lifecycle start", "lifecycle stop",
+            "logs flush", "logs view", "process describe", "process list", "process metrics",
+            "system save", "system startup", "system version",
+        ]
+
+def empty_flush(python, blood):
+    """Python's `if name:` reads `logs flush ""` as flushing every process; Blood refuses the empty name and flushes none.
+    The other flushes, `logs flush api` and `logs flush`, are the same on both sides, and nothing else differs."""
+    (plog, pfiles), (blog, bfiles) = python, blood
+    if len(plog) != 9 or len(blog) != 9 or not pfiles.keys() == bfiles.keys():
+        return False
+    refusal = "Error: logs flush needs a process name; run 'cli-anything-pm2 logs flush' without one to flush every process.\n"
+    # Steps: 0 = flush "" plain, 1 = its --json; 2-3 = flush " ", 4-5 = flush api, 6-7 = flush, 8 = save: the rest agree.
+    for i in range(9):
+        (pargs, pcode, pout, perr), (bargs, bcode, bout, berr) = plog[i], blog[i]
+        if pargs != bargs:
+            return False
+        if i in (0, 1):
+            flushed = "[OK] Flushed logs for all processes\n" if i == 0 else '{\n  "action": "flush",\n  "process": "all",'
+            if pcode != 0 or perr != "" or not pout.startswith(flushed):
+                return False
+            if bcode != 1 or bout != "" or berr != refusal:
+                return False
+        elif (pcode, pout, perr) != (bcode, bout, berr):
+            return False
+    # Python's dump.pm2 has the saved list after flushing; Blood's has it only if the last `logs flush` wrote it:
+    # both saved after `logs flush` (no name), so the files must be the same.
+    for name in sorted(pfiles):
+        if pfiles[name] != bfiles[name]:
+            return False
+    return True
+
 ACCEPTED = {
-    "interactive": "not ported",
-    "--describe": "Blood answers its own description; Python has no such option",
+    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", only_interactive),
+    "--describe": ("Blood answers its own description; Python has no such option", only_describe),
+    "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush),
 }

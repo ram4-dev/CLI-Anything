@@ -59,8 +59,6 @@ fn format_bytes(b: kit.Value) -> str fails { kit.Fail } {
     "${kit.fixed(val, 1)} ${units[i]}"
 }
 
-/// `max(0, x)` in Python: the float when it is greater than zero, else the int 0 (a NaN gives 0 too).
-fn floor_1000(x: f64) -> f64 { if x > 0.0 { py_floordiv(x, 1000.0) } else { 0.0 } }
 /// Python's float `//`: nan for a non-finite left side, floor of the quotient otherwise.
 fn py_floordiv(a: f64, b: f64) -> f64 { if !std.f64.is_finite(a) || !std.f64.is_finite(b) { 0.0 / 0.0 } else { std.f64.floor(a / b) } }
 /// Python's float `%`.
@@ -89,7 +87,10 @@ fn format_uptime(pm_uptime: kit.Value, now_ms: i64) -> str fails { kit.Fail } {
 /// The float path: `max(0, now_ms - pm_uptime) // 1000` and float division from there on, so `1e30` gives "0s"
 /// (its floor division is nan, and every comparison against it is false) while `-inf` gives "nand nanh".
 fn uptime_float(pm: f64, now_ms: i64) -> str {
-    let diff_s = floor_1000(now_ms.to_f64() - pm)
+    let raw = now_ms.to_f64() - pm
+    // `max(0, x)` is the int 0 when x isn't greater than zero, and 0 // 1000 is "0s"; a positive float divides as float.
+    if !(raw > 0.0) { return "0s" }
+    let diff_s = py_floordiv(raw, 1000.0)
     if diff_s < 60.0 { return "${kit.float_repr(diff_s)}s" }
     if diff_s < 3600.0 { return "${kit.float_repr(py_floordiv(diff_s, 60.0))}m ${kit.float_repr(py_mod(diff_s, 60.0))}s" }
     if diff_s < 86400.0 { return "${kit.float_repr(py_floordiv(diff_s, 3600.0))}h ${kit.float_repr(py_floordiv(py_mod(diff_s, 3600.0), 60.0))}m" }
@@ -164,7 +165,9 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let out = run(inv, js) catch {
         kit.Fail { kind, message } => return .Err(kit.Fail { kind, message }),
-        kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        // An exit code 1 is the one `sys.exit(1)` of `process describe`: its line goes out on stderr and a closed
+        // pipe still leaves 1 (a full disk 120), where Click's own usage errors leave 120.
+        kit.Exit { code, out, err } => if code == 1 && out.is_empty() { return .Ok(kit.Outcome.Done { code: report_one(err) }) } else { return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }) },
     }
     .Ok(kit.Outcome.Done { out })
 }
@@ -251,15 +254,19 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
         "lifecycle delete" => { let r = pm2_action("delete", inv.text("name"))?; let name = inv.text("name"); output(action_answer(r, "delete", kit.text(name), js), js)? },
         "logs view" => {
             let name = inv.text("name")
-            let lines = inv.int("lines")
-            let r = pm2_logs(name.clone(), lines)?
+            // The whole number as given: `--lines` has no range and Python hands the text it was given to pm2.
+            let lines = inv.args.at("lines").clone()
+            let r = pm2_logs(name.clone(), kit.show(lines.clone()))?
             let data = view_answer(r, name, lines, js)
             output(data, js)?
         },
         "logs flush" => {
-            // An empty name is no name, as Python's `if name:` reads it.
+            // Python reads `logs flush ""` as flushing every process' logs (`if name:`); here an empty name is refused.
             let text = inv.text("name")
-            let name: Option<str> = if text.is_empty() { .None } else { .Some(text) }
+            if inv.given.contains("name") && text.is_empty() {
+                fail kit.Exit { code: 1, err: "Error: logs flush needs a process name; run 'cli-anything-pm2 logs flush' without one to flush every process.\n" }
+            }
+            let name: Option<str> = if inv.given.contains("name") { .Some(text) } else { .None }
             let r = pm2_flush(name.clone())?
             output(flush_answer(r, name, js), js)?
         },
@@ -277,11 +284,12 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
 }
 
 /// `logs.view_logs`: the trimmed stdout, or stderr when stdout is empty; `(no log output)` when both are.
-fn view_answer(r: Answer, name: str, lines: i64, js: bool) -> kit.Value {
+fn view_answer(r: Answer, name: str, lines: kit.Value, js: bool) -> kit.Value {
+    let shown_lines = kit.show(lines.clone())
     if js {
         return kit.dict([
             ("process", kit.text(name)),
-            ("lines_requested", kit.int(lines)),
+            ("lines_requested", lines.clone()),
             ("success", kit.boolean(r.success)),
             ("stdout", kit.text(r.stdout)),
             ("stderr", kit.text(r.stderr)),
@@ -292,7 +300,7 @@ fn view_answer(r: Answer, name: str, lines: i64, js: bool) -> kit.Value {
         let shown = if text.is_empty() { kit.strip(r.stderr) } else { text }
         return kit.dict([
             ("success", kit.boolean(true)),
-            ("message", kit.text("Logs for '$name' (last $lines lines)")),
+            ("message", kit.text("Logs for '$name' (last $shown_lines lines)")),
             ("content", kit.text(if shown.is_empty() { "(no log output)".clone() } else { shown })),
         ])
     }
@@ -390,6 +398,13 @@ fn start_answer(r: Answer, script: str, name: Option<str>, js: bool) -> kit.Valu
         ("success", kit.boolean(r.success)),
         ("message", kit.text(if r.success { "Started '$shown'" } else { "Failed to start '$shown': ${kit.strip(r.stderr.clone())}" })),
     ])
+}
+
+/// Writes `err` like `click.echo(err=True)` before `sys.exit(1)` and answers the exit status: 1, or 120 when the
+/// write failed for anything but a closed pipe.
+fn report_one(err: str) -> u8 needs { std.sys.Stdio } {
+    kit.echo_err(err) catch { std.sys.IoError { kind, .. } => return if kind is .BrokenPipe { 1 } else { kit.write_code(kind, true) } }
+    1
 }
 
 pub fn main() -> u8 {

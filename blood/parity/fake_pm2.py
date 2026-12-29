@@ -42,7 +42,8 @@ if mode == "jlist":
     print(state_text())
     sys.exit(0)
 if mode == "--version" or mode == "-v":
-    print("5.4.2")
+    extra = [f"{k}={v}" for k, v in sorted(os.environ.items()) if k in ("PM2_CASE", "BLOOD_EXTRA", "BLOOD_FOO")]
+    print("5.4.2" + (" " + " ".join(extra) if extra else ""))
     sys.exit(0)
 if mode == "logs":
     name = args[1]
@@ -53,7 +54,9 @@ if mode == "logs":
         sys.exit(0)
     if name == "badlogs":
         fail("[PM2][ERROR] no such process")
-    print("".join(f"{name} log line {i} ñ\n" for i in range(max(0, lines))), end="")
+    # More than the stand-in cares to print: three lines and a note.
+    count = lines if 0 <= lines <= 50 else (0 if lines < 0 else 3)
+    print("".join(f"{name} log line {i} ñ\n" for i in range(count)), end="")
     sys.exit(0)
 if mode == "flush":
     target = args[1] if len(args) > 1 else "all"
