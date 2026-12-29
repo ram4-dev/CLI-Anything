@@ -4,18 +4,44 @@ namespace notebooklm
 
 struct RawRun { aborted: bool, status: std.sys.Exit, out: str, err: str }
 
-fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try std.sys.Signals.close(move w)
+fn close_watch(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move w {
+        .Some(x) => { let _ = try std.sys.Signals.close(move x) },
+        .None => {},
+    }
 }
 
-fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
-    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
-    got is .Some(.Int)
+fn interrupted(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match w {
+        .Some(x) => {
+            let got = std.sys.Signals.try_recv(x) catch { _ => .None }
+            got is .Some(.Int)
+        },
+        .None => false,
+    }
 }
 
 fn child_exited(pid: u32) -> bool needs { std.sys.ProcSys } {
     let got = std.sys.peek_child_exit(pid.to_i32()) catch { _ => return true }
     got is .Some(_)
+}
+
+/// Whether SIGINT was already ignored when the wrapper started: Python leaves it ignored, so there is no watchdog
+/// and the child inherits the ignore.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(2, old)
+    old == std.sys.SIG_IGN
+}
+
+/// Python's subprocess.communicate waits _sigint_wait_secs (0.25 s) on Ctrl-C for the child to exit before
+/// run() kills it.
+fn grace_raw(pid: u32) needs { std.sys.ProcSys, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 250_000_000
+    while std.sys.Clock.now() < until {
+        if child_exited(pid) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
 }
 
 fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
@@ -62,7 +88,11 @@ fn spawn_fail(e: std.sys.IoError, prog: str) -> kit.Fail {
 }
 
 fn run_child(move argv: Vec<std.bytes.Bytes>, prog: str) -> RawRun needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
-    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+    let watch: Option<std.sys.SignalWatcher> = if sigint_ignored() {
+        .None
+    } else {
+        .Some(std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) })
+    }
     let cmd = std.sys.RawCommand.new(move argv)
     cmd.env = .Some(std.sys.Env.snapshot())
     let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail kit.os_fail(e) } }
@@ -93,7 +123,7 @@ fn run_child(move argv: Vec<std.bytes.Bytes>, prog: str) -> RawRun needs { std.s
     }
     if !stopped && interrupted(watch) { stopped = true }
     if stopped {
-        // Python's subprocess.run kills the child when KeyboardInterrupt interrupts communicate, so no grace.
+        grace_raw(pid)
         std.sys.ReadPipeChild.abort(move child)
         std.sys.Fs.close_quiet(move err_fd)
         close_watch(move watch)

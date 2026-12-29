@@ -185,16 +185,18 @@ CASES.append(("raw arguments reach the program", [
 ]))
 CTRL_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
-def default_sigint():
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+mode = sys.argv[3] if len(sys.argv) > 3 else "default"
+cleanup = sys.argv[4] if len(sys.argv) > 4 else ""
+def init_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "ignore" else signal.SIG_DFL)
 marker, outname = sys.argv[1], sys.argv[2]
-proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+proc = subprocess.Popen([__RUN__, *__ARGS__], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=init_sigint)
 deadline = time.time() + 5
 while not Path(marker).exists() and time.time() < deadline:
     time.sleep(0.02)
 time.sleep(0.2)
 pid = int(Path(marker).read_text())
-os.kill(proc.pid, signal.SIGINT)
+os.killpg(proc.pid, signal.SIGINT)
 try:
     out, err = proc.communicate(timeout=5)
 except subprocess.TimeoutExpired:
@@ -214,7 +216,7 @@ if alive:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         alive = False
-Path(outname).write_text(f"rc={proc.returncode}\nout={out.decode('utf8','replace')!r}\nerr={err.decode('utf8','replace')!r}\nalive_child={alive}\n")
+Path(outname).write_text(f"rc={proc.returncode}\nout={out.decode('utf8','replace')!r}\nerr={err.decode('utf8','replace')!r}\nalive_child={alive}\ncleaned={Path(cleanup).exists() if cleanup else False}\n")
 try:
     Path(marker).unlink()
 except FileNotFoundError:
@@ -276,7 +278,11 @@ CASES.append(("ctrl-c aborts and kills the program", [
     fake(sleep=30, die_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started die.txt'),
     fake(sleep=30, ignore_sigint=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started ignore.txt'),
     fake(sleep=30, sigint_exit=0, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started exit0.txt'),
-    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned"), ("sh", f'"{sys.executable}" ctrl.py started clean.txt'),
+    fake(sleep=30, sigint_cleanup=0.1, marker="started", cleanup_marker="cleaned"), ("sh", f'"{sys.executable}" ctrl.py started clean.txt default cleaned'),
+]))
+CASES.append(("ctrl-c ignored at startup is not watched", [
+    ("write", "ctrl.py", CTRL),
+    fake(sleep=0.5, stdout="ok\n", marker="started"), ("sh", f'"{sys.executable}" ctrl.py started ignored.txt ignore'),
 ]))
 CASES.append(("ctrl-c with raw arguments", [
     ("write", "ctrl_raw.py", CTRL_RAW),

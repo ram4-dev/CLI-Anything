@@ -40,9 +40,11 @@ wrapped program unchanged.
 - As `subprocess.run(capture_output=True, text=True)`, the child inherits stdin, stdout is waited to EOF (a background
   process holding it open is awaited), and both streams are decoded as UTF-8 after stdout first; a cut or invalid
   byte is the command's `UnicodeDecodeError` with Python's words (parity case `broken output encoding`).
-- Ctrl-C: a watcher on SIGINT aborts the child at once, as Python's `subprocess.run` kills it when KeyboardInterrupt
-  interrupts `communicate`, and prints `\nAborted!\n` on stderr with exit 1 (parity cases `ctrl-c aborts and kills
-  the program`, `ctrl-c with raw arguments`, `ctrl-c after stdout closes`).
+- Ctrl-C: a watcher on SIGINT gives the child 0.25 s to exit, as Python's `subprocess.communicate` does on
+  KeyboardInterrupt, then kills it and prints `\nAborted!\n` on stderr with exit 1; if SIGINT was already ignored
+  when the wrapper started, it isn't watched and the child inherits the ignore (parity cases `ctrl-c aborts and kills
+  the program`, `ctrl-c ignored at startup is not watched`, `ctrl-c with raw arguments`, `ctrl-c after stdout
+  closes`). The case sends SIGINT to the whole process group, like a terminal.
 
 ## Defects kept for compatibility
 
