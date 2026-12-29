@@ -4,9 +4,10 @@
 # Adapters run in parallel, as many as the cores and the memory allow; JOBS overrides the cases each adapter runs at once.
 # ADAPTER_TIMEOUT (seconds, default 1800) stops an adapter that hangs; it ends FAILED with its name. The adapter runs
 # in its own process group: on a timeout, after 10 s, the whole group is killed, and its temporary folder (TMPDIR /
-# verify-adapter-NAME-*) is removed. A worker killed with kill -9 is noticed by the parent, which still kills what is
-# left of its group and removes its folder; if verify.sh itself is killed with kill -9, nothing can: the processes
-# and folders of its adapters stay.
+# verify-adapter-NAME-*) is removed. Ctrl-C, SIGTERM and SIGHUP to verify.sh (alone or its whole group) stop every
+# worker's group the same way and remove its folder. A worker killed with kill -9 is noticed by the parent, which
+# still kills what is left of its group and removes its folder; if verify.sh itself is killed with kill -9, nothing
+# can: the processes and folders of its adapters stay.
 set -euo pipefail
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"; cd "$(dirname "$0")"; . ./env.sh
 mode="${1:-}"
@@ -125,40 +126,135 @@ for n in "$@"; do [ -d "adapters/$n" ] || { echo "no adapter $n"; exit 2; }; don
 # One adapter at a time per slot, each in its own process group; when it passes ADAPTER_TIMEOUT the whole group gets
 # TERM and 10 s later KILL (exit 124 in dist/NAME.status). After the worker is gone, whatever is left of its group is
 # killed too, and its temporary folder is removed. Works the same with or without timeout(1).
-run_watched() {
-  n="$1"
-  local adir; adir="$(mktemp -d "$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || echo "${TMPDIR:-/tmp}")/verify-adapter-$n-XXXXXX")"
-  set -m
-  "$BASH" "$self" __adapter "$n" "$inner" "$adir" &
-  local pid=$!
-  set +m
-  local deadline=$(( $(date +%s) + ADAPTER_TIMEOUT )) rc=0 timedout=0
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      timedout=1
-      kill -TERM -- "-$pid" 2>/dev/null || true
-      local grace=$(( $(date +%s) + 10 ))
-      while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$grace" ]; do sleep 0.2; done
-      kill -KILL -- "-$pid" 2>/dev/null || true
-      break
-    fi
-    sleep 0.2
-  done
-  [ "$timedout" = 1 ] || wait "$pid" || rc=$?
-  # What is left of the group (children of a killed worker, a hung parity): TERM, a moment, KILL. Not our own group.
-  if kill -0 -- "-$pid" 2>/dev/null; then
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    local i=0; while kill -0 -- "-$pid" 2>/dev/null && [ "$i" -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
-    kill -KILL -- "-$pid" 2>/dev/null || true
-  fi
-  wait "$pid" 2>/dev/null || true
-  case "$adir" in */verify-adapter-*) [ -n "$adir" ] && rm -rf "$adir" ;; esac
-  if [ "$timedout" = 1 ]; then echo 124 > "dist/$n.status"; else echo "$rc" > "dist/$n.status"; fi
+tmp_root="$(python3 "$PWD/tools/tmpdir.py" 2>/dev/null || true)"
+[ -n "$tmp_root" ] || tmp_root="${TMPDIR:-/tmp}"
+case "$tmp_root" in /*) ;; *) tmp_root="$PWD/$tmp_root" ;; esac
+if [ ! -d "$tmp_root" ]; then mkdir -p "$tmp_root" 2>/dev/null || true; fi
+if [ -d "$tmp_root" ]; then tmp_root="$(cd "$tmp_root" && pwd -P)"; else echo "can't use temporary folder $tmp_root" >&2; exit 1; fi
+
+remove_adir() {
+  local d="${1:-}"
+  case "$d" in
+    '') echo "refusing to remove an empty temporary folder path" >&2 ;;
+    "$tmp_root"/verify-adapter-*)
+      if [ -L "$d" ]; then echo "refusing to remove symlink $d" >&2
+      elif [ -d "$d" ]; then rm -rf -- "$d" || echo "could not remove temporary folder $d" >&2
+      fi ;;
+    *) echo "refusing to remove $d: not inside $tmp_root" >&2 ;;
+  esac
 }
+
+# Stop one adapter's process group (the pid is the worker this run started) and wait for the group to go.
+terminate_group() {
+  local pid="$1" ticks="${2:-25}" i=0
+  [ -n "$pid" ] || return 0
+  if ! kill -0 -- "-$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null || true
+    return 0
+  fi
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  while [ "$i" -lt "$ticks" ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" 2>/dev/null || true
+      if ! kill -0 -- "-$pid" 2>/dev/null; then return 0; fi
+    fi
+    sleep 0.2; i=$((i + 1))
+  done
+  if kill -0 -- "-$pid" 2>/dev/null; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
+  wait "$pid" 2>/dev/null || true
+  i=0
+  while kill -0 -- "-$pid" 2>/dev/null && [ "$i" -lt 25 ]; do
+    wait "$pid" 2>/dev/null || true
+    if kill -0 -- "-$pid" 2>/dev/null; then sleep 0.2; i=$((i + 1)); fi
+  done
+}
+
+slot_n=(); slot_pid=(); slot_adir=(); slot_deadline=()
+for ((s = 0; s < outer; s++)); do
+  slot_n[$s]=""; slot_pid[$s]=""; slot_adir[$s]=""; slot_deadline[$s]=0
+done
+cleaning=0
+cleanup_active() {
+  local ticks="$1" s pid adir
+  for ((s = 0; s < outer; s++)); do
+    pid="${slot_pid[$s]:-}"; adir="${slot_adir[$s]:-}"
+    if [ -n "$pid" ]; then
+      terminate_group "$pid" "$ticks"
+      wait "$pid" 2>/dev/null || true
+    fi
+    if [ -n "$adir" ]; then remove_adir "$adir"; fi
+    slot_n[$s]=""; slot_pid[$s]=""; slot_adir[$s]=""; slot_deadline[$s]=0
+  done
+}
+on_signal() {
+  local sig="$1" code="$2"
+  if [ "$cleaning" = 1 ]; then return 0; fi
+  cleaning=1
+  trap '' INT TERM HUP
+  set +e
+  cleanup_active 10
+  echo "verify.sh: $sig, stopped its adapters and removed their folders" >&2
+  exit "$code"
+}
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  if [ "$cleaning" = 1 ]; then exit "$rc"; fi
+  cleaning=1
+  trap '' INT TERM HUP
+  set +e
+  cleanup_active 25
+  exit "$rc"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
+trap 'on_exit' EXIT
+
 for n in "$@"; do
-  while [ "$(jobs -pr | wc -l)" -ge "$outer" ]; do sleep 0.2; done
-  rm -f "dist/$n.fail" "dist/$n.status"
-  run_watched "$n" &
+  rm -f "dist/$n.fail" "dist/$n.status" "dist/$n.log"
+done
+names=("$@")
+next=0
+while :; do
+  for ((s = 0; s < outer; s++)); do
+    if [ -z "${slot_pid[$s]:-}" ] && [ "$next" -lt "${#names[@]}" ]; then
+      n="${names[$next]}"; next=$((next + 1))
+      adir="$(mktemp -d "$tmp_root/verify-adapter-$n-XXXXXX")"
+      adir="$(cd "$adir" && pwd -P)"
+      set -m
+      "$BASH" "$self" __adapter "$n" "$inner" "$adir" &
+      pid=$!
+      set +m
+      slot_n[$s]="$n"; slot_pid[$s]="$pid"; slot_adir[$s]="$adir"
+      slot_deadline[$s]=$(( $(date +%s) + ADAPTER_TIMEOUT ))
+    fi
+  done
+  for ((s = 0; s < outer; s++)); do
+    pid="${slot_pid[$s]:-}"
+    [ -n "$pid" ] || continue
+    n="${slot_n[$s]}"; adir="${slot_adir[$s]}"
+    if [ "$(date +%s)" -ge "${slot_deadline[$s]}" ]; then
+      terminate_group "$pid" 50
+      wait "$pid" 2>/dev/null || true
+      remove_adir "$adir"
+      echo 124 > "dist/$n.status"
+      slot_n[$s]=""; slot_pid[$s]=""; slot_adir[$s]=""; slot_deadline[$s]=0
+    elif ! kill -0 "$pid" 2>/dev/null; then
+      rc=0; wait "$pid" || rc=$?
+      terminate_group "$pid" 25
+      remove_adir "$adir"
+      echo "$rc" > "dist/$n.status"
+      slot_n[$s]=""; slot_pid[$s]=""; slot_adir[$s]=""; slot_deadline[$s]=0
+    fi
+  done
+  any=0
+  if [ "$next" -lt "${#names[@]}" ]; then any=1; fi
+  for ((s = 0; s < outer; s++)); do
+    if [ -n "${slot_pid[$s]:-}" ]; then any=1; fi
+  done
+  if [ "$any" = 0 ]; then break; fi
+  sleep 0.2
 done
 wait || true
 for n in "$@"; do
