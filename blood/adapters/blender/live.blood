@@ -21,9 +21,9 @@ fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.F
     source.set("recipe", kit.text(recipe))
     "$base/blender/live/${kit.slug(name)}-${kit.fingerprint(source)[7..15]}-${kit.slug(recipe)}"
 }
-/// The folder live sessions must stay inside, matching `kit.bundle_anchor`.
+/// The folder live sessions must stay inside, matching `kit.bundle_anchor`; empty when `--root-dir` chooses the folder.
 fn live_anchor(s: Session, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
-    if root is .Some(r) { return kit.resolve(r) }
+    if root is .Some(_) { return "" }
     if s.file() is .Some(f) { return kit.resolve("${kit.parent(kit.resolve(f))}/.cli-anything") }
     kit.resolve("${std.sys.Env.var("HOME") ?? ""}/.cli-anything")
 }

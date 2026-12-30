@@ -47,10 +47,11 @@ fn previews_dir(project: Option<str>, root: Option<str>) -> str needs { std.sys.
 pub fn bundle_root(software: str, recipe: str, project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     "${previews_dir(project, root)}/${slug(software)}/${slug(recipe)}"
 }
-/// The folder previews must stay inside: the resolved `root`, `.cli-anything` beside the project, or the one in the home.
-/// Links in this folder itself are followed; links below it must not lead outside.
+/// The folder previews must stay inside: `.cli-anything` beside the project, or the one in the home. Links in this
+/// folder itself are followed; links below it must not lead outside. Empty when `--root-dir` chooses the folder: its
+/// own links and links inside it are followed.
 pub fn bundle_anchor(project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
-    if root is .Some(r) { return resolve(r) }
+    if root is .Some(_) { return "" }
     if project is .Some(p) { return resolve("${parent(resolve(p))}/.cli-anything") }
     resolve("${std.sys.Env.var("HOME") ?? ""}/.cli-anything")
 }

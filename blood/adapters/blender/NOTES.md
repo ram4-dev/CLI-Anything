@@ -20,7 +20,7 @@
 | a trajectory whose `steps` is a list of items that aren't objects (e.g. `[1,2]`) | `status`, `stop` and `push` fail with `AttributeError` (`'int' object has no attribute 'get'`); `start` appends the next step and succeeds | `status` and `stop` respond (summary omitted); `push` fails with `AttributeError` like Python and leaves the file; `start` appends the next step and succeeds |
 | `preview latest` with two bundles in the same second and different keys | `sorted(rglob)` orders the names lexicographically | equal ordering for different keys; `_10` sorts after `_9` for the same key, which Python's lexicographic order gets wrong |
 
-Session files and trajectories the harness owns are replaced whole: a link in place of one is replaced and the file it points at is left untouched. Links in `--root-dir`, the project folder or `.cli-anything` itself are followed; a folder link below them that leads outside is refused with `PermissionError`.
+Session files and trajectories the harness owns are replaced whole: a link in place of one is replaced and the file it points at is left untouched. A link in the project folder or `.cli-anything` itself is followed; a folder link below `.cli-anything` that leads outside is refused with `PermissionError`. With `--root-dir`, links inside it are followed.
 
 ## Numbers read from files and options
 

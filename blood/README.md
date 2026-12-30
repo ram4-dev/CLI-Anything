@@ -40,8 +40,9 @@ give new files mode 0666 narrowed by the umask; a file with no read permission b
 replaced. When the folder won't take a new file (a writable file in a read-only folder) or the target isn't a regular
 file, they write in place instead of replacing whole, which is not atomic. `kit.write_new` holds the rules for a file
 the person names, including following a link chain to 40 hops (`ELOOP`). `kit.within`/`kit.stay_inside` guard preview
-folders: links in `--root-dir`, the project folder or `.cli-anything` itself are followed, but a link below them that
-leads outside is refused with `PermissionError` before making folders or writing.
+folders: a link in the project folder or `.cli-anything` itself is followed, but a link below `.cli-anything` that leads
+outside is refused with `PermissionError` before making folders or writing. With `--root-dir`, its own links and links
+inside it are followed as before.
 Replacing a file whole breaks its hard links, makes the new file belong to the current user and group, and keeps only the 0777 permission bits (the setgid bit is lost).
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
