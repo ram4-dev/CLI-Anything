@@ -34,9 +34,9 @@ On macOS `ps` joins the arguments with spaces and prints them through `strvis(VI
 around it; Blender's `publish` does, OpenScreen's `capture` doesn't. Files the tool owns (`session.json`, trajectories,
 `manifest.json`, `summary.json`, `poller.log` and OpenScreen session records) are read with `kit.read_owned`: a final
 link, in a chain or broken, counts as absent. On write they use `kit.write_owned`/`kit.open_owned`: a regular file is
-replaced whole keeping its mode, a final link is replaced by an own file and its target is left untouched. Folder
-links anywhere (the project folder, `.cli-anything`, `previews`, `--root-dir`, a session folder or any subfolder) are
-followed at every level. `kit.save_project` writes a project file the person names: it makes the parent folders and
+replaced whole keeping its mode, a final link is replaced by an own file and its target is left untouched. The project
+folder, `.cli-anything`, `previews`, `--root-dir` and a session folder may be links or lie behind one; when looking for
+preview bundles, a subfolder that is a link is not entered. `kit.save_project` writes a project file the person names: it makes the parent folders and
 follows a final link, writing through it. Both refuse a read-only regular file with `PermissionError`, a folder with
 `IsADirectoryError`, leave the file untouched when they fail, and give new files mode 0666 narrowed by the umask; a
 file with no read permission but write permission (0200) is replaced. When the folder won't take a new file (a writable

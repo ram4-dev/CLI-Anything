@@ -14,7 +14,7 @@
 | a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
 | plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
-Trajectories, bundle files and session records the harness owns are read without following a final link: a direct, chained or broken link counts as absent. On write they are replaced whole and a final link becomes an own file, leaving its target untouched. Folder links in the project folder, `.cli-anything`, `previews`, `--root-dir` or any subfolder are followed at every level.
+Trajectories, bundle files and session records the harness owns are read without following a final link: a direct, chained or broken link counts as absent. On write they are replaced whole and a final link becomes an own file, leaving its target untouched. The project folder, `.cli-anything`, `previews`, `--root-dir` and a session folder may be links or lie behind one; preview searches don't descend into a subfolder that is a link.
 
 ### Error names
 
