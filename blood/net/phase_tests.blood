@@ -22,6 +22,8 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-connect" }, http.RequestError.Timeout { phase: .Connect })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-header" }, http.RequestError.Timeout { phase: .Header })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/reset-small" }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/handshake-cut" }, http.RequestError.Transport { detail: "socket error during TLS handshake".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/cancel" }, http.RequestError.Cancelled)
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/cut-head" }, http.RequestError.BodyRead { detail: "connection ended before reply completed".clone() })
         http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/reset-big" }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
 
@@ -31,6 +33,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
                 assert !f.timed_out
                 assert f.detail == "cannot resolve example.test: no such host"
                 assert f.url == "http://example.test/dns"
+                assert !f.maybe_sent && f.hop == 0u32
                 assert f.as_error() is .Connect { .. }
             },
             .Ok(_) => assert false,
@@ -39,6 +42,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => {
                 assert f.phase is .Connect
                 assert f.detail == "Connection refused"
+                assert !f.maybe_sent && f.hop == 0u32
                 match f.as_error() {
                     .Connect { detail } => assert detail == "Connection refused",
                     _ => assert false,
@@ -50,6 +54,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => {
                 assert f.phase is .Tls
                 assert f.detail.contains("tls handshake")
+                assert !f.maybe_sent && f.hop == 0u32
             },
             .Ok(_) => assert false,
         }
@@ -68,9 +73,25 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             },
             .Ok(_) => assert false,
         }
-        // An https connect timeout in pkg/http is the TLS handshake when the server does not answer it.
+        // pkg/http reports a TCP connect timeout and a TLS handshake timeout as Timeout.Connect.
         match try_send(Request { method: "GET".clone(), url: "https://example.test/timeout-connect".clone() }) {
-            .Err(f) => assert f.phase is .Tls && f.timed_out,
+            .Err(f) => assert f.phase is .Connect && f.timed_out && !f.maybe_sent,
+            .Ok(_) => assert false,
+        }
+        // A transport drop during the TLS handshake is still before the wire.
+        match try_send(Request { method: "GET".clone(), url: "https://example.test/handshake-cut".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Tls && !f.maybe_sent && f.hop == 0u32
+                assert f.as_error() is .Other { .. }
+            },
+            .Ok(_) => assert false,
+        }
+        // A cancellation may have sent the request; it has its own phase.
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/cancel".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Cancelled && f.maybe_sent && f.hop == 0u32
+                match f.as_error() { .Other { detail } => assert detail == "cancelled", _ => assert false }
+            },
             .Ok(_) => assert false,
         }
         match try_send(Request { method: "GET".clone(), url: "http://example.test/reset-small".clone() }) {
@@ -101,7 +122,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => assert f.phase is .Send,
             .Ok(_) => assert false,
         }
-        assert http.ClientStubCtrl.request_count() == 9u64
+        assert http.ClientStubCtrl.request_count() == 11u64
     }
 }
 
@@ -115,6 +136,7 @@ test "phase: a redirect error names the server spoken to, and a POST is never re
             .Err(f) => {
                 assert f.phase is .Connect
                 assert f.url == "http://second.test:8080/fail"
+                assert f.hop == 1u32 && f.maybe_sent
             },
             .Ok(_) => assert false,
         }
@@ -123,7 +145,7 @@ test "phase: a redirect error names the server spoken to, and a POST is never re
         http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/action".clone() }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
         let keys: Vec<(str, str)> = []
         match try_send(Request { method: "POST".clone(), url: "http://first.test/action".clone(), headers: keys, body: Option.Some("do it".clone()) }) {
-            .Err(f) => assert f.phase is .Response,
+            .Err(f) => assert f.phase is .Response && f.hop == 0u32 && f.maybe_sent,
             .Ok(_) => assert false,
         }
         assert http.ClientStubCtrl.request_count() == 1u64
@@ -192,6 +214,7 @@ test "phase: a weird status line, cut headers and a cut body arrive with detail"
             match res {
                 .Err(f) => {
                     assert f.phase is .Body
+                    assert f.hop == 0u32 && f.maybe_sent
                     assert f.bytes_read == 5u64 && f.expected_bytes == 100u64
                     assert f.detail.contains("IncompleteRead(5 bytes read, 95 more expected)")
                     match f.as_error() {
@@ -252,5 +275,26 @@ test "phase: body cut and body timeout keep the counts and the old detail" {
         }
         std.test.TempDir.close_quiet(move tdir)
         assert dl_ok
+    }
+}
+
+test "phase: a failure before the first request keeps its cleaned URL and maybe_sent false" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        match try_send(Request { method: "BREW".clone(), url: "http://user:secret@example.test/path?q=1".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Prepare
+                assert f.hop == 0u32 && !f.maybe_sent
+                assert f.url == "http://example.test/path?q=1"
+                assert !f.detail.contains("secret")
+            },
+            .Ok(_) => assert false,
+        }
+        match try_download(Request { method: "BREW".clone(), url: "http://user:secret@example.test/file".clone() }, "/nonexistent-net-test/out") {
+            .Err(f) => {
+                assert f.phase is .Prepare && f.url == "http://example.test/file" && !f.maybe_sent
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }

@@ -1,0 +1,459 @@
+/// Loopback servers and TLS fixtures for net's failure tests.
+namespace net
+
+@derive(Copy)
+priv enum PlainScript {
+    RedirectClosed { status: u16 },
+    InvalidLocation,
+    Loop,
+    Hold,
+    OkBody,
+    CutBody,
+    ChunkedCut,
+    StalledBody,
+}
+
+@derive(Copy)
+priv enum TlsScript {
+    CutAfterPost,
+    CutAfterHead,
+}
+
+@derive(Copy)
+priv enum Op {
+    Send,
+    Download,
+    Stream,
+}
+
+struct Attempt {
+    reply: Option<Reply>,
+    failure: Option<Failure>,
+    made: bool,
+}
+
+struct Certs {
+    root_pem: str,
+    chain_pem: str,
+    key_pem: str,
+}
+
+struct CaseOut {
+    attempt: Attempt,
+    count: u64,
+    bodies: u64,
+    flag: u64,
+}
+
+priv fn test_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn test_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 2_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn make_certs() -> Certs fails { tls.CertWriteError } {
+    let root: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "net failure test root",
+        key: test_key(1),
+        serial: test_serial(0),
+        validity: test_validity(),
+    })?
+    let leaf: Vec<u8> = tls.cert_leaf_p256("127.0.0.1", test_validity(), root.view_of(), test_key(1), test_key(2), test_serial(1))?
+    let chain: Vec<u8> = tls.cert_pem(leaf.view_of())
+    let root_pem: Vec<u8> = tls.cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem: Vec<u8> = tls.p256_pkcs8_pem(test_key(2))?
+    Certs {
+        root_pem: std.text.from_utf8_lossy(root_pem.view_of()),
+        chain_pem: std.text.from_utf8_lossy(chain.view_of()),
+        key_pem: std.text.from_utf8_lossy(key_pem.view_of()),
+    }
+}
+
+priv layer NetTestRoots(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(pem)
+        std.sys.RootSource.Pem { bytes }
+    }
+}
+
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })? 
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn header_of(head: str, name: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(head)
+    let needle: str = "\r\n${std.text.ascii_lower_str(name)}:"
+    let pos = lower.find(needle) catch { std.NotFound { .. } => return Option.None }
+    let from: u64 = pos + needle.len
+    let rest: str = lower[from..lower.len].clone()
+    let tail = rest.find("\r\n") catch { std.NotFound { .. } => rest.len }
+    Option.Some(std.text.trim(head[from..from + tail].clone()))
+}
+
+priv fn request_path(head: str) -> str {
+    let eol = head.find("\r\n") catch { std.NotFound { .. } => return "/" }
+    let line: str = head[0..eol].clone()
+    let first = line.find(" ") catch { std.NotFound { .. } => return "/" }
+    let rest: str = line[first + 1u64..line.len].clone()
+    let second = rest.find(" ") catch { std.NotFound { .. } => return rest }
+    rest[0..second].clone()
+}
+
+priv fn content_length_of(head: str) -> u64 {
+    match header_of(head, "Content-Length") {
+        .Some(v) => std.num.parse_u64(v) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn read_plain_request(peer: std.os.Fd) -> (str, u64) needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_len: u64 = 0u64
+    let cl: u64 = 0u64
+    let head: str = ""
+    while true {
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        let found: Option<u64> = try { Option.Some(text.find("\r\n\r\n")?) } catch { std.NotFound { .. } => Option.None }
+        if found is .Some(pos) {
+            head_len = pos + 4u64
+            cl = content_length_of(text[0..pos].clone())
+            head = std.text.from_utf8_lossy(buf.view_of()[0..head_len])
+            break
+        }
+        let got: u64 = std.sys.Net.recv_upto(peer, mut buf, 65_536u64) catch { _ => break }
+        if got == 0u64 { break }
+    }
+    if head.is_empty() { return (head, 0u64) }
+    while buf.len() < head_len + cl {
+        let got: u64 = std.sys.Net.recv_upto(peer, mut buf, 65_536u64) catch { _ => break }
+        if got == 0u64 { break }
+    }
+    let body: u64 = if buf.len() > head_len { buf.len() - head_len } else { 0u64 }
+    (head, body)
+}
+
+priv fn http_reply(status_line: str, extra: str, body: str) -> str {
+    let out: str = "HTTP/1.1 $status_line\r\n"
+    out.push(extra)
+    out.push("Content-Length: ${body.len}\r\nConnection: close\r\n\r\n")
+    out.push(body)
+    out
+}
+
+priv fn wait_peer_close(peer: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(peer, true) catch { _ => return }
+    let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let got: u64 = std.sys.Net.recv_upto(peer, mut sink, 4096u64) catch { _ => { std.sys.Clock.sleep(std.time.millis(1)); continue } }
+        if got == 0u64 { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn serve_plain(
+    listener: std.os.Fd,
+    script: PlainScript,
+    requests: u64,
+    count: std.sync.Atomic<u64>,
+    bodies: std.sync.Atomic<u64>,
+    flag: std.sync.Atomic<u64>,
+    closed: u16,
+) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..requests {
+        let peer = std.sys.Net.accept(listener) catch { _ => return }
+        let (head, body_len): (str, u64) = read_plain_request(peer)
+        if head.is_empty() { std.sys.Net.close_quiet(move peer); continue }
+        let _ = count.fetch_add(1u64, std.sync.Ordering.Release)
+        let _ = bodies.fetch_add(body_len, std.sync.Ordering.Release)
+        match script {
+            PlainScript.RedirectClosed { status } => {
+                let code: str = match status {
+                    303u16 => "303 See Other",
+                    302u16 => "302 Found",
+                    307u16 => "307 Temporary Redirect",
+                    308u16 => "308 Permanent Redirect",
+                    _ => "302 Found",
+                }
+                let out: str = http_reply(code, "Location: http://127.0.0.1:$closed/x\r\n", "")
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.InvalidLocation => {
+                let out: str = http_reply("302 Found", "Location: http://\r\n", "")
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.Loop => {
+                let out: str = http_reply("307 Temporary Redirect", "Location: /loop\r\n", "")
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.Hold => {
+                flag.store(1u64, std.sync.Ordering.Release)
+                wait_peer_close(peer)
+            },
+            PlainScript.OkBody => {
+                let out: str = http_reply("200 OK", "Content-Type: text/plain\r\n", "hello")
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.CutBody => {
+                let out: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello"
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.ChunkedCut => {
+                let out: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n10\r\nabc"
+                std.sys.Net.send(peer, out) catch { _ => () }
+            },
+            PlainScript.StalledBody => {
+                let out: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhi"
+                std.sys.Net.send(peer, out) catch { _ => () }
+                wait_peer_close(peer)
+            },
+        }
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+priv fn tls_read_request(move s: tls.io.Stream) -> (tls.io.Stream, str, u64) needs { std.sys.Net, std.sys.Clock } {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head: str = ""
+    let body: u64 = 0u64
+    let ended: bool = false
+    let cur: tls.io.Stream = loop (cur: tls.io.Stream = s, left: u64 = 10_000u64) {
+        let text: str = std.text.from_utf8_lossy(plain.view_of())
+        let found: Option<u64> = try { Option.Some(text.find("\r\n\r\n")?) } catch { std.NotFound { .. } => Option.None }
+        if found is .Some(pos) {
+            let head_len: u64 = pos + 4u64
+            let cl: u64 = content_length_of(text[0..pos].clone())
+            if plain.len() >= head_len + cl {
+                head = std.text.from_utf8_lossy(plain.view_of()[0..head_len])
+                body = if plain.len() > head_len { plain.len() - head_len } else { 0u64 }
+                break cur
+            }
+        }
+        if left == 0u64 { break cur }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        match flow {
+            .Moved { .. } => continue(next, left - 1u64),
+            .Blocked => { std.sys.Clock.sleep(std.time.millis(1)); continue(next, left - 1u64) },
+            .Ended | .Failed { .. } => { ended = true; break next },
+        }
+    }
+    let _ = ended
+    (cur, head, body)
+}
+
+priv fn serve_tls_one(
+    listener: std.os.Fd,
+    certs: Certs,
+    script: TlsScript,
+    count: std.sync.Atomic<u64>,
+    bodies: std.sync.Atomic<u64>,
+    flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let peer = std.sys.Net.accept(listener) catch { _ => return }
+    std.sys.Net.set_nonblocking(peer, true) catch { _ => { std.sys.Net.close_quiet(move peer); return } }
+    let identity = tls.ServerIdentity.from_pem(certs.chain_pem, certs.key_pem, ["localhost"]) catch {
+        _ => { std.sys.Net.close_quiet(move peer); return }
+    }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0u64), alpn: ["http/1.1"] }) catch {
+        _ => { std.sys.Net.close_quiet(move peer); return }
+    }
+    let hs = tls.io.Handshake.server_manual(server, move peer, [9u8; 32])
+    server.close()
+    let opened: Option<tls.io.Stream> = try {
+        let got: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs, left: u64 = 10_000u64) {
+            if left == 0u64 { cur.close(); break Option.None }
+            match cur.advance()? {
+                .Open(st) => break Option.Some(st),
+                .Waiting(next) => { std.sys.Clock.sleep(std.time.millis(1)); continue(next, left - 1u64) },
+            }
+        }
+        got
+    } catch { _ => Option.None }
+    match opened {
+        .Some(st) => {
+            let (cur, head, body_len): (tls.io.Stream, str, u64) = tls_read_request(move st)
+            if head.is_empty() { cur.close(); return }
+            let _ = count.fetch_add(1u64, std.sync.Ordering.Release)
+            let _ = bodies.fetch_add(body_len, std.sync.Ordering.Release)
+            flag.store(1u64, std.sync.Ordering.Release)
+            match script {
+                TlsScript.CutAfterPost => {
+                    let fd = cur.into_fd()
+                    std.sys.Net.close_quiet(fd)
+                },
+                TlsScript.CutAfterHead => {
+                    let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello")
+                    let _ = flow
+                    let fd = next.into_fd()
+                    std.sys.Net.close_quiet(fd)
+                },
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn call_op(op: Op, r: Request, path: str, use_session: bool) -> Attempt needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let s: Option<Session> = Option.None
+    if use_session {
+        let made: Session = Session.new() catch { _ => return Attempt { reply: Option.None, failure: Option.None, made: false } }
+        s = Option.Some(move made)
+    }
+    let res: Result<Reply, Failure> = match op {
+        Op.Send => if use_session {
+            let sess: Session = match move s { .Some(v) => v, .None => return Attempt { reply: Option.None, failure: Option.None, made: false } }
+            Session.try_send(mut sess, r)
+        } else { try_send(r) },
+        Op.Download => if use_session {
+            let sess: Session = match move s { .Some(v) => v, .None => return Attempt { reply: Option.None, failure: Option.None, made: false } }
+            Session.try_download(mut sess, r, path)
+        } else { try_download(r, path) },
+        Op.Stream => if use_session {
+            let sess: Session = match move s { .Some(v) => v, .None => return Attempt { reply: Option.None, failure: Option.None, made: false } }
+            Session.try_stream_lines(mut sess, r, { line => { let _ = line; true } })
+        } else { try_stream_lines(r, { line => { let _ = line; true } }) },
+    }
+    match res {
+        .Ok(v) => Attempt { reply: Option.Some(v), failure: Option.None, made: true },
+        .Err(f) => Attempt { reply: Option.None, failure: Option.Some(f), made: true },
+    }
+}
+
+priv fn run_cancel_on(
+    op: Op,
+    method: str,
+    suffix: str,
+    body: Option<str>,
+    timeout_ms: u64,
+    download_path: str,
+    use_session: bool,
+) -> CaseOut needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })? 
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let bodies: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let attempt: Attempt = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let srv = fork { serve_plain(listener, PlainScript.Hold, 1u64, count, bodies, flag, 0u16) }
+        let canceler = fork {
+            for _ in 0..2000u64 {
+                if flag.load(std.sync.Ordering.Acquire) != 0u64 {
+                    tok.cancel()
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        let r = Request {
+            method: method.clone(),
+            url: "http://127.0.0.1:$port$suffix",
+            body: body.clone(),
+            timeout_ms,
+        }
+        let got: Attempt = call_op(op, r, download_path, use_session)
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        let _ = std.tasks.Task.join_ok<()>(move srv)
+        got
+    }
+    CaseOut {
+        attempt,
+        count: count.load(std.sync.Ordering.Acquire),
+        bodies: bodies.load(std.sync.Ordering.Acquire),
+        flag: flag.load(std.sync.Ordering.Acquire),
+    }
+}
+
+priv fn run_plain_on(
+    script: PlainScript,
+    expected: u64,
+    closed: u16,
+    op: Op,
+    method: str,
+    suffix: str,
+    body: Option<str>,
+    timeout_ms: u64,
+    download_path: str,
+    use_session: bool,
+) -> CaseOut needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })? 
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let bodies: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let attempt: Attempt = scope {
+        let srv = fork { serve_plain(listener, script, expected, count, bodies, flag, closed) }
+        let r = Request {
+            method: method.clone(),
+            url: "http://127.0.0.1:$port$suffix",
+            body: body.clone(),
+            timeout_ms,
+        }
+        let got: Attempt = call_op(op, r, download_path, use_session)
+        let _ = std.tasks.Task.join_ok<()>(move srv)
+        got
+    }
+    CaseOut {
+        attempt,
+        count: count.load(std.sync.Ordering.Acquire),
+        bodies: bodies.load(std.sync.Ordering.Acquire),
+        flag: flag.load(std.sync.Ordering.Acquire),
+    }
+}
+
+priv fn run_tls_on(
+    certs: Certs,
+    script: TlsScript,
+    op: Op,
+    method: str,
+    suffix: str,
+    body: Option<str>,
+    timeout_ms: u64,
+    download_path: str,
+    use_session: bool,
+) -> CaseOut needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })? 
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let bodies: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let attempt: Attempt = scope {
+        let srv = fork { serve_tls_one(listener, certs, script, count, bodies, flag) }
+        let r = Request {
+            method: method.clone(),
+            url: "https://127.0.0.1:$port$suffix",
+            body: body.clone(),
+            timeout_ms,
+        }
+        let got: Attempt = call_op(op, r, download_path, use_session)
+        let _ = std.tasks.Task.join_ok<()>(move srv)
+        got
+    }
+    CaseOut {
+        attempt,
+        count: count.load(std.sync.Ordering.Acquire),
+        bodies: bodies.load(std.sync.Ordering.Acquire),
+        flag: flag.load(std.sync.Ordering.Acquire),
+    }
+}

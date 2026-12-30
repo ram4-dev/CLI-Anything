@@ -1,0 +1,258 @@
+namespace net
+
+@derive(Copy)
+priv enum ClientKind {
+    ReactorKind,
+    FetchKind,
+}
+
+priv fn suite(certs: Certs, use_session: bool, kind: ClientKind) -> () needs {
+    http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    // A POST that redirects to a closed port: the first server received the POST and its body.
+    let statuses: Vec<u16> = [303u16, 302u16, 307u16, 308u16]
+    for status in statuses {
+        let closed: u16 = closed_port()?
+        let ops: Vec<Op> = [Op.Send, Op.Download, Op.Stream]
+        for op in ops {
+            let out: CaseOut = run_plain_on(
+                PlainScript.RedirectClosed { status }, 1u64, closed, op, "POST", "/go",
+                Option.Some("payload".clone()), 5000u64, "", use_session,
+            )?
+            assert out.attempt.made
+            assert out.count == 1u64 && out.bodies == 7u64
+            match out.attempt.reply { .None => (), .Some(_) => assert false }
+            match out.attempt.failure {
+                .Some(f) => {
+                    assert f.maybe_sent
+                    assert f.hop == 1u32
+                    assert f.phase is .Connect
+                    assert f.url == "http://127.0.0.1:$closed/x"
+                },
+                .None => assert false,
+            }
+        }
+    }
+
+    // A redirect with an invalid Location: the first server received the POST.
+    {
+        let out: CaseOut = run_plain_on(
+            PlainScript.InvalidLocation, 1u64, 0u16, Op.Send, "POST", "/go",
+            Option.Some("payload".clone()), 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 7u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                assert f.phase is .Response
+                assert f.detail.contains("invalid redirect")
+            },
+            .None => assert false,
+        }
+    }
+
+    // A 307 loop sends 31 POSTs (30 redirects followed) before failing.
+    {
+        let out: CaseOut = run_plain_on(
+            PlainScript.Loop, 31u64, 0u16, Op.Send, "POST", "/loop",
+            Option.Some("payload".clone()), 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 31u64 && out.bodies == 217u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 30u32
+                assert f.phase is .Response
+                assert f.detail == "Exceeded 30 redirects."
+            },
+            .None => assert false,
+        }
+    }
+
+    // Cancelling the scope while waiting for the answer: the server already got the POST.
+    {
+        let out: CaseOut = run_cancel_on(
+            Op.Send, "POST", "/hold", Option.Some("payload".clone()), 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.flag == 1u64
+        assert out.count == 1u64 && out.bodies == 7u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                assert f.phase is .Cancelled
+                assert f.detail == "cancelled"
+            },
+            .None => assert false,
+        }
+    }
+
+    // A download that cannot create its local file: the server got the POST.
+    {
+        let tdir = std.test.TempDir.with_prefix("net-fail-dl") catch { _ => { assert false; return } }
+        let dir: str = std.test.TempDir.path(tdir)
+        let bad_path: str = "$dir/missing/out.txt"
+        std.test.TempDir.close_quiet(move tdir)
+        let out: CaseOut = run_plain_on(
+            PlainScript.OkBody, 1u64, 0u16, Op.Download, "POST", "/file",
+            Option.Some("payload".clone()), 5000u64, bad_path, use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 7u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                assert f.phase is .Body
+                assert f.detail.contains("cannot create")
+            },
+            .None => assert false,
+        }
+    }
+
+    // A cut body after the head: Reactor counts the bytes; ClientFetch buffers and cannot.
+    {
+        let out: CaseOut = run_plain_on(
+            PlainScript.CutBody, 1u64, 0u16, Op.Send, "GET", "/cut", Option.None, 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 0u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                if kind is ClientKind.ReactorKind {
+                    assert f.phase is .Body
+                    assert f.bytes_read == 5u64 && f.expected_bytes == 100u64
+                    assert f.detail.contains("IncompleteRead(5 bytes read, 95 more expected)")
+                } else {
+                    assert f.phase is .Response
+                    assert f.bytes_read == 0u64 && f.expected_bytes == 0u64
+                }
+            },
+            .None => assert false,
+        }
+    }
+
+    // A cut chunked body: Reactor counts total decoded bytes; Python counts the chunk's.
+    {
+        let out: CaseOut = run_plain_on(
+            PlainScript.ChunkedCut, 1u64, 0u16, Op.Send, "GET", "/chunked", Option.None, 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 0u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                if kind is ClientKind.ReactorKind {
+                    assert f.phase is .Body
+                    assert f.bytes_read == 8u64 && f.expected_bytes == 0u64
+                    assert f.detail.contains("IncompleteRead(8 bytes read)")
+                } else {
+                    assert f.phase is .Response
+                }
+            },
+            .None => assert false,
+        }
+    }
+
+    // A body that stalls after the head times out as a body error with both clients.
+    {
+        let out: CaseOut = run_plain_on(
+            PlainScript.StalledBody, 1u64, 0u16, Op.Send, "GET", "/slow", Option.None, 200u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 0u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                assert f.phase is .Body
+                assert f.timed_out
+                assert f.detail == "timed out reading the body"
+            },
+            .None => assert false,
+        }
+    }
+
+    // A TLS server that read the whole POST and closed without close_notify: not Tls.
+    {
+        let out: CaseOut = run_tls_on(
+            certs.clone(), TlsScript.CutAfterPost, Op.Send, "POST", "/go",
+            Option.Some("payload".clone()), 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 7u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                assert f.phase is .Response
+                assert f.detail.contains("Phase.Connected")
+                match f.as_error() { .Connect { .. } => (), _ => assert false }
+            },
+            .None => assert false,
+        }
+    }
+
+    // A TLS cut after the response head: Body with Reactor, Response with ClientFetch.
+    {
+        let out: CaseOut = run_tls_on(
+            certs, TlsScript.CutAfterHead, Op.Send, "POST", "/go",
+            Option.Some("payload".clone()), 5000u64, "", use_session,
+        )?
+        assert out.attempt.made
+        assert out.count == 1u64 && out.bodies == 7u64
+        match out.attempt.reply { .None => (), .Some(_) => assert false }
+        match out.attempt.failure {
+            .Some(f) => {
+                assert f.maybe_sent
+                assert f.hop == 0u32
+                if kind is ClientKind.ReactorKind {
+                    assert f.phase is .Body
+                    assert f.bytes_read == 5u64 && f.expected_bytes == 100u64
+                } else {
+                    assert f.phase is .Response
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "failure: maybe_sent table with Reactor, with and without Session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let certs: Certs = make_certs()?
+        provide {
+            NetTestRoots(certs.root_pem.clone()), http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            suite(certs.clone(), false, ClientKind.ReactorKind)?
+            suite(certs, true, ClientKind.ReactorKind)?
+        }
+    }
+}
+
+test "failure: maybe_sent table with ClientFetch, with and without Session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let certs: Certs = make_certs()?
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { NetTestRoots(certs.root_pem.clone()), http.DnsLookup, http.ClientFetch(config) } {
+            suite(certs.clone(), false, ClientKind.FetchKind)?
+            suite(certs, true, ClientKind.FetchKind)?
+        }
+    }
+}
