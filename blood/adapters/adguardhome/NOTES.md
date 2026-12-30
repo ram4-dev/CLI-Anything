@@ -87,7 +87,7 @@ where the user can use another group, and was skipped on the verify machine). No
 error or SIGTERM; a SIGKILL before the rename left one. The Ctrl-C cases set the server mode after the reset, require
 the process alive at the signal (reading one output byte for the full pipe) and wait for a blocked FIFO read on Linux;
 a copy built to ignore Ctrl-C failed every aborting Ctrl-C case (the already-ignored case passed it, as expected), and
-80 runs of the FIFO read were stable. Code and tests were checked at commit `b9d51ad`; this note is the only change
+80 runs of the FIFO read were stable. Code and tests were checked at commit `268c2b2`; this note is the only change
 after it. Credentials in `--host` were checked across output and every error kind the stand-in produces. With `HOME` unset the port refuses before any request and works with `--config`. Raw local sockets were used to check the broken gzip, cut body, ftp redirect, 1xx status, custom reason phrase, overlong label, `127.1`/`0x7f.1`, non-UTF-8 username and 5000-level JSON answers listed above.
 
 Also tried with the official AdGuardHome v1.0.3 Linux amd64 binary in a temporary folder on 127.0.0.1 (high web and DNS
