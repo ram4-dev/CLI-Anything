@@ -594,8 +594,10 @@ def phase_check(python, blood):
     }
     if b.get("bigpost", {}).get("err") == broken:
         expected_blood["bigpost"]["err"] = broken
+    if b.get("tls_reset", {}).get("err") == cannot:
+        expected_blood["tls_reset"]["err"] = cannot
     if b != expected_blood: return False
-    return all("Cannot connect" not in v["err"] for v in b.values())
+    return all("Cannot connect" not in v["err"] for k, v in b.items() if k != "tls_reset")
 
 def postdiff_check(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -630,7 +632,7 @@ ACCEPTED = {
     "interactive mode not ported": ("Python opens its REPL; Blood refuses", interactive_not_ported("cli-anything-slay_the_spire_ii")),
     "refused before request": ("the oversized-integer usage error names the Blood binary cli-anything-slay_the_spire_ii", refused_check),
     "post-send bad status and truncated": ("net does not keep the bad status line or the partial body length; Blood names Python's exception with its own neutral message", post_send_bad_check),
-    "connection cut phases": ("a cut whose phase net does not name reports its own error in Blood (ConnectionResetError, BrokenPipeError or TimeoutError), never Cannot connect; Python says Cannot connect during TLS, connect and a large body send", phase_check),
+    "connection cut phases": ("a cut whose phase net does not name reports its own error in Blood (ConnectionResetError, BrokenPipeError or TimeoutError), never Cannot connect except a TLS reset, which may also be Cannot connect because nothing was sent; Python says Cannot connect during TLS, connect and a large body send", phase_check),
     "post-send framing differences": ("net reports a cut status line or headers as RemoteDisconnected, a bad chunk size as BadStatusLine and decodes a gzip response, where Python says BadStatusLine, empty JSON, IncompleteRead or prints the JSON; none says Cannot connect and each action arrived once", postdiff_check),
 }
 

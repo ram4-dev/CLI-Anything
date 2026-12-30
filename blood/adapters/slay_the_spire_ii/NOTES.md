@@ -42,17 +42,19 @@ variables, so the other Python behaviors are copied and listed below.
 - Every command prints JSON; there is no human-readable output and no `--json` flag.
 - The shared `net` client does not say in which phase a connection was cut or timed out. A cut whose phase is
   unknown therefore reports its own error in Blood (`ConnectionResetError`, `BrokenPipeError`, `TimeoutError`),
-  never `Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?`, because
-  saying it could not connect invites repeating an action that may have reached the game. `Cannot connect` is
-  kept for what certainly did not arrive: refused connections, a name that does not resolve and an invalid
-  address.
+  never `Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?` after the
+  request may have reached the game, because saying it could not connect invites repeating an action. `Cannot
+  connect` is kept for what certainly did not arrive: refused connections, a name that does not resolve, an
+  invalid address and a cut during the TLS handshake before anything was sent (which may report either exact
+  text).
   - A response timeout (server accepted the connection but did not answer within `--timeout`) is an uncaught
     `TimeoutError: timed out` traceback with exit 1 in both, not the friendly connection message.
   - A connect timeout (full connect queue) and a TLS handshake timeout are also an uncaught `TimeoutError:
     timed out` traceback in Blood; Python prints the `Cannot connect` message.
   - A reset during the TLS handshake (`https` against a server that resets) is an uncaught
-    `ConnectionResetError: [Errno 104] Connection reset by peer` traceback in Blood; Python prints `Cannot
-    connect`.
+    `ConnectionResetError: [Errno 104] Connection reset by peer` traceback in Blood, or sometimes the `Error:
+    Cannot connect ...` message when the reset happens before anything was sent as Python reports; both exact
+    texts are accepted for that phase. Python prints `Cannot connect`.
   - Sending a request body over 1 MB to a server that closes without reading it is an uncaught
     `ConnectionResetError: [Errno 104] Connection reset by peer` or `BrokenPipeError: [Errno 32] Broken pipe`
     traceback in Blood; Python prints `Cannot connect`.
