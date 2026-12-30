@@ -560,6 +560,22 @@ def _bl_folder_check(py, bl):
     return logs_ok and files_ok and blood_has and py_diff
 
 CASES.append(("linked preview folders and live session", _bl_folder_steps()))
+
+# A link in the folder tree is skipped by Blood when it looks for a bundle.
+def _bl_preview_link_steps(kind):
+    q = ".cli-anything/previews/blender/quick"
+    if kind == "twoloop":
+        setup = f'ln -s .. {q}/loop; ln -s .. {q}/loop2'
+    elif kind == "single":
+        setup = f'mkdir -p .cli-anything/previews/blender/otra; mv {q}/*_quick .cli-anything/previews/blender/otra/; ln -s .. {q}/loop'
+    else:
+        setup = f'mkdir -p .cli-anything/previews/blender/otra; mv {q}/*_quick .cli-anything/previews/blender/otra/; ln -s ../otra {q}/arch'
+    return [("env", {"PATH": FAKE}), NEW, run("camera", "add"), run("light", "add", "sun"), run("preview", "capture"), ("sh", setup), run("preview", "latest")]
+
+for _kind, _title in (("twoloop", "preview latest with two links to a parent folder"),
+                      ("single", "preview latest with one link to a parent folder"),
+                      ("arch", "preview latest with a linked folder next to quick")):
+    CASES.append((_title, _bl_preview_link_steps(_kind)))
 ACCEPTED["linked preview folders and live session"] = ("Blood stores trajectory_path as trajectory.json", _bl_folder_check)
 
 # Poller logs the harness owns: a direct, chained or broken link is replaced by an own file before the poller starts.

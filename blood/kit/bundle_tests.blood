@@ -300,3 +300,44 @@ test "same-second bundles compare suffixes numerically and other names lexicogra
     assert natural_cmp(a, b) is .Less
     assert natural_cmp(c, d) is .Greater
 }
+
+fn bundle_write_manifest(dir: str, id: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let manifest = dict([("bundle_id", text(id)), ("software", text("test")), ("recipe", text("quick")), ("bundle_kind", text("capture")), ("status", text("ok")), ("summary_path", text("summary.json"))])
+    make_dirs(dir)?
+    write_json_file("$dir/manifest.json", manifest)?
+}
+
+test "bundle search does not enter linked folders" {
+    provide { std.sys.Host } {
+        let arch_base = bundle_folder("walk-arch")?
+        defer bundle_discard(arch_base)
+        let arch_root = "$arch_base/root"
+        bundle_write_manifest("$arch_root/test/otra/b1", "otra-arch")?
+        make_dirs("$arch_root/test/quick")?
+        std.sys.Fs.symlink("../otra", "$arch_root/test/quick/arch")?
+        let arch_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(arch_root.clone()))
+        let arch_ok = arch_found.is_null()
+
+        let single_base = bundle_folder("walk-single")?
+        defer bundle_discard(single_base)
+        let single_root = "$single_base/root"
+        bundle_write_manifest("$single_root/test/otra/b1", "otra-single")?
+        make_dirs("$single_root/test/quick")?
+        std.sys.Fs.symlink("..", "$single_root/test/quick/loop")?
+        let single_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(single_root.clone()))
+        let single_ok = single_found.is_null()
+
+        let loop_base = bundle_folder("walk-loop")?
+        defer bundle_discard(loop_base)
+        let loop_root = "$loop_base/root"
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s", options: dict([]), version: "1.0.0", root: .Some(loop_root.clone()) }
+        let made = prepare_bundle(k, true)?
+        let _ = bundle_finish_sample(made.clone())?
+        let quick = "$loop_root/test/quick"
+        std.sys.Fs.symlink("..", "$quick/loop")?
+        std.sys.Fs.symlink("..", "$quick/loop2")?
+        let loop_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(loop_root.clone()))
+        let loop_ok = !loop_found.is_null() && loop_found.at("bundle_id").as_text() == made.at("bundle_id").as_text()
+        assert arch_ok && single_ok && loop_ok
+    }
+}

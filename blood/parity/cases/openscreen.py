@@ -258,6 +258,24 @@ def _os_folder_steps():
         ["--session", "fija", "--project", "p/p.openscreen", "session", "save"]]
 CASES.append(("linked preview and session folders", _os_folder_steps()))
 
+# A link in the folder tree is skipped by Blood when it looks for a bundle.
+def _os_preview_link_steps(kind):
+    q = ".cli-anything/previews/openscreen/quick"
+    if kind == "twoloop":
+        setup = f'ln -s .. {q}/loop; ln -s .. {q}/loop2'
+    elif kind == "single":
+        setup = f'mkdir -p .cli-anything/previews/openscreen/otra; mv {q}/*_quick .cli-anything/previews/openscreen/otra/; ln -s .. {q}/loop'
+    else:
+        setup = f'mkdir -p .cli-anything/previews/openscreen/otra; mv {q}/*_quick .cli-anything/previews/openscreen/otra/; ln -s ../otra {q}/arch'
+    return [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"], ("sh", setup),
+        ["--session", "fija", "--project", "p.openscreen", "preview", "latest"]]
+
+for _kind, _title in (("twoloop", "preview latest with two links to a parent folder"),
+                      ("single", "preview latest with one link to a parent folder"),
+                      ("arch", "preview latest with a linked folder next to quick")):
+    CASES.append((_title, _os_preview_link_steps(_kind)))
+
 # Session records the harness owns: a direct, chained or broken link counts as absent and is replaced whole on write.
 OS_RECORD_MARK = "marca-secreta-openscreen-record-3d6e"
 OS_RECORD_SEED = '{"marca": "marca-secreta-openscreen-record-3d6e"}'

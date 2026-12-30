@@ -95,7 +95,9 @@ fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
     for e in entries {
         let p = "$dir/${e.name}"
-        if is_dir(p) { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(p)
+        let real_dir = if st is .Some(s) { s.kind is .Dir } else { false }
+        if real_dir { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
     }
 }
 /// Reads a manifest the tool owns; a link or a broken file counts as absent.
