@@ -92,9 +92,9 @@ fn format_outputs(outputs: kit.Value) -> kit.Value fails { kit.Fail } {
     kit.list(move images)
 }
 
-fn get_history(base: str, max_items: Option<i64>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn get_history(base: str, max_items: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let params: kit.Value = match max_items {
-        .Some(n) => kit.dict([("max_items", kit.int(n))]),
+        .Some(n) => kit.dict([("max_items", n.clone())]),
         .None => .Null,
     }
     let result = api_get_query(base, "/history", params)?

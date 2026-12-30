@@ -127,6 +127,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if scenario in SHAPES:
             self.reply(200, SHAPES[scenario])
             return True
+        if scenario == "qecho" and path == "/history":
+            self.reply(200, {"done": {"outputs": {}, "status": {"status_str": query, "completed": True}}})
+            return True
         if scenario == "e500": self.reply(500, b"server exploded", "text/plain"); return True
         if scenario == "e404": self.reply(404, b"missing thing", "text/plain"); return True
         if scenario == "e401": self.reply(401, b'{"error":"unauthorized"}'); return True

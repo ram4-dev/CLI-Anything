@@ -254,6 +254,12 @@ CASES = [
         *both("queue", "history", "--max-items", "-1"), *both("queue", "interrupt"),
         *both("queue", "clear", "--confirm"),
     ]),
+    ("queue history keeps exact max-items", [
+        *[step for raw in ["99999999999999999999", "-99999999999999999999", "123456789012345678901234567890"] for step in (
+            ["--url", f"{BASE}/qecho", "queue", "history", "--max-items", raw],
+            ["--url", f"{BASE}/qecho", "--json", "queue", "history", "--max-items", raw],
+        )],
+    ]),
     ("models", [
         *both("models", "checkpoints"), *both("models", "loras"), *both("models", "vaes"), *both("models", "controlnets"),
         *both("models", "list-nodes"), *both("models", "node-info", "KSampler"), *both("models", "node-info", "NoFields"),

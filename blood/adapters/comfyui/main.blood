@@ -194,7 +194,9 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render(clear_queue(base)?, "Queue cleared.", js)
         },
         "queue history" => {
-            let result = get_history(base, inv.opt_int("max_items"))?
+            let raw_max = inv.args.at("max_items")
+            let max_items: Option<kit.Value> = if raw_max.is_null() { .None } else { .Some(raw_max.clone()) }
+            let result = get_history(base, max_items)?
             let total = result.at("total")
             done_render(result, "History (${kit.show(total)} entries):", js)
         },
