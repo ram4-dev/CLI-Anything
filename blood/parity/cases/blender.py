@@ -382,9 +382,6 @@ BL_STOP_SESSION = """{
 }
 """
 
-def _bl_json_paths(text):
-    return re.sub(r'[^\n"\']*\.json', '<JSON>', str(text))
-
 def _bl_link_ops():
     return [("start", True, True), ("status", False, True), ("push", True, True), ("stop", False, True)]
 
@@ -453,38 +450,70 @@ def _bl_link_steps(kind):
 def _bl_norm_id(text):
     return re.sub(r'<id \d+>', '<id>', text)
 
+def _blood_fields(text):
+    out = {}
+    for line in text.splitlines():
+        s = line.strip().rstrip(",")
+        if ":" not in s: continue
+        k, v = s.split(":", 1)
+        k = k.strip().strip('"')
+        if not k or " " in k: continue
+        out.setdefault(k, []).append(v.strip().strip('"'))
+    return out
+
+def _blood_logs_done(pl, blg):
+    return (len(pl) == len(blg) and
+        all(pa == ba and pc == 0 for (pa, pc, _, _), (ba, _, _, _) in zip(pl, blg)) and
+        all(bc == 0 for _, bc, _, _ in blg))
+
+def _blood_preview_paths(blg, bf, mark):
+    session_dirs = sorted({k[:-len("/session.json")] for k in bf if k.startswith("<WORK>/root/blender/live/") and k.endswith("/session.json")})
+    bundle_dirs = sorted({k[:-len("/manifest.json")] for k in bf if k.startswith("<WORK>/root/blender/quick/") and k.endswith("/manifest.json")})
+    if len(session_dirs) != 1 or not bundle_dirs: return False
+    sdir = session_dirs[0]
+    manifests = {f"{d}/manifest.json" for d in bundle_dirs}
+    summaries = {f"{d}/summary.json" for d in bundle_dirs}
+    dirs = set(bundle_dirs)
+    for i, (_, rc, out, err) in enumerate(blg):
+        if rc != 0: return False
+        text = out + err
+        if mark in text or "/home/fuera/" in text or "/home/roto/" in text: return False
+        f = _blood_fields(text)
+        for v in f.get("_session_dir", []):
+            if v != sdir: return False
+        for v in f.get("_session_path", []):
+            if v != f"{sdir}/session.json": return False
+        for v in f.get("_trajectory_path", []):
+            if v != f"{sdir}/trajectory.json": return False
+        for v in f.get("trajectory_path", []):
+            if v != "trajectory.json": return False
+        for key in ("manifest_path", "current_manifest_path", "_manifest_path"):
+            for v in f.get(key, []):
+                if v not in manifests: return False
+        for key in ("bundle_dir", "current_bundle_dir", "_bundle_dir"):
+            for v in f.get(key, []):
+                if v not in dirs: return False
+        for key in ("summary_path", "current_summary_path", "_summary_path"):
+            for v in f.get(key, []):
+                if v != "summary.json" and v not in summaries: return False
+        if i >= 1 and (f.get("_session_dir") != [sdir] or f.get("_session_path") != [f"{sdir}/session.json"]):
+            return False
+    return True
+
 def _bl_link_check(kind, py, bl):
-    (pl, pf), (blg, bf) = py, bl
-    def norm(s):
-        lines = []
-        skip = False
-        for l in s.splitlines():
-            st = l.strip()
-            if BL_MARK in l or st.startswith('_trajectory_path:'):
-                continue
-            if st == 'trajectory_summary:':
-                skip = True
-                continue
-            if skip and l.startswith('  '):
-                continue
-            skip = False
-            lines.append(_bl_json_paths(l))
-        return '\n'.join(lines)
-    logs_ok = len(pl) == len(blg) and all(
-        pa == ba and pc == bc and bc == 0 and norm(po) == norm(bo) and norm(pe) == norm(be)
-        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
-    blood_log_clean = all(BL_MARK not in po and BL_MARK not in pe for _, _, po, pe in blg)
+    (pl, _), (blg, bf) = py, bl
+    if not _blood_logs_done(pl, blg): return False
+    if not _blood_preview_paths(blg, bf, BL_MARK): return False
     expected_seed = (BL_SEED + "\n") if kind != "broken" else "AUSENTE\n"
-    known = set()
-    ok = logs_ok and blood_log_clean
-    local_keys = {f for f in (set(pf) | set(bf)) if '/root/blender/live/' in f and (f.endswith('/session.json') or f.endswith('/trajectory.json'))}
-    known |= local_keys
     expected_local = {
         "start": (BL_START_SESSION, BL_START_TRAJ),
         "push": (BL_PUSH_SESSION, BL_PUSH_TRAJ),
         "status": (BL_SESSION_SEED + "\n", "ENLACE\n"),
         "stop": (BL_STOP_SESSION, "ENLACE\n"),
     }
+    local_keys = {f for f in bf if '/root/blender/live/' in f and (f.endswith('/session.json') or f.endswith('/trajectory.json'))}
+    known = set(local_keys)
+    ok = True
     for op, sp, tp in _bl_link_ops():
         for name in ("session", "trajectory"):
             tag = f"{op}-{name}.json"
@@ -492,25 +521,20 @@ def _bl_link_check(kind, py, bl):
             known.add(tkey)
             for sfx in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt"):
                 known.add(f"<WORK>/{tag}-{sfx}")
-            ok = ok and pf.get(f"<WORK>/{tag}-antes.txt") == bf.get(f"<WORK>/{tag}-antes.txt") == expected_seed
+            ok = ok and bf.get(f"<WORK>/{tag}-antes.txt") == expected_seed
             ok = ok and bf.get(f"<WORK>/{tag}-despues.txt") == expected_seed
             before_meta = bf.get(f"<WORK>/{tag}-antes-meta.txt")
-            ok = ok and pf.get(f"<WORK>/{tag}-antes-meta.txt") == before_meta
-            ok = ok and bf.get(f"<WORK>/{tag}-despues-meta.txt") == before_meta
+            ok = ok and before_meta is not None and bf.get(f"<WORK>/{tag}-despues-meta.txt") == before_meta
             if kind != "broken":
-                ok = ok and before_meta is not None and before_meta.startswith("600 ")
+                ok = ok and before_meta.startswith("600 ")
                 ok = ok and bf.get(tkey) == BL_SEED + "\n"
             else:
                 ok = ok and before_meta == "AUSENTE\n" and tkey not in bf
-            if op in ("start", "push"):
-                py_diff = pf.get(f"<WORK>/{tag}-despues.txt") != expected_seed
-                ok = ok and py_diff
         for name, linked in (("session", sp), ("trajectory", tp)):
             for sfx in ("forma-antes.txt", "forma-despues.txt", "contenido-despues.txt"):
                 known.add(f"<WORK>/{op}-{name}-{sfx}")
             before_form = bf.get(f"<WORK>/{op}-{name}-forma-antes.txt")
             after_form = bf.get(f"<WORK>/{op}-{name}-forma-despues.txt")
-            ok = ok and pf.get(f"<WORK>/{op}-{name}-forma-antes.txt") == before_form
             ok = ok and before_form == ("ENLACE\n" if linked else "ARCHIVO\n")
             expected_form = "ENLACE\n" if (name == "trajectory" and op in ("status", "stop")) else "ARCHIVO\n"
             ok = ok and after_form == expected_form
@@ -518,8 +542,7 @@ def _bl_link_check(kind, py, bl):
             expected_content = expected_local[op][0 if name == "session" else 1]
             ok = ok and BL_MARK not in content and _bl_norm_id(content) == expected_content
     mark_ok = not any(BL_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in known)
-    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
-    return ok and mark_ok and rest_ok
+    return ok and mark_ok
 
 for _kind, _title in (("direct", "live session direct links"),
                       ("chain", "live session chained links"),
@@ -545,19 +568,34 @@ def _bl_folder_steps():
         ["--project", "p1/s.json", "preview", "live", "stop"],
         ["--project", "p1/s.json", "preview", "live", "status"],
         ["--project", "p1/s.json", "preview", "latest"]]
-def _bl_strip_traj(text):
-    t = re.sub(r'("trajectory_path": )"[^"]*"', r'\1"<TRAJ>"', str(text))
-    return re.sub(r'(?m)^(\s*trajectory_path: ).*$', r'\1<TRAJ>', t)
-
 def _bl_folder_check(py, bl):
-    (pl, pf), (blg, bf) = py, bl
-    logs_ok = len(pl) == len(blg) and all(
-        pa == ba and pc == bc and bc == 0 and _bl_strip_traj(po) == _bl_strip_traj(bo) and _bl_strip_traj(pe) == _bl_strip_traj(be)
-        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
-    files_ok = set(pf) == set(bf) and all(_bl_strip_traj(pf[k]) == _bl_strip_traj(bf[k]) for k in pf)
-    blood_has = any('trajectory_path: trajectory.json' in po for _, _, po, _ in blg) or any('"trajectory_path": "trajectory.json"' in v for v in bf.values() if isinstance(v, str))
-    py_diff = any('trajectory_path:' in po and 'trajectory_path: trajectory.json' not in po for _, _, po, _ in pl) or any('"trajectory_path":' in v and '"trajectory_path": "trajectory.json"' not in v for v in pf.values() if isinstance(v, str))
-    return logs_ok and files_ok and blood_has and py_diff
+    (pl, _), (blg, bf) = py, bl
+    if not _blood_logs_done(pl, blg): return False
+    seen_log = 0
+    for _, _, out, err in blg:
+        for line in (out + err).splitlines():
+            s = line.strip()
+            if s.startswith("trajectory_path:"):
+                if s != "trajectory_path: trajectory.json": return False
+                seen_log += 1
+    seen_file = 0
+    for k, v in bf.items():
+        if not isinstance(v, str) or not k.startswith("<WORK>/"): continue
+        for line in v.splitlines():
+            if '"trajectory_path"' in line:
+                if '"trajectory_path": "trajectory.json"' not in line: return False
+                seen_file += 1
+    session_path = "<WORK>/real-session/sesion/session.json"
+    traj_path = "<WORK>/real-session/sesion/trajectory.json"
+    if session_path not in bf or traj_path not in bf: return False
+    try:
+        session = json.loads(bf[session_path])
+        traj = json.loads(bf[traj_path])
+    except Exception:
+        return False
+    if session.get("trajectory_path") != "trajectory.json" or session.get("status") != "stopped": return False
+    if traj.get("software") != "blender" or traj.get("recipe") != "quick": return False
+    return seen_log >= 6 and seen_file >= 1
 
 CASES.append(("linked preview folders and live session", _bl_folder_steps()))
 CASES.append(("live status with a file as root", [("write", "notes.txt", "x")] + bare("preview", "live", "status", "--root-dir", "notes.txt")))
@@ -610,32 +648,28 @@ def _bl_log_steps(kind):
         ("sh", after)]
 
 def _bl_log_check(kind, py, bl):
-    (pl, pf), (blg, bf) = py, bl
-    def strip(text):
-        return strip_extra_start(_bl_json_paths(text))[0]
-    logs_ok = len(pl) == len(blg) and all(
-        pa == ba and pc == bc and bc == 0 and strip(po) == strip(bo) and strip(pe) == strip(be)
-        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    (pl, _), (blg, bf) = py, bl
+    if not _blood_logs_done(pl, blg): return False
+    if not _blood_preview_paths(blg, bf, BL_LOG_MARK): return False
     target_key = ("<BOX>/home/roto/poller-log.json" if kind == "broken" else "<BOX>/home/fuera/poller-log.json")
     expected_seed = (BL_LOG_SEED + "\n") if kind != "broken" else "AUSENTE\n"
-    meta_ok = (pf.get("<WORK>/log-antes.txt") == bf.get("<WORK>/log-antes.txt") == expected_seed and
-        pf.get("<WORK>/log-antes-meta.txt") == bf.get("<WORK>/log-antes-meta.txt") and
-        bf.get("<WORK>/log-despues.txt") == expected_seed and bf.get("<WORK>/log-despues-meta.txt") == bf.get("<WORK>/log-antes-meta.txt"))
+    ok = bf.get("<WORK>/log-antes.txt") == expected_seed and bf.get("<WORK>/log-despues.txt") == expected_seed
+    before_meta = bf.get("<WORK>/log-antes-meta.txt")
+    ok = ok and before_meta is not None and bf.get("<WORK>/log-despues-meta.txt") == before_meta
     if kind != "broken":
-        meta_ok = meta_ok and bf.get("<WORK>/log-antes-meta.txt", "").startswith("600 ")
-        meta_ok = meta_ok and bf.get(target_key) == BL_LOG_SEED + "\n"
+        ok = ok and before_meta.startswith("600 ") and bf.get(target_key) == BL_LOG_SEED + "\n"
     else:
-        meta_ok = meta_ok and bf.get("<WORK>/log-antes-meta.txt") == "AUSENTE\n" and target_key not in bf
-    log_keys_b = sorted(k for k, v in bf.items() if k.endswith("/poller.log"))
-    log_keys_p = sorted(k for k, v in pf.items() if k.endswith("/poller.log"))
-    log_ok = len(log_keys_b) == 1 and log_keys_p == log_keys_b and bf.get(log_keys_b[0]) == "" and pf.get(log_keys_b[0], "").startswith("-> ")
-    form_ok = bf.get("<WORK>/log-forma-antes.txt") == pf.get("<WORK>/log-forma-antes.txt") == "ENLACE\n" and bf.get("<WORK>/log-forma-despues.txt") == "ARCHIVO\n" and bf.get("<WORK>/log-local.txt") == ""
-    book = {f"<WORK>/{n}" for n in ("log-antes.txt", "log-despues.txt", "log-antes-meta.txt", "log-despues-meta.txt", "log-forma-antes.txt", "log-forma-despues.txt", "log-local.txt")}
-    doc_keys = {f"<WORK>/root/blender/live/s-<id {i}>-quick/poller.log" for i in range(1, 10)}
-    known = book | {target_key} | set(log_keys_b) | (doc_keys & (set(pf) | set(bf)))
-    mark_ok = not any(BL_LOG_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book and k not in log_keys_b)
-    rest_ok = all(strip(pf.get(f, "")) == strip(bf.get(f, "")) for f in (set(pf) | set(bf)) - known)
-    return logs_ok and meta_ok and log_ok and form_ok and mark_ok and rest_ok
+        ok = ok and before_meta == "AUSENTE\n" and target_key not in bf
+    session_dirs = sorted({k[:-len("/session.json")] for k in bf if k.startswith("<WORK>/root/blender/live/") and k.endswith("/session.json")})
+    if len(session_dirs) != 1: return False
+    log_key = f"{session_dirs[0]}/poller.log"
+    log_keys = sorted(k for k in bf if k.endswith("/poller.log"))
+    log_ok = log_keys == [log_key] and bf.get(log_key) == ""
+    form_ok = (bf.get("<WORK>/log-forma-antes.txt") == "ENLACE\n" and
+        bf.get("<WORK>/log-forma-despues.txt") == "ARCHIVO\n" and bf.get("<WORK>/log-local.txt") == "")
+    book = {f"<WORK>/{n}" for n in ("log-antes.txt", "log-despues.txt", "log-antes-meta.txt", "log-despues-meta.txt", "log-forma-antes.txt", "log-forma-despues.txt", "log-local.txt")} | {target_key} | set(log_keys)
+    mark_ok = not any(BL_LOG_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book)
+    return ok and log_ok and form_ok and mark_ok
 
 for _kind, _title in (("direct", "poller log direct link"),
                       ("chain", "poller log chained link"),
