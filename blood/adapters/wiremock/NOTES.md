@@ -122,6 +122,7 @@ Other shared `net` and `kit` differences noted by the review, not changed here:
   the parent, neither cuts the request: both wait for the delayed answer and exit 0. Implementation and cases:
   `2689f0e6e82890738f1127337969a187e71e0f06` and `2a2720f254e661adedd5b09b7dc1d654fcf0327f`; parity cases
   `shutdown prompt`, `ctrl-c mid request`, `ctrl-c status and shutdown`, `ctrl-c while printing`.
+- Exception: while `stub create @FILE` or `stub import FILE` waits for a FIFO or another blocking file read to produce bytes, Ctrl-C kills Blood with signal 2 and no message; no request is sent. Python prints `\nAborted!\n` and exits 1.
 - The harness writes no files of a person; it only reads `@file`/import files. No overwrite, symlink or read-only case
   applies.
 - `tools/io_test.py wiremock` passes 14 checks: generic `stub list` plain/`--json` and bad usage, plus own cases
