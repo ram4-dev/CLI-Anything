@@ -133,6 +133,44 @@ except subprocess.TimeoutExpired:
 Path(__RESULT__).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """
 CONFIG_CUT = CONFIG_CUT_SRC.replace("__RUN__", repr(str(RUN))).replace("__SIZE__", "12000000").replace("__RESULT__", repr("config-cut.txt"))
+BIG_CUT_SRC = r"""import json, os, signal, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+work = Path.cwd()
+def cut(args, seed=None):
+    home = Path(tempfile.mkdtemp(prefix="bigcut-", dir=str(work)))
+    try:
+        if seed is not None:
+            d = home / ".cli-anything-novita"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "session.json").write_text(json.dumps(seed))
+        env = {**os.environ, "HOME": str(home), "NOVITA_API_BASE": __BASE__}
+        proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint, env=env)
+        first = proc.stdout.read(1)
+        time.sleep(0.5)
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGINT)
+        killed = False
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            killed = True
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        err = proc.stderr.read()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        return (first != b"", proc.returncode, killed, err.decode("utf-8", "replace"))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+chat = cut(["--api-key", "sk-test", "chat", "-p", "hola", "--model", "big:3000000"])
+history = cut(["session", "history", "--limit", "0"], seed={"messages": [], "history": [{"command": "c", "result": {}, "timestamp": "t"} for _ in range(20000)]})
+Path(__RESULT__).write_text(f"chat={chat}\nhistory={history}\n")
+"""
+BIG_CUT = BIG_CUT_SRC.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE.rstrip("/"))).replace("__RESULT__", repr("big-cut.txt"))
 def check_save_cut(python, blood):
     def files_of(seen):
         return seen[1]
@@ -556,6 +594,10 @@ CASES = [
     ("ctrl-c while saving config", [
         ("write", "config_cut.py", CONFIG_CUT),
         ("sh", f'"{sys.executable}" config_cut.py'),
+    ]),
+    ("ctrl-c while printing big output", [
+        ("write", "big_cut.py", BIG_CUT),
+        ("sh", f'"{sys.executable}" big_cut.py'),
     ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),

@@ -29,14 +29,38 @@ fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
     false
 }
 
-/// Watches SIGINT for every command: Click prints "Aborted!" and exits 1, as Python does.
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }
+}
+
+/// The outcome to print: a command's own, or the error envelope `kit.report` would print.
+fn printed_outcome(move result: Result<kit.Outcome, kit.Fail>, js: bool) -> kit.Outcome {
+    match move result {
+        .Ok(o) => o,
+        .Err(e) => {
+            let (out, err) = kit.error_lines(naming(), e, js)
+            kit.Outcome.Done { out: out, err: err, code: 1 }
+        },
+    }
+}
+
+/// Watches SIGINT for every command: Click prints "Aborted!" and exits 1, as Python does. Printing happens
+/// inside the watcher too, so Ctrl-C while writing a large answer still aborts cleanly.
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let gate = std.sync.Mutex.new(0u8)
-    if sigint_ignored() { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r }
+    if sigint_ignored() {
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
+        let _ = std.sync.Mutex.into_inner(move gate)
+        return .Ok(kit.Outcome.Done { code: code })
+    }
     let stop = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)
-    let watch = std.sys.Signals.open([.Int]) catch { _ => { let r = serve_command(inv, js, gate); let _ = std.sync.Mutex.into_inner(move gate); return r } }
+    let watch = std.sys.Signals.open([.Int]) catch { _ => {
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
+        let _ = std.sync.Mutex.into_inner(move gate)
+        return .Ok(kit.Outcome.Done { code: code })
+    } }
     let raw: i32 = match std.sys.Signals.poll_fd(watch) { .Some(f) => f.raw_fd(), .None => -1i32 }
     let result = scope {
         let watcher = fork {
@@ -64,18 +88,18 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
             }
         }
         while !ready.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
-        let result = serve_command(inv, js, gate)
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
         stop.store(true, std.sync.Ordering.Release)
         watcher.join_ok()
-        result
+        code
     }
     let _ = std.sync.Mutex.into_inner(move gate)
     let _ = try std.sys.Signals.close(move watch)
-    result
+    .Ok(kit.Outcome.Done { code: result })
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
-        kit.start(SPEC, kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

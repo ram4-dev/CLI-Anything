@@ -125,6 +125,8 @@ class H(http.server.BaseHTTPRequestHandler):
         usage = None
         if model == "empty":
             return self.reply(200, '{"choices": []}')
+        if isinstance(model, str) and model.startswith("big:"):
+            return self.reply(200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "x" * int(model[4:])}}]}))
         if model == "nochoices":
             return self.reply(200, "{}")
         if model == "nullcontent":
