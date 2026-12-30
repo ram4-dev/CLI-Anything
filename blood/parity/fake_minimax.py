@@ -108,6 +108,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if prompt == "bad-json":
             return self.send(200, "{not json")
+        if prompt == "bad-utf8-body":
+            return self.send(200, b'{"choices":[{"message":{"content":"caf\xe9"}}]}')
+        if prompt == "bad-utf8-text":
+            return self.send(200, b'caf\xe9', "text/plain")
         if prompt == "bad-json-long":
             return self.send(200, "x" * 600 + "{")
         if prompt == "status-404":
@@ -185,6 +189,14 @@ class H(http.server.BaseHTTPRequestHandler):
         self.sse_start()
         def line(obj):
             self.sse("data: " + json.dumps(obj) + "\n\n")
+        if stream_prompt == "bad-utf8":
+            try:
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"caf\xe9"}}]}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         if stream_prompt == "nochoices":
             line({"choices": [{"delta": {"content": "Ho"}}]})
             line({"choices": []})

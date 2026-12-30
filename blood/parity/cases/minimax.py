@@ -77,6 +77,43 @@ def tts_readonly_output(python, blood):
         and be == "Error: Output file already exists: ro.mp3\n" \
         and pf.get("<WORK>/ro.mp3") == bf.get("<WORK>/ro.mp3") == "ro"
 
+def stream_invalid_utf8(python, blood):
+    """Python decodes each streamed line strictly and fails; net.stream_lines decodes with U+FFFD and Blood finishes."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or len(pl) != 6 or set(pf) != set(bf):
+        return False
+    for i in range(4):
+        if pl[i] != bl[i]:
+            return False
+    want_err = "Error: 'utf-8' codec can't decode byte 0xe9 in position 42: invalid continuation byte\n"
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[4], bl[4]
+    if pa != ba or pa != ["stream", "-p", "bad-utf8"] or (pc, po, pe) != (1, "", want_err):
+        return False
+    if (bc, bo, be) != (0, "caf\ufffd\n\u2713 Stream completed\ncontent: caf\ufffd\n", ""):
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[5], bl[5]
+    if pa != ba or pa != ["--json", "stream", "-p", "bad-utf8"] or (pc, pe) != (1, ""):
+        return False
+    try:
+        pj = json.loads(po)
+        bj = json.loads(bo)
+    except ValueError:
+        return False
+    if pj != {"error": "'utf-8' codec can't decode byte 0xe9 in position 42: invalid continuation byte", "type": "UnicodeDecodeError"}:
+        return False
+    if bj != {"content": "caf\ufffd"} or bc != 0 or be != "":
+        return False
+    for k in pf:
+        if k != "<BOX>/home/.cli-anything-minimax/session.json" and pf[k] != bf[k]:
+            return False
+    try:
+        pm = json.loads(pf["<BOX>/home/.cli-anything-minimax/session.json"])["messages"]
+        bm = json.loads(bf["<BOX>/home/.cli-anything-minimax/session.json"])["messages"]
+    except (KeyError, ValueError):
+        return False
+    extra = [{"role": "user", "content": "bad-utf8"}, {"role": "assistant", "content": "caf\ufffd"}] * 2
+    return bm[:len(pm)] == pm and bm[len(pm):] == extra
+
 def only_request_detail(python, blood):
     """The connection error detail from requests and from Blood differ; the prefix, exit code and absence of the key match."""
     (pl, pf), (bl, bf) = python, blood
@@ -240,6 +277,8 @@ CASES = [
         *both("session", "clear"), ["chat", "-p", "hola"], *both("session", "status")]),
     ("config file mode is 600", [setenv(), ["config", "set", "api_key", "sk-secreta-larga"],
         ("sh", f'"{sys.executable}" -c \'import os, pathlib; p = pathlib.Path(os.environ["HOME"]) / ".config/cli-anything-minimax/config.json"; pathlib.Path("mode.txt").write_text(oct(p.stat().st_mode & 0o777))\'')]),
+    ("invalid utf-8 from server", [setenv(), *both("chat", "-p", "bad-utf8-body"), *both("chat", "-p", "bad-utf8-text"),
+        *both("stream", "-p", "bad-utf8")]),
     ("interactive", [[], ["repl"]]),
     ("--describe", [["--describe"]]),
 ]
@@ -297,6 +336,7 @@ ACCEPTED = {
     "tts output symlink": ("Python follows the link and overwrites its target; Blood refuses it", tts_symlink_output),
     "tts output dangling symlink": ("Python creates the link's target; Blood refuses the link", tts_dangling_symlink),
     "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
+    "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),
     "IntRange float message": ("Click 8.3 says 'integer range' for a float given to an IntRange; kit's Click says 'integer'", int_range_message),
@@ -306,9 +346,24 @@ ACCEPTED = {
     ])),
 }
 
+DEV_ENV = {"MINIMAX_BASE_URL": BASE, "MINIMAX_API_KEY": KEY, "PATH": "/usr/bin:/bin"}
 IO = {
     "plain": ["models"],
     "json": ["--json", "models"],
     "bad": ["nope"],
     "env": {"PATH": "/usr/bin:/bin"},
+    "own": [
+        {"name": "stream plain stdout /dev/full", "args": ["stream", "-p", "hola"], "env": DEV_ENV, "out": "full", "exit": 120},
+        {"name": "stream plain stdout closed pipe", "args": ["stream", "-p", "hola"], "env": DEV_ENV, "out": "closed", "exit": 1},
+        {"name": "stream json stdout /dev/full", "args": ["--json", "stream", "-p", "hola"], "env": DEV_ENV, "out": "full", "exit": 120},
+        {"name": "stream json stdout closed pipe", "args": ["--json", "stream", "-p", "hola"], "env": DEV_ENV, "out": "closed", "exit": 1},
+        {"name": "stream error stderr /dev/full", "args": ["stream", "-p", "status-500"], "env": DEV_ENV, "err": "full", "exit": 120},
+        {"name": "stream error stderr closed pipe", "args": ["stream", "-p", "status-500"], "env": DEV_ENV, "err": "closed", "exit": 120},
+        {"name": "tts plain stdout /dev/full", "args": ["tts", "-t", "hola", "-o", "full.mp3"], "env": DEV_ENV, "out": "full", "exit": 120},
+        {"name": "tts plain stdout closed pipe", "args": ["tts", "-t", "hola", "-o", "closed.mp3"], "env": DEV_ENV, "out": "closed", "exit": 1},
+        {"name": "tts json stdout /dev/full", "args": ["--json", "tts", "-t", "hola", "-o", "jfull.mp3"], "env": DEV_ENV, "out": "full", "exit": 120},
+        {"name": "tts json stdout closed pipe", "args": ["--json", "tts", "-t", "hola", "-o", "jclosed.mp3"], "env": DEV_ENV, "out": "closed", "exit": 1},
+        {"name": "missing key stderr /dev/full", "args": ["chat", "-p", "x"], "env": {"PATH": "/usr/bin:/bin", "MINIMAX_BASE_URL": "", "MINIMAX_API_KEY": ""}, "err": "full", "exit": 120},
+        {"name": "missing key stderr closed pipe", "args": ["chat", "-p", "x"], "env": {"PATH": "/usr/bin:/bin", "MINIMAX_BASE_URL": "", "MINIMAX_API_KEY": ""}, "err": "closed", "exit": 120},
+    ],
 }
