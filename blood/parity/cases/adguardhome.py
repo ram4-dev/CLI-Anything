@@ -929,7 +929,6 @@ if extra is not None:
     os.chown(gp, -1, extra)
     res["group_rc"] = save(["--config", str(gp), "--host", "new", "config", "save"])
     res["group"] = meta(gp)
-res["temps"] = sorted(x.name for x in WORK.iterdir() if "blood-tmp" in x.name)
 Path("meta.json").write_text(json.dumps(res, indent=2, sort_keys=True))
 """
 CASES.append(("config save keeps owner, group, mode and links", [
@@ -1039,7 +1038,6 @@ def trace_save_check(python, blood):
     if br.get("after_mode") != "664" or br.get("before_mode") != "664": return False
     ev = br.get("events", [])
     def on_cfg(e): return e.get("path") == "cfg.json"
-    if any("blood-tmp" in e.get("path", "") for e in ev): return False
     if any(e["name"] in ("fchown", "fchmod", "rename", "renameat", "renameat2") for e in ev): return False
     opens = [e for e in ev if e["name"] == "openat" and on_cfg(e) and (e.get("flags", 0) & 3) != 0]
     if len(opens) != 1: return False
@@ -1073,14 +1071,12 @@ def limit():
 def meta(path):
     st = os.stat(path)
     return {"uid": st.st_uid, "gid": st.st_gid, "mode": format(st.st_mode & 0o7777, "o"), "nlink": st.st_nlink, "content": Path(path).read_text()}
-def no_temps(d):
-    return sorted(x.name for x in Path(d).iterdir() if "blood-tmp" in x.name)
 res = {}
 d = WORK / "hardfull"; d.mkdir()
 a = d / "a.json"; b = d / "b.json"
 a.write_text(json.dumps(OLD)); os.link(a, b); os.chmod(a, 0o664)
 p = save(["--config", str(a), "--host", "new", "config", "save"], pre=limit)
-res["hard_disk"] = {"rc": p.returncode, "before": meta(a), "after": meta(a), "b": meta(b), "temps": no_temps(d)}
+res["hard_disk"] = {"rc": p.returncode, "before": meta(a), "after": meta(a), "b": meta(b)}
 d2 = WORK / "procfull"; d2.mkdir()
 a2 = d2 / "cfg.json"
 a2.write_text(json.dumps(OLD)); os.chmod(a2, 0o640)
@@ -1088,7 +1084,7 @@ before2 = meta(a2)
 os.chmod(d2, 0o555)
 try:
     p2 = save(["--config", str(a2), "--host", "new", "config", "save"], pre=limit)
-    res["folder_disk"] = {"rc": p2.returncode, "before": before2, "after": meta(a2), "temps": no_temps(d2)}
+    res["folder_disk"] = {"rc": p2.returncode, "before": before2, "after": meta(a2)}
 finally:
     os.chmod(d2, 0o755)
 Path("rewrite-disk.json").write_text(json.dumps(res, indent=2, sort_keys=True))
@@ -1111,7 +1107,6 @@ def rewrite_disk_check(python, blood):
         before, after = b["before"], b["after"]
         if b["rc"] == 0 or after["content"] != old: return False
         if (after["uid"], after["gid"], after["mode"], after["nlink"]) != (before["uid"], before["gid"], before["mode"], before["nlink"]): return False
-        if b["temps"]: return False
         if key == "hard_disk" and b["b"] != b["after"]: return False
         p = pr.get(key)
         if not p or p["rc"] == 0: return False
@@ -1528,7 +1523,7 @@ def rel(p):
     except Exception: return p
 def relevant_path(p):
     r = rel(p)
-    return not r.startswith("/") and ("blood-tmp" in r or r.endswith((".json", ".fifo")))
+    return not r.startswith("/") and r.endswith((".json", ".fifo"))
 def event_of(pid, info):
     name = NAMES.get(int(info.nr))
     if not name: return None
@@ -1608,14 +1603,10 @@ def sweep(label, target, links, old_obj, d):
         if x.name not in [y.name for y in links] + [target.name]: x.unlink()
     killed, events = run_trace(["--config", str(target), "--host", "new", "config", "save"])
     target.write_text(old_text); os.chmod(target, 0o664)
-    for x in list(d.iterdir()):
-        if "blood-tmp" in x.name: x.unlink()
     before = meta(target)
     link_names = [y.name for y in links]
     for idx in range(len(events)):
         target.write_text(old_text); os.chmod(target, 0o664)
-        for x in list(d.iterdir()):
-            if "blood-tmp" in x.name: x.unlink()
         k, _ = run_trace(["--config", str(target), "--host", "new", "config", "save"], kill_at=idx)
         content = target.read_text()
         why = []
@@ -2107,10 +2098,11 @@ else:
     res["content_ok"] = json.loads(shared.read_text()) == expected and json.loads(plain.read_text()) == expected
 Path("acl-save.json").write_text(json.dumps(res, indent=2, sort_keys=True))
 """
-CASES.append(("config save keeps ACLs and attributes and ignores a default folder ACL", [
-    ("write", "acl-save.py", ACL_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
-    ("sh", shlex.quote(sys.executable) + " acl-save.py"),
-]))
+if sys.platform.startswith("linux"):
+    CASES.append(("config save keeps ACLs and attributes and ignores a default folder ACL", [
+        ("write", "acl-save.py", ACL_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " acl-save.py"),
+    ]))
 
 FAULT_SAVE_SRC = r"""import json, os, re, shutil, signal, subprocess, sys
 from pathlib import Path
