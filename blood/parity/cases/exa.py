@@ -74,7 +74,7 @@ for name, args, extra in cases:
     text += f"---{name} rc={p.returncode}\n" + p.stdout.decode("utf8", "replace")
 open("order.txt", "w").write(text)
 '''.replace("__RUN__", repr(str(RUN)))
-FULLPIPE = r'''import os, signal, subprocess, sys, time
+FULLPIPE = r'''import array, fcntl, os, signal, subprocess, sys, termios, time
 from pathlib import Path
 marker = Path("arrived").resolve()
 try: marker.unlink()
@@ -83,7 +83,13 @@ proc = subprocess.Popen([__RUN__, "--json", "search", "big:" + str(marker)], std
 deadline = time.time() + 15
 while not marker.exists() and time.time() < deadline:
     time.sleep(0.02)
-time.sleep(1.0)
+pending = array.array("i", [0])
+while proc.poll() is None and time.time() < deadline:
+    try: fcntl.ioctl(proc.stdout.fileno(), termios.FIONREAD, pending, True)
+    except OSError: pending[0] = 0
+    if pending[0] > 0:
+        break
+    time.sleep(0.002)
 t0 = time.time()
 os.kill(proc.pid, signal.SIGINT)
 try:
