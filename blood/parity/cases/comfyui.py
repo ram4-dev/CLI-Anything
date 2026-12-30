@@ -416,6 +416,24 @@ CASES = [
         ["--url", BASE, "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
         ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
     ]),
+    ("download-all linked output folder and internal link", [
+        ("sh", "mkdir -p real outi/real && ln -s real outlink && ln -s real outi/sub"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "done", "--output-dir", "outlink"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "done", "--output-dir", "outlink", "--overwrite"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "outi"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nested", "--output-dir", "outi", "--overwrite"],
+    ]),
+    ("download-all refuses links escaping", [
+        ("sh", "mkdir -p outside out1 out2 out3 out4 && ln -s ../outside out1/sub && printf keep > outside/target.png && ln -s ../outside/created.png out2/ok.png && ln -s ../outside/target.png out3/ok.png && ln -s ../outside out4/sub"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "out1"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nested", "--output-dir", "out1"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "done", "--output-dir", "out2"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "done", "--output-dir", "out2"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "done", "--output-dir", "out3", "--overwrite"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "done", "--output-dir", "out3", "--overwrite"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "mixed", "--output-dir", "out4"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "mixed", "--output-dir", "out4"],
+    ]),
     ("workflow symlinks and odd paths", [
         ("write", "wf.json", WF), ("write", "file.json", WF),
         ("sh", "ln -s wf.json slink.json && ln -s absent.json broken.json && mkdir dir.json && printf '{}' > '~.json'"),
@@ -513,8 +531,8 @@ def pct_segment(s):
     return "".join(out)
 
 def api_paths_stay_one_segment(python, blood):
-    """Every value in a path goes as one escaped/encoded segment: Blood keeps slash, question, hash, percent and
-    dot-dot inside the segment."""
+    """Every value in a path goes as one escaped segment: the whole Blood output is built from the escaped
+    segment and compared character by character; values without "/", "?", "#", "%" or ".." match Python."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != 25 or len(bl) != 25: return False
     safe_node = {"echo..", "echo.", "echo ñ 🗺️"}
@@ -522,16 +540,31 @@ def api_paths_stay_one_segment(python, blood):
     differ = 0
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba: return False
+        value = pa[-1]
         if "node-info" in pa:
-            nc = pa[-1]; prefix = "/object_info/"; safe = nc in safe_node
+            want_path = "/object_info/" + pct_segment(value)
+            want = {
+                "class_type": value, "display_name": want_path, "description": "", "category": "",
+                "input": {}, "output": [], "output_name": [],
+            }
+            if "--json" in pa:
+                expected_out = json.dumps(want, indent=2) + "\n"
+            else:
+                expected_out = (f"class_type: {value}\ndisplay_name: {want_path}\ndescription: \n"
+                                f"category: \ninput:\noutput:\noutput_name:\n")
+            expected_err = ""
+            safe = value in safe_node
         else:
-            nc = pa[-1]; prefix = "/history/"; safe = nc in safe_pid
-        want = prefix + pct_segment(nc)
-        if bc != 0 or be != "" or bo.count(want) < 1: return False
+            want_path = "/history/" + pct_segment(value)
+            expected_out = (f"Output images for {value}:\n[0]\n  node_id: {want_path}\n"
+                            f"  filename: {want_path}\n  subfolder: \n  type: output\n")
+            expected_err = ""
+            safe = value in safe_pid
+        if (bc, bo, be) != (0, expected_out, expected_err): return False
         same = (pc, po, pe) == (bc, bo, be)
         if safe and not same: return False
         if not safe:
-            if same or want in po: return False
+            if same: return False
             differ += 1
     return differ == 17
 
@@ -559,25 +592,65 @@ def truncated_response_is_a_connection_error(python, blood):
             return False
     return seen == 2
 
+def _python_filenames(po, is_json):
+    if is_json:
+        return [row["filename"] for row in json.loads(po)]
+    names = []
+    for line in po.splitlines():
+        if line.startswith("  filename: "):
+            names.append(line[len("  filename: "):])
+    return names
+
 def escaping_filenames_refused(python, blood):
-    """The port refuses a server-supplied image name with ".." or an absolute path, before requesting it, and writes
-    nothing outside the output folder."""
+    """A server-supplied name with ".." or an absolute path is refused before requesting it, with the exact
+    refusal envelope built from the name Python printed; nothing is written outside the output folder."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
         if pa != ba: return False
-        if i < 2:  # nested safe names match
+        if i < 2:  # nested safe names match exactly
             if (pc, po, pe) != (bc, bo, be): return False
+            continue
+        is_json = "--json" in pa
+        names = _python_filenames(po, is_json)
+        if len(names) != 1: return False
+        msg = f"Refusing image filename outside the output directory: {names[0]}"
+        if is_json:
+            want = json.dumps({"error": msg, "type": "RuntimeError"}) + "\n"
+            if (bc, bo, be) != (1, want, ""): return False
         else:
-            if pc != 0 or pe != "" or bc != 1: return False
-            if "--json" in pa:
-                if be != "": return False
-                if json.loads(bo).get("type") != "RuntimeError" or "Refusing image filename outside the output directory" not in json.loads(bo).get("error", ""): return False
-            else:
-                if bo != "" or not be.startswith("Error: Refusing image filename outside the output directory: "): return False
-    # Blood leaves no file outside the output folder.
+            if (bc, bo, be) != (1, "", f"Error: {msg}\n"): return False
     extra = set(pf) - set(bf)
     return any("escape" in k for k in extra) and all("escape" not in k for k in bf)
+
+def links_escaping_refused(python, blood):
+    """download-all refuses a destination folder that resolves outside the requested folder and a link in the
+    last part (broken or with --overwrite); every name and destination is checked before the first download,
+    and Blood writes nothing outside the requested folder."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 8 or len(bl) != 8: return False
+    expected = [
+        "Refusing image filename outside the output directory: sub/inner.png",
+        "Refusing image filename outside the output directory: sub/inner.png",
+        "Refusing to write image through a link: ok.png",
+        "Refusing to write image through a link: ok.png",
+        "Refusing to write image through a link: ok.png",
+        "Refusing to write image through a link: ok.png",
+        "Refusing image filename outside the output directory: sub/inner.png",
+        "Refusing image filename outside the output directory: sub/inner.png",
+    ]
+    for ((pa, pc, po, pe), (ba, bc, bo, be), msg) in zip(pl, bl, expected):
+        if pa != ba: return False
+        if "--json" in pa:
+            want = json.dumps({"error": msg, "type": "RuntimeError"}) + "\n"
+            if (bc, bo, be) != (1, want, ""): return False
+        else:
+            if (bc, bo, be) != (1, "", f"Error: {msg}\n"): return False
+    if any(k.endswith("/outside/created.png") for k in bf): return False
+    if any(k.endswith("/out4/ok.png") for k in bf): return False
+    target = [v for k, v in bf.items() if k.endswith("/outside/target.png")]
+    if target != ["keep"]: return False
+    return True
 
 ACCEPTED = {
     "interactive mode": ("Python's REPL runs click.prompt and aborts on EOF; Blood refuses the interactive mode with kit.no_repl (exit 2)", interactive_comfyui),
@@ -590,6 +663,7 @@ ACCEPTED = {
     "api path data stays one segment": ("every value in a path is sent as one escaped segment", api_paths_stay_one_segment),
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
+    "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
 }
 
 IO = {

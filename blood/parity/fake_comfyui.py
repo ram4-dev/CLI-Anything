@@ -39,6 +39,7 @@ HISTORY = {
     "nested": {"outputs": {"1": {"images": [{"filename": "sub/inner.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
     "escape": {"outputs": {"1": {"images": [{"filename": "../escape.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
     "escape2": {"outputs": {"1": {"images": [{"filename": "a/../../escape2.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
+    "mixed": {"outputs": {"1": {"images": [{"filename": "ok.png", "subfolder": "", "type": "output"}, {"filename": "sub/inner.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
 }
 
 IMG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")

@@ -142,7 +142,7 @@ fn confirm_clear(js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys
     final
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit } {
     inv.ready() catch { e => fail e }
     let base = inv.root.at("url").as_text()
     match inv.path {
@@ -262,7 +262,7 @@ fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     kit.Outcome.Done { code: 1 }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let result: Result<kit.Outcome, kit.Fail> = try {
         .Ok(run(inv, js)?)
@@ -280,7 +280,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
             kit.start(SPEC, kit.Naming { json_flag: "use_json", keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
