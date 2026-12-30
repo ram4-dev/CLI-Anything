@@ -865,6 +865,17 @@ CASES.append(("config save follows the path the system resolves", [
     *both("--config", "dangling.json", "config", "show"),
 ]))
 
+CASES.append(("--config inside a folder without search permission is refused", [RESET, PLAIN,
+    ("sh", "mkdir locked; chmod 000 locked"),
+    ["--config", "locked/agh.json", "config", "show"],
+    ["--json", "--config", "locked/agh.json", "config", "show"],
+    ["--config", "locked/agh.json", "server", "status"],
+    ["--json", "--config", "locked/agh.json", "config", "save"],
+    ["--config", "locked/a/x.json", "--host", "h", "config", "save"],
+    fetch("hits-locked.txt"),
+    ("sh", "chmod 755 locked"),
+]))
+
 CASES.append(("config save keeps hard links and refuses a self link", [
     ("write", "hard1.json", "{}"),
     ("sh", "ln hard1.json hard2.json"),

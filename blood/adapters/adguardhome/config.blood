@@ -297,8 +297,16 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
     return .Failed
 }
 
-fn apply_config_file(mut config: kit.Value, raw: [u8], ctrl: CtrlC) needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
-    if exists_raw(raw) {
+fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, ctrl: CtrlC) needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(os)?) } catch { e => {
+        match e.kind {
+            .NotFound | .NotDir => .None,
+            .Other { code } => if code == 40 || code == 9 { .None } else { fail kit.os_fail(std.sys.io(e.kind, shown.clone())) },
+            _ => fail kit.os_fail(std.sys.io(e.kind, shown.clone())),
+        }
+    } }
+    if st is .Some(_) {
         let bytes = match read_config_bytes(raw, ctrl) {
             .Data { bytes } => bytes,
             .Failed => return,
@@ -316,10 +324,10 @@ fn apply_config_file(mut config: kit.Value, raw: [u8], ctrl: CtrlC) needs { std.
 fn load_config(config_path: Option<ConfigPath>, ctrl: CtrlC) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
     let config = default_values()
     if config_path is .Some(cp) {
-        apply_config_file(mut config, cp.raw.view_of(), ctrl)?
+        apply_config_file(mut config, cp.raw.view_of(), cp.shown.clone(), ctrl)?
     } else {
         match default_config_path_bytes() {
-            .Some(raw) => apply_config_file(mut config, raw.view_of(), ctrl)?,
+            .Some(raw) => apply_config_file(mut config, raw.view_of(), display_bytes(raw.view_of()), ctrl)?,
             .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
         }
     }
