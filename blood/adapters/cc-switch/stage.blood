@@ -6,6 +6,7 @@ struct LivePlan {
     body: str,
     backup_if_lost: bool,
     candidates: Vec<str>,
+    old_ok: bool,
 }
 
 struct PreparedOp {
@@ -18,8 +19,8 @@ struct PreparedOp {
     in_place: bool,
 }
 
-fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>) -> LivePlan {
-    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone() }
+fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>, old_ok: bool) -> LivePlan {
+    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone(), old_ok: old_ok }
 }
 
 fn remove_quiet(path: str) needs { std.sys.Fs } {
@@ -106,7 +107,7 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
             let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
             std.sys.Fs.close_quiet(move fd)
         }
-        if is_file && old != plan.body && plan.backup_if_lost && !plan.candidates.contains(old.clone()) {
+        if is_file && old != plan.body && plan.backup_if_lost && !plan.old_ok && !plan.candidates.contains(old.clone()) {
             backup_path = make_backup(full.clone(), shown.clone())?
         }
     }

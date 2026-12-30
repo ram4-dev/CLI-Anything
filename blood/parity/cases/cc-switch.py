@@ -718,15 +718,70 @@ ACCEPTED["describe"] = ("Blood answers its own --describe as JSON with the ccswi
 
 def merges_existing_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if pl != bl or len(pl) != 4: return False
+    if len(pl) != 4 or len(bl) != 4: return False
+    backups = [
+        ("<BOX>/home/.claude/settings.json.bak", _json_body({"model": "keep", "env": {"KEEP": "1", "ANTHROPIC_TOKEN": "old"}, "other": {"a": 1}}).rstrip("\n")),
+        ("<BOX>/home/.codex/config.toml.bak", 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.x]\nbase_url = "http://old"\nname = "old"\n\n[other]\nk = 1\n'),
+        ("<BOX>/home/.gemini/.env.bak", "# comment\nGEMINI_API_KEY=old\n\nexport NOT_A_KEY\nKEEP_ME=1\n"),
+    ]
+    for i, (bak, _old) in enumerate(backups):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != bc or po != bo or pe != "": return False
+        if be != "Backed up existing live config to: " + bak + "\n": return False
+        if bf.get(bak) != _old or bak in pf: return False
+    if pl[3] != bl[3]: return False
     env_key = "<BOX>/home/.gemini/.env"
     if pf.get(env_key) != "GEMINI_API_KEY=sk-gemini-1234567890abcdef\nKEEP_ME=1\n": return False
     if bf.get(env_key) != "# comment\nGEMINI_API_KEY=sk-gemini-1234567890abcdef\n\nexport NOT_A_KEY\nKEEP_ME=1\n": return False
+    allowed = {bak for bak, _ in backups}
     for key in set(pf) | set(bf):
-        if key != env_key and pf.get(key) != bf.get(key): return False
+        if key in allowed or key == env_key: continue
+        if pf.get(key) != bf.get(key): return False
     return True
 
-ACCEPTED["set-current merges existing"] = ("Blood keeps comments, blank lines and unknown lines of an existing .env instead of rewriting it sorted", merges_existing_ok)
+ACCEPTED["set-current merges existing"] = ("Blood keeps comments, blank lines and unknown lines of an existing .env, and copies hand-written merged values before replacing them", merges_existing_ok)
+
+def codex_merge_adds_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 5 or len(bl) != 5: return False
+    backups = {
+        0: ("<BOX>/home/.codex/config.toml.bak", 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.a]\nbase_url = "http://a"\n\n[other]\nk = 1\n'),
+        1: ("<BOX>/home/.codex/config.toml.bak.1", "model_providers = 5\n"),
+        4: ("<BOX>/home/.codex/config.toml.bak.2", '# top\nmodel = "old" # c\n\n[model_providers.x]\nname = "old"\nbase_url = "old"\n# inside\n\n[other]\nk = 1\n'),
+    }
+    extra = set()
+    for i in range(5):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != bc or po != bo or pe != "": return False
+        if i in backups:
+            bak, old = backups[i]
+            if be != "Backed up existing live config to: " + bak + "\n": return False
+            if bf.get(bak) != old or bak in pf: return False
+            extra.add(bak)
+        elif be != "": return False
+    for key in set(pf) | set(bf):
+        if key in extra: continue
+        if pf.get(key) != bf.get(key): return False
+    return True
+
+ACCEPTED["codex merge: adds and replaces providers"] = ("Blood copies a hand-written config.toml before replacing or dropping values set-current touches", codex_merge_adds_ok)
+
+def codex_merge_odd_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 5 or len(bl) != 5: return False
+    bak = "<BOX>/home/.codex/config.toml.bak"
+    for i in range(5):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != bc or po != bo or pe != "": return False
+        want = ("Backed up existing live config to: " + bak + "\n") if i == 4 else ""
+        if be != want: return False
+    if bf.get(bak) != 'model = "old"\r\nother = 1\r\n' or bak in pf: return False
+    for key in set(pf) | set(bf):
+        if key == bak: continue
+        if pf.get(key) != bf.get(key): return False
+    return True
+
+ACCEPTED["codex merge: odd provider configs"] = ("Blood copies a hand-written config.toml before replacing a value set-current touches", codex_merge_odd_ok)
 
 # ── set-current: A B A for every app, hand-written backups, atomic two-file writes ─────────────
 
@@ -923,6 +978,152 @@ CASES.append(("files: two-file read-only keeps both", [
     ["providers", "list", "-a", "codex"],
 ]))
 ACCEPTED["files: two-file read-only keeps both"] = ("When the second file of gemini or codex is read-only, Blood leaves both files and the database as they were", two_file_readonly_ok)
+
+
+# ── backup rule: one case per app, without and with hand edits ─────────────────────────────────
+
+BK_PROVIDERS = {
+    "claude": [
+        {"env": {"ANTHROPIC_TOKEN": "sk-alpha-1234567890", "MODEL": "alpha"}},
+        {"env": {"ANTHROPIC_TOKEN": "sk-beta-1234567890", "MODEL": "beta"}},
+    ],
+    "codex": [
+        {"config": 'model = "alpha"\nbase_url = "http://alpha"\n[model_providers.a]\nbase_url = "http://alpha"\nwire_api = "alpha"\n', "auth": {"OPENAI_API_KEY": "sk-alpha-1234567890"}},
+        {"config": 'model = "beta"\nbase_url = "http://beta"\n[model_providers.a]\nbase_url = "http://beta"\nwire_api = "beta"\n', "auth": {"OPENAI_API_KEY": "sk-beta-1234567890"}},
+    ],
+    "gemini": [
+        {"env": {"GEMINI_API_KEY": "sk-alpha-1234567890"}, "config": {"theme": "dark", "n": 1}},
+        {"env": {"GEMINI_API_KEY": "sk-beta-1234567890"}, "config": {"theme": "light", "n": 2}},
+    ],
+    "opencode": [
+        {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-alpha-1234567890"}}},
+        {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-beta-1234567890"}}},
+    ],
+    "openclaw": [
+        {"gateway": {"port": 1}, "api_key": "sk-alpha-1234567890"},
+        {"gateway": {"port": 2}, "api_key": "sk-beta-1234567890"},
+    ],
+    "hermes": [
+        {"config": "model: alpha\n"},
+        {"config": "model: beta\n"},
+    ],
+}
+
+def bk_seed(app):
+    cfgs = BK_PROVIDERS[app]
+    ids = [app + "-a", app + "-b"]
+    return ("import json, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1]); app = sys.argv[2]\n"
+            "db.execute('DELETE FROM providers WHERE app_type=?', (app,))\n"
+            f"cfgs = {cfgs!r}\nids = {ids!r}\n"
+            "for i, (pid, cfg) in enumerate(zip(ids, cfgs)):\n"
+            "    db.execute('INSERT INTO providers VALUES (?,?,?,?,?,?,?)', (pid, app, pid, None, 1 if i == 0 else 0, i + 1, json.dumps(cfg)))\n"
+            "db.commit(); db.close()\n")
+
+def bk_base(app):
+    return [
+        ("write", "seed.py", SEED),
+        ("write", "bk.py", bk_seed(app)),
+        sh_in(SEED_IN + f' && python3 bk.py "$HOME/.cc-switch/cc-switch.db" {app}'),
+    ]
+
+BK_EDIT_PY = r'''import json, sys
+op, path = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    doc = json.load(f)
+if op == "keep":
+    doc["keep"] = json.loads(sys.argv[3])
+elif op == "token":
+    doc["env"]["ANTHROPIC_TOKEN"] = "hand-token-1234567890"
+with open(path, "w", encoding="utf-8") as f:
+    f.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+'''
+
+def backup_rule_ok(n_equal, backups):
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        if len(pl) != n_equal + 1 or len(bl) != n_equal + 1: return False
+        for i in range(n_equal):
+            if pl[i] != bl[i]: return False
+        pa, pc, po, pe = pl[n_equal]; ba, bc, bo, be = bl[n_equal]
+        if pa != ba or pc != bc or po != bo or pe != "": return False
+        warn = "".join("Backed up existing live config to: " + bak + "\n" for bak, _ in backups)
+        if be != warn: return False
+        extra = set()
+        for bak, old_key in backups:
+            extra.add(bak)
+            if bak in pf: return False
+            if old_key not in bf or bf.get(bak) != bf.get(old_key): return False
+        for key in set(pf) | set(bf):
+            if key in extra: continue
+            if pf.get(key) != bf.get(key): return False
+        return True
+    return check
+
+CASES.append(("set-current backup rule claude", bk_base("claude") + [
+    ("write", "bk_edit.py", BK_EDIT_PY),
+    ["providers", "set-current", "claude-a", "-a", "claude"],
+    ["providers", "set-current", "claude-b", "-a", "claude"],
+    sh_in('python3 bk_edit.py keep "$HOME/.claude/settings.json" \'{"note": "mine"}\''),
+    ["providers", "set-current", "claude-a", "-a", "claude"],
+    sh_in('python3 bk_edit.py token "$HOME/.claude/settings.json"'),
+    sh_in('cp "$HOME/.claude/settings.json" old_claude.json'),
+    ["providers", "set-current", "claude-b", "-a", "claude"],
+]))
+ACCEPTED["set-current backup rule claude"] = ("claude: untouched root keys do not cause a backup; a hand-edited env value does, before it is replaced", backup_rule_ok(3, [("<BOX>/home/.claude/settings.json.bak", "<WORK>/old_claude.json")]))
+
+CASES.append(("set-current backup rule codex", bk_base("codex") + [
+    ["providers", "set-current", "codex-a", "-a", "codex"],
+    ["providers", "set-current", "codex-b", "-a", "codex"],
+    sh_in('printf \'\\n[other]\\nkeep = "mine"\\n\' >> "$HOME/.codex/config.toml"'),
+    ["providers", "set-current", "codex-a", "-a", "codex"],
+    *put_in("hand_codex.toml", '# hand\nmodel = "hand"\nbase_url = "http://hand"\n\n[model_providers.a]\nbase_url = "http://hand"\nwire_api = "hand"\n', ".codex/config.toml"),
+    *put_in("hand_codex_auth.json", '{"OPENAI_API_KEY": "sk-hand-auth-1234567890"}\n', ".codex/auth.json"),
+    sh_in('cp "$HOME/.codex/config.toml" old_codex.toml && cp "$HOME/.codex/auth.json" old_codex_auth.json'),
+    ["providers", "set-current", "codex-b", "-a", "codex"],
+]))
+ACCEPTED["set-current backup rule codex"] = ("codex: an untouched [other] table does not cause a backup; hand-edited config.toml values and auth.json do", backup_rule_ok(3, [("<BOX>/home/.codex/config.toml.bak", "<WORK>/old_codex.toml"), ("<BOX>/home/.codex/auth.json.bak", "<WORK>/old_codex_auth.json")]))
+
+CASES.append(("set-current backup rule gemini", bk_base("gemini") + [
+    ["providers", "set-current", "gemini-a", "-a", "gemini"],
+    ["providers", "set-current", "gemini-b", "-a", "gemini"],
+    sh_in('printf \'KEEP_ME=1\\n\' >> "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "gemini-a", "-a", "gemini"],
+    *put_in("hand_gemini.env", 'GEMINI_API_KEY=hand-value\nKEEP=1\n', ".gemini/.env"),
+    *put_in("hand_gemini_settings.json", '{"theme": "hand", "extra": 1}\n', ".gemini/settings.json"),
+    sh_in('cp "$HOME/.gemini/.env" old_gemini.env && cp "$HOME/.gemini/settings.json" old_gemini_settings.json'),
+    ["providers", "set-current", "gemini-b", "-a", "gemini"],
+]))
+ACCEPTED["set-current backup rule gemini"] = ("gemini: an untouched .env key does not cause a backup; a hand-edited key and settings.json do", backup_rule_ok(3, [("<BOX>/home/.gemini/.env.bak", "<WORK>/old_gemini.env"), ("<BOX>/home/.gemini/settings.json.bak", "<WORK>/old_gemini_settings.json")]))
+
+CASES.append(("set-current backup rule opencode", bk_base("opencode") + [
+    ("write", "bk_edit.py", BK_EDIT_PY),
+    ["providers", "set-current", "opencode-a", "-a", "opencode"],
+    sh_in('python3 bk_edit.py keep "$HOME/.config/opencode/opencode.json" \'{"mine": 1}\''),
+    ["providers", "set-current", "opencode-b", "-a", "opencode"],
+    *put_in("hand_opencode.json", json.dumps({"$schema": "https://opencode.ai/config.json", "keep": {"mine": 1}, "provider": {"opencode-b": {"type": "openai", "options": {"apiKey": "sk-hand-opencode-123456"}}}}, indent=2, ensure_ascii=False) + "\n", ".config/opencode/opencode.json"),
+    sh_in('cp "$HOME/.config/opencode/opencode.json" old_opencode.json'),
+    ["providers", "set-current", "opencode-b", "-a", "opencode"],
+]))
+ACCEPTED["set-current backup rule opencode"] = ("opencode: an untouched root key does not cause a backup; a hand-edited provider entry does before it is replaced", backup_rule_ok(2, [("<BOX>/home/.config/opencode/opencode.json.bak", "<WORK>/old_opencode.json")]))
+
+CASES.append(("set-current backup rule openclaw", bk_base("openclaw") + [
+    ["providers", "set-current", "openclaw-a", "-a", "openclaw"],
+    ["providers", "set-current", "openclaw-b", "-a", "openclaw"],
+    *put_in("hand_openclaw.json", _json_body({"hand": True}), ".openclaw/openclaw.json"),
+    sh_in('cp "$HOME/.openclaw/openclaw.json" old_openclaw.json'),
+    ["providers", "set-current", "openclaw-a", "-a", "openclaw"],
+]))
+ACCEPTED["set-current backup rule openclaw"] = ("openclaw: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.openclaw/openclaw.json.bak", "<WORK>/old_openclaw.json")]))
+
+CASES.append(("set-current backup rule hermes", bk_base("hermes") + [
+    ["providers", "set-current", "hermes-a", "-a", "hermes"],
+    ["providers", "set-current", "hermes-b", "-a", "hermes"],
+    *put_in("hand_hermes.yaml", 'model: hand\nmine: true\n', ".hermes/config.yaml"),
+    sh_in('cp "$HOME/.hermes/config.yaml" old_hermes.yaml'),
+    ["providers", "set-current", "hermes-a", "-a", "hermes"],
+]))
+ACCEPTED["set-current backup rule hermes"] = ("hermes: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.hermes/config.yaml.bak", "<WORK>/old_hermes.yaml")]))
 
 def _blood_concurrency_and_kill():
     import os, pathlib, stat, sqlite3, subprocess, tempfile, shutil, signal, time, json as _json
