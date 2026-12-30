@@ -78,6 +78,9 @@ HITS = r'''import urllib.request
 open("hits.txt", "w").write(urllib.request.urlopen("__BASE__/__hits").read().decode())
 '''.replace("__BASE__", BASE)
 
+BIG = "1" * 5000
+BIG4301 = "1" * 4301
+
 CASES = [
     ("help everywhere", [["--help"]] + [[c, "--help"] for c in COMMANDS]),
     ("usage errors", [
@@ -146,6 +149,8 @@ CASES = [
         ["--base-url", BASE + "/delay0", "--timeout", "inf", "raw-state"],
         ["--base-url", BASE + "/delay0", "--timeout", "-inf", "raw-state"],
         ["--base-url", BASE + "/delay0", "--timeout", "1e400", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "9223372036.854774", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "-9223372036.854776", "raw-state"],
         ["--base-url", BASE + "/a b", "--timeout", "-1", "raw-state"],
         ["--base-url", BASE + "/ñ", "--timeout", "-1", "raw-state"],
     ]),
@@ -159,6 +164,26 @@ CASES = [
         ["--base-url", BASE, "action", "x", "--kv", "a=①"],
         ["--base-url", BASE, "action", "x", "--kv", "a=½"],
         ["--base-url", BASE, "action", "x", "--kv", "a=12²"],
+    ]),
+    ("refused before request", [
+        ("call", reset),
+        at("", "action", "x", "--kv", "self=1"),
+        at("", "action", "x", "--kv", "action=2"),
+        at("", "action", "x", "--kv", "self=1", "--kv", "action=2"),
+        at("", "action", "x", "--kv", "action=2", "--kv", "self=1"),
+        at("", "action", "x", "--kv", "a=" + BIG),
+        at("", "action", "x", "--kv", "a=-" + BIG),
+        at("", "action", "x", "--kv", "a=" + "١" * 4301),
+        at("", "action", "x", "--kv", "a=" + BIG4301),
+        ["--base-url", BASE, "--timeout", "1e10", "end-turn"],
+        ["--base-url", BASE, "--timeout", "-1e300", "end-turn"],
+        ["--base-url", BASE, "--timeout", "9223372036.854776", "end-turn"],
+        ["--base-url", BASE, "--timeout", "-9223372037", "end-turn"],
+        ["--base-url", BASE, "play-card", BIG],
+        ["--base-url", BASE, "start-game", "--ascension", BIG],
+        ["--base-url", BASE, "choose-map", BIG4301],
+        ("write", "hits.py", HITS),
+        ("sh", f'"{sys.executable}" hits.py'),
     ]),
     ("empty url makes no request", [
         ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],
@@ -203,6 +228,11 @@ def only_program_name(python, blood):
         if "cli-anything-sts2" in po or "cli-anything-sts2" in pe: seen = True
     return seen
 
+def refused_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or not any('"count": 0' in str(v) for v in pf.values()): return False
+    return only_program_name(python, blood)
+
 def describe_check(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 1 or len(bl) != 1 or pf != bf: return False
@@ -221,6 +251,7 @@ ACCEPTED = {
     "usage errors": ("usage lines name the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes cli-anything-sts2", only_program_name),
     "--describe": ("--describe does not exist in Python; Blood prints its own description as JSON", describe_check),
     "interactive mode not ported": ("Python opens its REPL; Blood refuses", interactive_not_ported("cli-anything-slay_the_spire_ii")),
+    "refused before request": ("the oversized-integer usage error names the Blood binary cli-anything-slay_the_spire_ii", refused_check),
 }
 
 IO = {

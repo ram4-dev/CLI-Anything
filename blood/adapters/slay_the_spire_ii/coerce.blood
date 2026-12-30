@@ -65,6 +65,9 @@ fn coerce_value(raw: str) -> kit.Value fails { kit.Fail } {
                 .None => fail kit.value_error("invalid literal for int() with base 10: ${kit.str_repr(raw)}"),
             }
         }
+        if digits.len() > 4300 {
+            fail kit.value_error("Exceeds the limit (4300 digits) for integer string conversion: value has ${digits.len()} digits; use sys.set_int_max_str_digits() to increase the limit")
+        }
         let signed = if neg { "-$digits" } else { digits }
         return kit.parse_int(signed) ?? kit.text(raw)
     }
@@ -74,16 +77,17 @@ fn coerce_value(raw: str) -> kit.Value fails { kit.Fail } {
     kit.text(raw)
 }
 
-/// _parse_kv_pairs with its order of errors; also says whether a key named "action" was given.
-fn parse_kv(entries: Vec<str>) -> (kit.Value, bool) fails { kit.Fail } {
+/// _parse_kv_pairs with its order of errors; also names the first key (action or self) that clashes with
+/// post_action's parameters, in the order Python binds keyword arguments.
+fn parse_kv(entries: Vec<str>) -> (kit.Value, Option<str>) fails { kit.Fail } {
     let d = kit.dict([])
-    let has_action = false
+    let conflict: Option<str> = .None
     for entry in entries {
         let pair = entry.split_once("=") catch { std.NotFound { .. } => fail kit.value_error("Expected key=value, got: $entry") }
         let key = pair.before.clone()
         let value = coerce_value(pair.after.clone())?
-        if key == "action" { has_action = true }
+        if conflict is .None && (key == "action" || key == "self") { conflict = .Some(key.clone()) }
         d.set(key, value)
     }
-    (d, has_action)
+    (d, conflict)
 }

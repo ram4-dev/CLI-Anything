@@ -130,7 +130,10 @@ fn check_selector(method: str, selector: str) fails { kit.Fail } {
 /// socket.settimeout's checks, in order, and Python's timeout 0 (a non-blocking connect fails as a URLError).
 fn check_timeout(t: f64) fails { kit.Fail } {
     if std.f64.is_nan(t) { fail kit.value_error("Invalid value NaN (not a number)") }
-    if std.f64.is_infinite(t) { fail kit.Fail { kind: "OverflowError", message: "timestamp out of range for platform time_t" } }
+    let ns = t * 1e9
+    if std.f64.is_infinite(t) || ns >= 9223372036854775808.0 || ns < -9223372036854775808.0 {
+        fail kit.Fail { kind: "OverflowError", message: "timestamp out of range for platform time_t" }
+    }
     if t < 0.0 { fail kit.value_error("Timeout value out of range") }
     if t == 0.0 { fail kit.runtime_error(CONNECT_MESSAGE) }
 }
