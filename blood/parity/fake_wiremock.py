@@ -51,6 +51,14 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out(200, {"hits": H.st["hits"], "auth": bool(auth)})
         if p == "/__reset":
             H.st = fresh(); return self.out(200, {})
+        if p == "/__seed" and self.command == "POST":
+            body, _ = self.read_json()
+            if isinstance(body, dict):
+                for key in ("stubs", "requests", "unmatched", "scenarios", "settings", "recording"):
+                    if key in body: H.st[key] = body[key]
+                if "next" in body: H.st["next"] = body["next"]
+                if "hits" in body: H.st["hits"] = body["hits"]
+            return self.out(200, {})
         if not p.startswith("/__admin/"):
             return self.serve_mapping(p, q, auth)
         body, raw = self.read_json()
@@ -74,6 +82,9 @@ class H(http.server.BaseHTTPRequestHandler):
             if q.get("limit", [None])[0] == "777": return self.out(200, [])
             if q.get("limit", [None])[0] == "778": return self.out(200, None)
             if q.get("limit", [None])[0] == "779": return self.out(200, {"mappings": None, "total": 0})
+            if q.get("limit", [None])[0] == "556": return self.out(200, {"mappings": [], "total": "Titulo muy largo con [bold]marcado[/] y ñ 🗺️ " * 2})
+            if q.get("limit", [None])[0] == "557": return self.out(200, {"mappings": [], "total": "[/bad]"})
+            if q.get("limit", [None])[0] == "558": return self.out(200, {"mappings": [], "total": "linea1\nlinea2"})
             items = st["stubs"]
             total = len(items)
             off = int(q.get("offset", ["0"])[0] or 0)

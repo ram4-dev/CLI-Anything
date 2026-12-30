@@ -182,13 +182,10 @@ fn send_no_json(c: Client, method: str, endpoint: str, params: kit.Value, body: 
     ()
 }
 
-fn table(headers: Vec<str>, rows: Vec<Vec<str>>, title: str) -> str {
-    let out = "\n$title\n${std.text.join(headers, " | ")}\n${std.text.repeat("-", 40)}\n"
-    for row in rows { out.push(std.text.join(row, " | ")); out.push("\n") }
-    out
+fn table(headers: Vec<str>, rows: Vec<Vec<str>>, title: str) -> str needs { std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
+    table_render(headers, rows, title)?
 }
 
-/// `s[:8] + "..."` with Python's errors when the value can't be sliced or added to a string.
 fn short_id(v: kit.Value) -> str fails { kit.Fail } {
     match v {
         .Str(s) => { let out = ""; let n: u64 = 0; for c in s.chars() { if n < 8 { std.text.push_scalar(mut out, c) }; n += 1 }; "$out..." },
@@ -281,7 +278,7 @@ fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { 
     success_out("Stubs imported", result)
 }
 
-fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let params = kit.Value.Null
     if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
     let data = send_json(c, "GET", "/requests", params, .Null)?
@@ -301,10 +298,10 @@ fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
         rows.push(row)
     }
     let title = "Requests (${str_of(kit.get(data, "total", kit.int(0))?) } total)"
-    kit.Outcome.Done { raw: table(["ID", "Method", "URL", "Status", "Matched"], rows, title.clone()) }
+    kit.Outcome.Done { raw: table(["ID", "Method", "URL", "Status", "Matched"], rows, title.clone())? }
 }
 
-fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let pattern = parse_json(inv.text("pattern_json"))?
     let data = send_json(c, "POST", "/requests/find", .Null, pattern)?
     if js { return json_out(data) }
@@ -321,7 +318,7 @@ fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
         rows.push(row)
     }
     let title = "Matching requests (${kit.size(requests_list)?})"
-    kit.Outcome.Done { raw: table(["Method", "URL", "Status"], rows, title.clone()) }
+    kit.Outcome.Done { raw: table(["Method", "URL", "Status"], rows, title.clone())? }
 }
 
 fn request_count(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
@@ -331,7 +328,7 @@ fn request_count(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs 
     kit.Outcome.Done { out: "Count: ${str_of(kit.get(data, "count", kit.int(0))?) }\n" }
 }
 
-fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let data = send_json(c, "GET", "/requests/unmatched", .Null, .Null)?
     if js { return json_out(data) }
     let requests_list = kit.get(data, "requests", kit.list([]))?
@@ -342,10 +339,10 @@ fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, st
         rows.push(row)
     }
     let title = "Unmatched requests (${kit.size(requests_list)?})"
-    kit.Outcome.Done { raw: table(["Method", "URL"], rows, title.clone()) }
+    kit.Outcome.Done { raw: table(["Method", "URL"], rows, title.clone())? }
 }
 
-fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let data = send_json(c, "GET", "/scenarios", .Null, .Null)?
     if js { return json_out(data) }
     let scenarios = kit.get(data, "scenarios", kit.list([]))?
@@ -358,7 +355,7 @@ fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sy
         ]
         rows.push(row)
     }
-    kit.Outcome.Done { raw: table(["Name", "Current State", "Possible States"], rows, "Scenarios".clone()) }
+    kit.Outcome.Done { raw: table(["Name", "Current State", "Possible States"], rows, "Scenarios".clone())? }
 }
 
 fn scenario_set(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
@@ -494,7 +491,7 @@ fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs {
     kit.Outcome.Done { raw: "$prompt$line" }
 }
 
-fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail, kit.Exit } {
+fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Tty, std.sys.Env } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "status" => status_cmd(c, js),
         "stub list" => stub_list(c, inv, js)?,
@@ -525,7 +522,7 @@ fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { htt
     }
 }
 
-fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let params = kit.Value.Null
     if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
     if inv.opt_int("offset") is .Some(n) { params.set("offset", kit.int(n)) }
@@ -546,10 +543,10 @@ fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { ht
         rows.push(row)
     }
     let title = "Stubs (${str_of(kit.get(data, "total", kit.int(0))?) } total)"
-    kit.Outcome.Done { raw: table(["ID", "Name", "Method", "URL", "Status"], rows, title.clone()) }
+    kit.Outcome.Done { raw: table(["ID", "Name", "Method", "URL", "Status"], rows, title.clone())? }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Tty } {
     if bad_json_env(inv) is .Some(raw) {
         let msg = "Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes"
         return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 2, err: "Usage: cli-anything-wiremock [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-wiremock --help' for help.\n\nError: $msg\n" } })

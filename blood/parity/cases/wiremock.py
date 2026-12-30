@@ -1,11 +1,12 @@
 """Every WireMock admin command against parity/fake_wiremock.py (the real server is tested apart)."""
-import json, pathlib, sys
+import json, pathlib, sys, urllib.request
 from _server import start
 from _checks import answers_describe
 
 PORT = start("fake_wiremock.py")
 H = ["--host", "127.0.0.1", "--port", str(PORT)]
 SERIAL = True
+MASKS = [(r"id=\d+", "id=<id>")]
 
 def sh(cmd): return ("sh", cmd)
 def both(*a): return [H + list(a), ["--json"] + H + list(a)]
@@ -231,9 +232,160 @@ CASES += [
         ["--host", "127.0.0.1", "--port", str(PORT), "--user", "wmusuario", "--password", "wms3cr3t", "--json", "stub", "list"],
         HITS]),
     ("ctrl-c mid request", [RESET, ("write", "ctrl.py", CTRL),
+        ("call", lambda: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__admin/reset", data=b"{}", timeout=5).read()),
         sh(f'"{sys.executable}" ctrl.py sigint out-sig.txt "{BLOOD}" {PORT}'),
+        ("call", lambda: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__admin/reset", data=b"{}", timeout=5).read()),
         sh(f'"{sys.executable}" ctrl.py sigint-json out-sig-json.txt "{BLOOD}" {PORT}'),
+        ("call", lambda: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__admin/reset", data=b"{}", timeout=5).read()),
         sh(f'"{sys.executable}" ctrl.py ignored out-ignored.txt "{BLOOD}" {PORT}')]),
+]
+
+
+RICH_STUBS = [
+    {"id": "", "name": "", "request": {}, "response": {}},
+    {"id": "22222222", "name": "[bold]negrita[/] [red]rojo[/red] [#ff8800]naranja[/] [on blue]azul[/] [bold red on blue]x[/]", "request": {"method": "GET", "url": "/m"}, "response": {"status": 200}},
+    {"id": "33333333", "name": "ñandú 🗺️ 日本語 👨‍👩‍👧 🇦🇷 👍🏽 1️⃣ :smile: :red_circle: :nope:", "request": {"method": "DELETE", "url": "/ruta/" + "x" * 80}, "response": {"status": 204}},
+    {"id": "44444444", "name": "linea1\nlinea2\n[b]linea3[/]", "request": {"method": "POST", "url": "/con espacio?x=1"}, "response": {"status": "201"}},
+    {"id": "55555555", "name": "palabras " + "a" * 55 + " " + "b" * 55, "request": {"method": "PUT", "url": "/" + "z" * 70}, "response": {"status": 202}},
+    {"id": "66666666", "name": "[bold]uno[/] dos [/] [[x]] [Bold] [notacolor]z \\[red]esc", "request": {"method": "PATCH", "url": "/odd"}, "response": {"status": 200}},
+    {"id": "77777777", "name": "[link=https://example.test/a]link[/link] [bold][link=https://x.test/b]b[/][/]", "request": {"method": "GET", "url": "/link"}, "response": {"status": 200}},
+]
+RICH_REQUESTS = [
+    {"id": "abcdef123456", "request": {"method": "GET", "url": "/hola"}, "responseDefinition": {"status": 200}, "wasMatched": True},
+    {"id": "", "request": {"method": "DELETE" + "E" * 30, "url": "/ruta/" + "ñ" * 20 + "?q=" + "x" * 50}, "responseDefinition": {}, "wasMatched": False},
+    {"id": "ñ🗺️", "request": {"method": "", "url": "linea1\nlinea2 [bold]m[/]"}, "responseDefinition": {"status": None}, "wasMatched": None},
+]
+RICH_UNMATCHED = [
+    {"id": "u1", "request": {"method": "GET", "url": "/nada/" + "y" * 60}, "wasMatched": False},
+    {"id": "u2", "request": {"method": "POST", "url": "[red]rojo[/] [b]negrita[/b] ñ"}, "wasMatched": False},
+]
+RICH_SCENARIOS = [
+    {"id": "s1", "name": "Escenario con un nombre muy largo que se envuelve en varias lineas y tiene [bold]marcado[/] y ñ 🗺️ " * 2, "state": "Started", "possibleStates": ["a" * 40, "b", ""]},
+    {"id": "s2", "name": "", "state": "", "possibleStates": []},
+    {"id": "s3", "name": "[bold][red]nested[/][/] [x] [Bold] linea1\nlinea2 [[x]] :smile:", "state": "None-ish", "possibleStates": {"b": 1, "a": 2}},
+]
+def _post(path, obj):
+    data = json.dumps(obj).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=data, method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as f: return f.read()
+def seed_rich(stubs=None, requests=None, unmatched=None, scenarios=None):
+    _post("/__admin/reset", {})
+    body = {}
+    if stubs is not None: body["stubs"] = stubs
+    if requests is not None: body["requests"] = requests
+    if unmatched is not None: body["unmatched"] = unmatched
+    if scenarios is not None: body["scenarios"] = scenarios
+    _post("/__seed", body)
+
+def rich_seed():
+    seed_rich(RICH_STUBS, RICH_REQUESTS, RICH_UNMATCHED, RICH_SCENARIOS)
+
+PTY_RUN = r'''import fcntl, json, os, pty, select, struct, subprocess, sys, termios
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+outfile = sys.argv[2]; blood = sys.argv[3]; port = sys.argv[4]
+if os.environ.get("PYTHONPATH"):
+    cmd = [sys.executable, "-c", "import sys; from cli_anything.wiremock.wiremock_cli import cli; cli()"]
+else:
+    cmd = [blood]
+args = ["--host", "127.0.0.1", "--port", port] + cfg.get("args", ["stub", "list"])
+env = os.environ.copy()
+for k, v in cfg.get("env", {}).items():
+    if v is None: env.pop(k, None)
+    else: env[k] = v
+mode = cfg.get("tty", "all")
+cols = cfg.get("cols", 80)
+master = slave = None
+if mode in ("all", "stdout", "stdin"):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
+kw = {}
+if mode == "all":
+    kw = {"stdin": slave, "stdout": slave, "stderr": slave}
+elif mode == "stdout":
+    kw = {"stdin": subprocess.DEVNULL, "stdout": slave, "stderr": subprocess.PIPE}
+elif mode == "stdin":
+    kw = {"stdin": slave, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+elif mode == "file":
+    kw = {"stdin": subprocess.DEVNULL, "stdout": open(cfg["stdout_file"], "wb"), "stderr": subprocess.PIPE}
+else:
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+p = subprocess.Popen(cmd + args, env=env, start_new_session=True, **kw)
+if slave is not None: os.close(slave)
+out = b""; err = b""
+if master is not None:
+    while True:
+        r, _, _ = select.select([master], [], [], 0.2)
+        if r:
+            try: chunk = os.read(master, 4096)
+            except OSError: break
+            if not chunk: break
+            out += chunk
+        if p.poll() is not None:
+            try:
+                while True:
+                    r, _, _ = select.select([master], [], [], 0.05)
+                    if not r: break
+                    chunk = os.read(master, 4096)
+                    if not chunk: break
+                    out += chunk
+            except OSError: pass
+            break
+    p.wait(timeout=20)
+    os.close(master)
+    if isinstance(getattr(p, "stderr", None), object) and p.stderr is not None and mode != "all":
+        err = p.stderr.read()
+else:
+    p.wait(timeout=20)
+    if p.stdout is not None and mode != "file": out = p.stdout.read()
+    if p.stderr is not None: err = p.stderr.read()
+if mode == "file":
+    kw["stdout"].close()
+with open(outfile, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"code": p.returncode, "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace")}, ensure_ascii=True, indent=1))
+'''
+
+PTY_CASES = [
+    ("pty256", {"tty": "all", "cols": 55, "env": {"TERM": "xterm-256color", "COLUMNS": None}}, ["stub", "list"]),
+    ("pty256_cols", {"tty": "all", "cols": 55, "env": {"TERM": "xterm-256color", "COLUMNS": "100"}}, ["stub", "list"]),
+    ("ptydumb", {"tty": "all", "cols": 55, "env": {"TERM": "dumb", "COLUMNS": "40"}}, ["stub", "list"]),
+    ("ptynocolor", {"tty": "all", "cols": 60, "env": {"TERM": "xterm-256color", "NO_COLOR": "1", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptytc", {"tty": "all", "cols": 120, "env": {"TERM": "xterm-256color", "COLORTERM": "truecolor", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptystd", {"tty": "all", "cols": 90, "env": {"TERM": "", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptystdout", {"tty": "stdout", "cols": 70, "env": {"TERM": "xterm-256color", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptystdin", {"tty": "stdin", "cols": 66, "env": {"TERM": "xterm-256color", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptycompat", {"tty": "all", "cols": 66, "env": {"TERM": "xterm-256color", "TTY_COMPATIBLE": "0", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptyempty", {"tty": "all", "cols": 60, "env": {"TERM": "xterm-256color", "COLORTERM": "24bit", "NO_COLOR": "", "COLUMNS": None}}, ["stub", "list"]),
+    ("ptytitle", {"tty": "all", "cols": 60, "env": {"TERM": "xterm-256color", "COLUMNS": None}}, ["stub", "list", "--limit", "556"]),
+    ("file40", {"tty": "file", "stdout_file": "out-file40.txt", "env": {"TERM": "xterm-256color", "COLUMNS": "40"}}, ["stub", "list"]),
+    ("file80", {"tty": "file", "stdout_file": "out-file80.txt", "env": {"TERM": "xterm-256color", "COLUMNS": None}}, ["stub", "list"]),
+]
+for w in (40, 80, 200):
+    CASES.append((f"rich tables at {w}", [
+        ("call", rich_seed), ("env", {"COLUMNS": str(w)}),
+        H + ["stub", "list"], H + ["request", "list"], H + ["request", "unmatched"],
+        H + ["request", "find", '{"url":"/hola"}'], H + ["scenario", "list"],
+        H + ["stub", "list", "--limit", "556"],
+    ]))
+CASES += [
+    ("markup errors", [
+        ("call", lambda: seed_rich(stubs=[{"id": "x", "name": "[/]", "request": {}, "response": {}}])), H + ["stub", "list"],
+        ("call", lambda: seed_rich(stubs=[{"id": "x", "name": "[bold]x[/italic]", "request": {}, "response": {}}])), H + ["stub", "list"],
+        ("call", lambda: seed_rich(stubs=[{"id": "x", "name": "[bold]a[red]b[/red]c[/]", "request": {}, "response": {}}])), H + ["stub", "list"],
+        ("call", lambda: seed_rich()), H + ["stub", "list", "--limit", "557"],
+    ]),
+    ("column env odd", [
+        ("call", rich_seed), ("env", {"COLUMNS": "040"}), H + ["stub", "list"],
+        ("env", {"COLUMNS": ""}), H + ["stub", "list"],
+        ("env", {"COLUMNS": "abc"}), H + ["stub", "list"],
+        ("env", {"COLUMNS": "40", "FORCE_COLOR": "1", "TERM": "xterm-256color"}), H + ["stub", "list"],
+    ]),
+    ("rich tables through pty", [
+        ("call", rich_seed), ("write", "pty_run.py", PTY_RUN),
+        *[step for name, cfg, cmdargs in PTY_CASES for step in (
+            ("write", f"cfg-{name}.json", json.dumps({**cfg, "args": cmdargs})),
+            ("sh", f'"{sys.executable}" pty_run.py cfg-{name}.json res-{name}.json "{BLOOD}" {PORT}'),
+        )],
+    ]),
 ]
 
 ACCEPTED = {
@@ -246,8 +398,8 @@ ACCEPTED = {
 }
 
 IO = {
-    "plain": ["--host", "127.0.0.1", "--port", str(PORT), "status"],
-    "json": ["--json", "--host", "127.0.0.1", "--port", str(PORT), "status"],
+    "plain": ["--host", "127.0.0.1", "--port", str(PORT), "stub", "list"],
+    "json": ["--json", "--host", "127.0.0.1", "--port", str(PORT), "stub", "list"],
     "bad": ["nope"],
     "own": [
         {"name": "json error stdout /dev/full", "args": ["--json", "--host", "127.0.0.1", "--port", "1", "stub", "list"], "out": "full", "exit": 120},

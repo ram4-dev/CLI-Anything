@@ -1,0 +1,872 @@
+/// Rich's Text, markup, wrapping and segments needed by Table().print (emoji shortcodes stay as written).
+namespace wiremock
+
+@derive(Copy)
+struct RSpan { start: u64, end: u64, style: RStyle }
+
+@derive(Copy)
+struct GSpan { start: u64, end: u64, width: u64 }
+
+struct RText { plain: str, spans: Vec<RSpan>, base: RStyle }
+
+struct RSeg { text: str, style: RStyle }
+
+struct Tag { name: str, params: Option<str>, shown: str }
+
+fn tag_clone(t: Tag) -> Tag { Tag { name: t.name.clone(), params: t.params.clone(), shown: t.shown.clone() } }
+
+fn text_of(plain: str, spans: Vec<RSpan>, base: RStyle) -> RText { RText { plain: plain.clone(), spans: spans.clone(), base } }
+
+fn text_clone(t: RText) -> RText { RText { plain: t.plain.clone(), spans: t.spans.clone(), base: t.base } }
+
+fn allowed_tag_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || b == '#' || b == '/' || b == '@'
+}
+
+fn strip_ctrl(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 7 || c == 8 || c == 11 || c == 12 || c == 13 { continue }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+fn lookup_emoji(name: str) -> Option<str> {
+    for line in EMOJI_TABLE.lines() {
+        let p = line.split_once("=") catch { std.NotFound { .. } => continue }
+        if p.before == name { return .Some(p.after.clone()) }
+    }
+    .None
+}
+
+fn scalar_at_byte(s: str, at: u64) -> u32 {
+    let b0 = s.byte(at)
+    if b0 < 0x80 { return b0.to_u32() }
+    let w = std.text.scalar_len(b0)
+    let cp = (b0 & 0x1F).to_u32() << 6
+    let cp2 = (s.byte(at + 1) & 0x3F).to_u32()
+    if w == 2 { return cp | cp2 }
+    let cp3 = (cp << 6) | ((s.byte(at + 2) & 0x3F).to_u32())
+    if w == 3 { return cp3 }
+    (cp3 << 6) | ((s.byte(at + 3) & 0x3F).to_u32())
+}
+
+fn emoji_replace(s: str) -> str {
+    if !s.contains(":") { return s.clone() }
+    let out = ""
+    let last: u64 = 0
+    let search: u64 = 0
+    let n = s.len()
+    while search < n {
+        let colon = search
+        let found_colon = false
+        while colon < n {
+            if s.byte(colon) == ':' { found_colon = true; break }
+            colon += std.text.scalar_len(s.byte(colon))
+        }
+        if !found_colon { break }
+        let j = colon + 1
+        let ok = false
+        let close = 0u64
+        while j < n {
+            if s.byte(j) == ':' { ok = true; close = j; break }
+            let cp = scalar_at_byte(s.clone(), j)
+            if is_py_space(cp) { break }
+            j += std.text.scalar_len(s.byte(j))
+        }
+        if !ok {
+            search = colon + 1
+            continue
+        }
+        let content = s[colon + 1 .. close].clone()
+        let name = content.clone()
+        let variant = "".clone()
+        if content.ends_with("-emoji") {
+            name = content[0..content.len() - 6].clone()
+            variant = "emoji".clone()
+        } else if content.ends_with("-text") {
+            name = content[0..content.len() - 5].clone()
+            variant = "text".clone()
+        }
+        match lookup_emoji(py_lower(name.clone())) {
+            .Some(e) => {
+                out.push(s[last..colon].clone())
+                out.push(e)
+                if variant == "emoji" { out.push("\u{fe0f}") }
+                if variant == "text" { out.push("\u{fe0e}") }
+                last = close + 1
+                search = close + 1
+            },
+            .None => { search = colon + 1 },
+        }
+    }
+    out.push(s[last..n].clone())
+    out
+}
+
+fn char_byte(s: str, chars: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < chars && at < s.len() {
+        at += std.text.scalar_len(s.byte(at))
+        n += 1
+    }
+    at
+}
+
+fn sub_chars(s: str, start: u64, end: u64) -> str {
+    let a = char_byte(s, start)
+    let b = char_byte(s, end)
+    s[a..b].clone()
+}
+
+fn char_at(s: str, index: u64) -> u32 {
+    let at = char_byte(s, index)
+    if at >= s.len() { return 0 }
+    let b0 = s.byte(at)
+    if b0 < 0x80 { return b0.to_u32() }
+    let w = std.text.scalar_len(b0)
+    let cp = (b0 & 0x1F).to_u32() << 6
+    let cp2 = (s.byte(at + 1) & 0x3F).to_u32()
+    if w == 2 { return cp | cp2 }
+    let cp3 = (cp << 6) | ((s.byte(at + 2) & 0x3F).to_u32())
+    if w == 3 { return cp3 }
+    (cp3 << 6) | ((s.byte(at + 3) & 0x3F).to_u32())
+}
+
+fn char_index_of_byte(s: str, byte: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < byte && at < s.len() {
+        at += std.text.scalar_len(s.byte(at))
+        n += 1
+    }
+    n
+}
+
+fn narrow_wide(cp: u32) -> bool {
+    let lo: i64 = 0
+    let hi: i64 = U_NARROW_TO_WIDE.len().to_i64() - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let v = U_NARROW_TO_WIDE[mid.to_u64()]
+        if v == cp { return true }
+        if v < cp { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    false
+}
+
+fn rich_char_width(cp: u32) -> u64 {
+    if (cp > 0 && cp < 32) || (cp >= 0x7f && cp < 0xa0) { return 0 }
+    let n = U_WIDTHS.len()
+    if n == 0 { return 1 }
+    if cp > U_WIDTHS[n - 1].1 { return 1 }
+    let lo: i64 = 0
+    let hi: i64 = n.to_i64() - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let e = U_WIDTHS[mid.to_u64()]
+        if cp < e.0 { hi = mid - 1 }
+        else if cp > e.1 { lo = mid + 1 }
+        else { return e.2.to_u64() }
+    }
+    1
+}
+
+fn chars_vec(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+fn grapheme_spans(s: str) -> Vec<GSpan> {
+    let chars = chars_vec(s.clone())
+    let out: Vec<GSpan> = []
+    let count = chars.len()
+    let index: u64 = 0
+    let last_measured: std.text.Char = 0
+    let have_last = false
+    while index < count {
+        let c = chars[index]
+        if c == 0x200d || c == 0xfe0f {
+            if out.len() == 0 {
+                out.push(GSpan { start: index, end: index + 1, width: 0 })
+                index += 1
+                continue
+            }
+            if c == 0x200d {
+                if index < count - 1 { index += 2 } else { index += 1 }
+                let last = out.len() - 1
+                out[last].end = index
+            } else {
+                index += 1
+                let last = out.len() - 1
+                if have_last {
+                    if narrow_wide(last_measured) {
+                        have_last = false
+                        out[last].width += 1
+                    }
+                }
+                out[last].end = index
+            }
+            continue
+        }
+        let w = rich_char_width(c)
+        if w != 0 {
+            last_measured = c
+            have_last = true
+            out.push(GSpan { start: index, end: index + 1, width: w })
+            index += 1
+        } else {
+            if out.len() > 0 {
+                let last = out.len() - 1
+                out[last].end = index + 1
+            } else {
+                out.push(GSpan { start: index, end: index + 1, width: 0 })
+            }
+            index += 1
+        }
+    }
+    out
+}
+
+fn cell_len(s: str) -> u64 {
+    if all_single_cell(s.clone()) { return s.char_count() }
+    if !s.contains("\u{200d}") && !s.contains("\u{fe0f}") {
+        let total: u64 = 0
+        for c in s.chars() { total += rich_char_width(c) }
+        return total
+    }
+    let chars = chars_vec(s.clone())
+    let count = chars.len()
+    let index: u64 = 0
+    let total: u64 = 0
+    let last: std.text.Char = 0
+    let have_last = false
+    while index < count {
+        let c = chars[index]
+        if c == 0x200d {
+            index += 1
+        } else if c == 0xfe0f {
+            if have_last {
+                if narrow_wide(last) { total += 1 }
+                have_last = false
+            }
+        } else {
+            let w = rich_char_width(c)
+            if w != 0 {
+                last = c
+                have_last = true
+                total += w
+            }
+        }
+        index += 1
+    }
+    total
+}
+
+fn all_single_cell(s: str) -> bool {
+    for c in s.chars() {
+        let ok = (c >= 32 && c <= 126) || c == 0xa0 || (c >= 0xa1 && c <= 0xac) || (c >= 0xae && c <= 0x2ff) || (c >= 0x370 && c <= 0x482) || (c >= 0x2500 && c <= 0x25fc) || (c >= 0x2800 && c <= 0x28ff)
+        if !ok { return false }
+    }
+    true
+}
+
+fn split_text_at(text: str, cell_pos: u64) -> (str, str) {
+    if cell_pos == 0 { return ("".clone(), text.clone()) }
+    if all_single_cell(text.clone()) {
+        if cell_pos >= text.char_count() { return (text.clone(), "".clone()) }
+        return (sub_chars(text.clone(), 0, cell_pos), sub_chars(text.clone(), cell_pos, text.char_count()))
+    }
+    let spans = grapheme_spans(text.clone())
+    if spans.len() == 0 { return (text.clone(), "".clone()) }
+    let total: u64 = 0
+    for sp in spans { total += sp.width }
+    if total == 0 { return ("".clone(), text.clone()) }
+    let guess = ((cell_pos.to_f64() / total.to_f64()) * spans.len().to_f64()).to_u64()
+    let offset = std.num.min(guess, spans.len())
+    let left_size: u64 = 0
+    for i in 0..offset { left_size += spans[i].width }
+    let cur_off = offset
+    let cur_left = left_size
+    while true {
+        if cur_left == cell_pos {
+            if cur_off >= spans.len() { return (text.clone(), "".clone()) }
+            let split = spans[cur_off].start
+            return (sub_chars(text.clone(), 0, split), sub_chars(text.clone(), split, text.char_count()))
+        }
+        if cur_left < cell_pos {
+            let sp = spans[cur_off]
+            if cur_left + sp.width > cell_pos {
+                let a = sub_chars(text.clone(), 0, sp.start)
+                let b = sub_chars(text.clone(), sp.end, text.char_count())
+                return ("$a ", " $b")
+            }
+            cur_off += 1
+            cur_left += sp.width
+        } else {
+            let sp = spans[cur_off - 1]
+            if cur_left - sp.width < cell_pos {
+                let a = sub_chars(text.clone(), 0, sp.start)
+                let b = sub_chars(text.clone(), sp.end, text.char_count())
+                return ("$a ", " $b")
+            }
+            cur_off -= 1
+            cur_left -= sp.width
+        }
+    }
+    (text.clone(), "".clone())
+}
+
+fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+
+fn set_cell_size(text: str, total: i64) -> str {
+    if all_single_cell(text.clone()) {
+        let size = text.char_count().to_i64()
+        if total <= 0 {
+            if total == 0 { return "".clone() }
+            let keep = size + total
+            if keep <= 0 { return "".clone() }
+            return sub_chars(text.clone(), 0, keep.to_u64())
+        }
+        if size < total { return "$text${spaces((total - size).to_u64())}" }
+        return sub_chars(text.clone(), 0, total.to_u64())
+    }
+    if total <= 0 { return "".clone() }
+    let want = total.to_u64()
+    let cs = cell_len(text.clone())
+    if cs == want { return text.clone() }
+    if cs < want { return "$text${spaces(want - cs)}" }
+    let (left, _right) = split_text_at(text.clone(), want)
+    left
+}
+
+fn chop_cells(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if all_single_cell(text.clone()) {
+        let n = text.char_count()
+        let at: u64 = 0
+        while at < n {
+            let to = std.num.min(at + width, n)
+            out.push(sub_chars(text.clone(), at, to))
+            at = to
+        }
+        return out
+    }
+    let spans = grapheme_spans(text.clone())
+    let line_size: u64 = 0
+    let line_offset: u64 = 0
+    for sp in spans {
+        if line_size + sp.width > width {
+            out.push(sub_chars(text.clone(), line_offset, sp.start))
+            line_offset = sp.start
+            line_size = 0
+        }
+        line_size += sp.width
+    }
+    if line_size > 0 { out.push(sub_chars(text.clone(), line_offset, text.char_count())) }
+    out
+}
+
+fn trim_span_end(spans: Vec<RSpan>, max_offset: u64) -> Vec<RSpan> {
+    let out: Vec<RSpan> = []
+    for sp in spans {
+        if sp.start < max_offset {
+            let end = std.num.min(sp.end, max_offset)
+            out.push(RSpan { start: sp.start, end: end, style: sp.style })
+        }
+    }
+    out
+}
+
+fn text_set_plain(t: RText, new_plain: str) -> RText {
+    let sanitized = strip_ctrl(new_plain)
+    let old_n = t.plain.char_count()
+    let new_n = sanitized.char_count()
+    let out = RText { plain: sanitized.clone(), spans: t.spans.clone(), base: t.base }
+    if old_n > new_n { out.spans = trim_span_end(t.spans.clone(), new_n) }
+    out
+}
+
+fn divide_text(t: RText, offsets: Vec<u64>) -> Vec<RText> {
+    let out: Vec<RText> = []
+    let n = t.plain.char_count()
+    if offsets.len() == 0 {
+        out.push(text_clone(t))
+        return out
+    }
+    let bounds: Vec<u64> = [0u64]
+    for o in offsets { bounds.push(o) }
+    bounds.push(n)
+    for i in 0..bounds.len() - 1 {
+        let a = bounds[i]; let b = bounds[i + 1]
+        if a > b { continue }
+        let plain = sub_chars(t.plain.clone(), a, b)
+        let spans: Vec<RSpan> = []
+        for sp in t.spans.clone() {
+            let lo = std.num.max(sp.start, a)
+            let hi = std.num.min(sp.end, b)
+            if hi > lo {
+                spans.push(RSpan { start: lo - a, end: hi - a, style: sp.style })
+            }
+        }
+        out.push(RText { plain, spans, base: t.base })
+    }
+    out
+}
+
+fn find_char_offsets(s: str, sep_byte: u8, include_end: bool) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let chars: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let w = std.text.scalar_len(s.byte(at))
+        if w == 1 && s.byte(at) == sep_byte {
+            if include_end { offsets.push(chars + 1) } else { offsets.push(chars); offsets.push(chars + 1) }
+        }
+        at += w
+        chars += 1
+    }
+    offsets
+}
+
+fn split_newlines(t: RText, allow_blank: bool) -> Vec<RText> {
+    if !t.plain.contains("\n") {
+        let one: Vec<RText> = []
+        one.push(text_clone(t))
+        return one
+    }
+    let offsets = find_char_offsets(t.plain.clone(), 10u8, false)
+    let divided = divide_text(t, offsets)
+    let out: Vec<RText> = []
+    for line in move divided {
+        if line.plain == "\n" { continue }
+        out.push(line)
+    }
+    if !allow_blank && t.plain.ends_with("\n") && out.len() > 0 { let _: Option<RText> = try out.remove(out.len() - 1) }
+    out
+}
+
+fn split_include(t: RText, sep_byte: u8) -> Vec<RText> {
+    let sep = std.text.from_scalar(sep_byte.to_u32())
+    if !t.plain.contains(sep.clone()) {
+        let one: Vec<RText> = []
+        one.push(text_clone(t))
+        return one
+    }
+    let offsets = find_char_offsets(t.plain.clone(), sep_byte, true)
+    divide_text(t, offsets)
+}
+
+fn rstrip_py(s: str) -> str {
+    let n = s.char_count()
+    let at = n
+    while at > 0 && is_py_space(char_at(s.clone(), at - 1)) { at -= 1 }
+    if at == 0 { "".clone() } else { sub_chars(s.clone(), 0, at) }
+}
+
+fn expand_tabs(t: RText) -> RText {
+    if !t.plain.contains("\t") { return text_clone(t) }
+    let parts = split_include(t, 9u8)
+    let new_parts: Vec<RText> = []
+    let cell_position: u64 = 0
+    for part in move parts {
+        let p = part
+        if p.plain.ends_with("\t") {
+            let n = p.plain.char_count()
+            let body = sub_chars(p.plain.clone(), 0, n - 1)
+            p.plain = "$body "
+            cell_position += cell_len(p.plain.clone())
+            let rem = cell_position % 8
+            if rem != 0 {
+                let extra = 8 - rem
+                let end_offset = p.plain.char_count()
+                let spans: Vec<RSpan> = []
+                for sp in p.spans.clone() {
+                    if sp.end >= end_offset { spans.push(RSpan { start: sp.start, end: sp.end + extra, style: sp.style }) } else { spans.push(sp) }
+                }
+                p.spans = spans
+                p.plain.push(spaces(extra))
+                cell_position += extra
+            }
+        } else {
+            cell_position += cell_len(p.plain.clone())
+        }
+        new_parts.push(p)
+    }
+    let out = RText { plain: "".clone(), spans: [], base: t.base }
+    let offset: u64 = 0
+    for part in new_parts {
+        if style_nonempty(part.base) { out.spans.push(RSpan { start: offset, end: offset + part.plain.char_count(), style: part.base }) }
+        for sp in part.spans { out.spans.push(RSpan { start: offset + sp.start, end: offset + sp.end, style: sp.style }) }
+        out.plain.push(part.plain.clone())
+        offset += part.plain.char_count()
+    }
+    out
+}
+
+fn word_tokens(plain: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = plain.char_count()
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && is_py_space(char_at(plain.clone(), pos)) { pos += 1 }
+        if pos >= n { break }
+        while pos < n && !is_py_space(char_at(plain.clone(), pos)) { pos += 1 }
+        while pos < n && is_py_space(char_at(plain.clone(), pos)) { pos += 1 }
+        out.push((start, pos))
+    }
+    out
+}
+
+fn divide_line(plain: str, width: u64, fold: bool) -> Vec<u64> {
+    let breaks: Vec<u64> = []
+    let cell_offset: i64 = 0
+    let ww = width.to_i64()
+    for tok in word_tokens(plain.clone()) {
+        let start = tok.0
+        let word = sub_chars(plain.clone(), tok.0, tok.1)
+        let word_length = cell_len(rstrip_py(word.clone())).to_i64()
+        let remaining = ww - cell_offset
+        if remaining >= word_length {
+            cell_offset += cell_len(word.clone()).to_i64()
+        } else if word_length > ww {
+            if fold {
+                let chunks = chop_cells(word.clone(), width)
+                let at_start = start
+                for i in 0..chunks.len() {
+                    let last = i == chunks.len() - 1
+                    if at_start > 0 { breaks.push(at_start) }
+                    if last { cell_offset = cell_len(chunks[i].clone()).to_i64() } else { at_start += chunks[i].char_count() }
+                }
+            } else {
+                if start > 0 { breaks.push(start) }
+                cell_offset = cell_len(word.clone()).to_i64()
+            }
+        } else if cell_offset != 0 && start != 0 {
+            breaks.push(start)
+            cell_offset = cell_len(word.clone()).to_i64()
+        }
+    }
+    breaks
+}
+
+fn right_crop(t: RText, amount: u64) -> RText {
+    let n = t.plain.char_count()
+    if amount >= n { return text_of("".clone(), [], t.base) }
+    let keep = n - amount
+    let spans = trim_span_end(t.spans.clone(), keep)
+    RText { plain: sub_chars(t.plain.clone(), 0, keep), spans, base: t.base }
+}
+
+fn rstrip_end(t: RText, width: u64) -> RText {
+    let n = t.plain.char_count()
+    if n > width {
+        let excess = n - width
+        let at = n
+        while at > 0 && is_py_space(char_at(t.plain.clone(), at - 1)) { at -= 1 }
+        let count = n - at
+        if count > 0 {
+            let crop = std.num.min(count, excess)
+            return right_crop(t, crop)
+        }
+    }
+    text_clone(t)
+}
+
+fn truncate_text(t: RText, max_width: u64, overflow: str, pad: bool) -> RText {
+    let out = text_clone(t)
+    let length = cell_len(out.plain.clone())
+    if overflow != "ignore" {
+        if length > max_width {
+            if overflow == "ellipsis" {
+                let body = set_cell_size(out.plain.clone(), max_width.to_i64() - 1)
+                out = text_set_plain(out, "$body…")
+            } else {
+                out = text_set_plain(out, set_cell_size(out.plain.clone(), max_width.to_i64()))
+            }
+        }
+        if pad && length < max_width {
+            let add = max_width - length
+           
+            let extra = spaces(add)
+            out.plain.push(extra)
+        }
+    }
+    out
+}
+
+fn pad_left(t: RText, count: u64) -> RText {
+    if count == 0 { return text_clone(t) }
+    let spans: Vec<RSpan> = []
+    for sp in t.spans { spans.push(RSpan { start: sp.start + count, end: sp.end + count, style: sp.style }) }
+    let pad = spaces(count); RText { plain: "${pad}${t.plain}", spans, base: t.base }
+}
+
+fn pad_right(t: RText, count: u64) -> RText {
+    if count == 0 { return text_clone(t) }
+    let pad = spaces(count); RText { plain: "${t.plain}${pad}", spans: t.spans.clone(), base: t.base }
+}
+
+fn wrap_text(t: RText, width: u64, justify: str, overflow: str) -> Vec<RText> {
+    let out: Vec<RText> = []
+    let raw_lines = split_newlines(t, true)
+    for raw_line in move raw_lines {
+        let line = raw_line
+        if line.plain.contains("\t") { line = expand_tabs(line) }
+        let fold = overflow == "fold"
+        let offsets = divide_line(line.plain.clone(), width, fold)
+        let lines = divide_text(line.clone(), offsets)
+        for nl in lines {
+            let trimmed = rstrip_end(nl, width)
+            if justify == "center" {
+                let no_tail = text_set_plain(trimmed, rstrip_py(trimmed.plain.clone()))
+                let cut = truncate_text(no_tail, width, overflow, false)
+                let len = cell_len(cut.plain.clone())
+                let left = if width > len { (width - len) / 2 } else { 0 }
+                let padded = pad_left(cut, left)
+                let len2 = cell_len(padded.plain.clone())
+                let right = if width > len2 { width - len2 } else { 0 }
+                out.push(pad_right(padded, right))
+            } else {
+                out.push(truncate_text(trimmed, width, overflow, true))
+            }
+        }
+    }
+    out
+}
+
+fn reverse_spans(list: Vec<RSpan>) -> Vec<RSpan> {
+    let out: Vec<RSpan> = []
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        out.push(list[n - 1 - i])
+        i += 1
+    }
+    out
+}
+
+fn sort_spans_by_start(list: Vec<RSpan>) -> Vec<RSpan> {
+    let out: Vec<RSpan> = []
+    for sp in list {
+        let next: Vec<RSpan> = []
+        let placed = false
+        for x in out {
+            if !placed && sp.start < x.start {
+                next.push(sp)
+                placed = true
+            }
+            next.push(x)
+        }
+        if !placed { next.push(sp) }
+        out = next
+    }
+    out
+}
+
+fn style_of_tag(tag: Tag) -> RStyle {
+    match tag.params {
+        .Some(p) => parse_style("${tag.name} $p"),
+        .None => parse_style(tag.name.clone()),
+    }
+}
+
+// Emulates rich.markup._parse + render for the markup print_table passes.
+fn markup_text(markup: str, base: RStyle) -> RText fails { kit.Fail } {
+    if !markup.contains("[") {
+        return text_of(strip_ctrl(emoji_replace(markup.clone())), [], base)
+    }
+    let plain = ""
+    let spans: Vec<RSpan> = []
+    let stack: Vec<(u64, Tag)> = []
+    let pos_byte: u64 = 0
+    let n = markup.len()
+    while pos_byte < n {
+        let search: u64 = pos_byte
+        let found = false
+        let br_start: u64 = 0
+        let bracket: u64 = 0
+        let close_byte: u64 = 0
+        while search < n {
+            if markup.byte(search) == '[' && search + 1 < n && allowed_tag_start(markup.byte(search + 1)) {
+                let j = search + 2
+                let ok = false
+                while j < n {
+                    let b = markup.byte(j)
+                    if b == ']' { ok = true; break }
+                    if b == '[' { break }
+                    j += 1
+                }
+                if ok {
+                    let bs = search
+                    while bs > pos_byte && markup.byte(bs - 1) == '\\' { bs -= 1 }
+                    br_start = bs
+                    bracket = search
+                    close_byte = j
+                    found = true
+                    break
+                }
+            }
+            search += 1
+        }
+        if !found {
+            let piece = strip_ctrl(emoji_replace(markup[pos_byte..n].clone())).replace("\\[", "[")
+            plain.push(piece)
+            pos_byte = n
+            break
+        }
+        if br_start > pos_byte {
+            let piece = strip_ctrl(emoji_replace(markup[pos_byte..br_start].clone())).replace("\\[", "[")
+            plain.push(piece)
+        }
+        let escapes_len = bracket - br_start
+        if escapes_len > 0 {
+            let bs = escapes_len / 2
+            let escaped = escapes_len % 2
+            if bs > 0 { plain.push(std.text.repeat("\\", bs)) }
+            if escaped != 0 {
+                let lit = markup[bracket..close_byte + 1].clone().replace("\\[", "[")
+                plain.push(strip_ctrl(lit))
+                pos_byte = close_byte + 1
+                continue
+            }
+        }
+        let tag_text = markup[bracket + 1 .. close_byte].clone()
+        let name = tag_text.clone()
+        let params: Option<str> = .None
+        let has_eq = false
+        let i: u64 = 0
+        while i < tag_text.len() {
+            if tag_text.byte(i) == '=' { has_eq = true; break }
+            i += 1
+        }
+        if has_eq {
+            name = tag_text[0..i].clone()
+            params = .Some(tag_text[i + 1 .. tag_text.len()].clone())
+        }
+        let param_text = match params { .Some(p) => p.clone(), .None => "".clone() }
+        let shown = if has_eq { "[$name=$param_text]" } else { "[$name]" }
+        let char_pos = char_index_of_byte(markup.clone(), bracket)
+        pos_byte = close_byte + 1
+        if name.starts_with("/") {
+            let raw_name = name[1..name.len()].clone()
+            let style_name = trim_py(raw_name)
+            if !style_name.is_empty() {
+                let norm = normalize_style(style_name)
+                let found_i: Option<u64> = .None
+                let idx: u64 = 0
+                while idx < stack.len() {
+                    let si = stack.len() - 1 - idx
+                    if stack[si].1.name == norm { found_i = .Some(si); break }
+                    idx += 1
+                }
+                match found_i {
+                    .Some(si) => {
+                        let removed = stack.remove(si) catch { _ => (0u64, Tag { name: "".clone(), params: .None, shown: "".clone() }) }
+                        let (start, open_tag) = removed
+                        let st = style_of_tag(open_tag)
+                        spans.push(RSpan { start: start, end: plain.char_count(), style: st })
+                    },
+                    .None => fail kit.Fail { kind: "MarkupError", message: "closing tag '$shown' at position $char_pos doesn't match any open tag" },
+                }
+            } else {
+                if stack.len() == 0 {
+                    fail kit.Fail { kind: "MarkupError", message: "closing tag '[/]' at position $char_pos has nothing to close" }
+                }
+                let removed = stack.remove(stack.len() - 1) catch { _ => (0u64, Tag { name: "".clone(), params: .None, shown: "".clone() }) }
+                let (start, open_tag) = removed
+                let st = style_of_tag(open_tag)
+                spans.push(RSpan { start: start, end: plain.char_count(), style: st })
+            }
+        } else {
+            let norm = normalize_style(name.clone())
+            let t2 = Tag { name: norm, params: params.clone(), shown: shown.clone() }
+            stack.push((plain.char_count(), t2))
+        }
+    }
+    let total_len = plain.char_count()
+    let mut_stack = stack
+    while mut_stack.len() > 0 {
+        let removed = mut_stack.remove(mut_stack.len() - 1) catch { _ => (0u64, Tag { name: "".clone(), params: .None, shown: "".clone() }) }
+        let (start, open_tag) = removed
+        let st = style_of_tag(open_tag)
+        spans.push(RSpan { start: start, end: total_len, style: st })
+    }
+    let ordered = sort_spans_by_start(reverse_spans(spans))
+    text_of(plain, ordered, base)
+}
+
+fn render_line_segments(t: RText) -> Vec<RSeg> {
+    let out: Vec<RSeg> = []
+    let n = t.plain.char_count()
+    if t.spans.len() == 0 {
+        if n > 0 { out.push(RSeg { text: t.plain.clone(), style: t.base }) }
+        return out
+    }
+    let ev_off: Vec<u64> = []
+    let ev_leave: Vec<bool> = []
+    let ev_id: Vec<u64> = []
+    let style_map: Vec<RStyle> = [t.base]
+    ev_off.push(0); ev_leave.push(false); ev_id.push(0)
+    let mut_idx = 1
+    for sp in t.spans {
+        style_map.push(sp.style)
+        ev_off.push(sp.start); ev_leave.push(false); ev_id.push(mut_idx)
+        ev_off.push(sp.end); ev_leave.push(true); ev_id.push(mut_idx)
+        mut_idx += 1
+    }
+    ev_off.push(n); ev_leave.push(true); ev_id.push(0)
+    let m = ev_off.len()
+    let i: u64 = 1
+    while i < m {
+        let ko = ev_off[i]; let kl = ev_leave[i]; let kid = ev_id[i]
+        let j = i
+        while j > 0 && (ev_off[j - 1] > ko || (ev_off[j - 1] == ko && ev_leave[j - 1] && !kl)) {
+            ev_off[j] = ev_off[j - 1]; ev_leave[j] = ev_leave[j - 1]; ev_id[j] = ev_id[j - 1]
+            j -= 1
+        }
+        ev_off[j] = ko; ev_leave[j] = kl; ev_id[j] = kid
+        i += 1
+    }
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    while i + 1 < m {
+        if ev_leave[i] {
+            let at: u64 = 0
+            let found = false
+            for k in 0..stack.len() { if stack[k] == ev_id[i] { at = k; found = true; break } }
+            if found { let _: Option<u64> = try stack.remove(at) }
+        } else {
+            stack.push(ev_id[i])
+        }
+        let offset = ev_off[i]
+        let next_offset = ev_off[i + 1]
+        if next_offset > offset {
+            let ids = stack.clone()
+            let k: u64 = 1
+            while k < ids.len() {
+                let v = ids[k]
+                let j = k
+                while j > 0 && ids[j - 1] > v {
+                    ids[j] = ids[j - 1]
+                    j -= 1
+                }
+                ids[j] = v
+                k += 1
+            }
+            let st: RStyle = style_null()
+            let first = true
+            for id in ids {
+                let s2 = style_map[id]
+                if first { st = s2; first = false } else { st = style_combine(st, s2) }
+            }
+            out.push(RSeg { text: sub_chars(t.plain.clone(), offset, next_offset), style: st })
+        }
+        i += 1
+    }
+    out
+}

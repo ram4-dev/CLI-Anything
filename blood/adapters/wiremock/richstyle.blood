@@ -1,0 +1,600 @@
+/// Rich's styles, colors and markup needed by Table().print: the subset print_table uses.
+namespace wiremock
+
+@derive(Copy)
+struct RColor { kind: u8, num: u16, r: u8, g: u8, b: u8 }
+
+const NO_RCOLOR: RColor = RColor { kind: 0, num: 0, r: 0, g: 0, b: 0 }
+
+@derive(Copy)
+struct RStyle { set: u16, attrs: u16, ck: u8, cn: u16, cr: u8, cg: u8, cb: u8, bk: u8, bn: u16, br: u8, bg: u8, bb: u8, link_len: u16, link_data: [u8; 255] }
+
+fn style_null() -> RStyle {
+    RStyle { set: 0, attrs: 0, ck: 0, cn: 0, cr: 0, cg: 0, cb: 0, bk: 0, bn: 0, br: 0, bg: 0, bb: 0, link_len: 0, link_data: [0u8; 255] }
+}
+
+fn style_nonempty(s: RStyle) -> bool {
+    (s.attrs & s.set) != 0 || s.ck != 0 || s.bk != 0 || s.link_len != 0
+}
+
+fn style_combine(base: RStyle, over: RStyle) -> RStyle {
+    let out = base
+    out.set = base.set | over.set
+    out.attrs = (base.attrs & (0xFFFFu16 ^ over.set)) | (over.attrs & over.set)
+    if over.ck != 0 { out.ck = over.ck; out.cn = over.cn; out.cr = over.cr; out.cg = over.cg; out.cb = over.cb }
+    if over.bk != 0 { out.bk = over.bk; out.bn = over.bn; out.br = over.br; out.bg = over.bg; out.bb = over.bb }
+    if over.link_len != 0 { out.link_len = over.link_len; out.link_data = over.link_data }
+    out
+}
+
+fn style_without_color(s: RStyle) -> RStyle {
+    let out = s
+    out.ck = 0
+    out.bk = 0
+    out
+}
+
+fn is_py_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn py_lower(s: str) -> str { kit.lower(s.clone()) }
+
+fn ws_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if is_py_space(c) {
+            if !cur.is_empty() { out.push(cur.clone()); cur = "" }
+        } else { std.text.push_scalar(mut cur, c) }
+    }
+    if !cur.is_empty() { out.push(cur.clone()) }
+    out
+}
+
+fn trim_py(s: str) -> str { kit.strip(s.clone()) }
+
+fn digit_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+fn parse_hex_pair(s: str, at: u64) -> Option<u8> {
+    if at + 2 > s.len() { return .None }
+    let .Some(hi) = digit_hex(s.byte(at)) else { return .None }
+    let .Some(lo) = digit_hex(s.byte(at + 1)) else { return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+fn parse_u_small(s: str, max: u64) -> Option<u16> {
+    let t = trim_py(s.clone())
+    if t.is_empty() { return .None }
+    let n: u64 = 0
+    for c in t.chars() {
+        let cp = c
+        if cp < 48 || cp > 57 { return .None }
+        n = n * 10 + (cp - 48).to_u64()
+        if n > 100000 { return .None }
+    }
+    if n > max { return .None }
+    .Some(n.to_u16())
+}
+
+const COLOR_TABLE: str = r####"aquamarine1=122
+aquamarine3=79
+black=0
+blue=4
+blue1=21
+blue3=20
+blue_violet=57
+bright_black=8
+bright_blue=12
+bright_cyan=14
+bright_green=10
+bright_magenta=13
+bright_red=9
+bright_white=15
+bright_yellow=11
+cadet_blue=73
+chartreuse1=118
+chartreuse2=112
+chartreuse3=76
+chartreuse4=64
+cornflower_blue=69
+cornsilk1=230
+cyan=6
+cyan1=51
+cyan2=50
+cyan3=43
+dark_blue=18
+dark_cyan=36
+dark_goldenrod=136
+dark_green=22
+dark_khaki=143
+dark_magenta=91
+dark_olive_green1=192
+dark_olive_green2=155
+dark_olive_green3=149
+dark_orange=208
+dark_orange3=166
+dark_red=88
+dark_sea_green=108
+dark_sea_green1=193
+dark_sea_green2=157
+dark_sea_green3=150
+dark_sea_green4=71
+dark_slate_gray1=123
+dark_slate_gray2=87
+dark_slate_gray3=116
+dark_turquoise=44
+dark_violet=128
+deep_pink1=199
+deep_pink2=197
+deep_pink3=162
+deep_pink4=125
+deep_sky_blue1=39
+deep_sky_blue2=38
+deep_sky_blue3=32
+deep_sky_blue4=25
+dodger_blue1=33
+dodger_blue2=27
+dodger_blue3=26
+gold1=220
+gold3=178
+gray0=16
+gray100=231
+gray11=234
+gray15=235
+gray19=236
+gray23=237
+gray27=238
+gray3=232
+gray30=239
+gray35=240
+gray37=59
+gray39=241
+gray42=242
+gray46=243
+gray50=244
+gray53=102
+gray54=245
+gray58=246
+gray62=247
+gray63=139
+gray66=248
+gray69=145
+gray7=233
+gray70=249
+gray74=250
+gray78=251
+gray82=252
+gray84=188
+gray85=253
+gray89=254
+gray93=255
+green=2
+green1=46
+green3=40
+green4=28
+green_yellow=154
+grey0=16
+grey100=231
+grey11=234
+grey15=235
+grey19=236
+grey23=237
+grey27=238
+grey3=232
+grey30=239
+grey35=240
+grey37=59
+grey39=241
+grey42=242
+grey46=243
+grey50=244
+grey53=102
+grey54=245
+grey58=246
+grey62=247
+grey63=139
+grey66=248
+grey69=145
+grey7=233
+grey70=249
+grey74=250
+grey78=251
+grey82=252
+grey84=188
+grey85=253
+grey89=254
+grey93=255
+honeydew2=194
+hot_pink=206
+hot_pink2=169
+hot_pink3=168
+indian_red=167
+indian_red1=204
+khaki1=228
+khaki3=185
+light_coral=210
+light_cyan1=195
+light_cyan3=152
+light_goldenrod1=227
+light_goldenrod2=222
+light_goldenrod3=179
+light_green=120
+light_pink1=217
+light_pink3=174
+light_pink4=95
+light_salmon1=216
+light_salmon3=173
+light_sea_green=37
+light_sky_blue1=153
+light_sky_blue3=110
+light_slate_blue=105
+light_slate_gray=103
+light_slate_grey=103
+light_steel_blue=147
+light_steel_blue1=189
+light_steel_blue3=146
+light_yellow3=187
+magenta=5
+magenta1=201
+magenta2=200
+magenta3=164
+medium_orchid=134
+medium_orchid1=207
+medium_orchid3=133
+medium_purple=104
+medium_purple1=141
+medium_purple2=140
+medium_purple3=98
+medium_purple4=60
+medium_spring_green=49
+medium_turquoise=80
+medium_violet_red=126
+misty_rose1=224
+misty_rose3=181
+navajo_white1=223
+navajo_white3=144
+navy_blue=17
+orange1=214
+orange3=172
+orange4=94
+orange_red1=202
+orchid=170
+orchid1=213
+orchid2=212
+pale_green1=156
+pale_green3=114
+pale_turquoise1=159
+pale_turquoise4=66
+pale_violet_red1=211
+pink1=218
+pink3=175
+plum1=219
+plum2=183
+plum3=176
+plum4=96
+purple=129
+purple3=56
+purple4=55
+red=1
+red1=196
+red3=160
+rosy_brown=138
+royal_blue1=63
+salmon1=209
+sandy_brown=215
+sea_green1=85
+sea_green2=83
+sea_green3=78
+sky_blue1=117
+sky_blue2=111
+sky_blue3=74
+slate_blue1=99
+slate_blue3=62
+spring_green1=48
+spring_green2=47
+spring_green3=41
+spring_green4=29
+steel_blue=67
+steel_blue1=81
+steel_blue3=68
+tan=180
+thistle1=225
+thistle3=182
+turquoise2=45
+turquoise4=30
+violet=177
+wheat1=229
+wheat4=101
+white=7
+yellow=3
+yellow1=226
+yellow2=190
+yellow3=184
+yellow4=106"####
+
+fn lookup_color_name(name: str) -> Option<u16> {
+    for line in COLOR_TABLE.lines() {
+        let p = line.split_once("=") catch { std.NotFound { .. } => continue }
+        if p.before == name { return parse_u_small(p.after.clone(), 255) }
+    }
+    .None
+}
+
+fn parse_color_word(word: str) -> Option<RColor> {
+    let low = py_lower(trim_py(word.clone()))
+    if low.is_empty() { return .None }
+    if low == "default" { return .Some(RColor { kind: 4, num: 0, r: 0, g: 0, b: 0 }) }
+    if lookup_color_name(low.clone()) is .Some(n) {
+        return .Some(RColor { kind: (if n < 16 { 1 } else { 2 }), num: n, r: 0, g: 0, b: 0 })
+    }
+    if low.starts_with("#") && low.len() == 7 {
+        let .Some(r) = parse_hex_pair(low.clone(), 1) else { return .None }
+        let .Some(g) = parse_hex_pair(low.clone(), 3) else { return .None }
+        let .Some(b) = parse_hex_pair(low.clone(), 5) else { return .None }
+        return .Some(RColor { kind: 3, num: 0, r: r, g: g, b: b })
+    }
+    if low.starts_with("color(") && low.ends_with(")") {
+        let inner = low[6..low.len() - 1].clone()
+        let .Some(n) = parse_u_small(inner.clone(), 255) else { return .None }
+        return .Some(RColor { kind: (if n < 16 { 1 } else { 2 }), num: n, r: 0, g: 0, b: 0 })
+    }
+    if low.starts_with("rgb(") && low.ends_with(")") {
+        let inner = low[4..low.len() - 1].clone()
+        let parts = inner.split(",")
+        if parts.len() != 3 { return .None }
+        let .Some(r) = parse_u_small(parts[0].clone(), 255) else { return .None }
+        let .Some(g) = parse_u_small(parts[1].clone(), 255) else { return .None }
+        let .Some(b) = parse_u_small(parts[2].clone(), 255) else { return .None }
+        return .Some(RColor { kind: 3, num: 0, r: r.to_u8(), g: g.to_u8(), b: b.to_u8() })
+    }
+    .None
+}
+
+fn attr_bit(name: str) -> Option<u16> {
+    match name {
+        "dim" | "d" => .Some(1u16 << 1),
+        "bold" | "b" => .Some(1u16 << 0),
+        "italic" | "i" => .Some(1u16 << 2),
+        "underline" | "u" => .Some(1u16 << 3),
+        "blink" => .Some(1u16 << 4),
+        "blink2" => .Some(1u16 << 5),
+        "reverse" | "r" => .Some(1u16 << 6),
+        "conceal" | "c" => .Some(1u16 << 7),
+        "strike" | "s" => .Some(1u16 << 8),
+        "underline2" | "uu" => .Some(1u16 << 9),
+        "frame" => .Some(1u16 << 10),
+        "encircle" => .Some(1u16 << 11),
+        "overline" | "o" => .Some(1u16 << 12),
+        _ => .None,
+    }
+}
+
+fn attr_name(bit: u64) -> str {
+    match bit {
+        0 => "bold", 1 => "dim", 2 => "italic", 3 => "underline", 4 => "blink", 5 => "blink2",
+        6 => "reverse", 7 => "conceal", 8 => "strike", 9 => "underline2", 10 => "frame",
+        11 => "encircle", _ => "overline",
+    }
+}
+
+struct StyleParsed { ok: bool, style: RStyle, canon: str }
+
+fn parse_style(s: str) -> RStyle {
+    let p = style_parse(s.clone())
+    if p.ok { p.style } else { style_null() }
+}
+
+fn style_parse(s: str) -> StyleParsed {
+    let st = style_null()
+    let canon: Vec<str> = []
+    let color_tok = ""
+    let bg_tok = ""
+    let link_tok = ""
+    let words = ws_words(s.clone())
+    if words.len() == 0 || py_lower(trim_py(s.clone())) == "none" {
+        return StyleParsed { ok: true, style: style_null(), canon: "none".clone() }
+    }
+    let i: u64 = 0
+    while i < words.len() {
+        let word = py_lower(words[i].clone())
+        i += 1
+        if word == "on" {
+            if i >= words.len() { return StyleParsed { ok: false, style: st, canon: "".clone() } }
+            let next = py_lower(words[i].clone())
+            i += 1
+            match parse_color_word(next.clone()) {
+                .Some(c) => { st.bk = c.kind; st.bn = c.num; st.br = c.r; st.bg = c.g; st.bb = c.b; bg_tok = next.clone() },
+                .None => return StyleParsed { ok: false, style: st, canon: "".clone() },
+            }
+        } else if word == "not" {
+            if i >= words.len() { return StyleParsed { ok: false, style: st, canon: "".clone() } }
+            let next = py_lower(words[i].clone())
+            i += 1
+            match attr_bit(next) {
+                .Some(bit) => { st.set = st.set | bit; st.attrs = st.attrs & (0xFFFFu16 ^ bit) },
+                .None => return StyleParsed { ok: false, style: st, canon: "".clone() },
+            }
+        } else if word == "link" {
+            if i >= words.len() { return StyleParsed { ok: false, style: st, canon: "".clone() } }
+            let next = words[i].clone()
+            i += 1
+            link_tok = next.clone()
+            let ln = std.num.min(next.len(), 255).to_u16()
+            st.link_len = ln
+            st.link_data = [0u8; 255]
+            for k in 0..ln.to_u64() { st.link_data[k] = next.byte(k) }
+        } else {
+            match attr_bit(word.clone()) {
+                .Some(bit) => { st.set = st.set | bit; st.attrs = st.attrs | bit },
+                .None => match parse_color_word(word.clone()) {
+                    .Some(c) => { st.ck = c.kind; st.cn = c.num; st.cr = c.r; st.cg = c.g; st.cb = c.b; color_tok = word.clone() },
+                    .None => return StyleParsed { ok: false, style: st, canon: "".clone() },
+                },
+            }
+        }
+    }
+    for bit in 0..13u64 {
+        let b = 1u16 << bit.to_u16()
+        if (st.set & b) != 0 {
+            canon.push(if (st.attrs & b) != 0 { attr_name(bit).clone() } else { "not ${attr_name(bit)}" })
+        }
+    }
+    if !color_tok.is_empty() { canon.push(color_tok.clone()) }
+    if !bg_tok.is_empty() { canon.push("on".clone()); canon.push(bg_tok.clone()) }
+    if !link_tok.is_empty() { canon.push("link".clone()); canon.push(link_tok.clone()) }
+    let text = if canon.len() == 0 { "none".clone() } else { std.text.join(canon, " ") }
+    StyleParsed { ok: true, style: st, canon: text }
+}
+
+fn normalize_style(s: str) -> str {
+    let p = style_parse(s.clone())
+    if p.ok { p.canon } else { py_lower(trim_py(s.clone())) }
+}
+
+fn palette_standard(which: u64) -> (u8, u8, u8) {
+    match which {
+        0 => (0, 0, 0), 1 => (170, 0, 0), 2 => (0, 170, 0), 3 => (170, 85, 0),
+        4 => (0, 0, 170), 5 => (170, 0, 170), 6 => (0, 170, 170), 7 => (170, 170, 170),
+        8 => (85, 85, 85), 9 => (255, 85, 85), 10 => (85, 255, 85), 11 => (255, 255, 85),
+        12 => (85, 85, 255), 13 => (255, 85, 255), 14 => (85, 255, 255), _ => (255, 255, 255),
+    }
+}
+
+fn cube_val(i: u64) -> u8 {
+    match i { 0 => 0, 1 => 95, 2 => 135, 3 => 175, 4 => 215, _ => 255 }
+}
+
+fn palette_eight(num: u64) -> (u8, u8, u8) {
+    if num < 16 {
+        return match num {
+            0 => (0, 0, 0), 1 => (128, 0, 0), 2 => (0, 128, 0), 3 => (128, 128, 0),
+            4 => (0, 0, 128), 5 => (128, 0, 128), 6 => (0, 128, 128), 7 => (192, 192, 192),
+            8 => (128, 128, 128), 9 => (255, 0, 0), 10 => (0, 255, 0), 11 => (255, 255, 0),
+            12 => (0, 0, 255), 13 => (255, 0, 255), 14 => (0, 255, 255), _ => (255, 255, 255),
+        }
+    }
+    if num < 232 {
+        let v = num - 16
+        (cube_val(v / 36), cube_val((v % 36) / 6), cube_val(v % 6))
+    } else {
+        let g = (8 + 10 * (num - 232)).to_u8()
+        (g, g, g)
+    }
+}
+
+fn palette_match_standard(r: u8, g: u8, b: u8) -> u16 {
+    let best: u16 = 0
+    let best_d: u64 = 1_000_000_000
+    for i in 0..16u64 {
+        let (r2, g2, b2) = palette_standard(i)
+        let r1 = r.to_i64(); let g1 = g.to_i64(); let b1 = b.to_i64()
+        let ri = r2.to_i64(); let gi = g2.to_i64(); let bi = b2.to_i64()
+        let red_mean = (r1 + ri) / 2
+        let rd = r1 - ri; let gd = g1 - gi; let bd = b1 - bi
+        let dist = (((512 + red_mean) * rd * rd) >> 8) + 4 * gd * gd + (((767 - red_mean) * bd * bd) >> 8)
+        let d = dist.to_u64()
+        if d < best_d { best_d = d; best = i.to_u16() }
+    }
+    best
+}
+
+fn py_round_pos(x: f64) -> i64 {
+    let fl = std.f64.floor(x)
+    let frac = x - fl
+    if frac > 0.5 { return fl.to_i64() + 1 }
+    if frac < 0.5 { return fl.to_i64() }
+    let n = fl.to_i64()
+    if n % 2 == 0 { n } else { n + 1 }
+}
+
+fn true_to_eight(r: u8, g: u8, b: u8) -> u16 {
+    let rf = r.to_f64() / 255.0; let gf = g.to_f64() / 255.0; let bf = b.to_f64() / 255.0
+    let maxc = std.f64.max(rf, std.f64.max(gf, bf))
+    let minc = std.f64.min(rf, std.f64.min(gf, bf))
+    let sum = maxc + minc
+    let l = sum / 2.0
+    let s = if minc == maxc { 0.0 } else if l <= 0.5 { (maxc - minc) / sum } else { (maxc - minc) / (2.0 - maxc - minc) }
+    if s < 0.15 {
+        let gray = py_round_pos(l * 25.0)
+        if gray == 0 { return 16 }
+        if gray == 25 { return 231 }
+        return (231 + gray).to_u16()
+    }
+    let r1 = r.to_f64(); let g1 = g.to_f64(); let b1 = b.to_f64()
+    let six_r = if r1 < 95.0 { r1 / 95.0 } else { 1.0 + (r1 - 95.0) / 40.0 }
+    let six_g = if g1 < 95.0 { g1 / 95.0 } else { 1.0 + (g1 - 95.0) / 40.0 }
+    let six_b = if b1 < 95.0 { b1 / 95.0 } else { 1.0 + (b1 - 95.0) / 40.0 }
+    (16 + 36 * py_round_pos(six_r) + 6 * py_round_pos(six_g) + py_round_pos(six_b)).to_u16()
+}
+
+fn push_num(mut out: str, n: i64) { std.text.push_i64(mut out, n) }
+
+fn color_codes(ck: u8, cn: u16, cr: u8, cg: u8, cb: u8, foreground: bool, system: u8) -> str {
+    if ck == 0 { return "" }
+    if ck == 4 { return if foreground { "39".clone() } else { "49".clone() } }
+    let kind = ck
+    let num = cn
+    let r = cr; let g = cg; let b = cb
+    if system == 1 && ck != 1 {
+        let (rr, gg, bb) = if ck == 2 { palette_eight(cn.to_u64()) } else { (cr, cg, cb) }
+        let m = palette_match_standard(rr, gg, bb)
+        kind = 1; num = m
+    } else if system == 2 && ck == 3 {
+        kind = 2; num = true_to_eight(cr, cg, cb)
+    }
+    if kind == 1 {
+        let n = num.to_i64()
+        let base = if foreground { if n < 8 { 30 } else { 82 } } else { if n < 8 { 40 } else { 92 } }
+        let out = ""
+        std.text.push_i64(mut out, base + n)
+        return out
+    }
+    if kind == 2 {
+        let out = if foreground { "38;5;" } else { "48;5;" }
+        push_num(mut out, num.to_i64())
+        return out
+    }
+    let out = if foreground { "38;2;" } else { "48;2;" }
+    push_num(mut out, r.to_i64()); out.push(";")
+    push_num(mut out, g.to_i64()); out.push(";")
+    push_num(mut out, b.to_i64())
+    out
+}
+
+const SGR_ATTRS: [str; 13] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "21", "51", "52", "53"]
+
+fn style_ansi(s: RStyle, system: u8) -> str {
+    let parts: Vec<str> = []
+    let active = s.attrs & s.set
+    for bit in 0..13u64 {
+        if (active & (1u16 << bit.to_u16())) != 0 { parts.push(SGR_ATTRS[bit].clone()) }
+    }
+    if s.ck != 0 {
+        let c = color_codes(s.ck, s.cn, s.cr, s.cg, s.cb, true, system)
+        if !c.is_empty() { parts.push(c) }
+    }
+    if s.bk != 0 {
+        let c = color_codes(s.bk, s.bn, s.br, s.bg, s.bb, false, system)
+        if !c.is_empty() { parts.push(c) }
+    }
+    std.text.join(parts, ";")
+}
+
+fn style_render(text: str, s: RStyle, system: u8, no_color: bool) -> str {
+    if text.is_empty() || system == 0 { return text.clone() }
+    let eff = if no_color { style_without_color(s) } else { s }
+    if !style_nonempty(eff) { return text.clone() }
+    let codes = style_ansi(eff, system)
+    let rendered = if codes.is_empty() { text.clone() } else { "\x1b[${codes}m$text\x1b[0m" }
+    if eff.link_len == 0 { return rendered }
+    let b = std.bytes.Bytes.new()
+    for k in 0..eff.link_len.to_u64() { b.push_byte(eff.link_data[k]) }
+    let url = std.text.from_utf8_lossy(b.view_of())
+    "\x1b]8;id=1;$url\x1b\\$rendered\x1b]8;;\x1b\\"
+}
