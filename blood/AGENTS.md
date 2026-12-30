@@ -82,6 +82,10 @@ pub fn main() -> u8 {
 ```
 
 Rules that go with it:
+- Ctrl-C is one watcher in `kit.start`: don't open your own. Ask `inv.interrupted()` before each request, run a
+  request or wait that should cancel in `inv.cancelable({ tok => ... })`, and read stdin or a FIFO with
+  `inv.read_line()` / `inv.read_text(path)`. A save that finishes after `inv.interrupted()` is kept before the
+  `\nAborted!\n` and exit 1 that `kit.start` prints in place of the outcome; output is watched until written.
 - `kit.Naming`: `json_flag` is the root option that prints JSON (`use_json`, `json_mode`); `renames` and `keep`
   are the harness's JSON names for the classes it knows, and each also covers its Python subclasses
   (`JSONDecodeError` under `ValueError`, `FileNotFoundError` under `OSError`; see `kit.python_parent`); `keep_all`

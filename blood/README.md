@@ -4,7 +4,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`), background programs that know their own process (`background`), locked live sessions replaced whole (`session`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), Ctrl-C and watched output (`interrupt`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`), background programs that know their own process (`background`), locked live sessions replaced whole (`session`) |
 | `net/` | HTTP as the Python harnesses use it: query parameters, headers, JSON, forms, multipart, auth, redirects, cookies, charset text, streaming lines and downloads, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `store/` | SQLite (`bsqlite`), ZIP, YAML and TOML with Python's behavior; `store/fuzz_store.py` compares it with CPython |
@@ -50,6 +50,20 @@ keep running until it finishes, as in Python and the base branch.
 New files that Harnesses create whole (`session.json`, trajectories, manifests, summaries, poller logs) are born with mode 0666 narrowed by the umask
 (0644/0664 as Python's `open`), and keep their mode when replaced; a SIGKILL during that whole-file replacement can
 leave a hidden `.<name>.blood-tmp-*` sibling behind; the target stays complete and nothing cleans the temp automatically.
+
+### Ctrl-C and output
+`kit.start` opens the run's one SIGINT watcher before parsing and keeps it until the last byte is written, including
+`--help`, `--version` and usage errors. Ctrl-C prints `\nAborted!\n` on stderr and leaves 1, like Click. In the body,
+`inv.interrupted()` asks before each request; `inv.cancelable({ tok => ... })` runs an operation whose task-scope
+token is cancelled on Ctrl-C; `inv.read_line()` reads stdin and `inv.read_text(path)` reads a file, both stopping on
+Ctrl-C (also a FIFO with no writer yet). A body that finishes a save after `inv.interrupted()` is allowed to finish;
+its outcome is replaced by the abort. When SIGINT was already ignored at start (read once without changing its
+disposition: `/proc/self/status` on Linux, `ps` on macOS), it stays ignored; a blocked SIGINT is not ignored and its
+pending signal is read. Output is written in chunks only when poll says the descriptor is writable, so a full pipe
+or unread terminal never holds Ctrl-C, without losing or repeating bytes; the exit codes for `/dev/full` and closed
+pipes stay 120 and 1 as before. `tools/ctrlc_test.py` (after building `dist/kitcheck`) checks the contract with
+`KITCHECK_CTRLC_PROBE=1`, and runs the same checks against `tools/ctrlc_ignored.sh` (the same program with SIGINT
+ignored), where every aborting check fails.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 
