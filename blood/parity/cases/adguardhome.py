@@ -631,6 +631,53 @@ CASES.append(("https request timeout names HTTPSConnectionPool", [
     ("sh", shlex.quote(sys.executable) + " https_timeout.py"),
 ]))
 
+HTTP_TIMEOUT_SRC = r'''import json, socket, subprocess, sys, threading, time
+from pathlib import Path
+ls = socket.socket()
+ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(("127.0.0.1", 0))
+ls.listen(5)
+port = ls.getsockname()[1]
+def serve():
+    while True:
+        try: c, a = ls.accept()
+        except OSError: return
+        threading.Thread(target=lambda c=c: (time.sleep(13), c.close()), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+p = subprocess.run([__RUN__, "--host", "127.0.0.1", "--port", str(port), "server", "status"], capture_output=True, timeout=20)
+ls.close()
+res = {"rc": p.returncode, "out": p.stdout.decode("utf8", "replace").replace(str(port), "<PORT>"), "err": p.stderr.decode("utf8", "replace").replace(str(port), "<PORT>")}
+Path("http-timeout.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+'''
+CASES.append(("http request timeout waiting for headers", [
+    ("write", "http_timeout.py", HTTP_TIMEOUT_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " http_timeout.py"),
+]))
+
+def http_headers_timeout(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl or set(pf) != set(bf): return False
+    for k in pf:
+        if k.endswith("/http-timeout.json"): continue
+        if pf[k] != bf[k]: return False
+    def load(files):
+        for k, v in files.items():
+            if k.endswith("/http-timeout.json"):
+                return json.loads(v)
+        return None
+    pr, br = load(pf), load(bf)
+    if pr is None or br is None or set(pr) != {"rc", "out", "err"} or set(br) != {"rc", "out", "err"}: return False
+    if pr["rc"] != 1 or pr["out"] != "" or br["rc"] != 1 or br["out"] != "": return False
+    if pr["err"] != "HTTPConnectionPool(host='127.0.0.1', port=<PORT>): Read timed out. (read timeout=10)\n": return False
+    prefix = ("Cannot connect to AdGuardHome at http://127.0.0.1:<PORT>/control.\n"
+              "Ensure AdGuardHome is running and accessible.\n"
+              "Install: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\n"
+              "Or Docker: docker run --name adguardhome -p <PORT>:3000 adguard/adguardhome\n"
+              "(the container serves its web interface on port 3000 - keep that port in the setup wizard)\n"
+              "Error: ")
+    detail = "HTTPConnectionPool(host='127.0.0.1', port=<PORT>): Read timed out. (read timeout=10)\n"
+    return br["err"] == prefix + detail
+
 def bytes_save_crash(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
@@ -902,6 +949,7 @@ ACCEPTED = {
     "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
     "credentials in --host stay out of outputs and errors": ("Credentials embedded in --host are left out of the port's output and errors", credentials_hidden),
+    "http request timeout waiting for headers": ("The port reports an http header timeout inside the Cannot connect message with the HTTPConnectionPool detail", http_headers_timeout),
 }
 
 IO = {

@@ -11,6 +11,18 @@
 | request times out | waiting for headers prints requests' bare `{HTTP|HTTPS}ConnectionPool(...): Read timed out. (read timeout=10)`; a body that stalls prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out.` | `net` does not tell the two phases apart: with https it prints the bare `HTTPSConnectionPool(...): Read timed out. (read timeout=10)`; with http it prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out. (read timeout=10)` (the detail keeps the suffix) |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
 | `--config` or `HOME` with bytes that are not UTF-8 | uses the raw bytes; plain config save crashes under PYTHONIOENCODING=utf-8 printing the surrogate, `--json` prints it as `\udcXX` | touches the same raw file or folder; plain config save prints the lossy path, `--json` prints the same `\udcXX` escapes |
+| response body cut short | — | reports the `Cannot connect` message with `malformed response: unexpected EOF before response body completed` |
+| response with broken gzip | — | reports `response decoding failed` |
+| redirect to a non-http scheme | — | reports `invalid redirect` |
+| response with only a 1xx status | — | reports the `Cannot connect` message with `connection closed before the response ended` |
+| error status with a custom reason phrase | — | uses the standard reason phrase for the status |
+| `--host ::1` | — | reports `Invalid URL 'http://::1:1/control/status': No host supplied` |
+| `--host` with an overlong label | — | reports `invalid URL` |
+| `--host 127.1` or `0x7f.1` | — | only standard dotted-quad IPv4 and host names are accepted; these fail with `invalid URL` |
+| arguments with bytes that are not UTF-8 | — | decoded lossily, so the replacement character U+FFFD is sent; `--username` with such bytes is reported as `basic auth username or password is not latin-1` in the normal error envelope |
+| a deeply nested JSON answer (5000 levels) | — | printed as received |
+| several errors at once (`--config` unreadable plus a bad option or unknown command) | — | the command-line error is reported first; the unreadable `--config` error is reported when it is the only error |
+| `--config` FIFO or process substitution | — | read or written through it; a signal aborts while it waits |
 | `HOME` unset | uses the system user's home directory | refuses with `HOME is not set and no home directory is available` before any request or file change, in every command; `--config` still works |
 | a usage error | Click's hint says `Try 'cli-anything-adguardhome -h' for help.` (this harness defines `-h`) | `Try 'cli-anything-adguardhome --help' for help.` (shared `kit` always writes `--help`) |
 | HTTP proxies and `~/.netrc` | requests reads `http_proxy`/`https_proxy`/`no_proxy` and `~/.netrc` credentials | ignored: net connects directly and uses only the credentials from the command or config, never a proxy or netrc |
@@ -20,12 +32,20 @@
 ## Signals
 
 One SIGINT watcher is opened at the start of the run, after checking the inherited disposition with `sigaction` without
-changing it, and stays open through every request, while the config file is read or written (a FIFO with no writer or reader still aborts), and while stdout is written. Ctrl-C while a request waits for headers or
-a slow body cancels it at once; Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while
-printing aborts before any further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in
-Python (plain and `--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1
-(stdout is written in chunks when poll says it is writable). When SIGINT was already ignored when the process started, it
-is not watched and the request runs to its answer.
+changing it, and stays open through every request, while the config file is read or written (a FIFO with no writer or
+reader still aborts), and while stdout is written. Ctrl-C while a request waits for headers or a slow body cancels it at
+once; Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while printing aborts before
+any further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in Python (plain and
+`--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1 (stdout is written in
+chunks when poll says it is writable). When SIGINT was already ignored when the process started, it is not watched and
+the request runs to its answer.
+
+The watcher opens in the adapter body, after `kit` parses the arguments and writes `--help` or a usage error. A Ctrl-C
+in that first instant, or while `kit` writes `--help` on a full stdout, ends the process with exit 130 and no `Aborted!`;
+covering that would need the watcher opened in `kit.start`. A signal arriving between the last check and closing the
+watcher is not reported. When SIGINT was blocked (not ignored) by the parent, the watcher reads the pending signal when it
+is opened and the command aborts before any request. A signal arriving between the last check and sending a request can
+still let that request start; no run stayed hung.
 
 `--json` errors from `main` are Python's: `{"error": "..."}` on stdout with exit 1 (no `type` key), or the bare message on stderr without `--json`. Like Python, `main` decides JSON by looking for the exact argument `--json` anywhere in `argv`, even when Click took it as an option's value.
 
@@ -45,15 +65,15 @@ is not watched and the request runs to its answer.
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
 - No `Request.own_headers` are needed: the only credential header is Basic `Authorization`, which `net` already drops on a redirect to another server; cookies from `Set-Cookie` stay in the session.
-- The 10 s request timeout is Python's; its read-timeout detail keeps requests' `(read timeout=10)` suffix, and the timeout was run in the parity cases against a stalled body.
+- The 10 s request timeout is Python's; its read-timeout detail keeps requests' `(read timeout=10)` suffix, and the timeout was run in the parity cases against a stalled body and against headers that never arrive over http and https.
 
 ## Tried on the real thing
 
 Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
 answers, config files (load/save, links, hard links, self-links, read-only, folders, bad types, an unreadable `--config` and default file, non-UTF-8 `--config` and `HOME` bytes, `HOME` unset, invalid URLs), environment overrides (including non-UTF-8 bytes
-and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection, stalls a body past 10 s (plain and `--json`), times out over https naming `HTTPSConnectionPool`, Ctrl-C during a delayed request and the stand-in's hit log are covered
+and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection, stalls a body past 10 s (plain and `--json`), times out waiting for headers over http and https, Ctrl-C during a delayed request, while config waits on a FIFO and the stand-in's hit log are covered
 against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
-(new 0600, existing 0600 kept).
+(new 0600, existing 0600 kept), literal `~` and `..` through a link, a dangling link and a process substitution. Credentials in `--host` were checked across output and every error kind the stand-in produces. With `HOME` unset the port refuses before any request and works with `--config`. Raw local sockets were used to check the broken gzip, cut body, ftp redirect, 1xx status, custom reason phrase, overlong label, `127.1`/`0x7f.1`, non-UTF-8 username and 5000-level JSON answers listed above.
 
 Also tried with the official AdGuardHome v1.0.3 Linux amd64 binary in a temporary folder on 127.0.0.1 (high web and DNS
 ports, configured through its install wizard, test credentials): both versions gave the same stdout, stderr and exit
