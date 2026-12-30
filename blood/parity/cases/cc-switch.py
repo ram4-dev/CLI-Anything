@@ -1260,6 +1260,7 @@ vals = {
  "bad_json": '{\n  "apiKey": "sk-bad-1234567890abcdef",\n  "keep": 1,\n',
  "bad_toml": 'model = "gpt"\napi_key = "sk-badtoml-1234567890abcdef"\nbroken = [\n',
  "bad_yaml": 'model: gpt\napi_key: "sk-badyaml-1234567890abcdef\n',
+ "bad_array": '[[auth]]\n  anything: sk-arraytable-1234567890abcdef\n',
  "plain": 'hello world',
 }
 for k, v in vals.items():
@@ -1279,6 +1280,7 @@ MASK_STEPS = [
     *both("settings", "get", "bad_json"),
     *both("settings", "get", "bad_toml"),
     *both("settings", "get", "bad_yaml"),
+    *both("settings", "get", "bad_array"),
     *both("settings", "get", "plain"),
     ["settings", "set", "note_toml", 'api_key = "sk-set-1234567890abcdef"'],
     *both("settings", "get", "note_toml"),
@@ -1293,7 +1295,7 @@ def mask_text_ok(python, blood):
         "sk-yaml-1234567890abcdef", "Bearer flowtoken1234567890", "sk-literal-1234567890",
         "sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef",
         "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef",
-        "sk-set-1234567890abcdef", "short",
+        "sk-arraytable-1234567890abcdef", "sk-set-1234567890abcdef", "short",
     ]
     mapping = {s: (s[:8] + "..." + s[-4:]) if len(s) > 12 else "***" for s in secrets}
     def expected(out):
@@ -1307,10 +1309,11 @@ def mask_text_ok(python, blood):
         if pa == ["settings", "list"]:
             # table widths and the 80-character cell truncation change when masked values get shorter
             if "Key" not in bo or "Value" not in bo: return False
-            for row_key in ("bad_json", "bad_toml", "bad_yaml", "env_text", "json_text", "plain", "toml_text"):
+            for row_key in ("bad_array", "bad_json", "bad_toml", "bad_yaml", "env_text", "json_text", "plain", "toml_text"):
                 if row_key not in bo: return False
             for s in ("sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef",
-                      "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef"):
+                      "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef",
+                      "sk-arraytable-1234567890abcdef"):
                 if mapping[s] not in bo: return False
         elif bo != exp:
             return False
@@ -1431,6 +1434,7 @@ CODEX_MULTILINE_PROVS = {
     "bracket_table": '[model_providers.a]\nbase_url = "http://u"\n',
     "inline_ml_string": "model_providers = {a = {name = '''a\nb'''}}\n",
     "dotted_inline_ml_array": 'model_providers.a = {base_url = ["x",\n "y"]}\n',
+    "ml_table_array": '[model_providers.a]\ntags = ["x",\n  "y"]\nbase_url = "http://u"\n',
     "dotted_inline_ml_string": 'model_providers.a = {base_url = """\\\nm"""}\n',
     "inline_root_empty": 'model_providers = {}\n',
 }

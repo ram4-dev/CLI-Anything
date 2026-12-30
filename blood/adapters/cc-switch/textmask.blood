@@ -208,11 +208,14 @@ fn mask_lines_text(text: str) -> str {
         let indent_i: i64 = indent.to_i64()
         if trimmed.is_empty() {
             // keep blank line
-        } else if trimmed.starts_with("[") && trimmed.ends_with("]") && !trimmed.starts_with("[[") {
-            let inner = trimmed[1..trimmed.len() - 1].clone()
-            let parts = split_key_path(inner)
-            section_sensitive = path_is_sensitive(parts)
-            sensitive_indent = -1
+        } else if trimmed.starts_with("[") {
+            match toml_header_parts(trimmed.clone()) {
+                .Some(parts) => {
+                    section_sensitive = path_is_sensitive(parts)
+                    sensitive_indent = -1
+                },
+                .None => (),
+            }
         } else if sensitive_indent >= 0 && indent_i > sensitive_indent {
             // indented body of a sensitive key: mask its content after the indentation
             if body.len() > indent {
