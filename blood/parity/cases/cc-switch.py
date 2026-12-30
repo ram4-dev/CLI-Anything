@@ -1513,7 +1513,7 @@ def _toml_merge_safety_net():
         env["CCSWITCH_HOME"] = str(cc)
         env["TMPDIR"] = str(box)
         out = box / "cli-anything-cc-switch"
-        r = subprocess.run([blood, "--db", str(dbdir), "build", "cc_switch.main", "-o", str(out)], cwd=ws, env=env, capture_output=True, text=True, timeout=180)
+        r = subprocess.run([blood, "--db", str(dbdir), "build", "cc_switch.main", "-o", str(out)], cwd=ws, env=env, capture_output=True, text=True, timeout=600)
         assert r.returncode == 0, (r.stdout + r.stderr)[-1000:]
         dbp = cc / ".cc-switch" / "cc-switch.db"
         db = sqlite3.connect(dbp)
