@@ -152,4 +152,5 @@ path, query, Content-Type and JSON body each command sends (the server echoes th
 and the signal cases were checked against the stand-in only; the URL, header, limit, depth and surrogate
 differences above were probed with ad-hoc local HTTP servers on loopback. `blood/verify.sh slay_the_spire_ii`
 (with `heavy-turn --mem 2G`) ended `ALL GREEN` on the tree of commits `c773d94`, `1866dbe`, `87dffb5`,
-`0c40da7`, `35883c0`, `89e4e84`, `86c817f`, `5391922`, `b78e600`, `f75915d`, `5d3dabd`, `895980b` plus this file.
+`0c40da7`, `35883c0`, `89e4e84`, `86c817f`, `5391922`, `b78e600`, `f75915d`, `5d3dabd`, `895980b`, `59a2630`,
+`8ce1d27`, `64e9725`, `9f1bb08` plus this file.
