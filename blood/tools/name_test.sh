@@ -2,7 +2,8 @@
 # name_test.sh   proves every tool takes an adapter's command name from its harness's setup.py (or pyproject.toml),
 # never repeating cli-anything-<folder>, while the adapter folder keeps its own name:
 #   - entry.py --prog reads the console script of the four harnesses whose command is not cli-anything-<folder>, of a
-#     pyproject.toml-only harness, and falls back to cli-anything-<folder> when there is no setup;
+#     pyproject.toml-only harness, and from setup.py (AST) or pyproject.toml (tomllib): a harness with no literal
+#     console script, or with it in setup.cfg, fails naming its folder; sketch is listed as not a Python harness;
 #   - every adapter already in blood/ keeps its cli-anything-<folder> name, and every harness command starts with
 #     cli-anything- so the distribution archive's glob finds every binary;
 #   - build.sh, spec.sh, parity.py and io_test.py use the command name from setup.py;
@@ -36,6 +37,20 @@ expect_prog() { # NAME WANT
   local got; got="$(prog "$1")"
   [ "$got" = "$2" ] && ok "entry.py --prog $1 = $got" || bad "entry.py --prog $1 = '$got', expected '$2'"
 }
+expect_fail() { # ENTRY NAME
+  local out
+  if out="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$1" --prog "$2" 2>&1)"; then
+    bad "entry.py --prog $2 succeeded with '$out'"
+  elif printf '%s' "$out" | grep -qF "$2"; then
+    ok "entry.py --prog $2 fails, naming the folder"
+  else bad "entry.py --prog $2 failed without naming $2: $out"; fi
+}
+expect_custom() { # ENTRY NAME WANT
+  local got
+  if got="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$1" --prog "$2" 2>&1)"; then
+    [ "$got" = "$3" ] && ok "entry.py --prog $2 = $got" || bad "entry.py --prog $2 = '$got', expected '$3'"
+  else bad "entry.py --prog $2 failed: $got"; fi
+}
 
 # 1. The command name comes from the harness's setup.py or pyproject.toml.
 expect_prog slay_the_spire_ii cli-anything-sts2
@@ -51,16 +66,51 @@ done
 env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 -c '
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
-from entry import program
+from entry import program, NOT_PYTHON
 bad = [(h.parent.name, program(h.parent.name)) for h in sorted(pathlib.Path(sys.argv[2]).glob("*/agent-harness"))
-       if not program(h.parent.name).startswith("cli-anything-")]
+       if h.parent.name not in NOT_PYTHON and not program(h.parent.name).startswith("cli-anything-")]
 assert not bad, bad
 ' "$here/tools" "$root" && ok "every harness command starts with cli-anything- (the archive glob finds it)" \
   || bad "some harness command does not start with cli-anything-"
 mkdir -p "$box/repo/blood/tools" "$box/repo/plain/agent-harness"
 cp "$here/tools/entry.py" "$box/repo/blood/tools/"
-got="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$box/repo/blood/tools/entry.py" --prog plain)"
-[ "$got" = cli-anything-plain ] && ok "a harness without setup.py falls back to cli-anything-plain" || bad "fallback gave '$got'"
+eb="$box/repo/blood/tools/entry.py"
+expect_fail "$eb" plain
+expect_fail "$here/tools/entry.py" sketch
+# The console script is read safely: comments, gui_scripts and the folder name don't confuse it.
+mkdir -p "$box/repo/comment/agent-harness" "$box/repo/guiscript/agent-harness" "$box/repo/variable/agent-harness" \
+  "$box/repo/cfg/agent-harness" "$box/repo/noprefix/agent-harness"
+cat > "$box/repo/comment/agent-harness/setup.py" <<'PY'
+# Old name was cli-anything-old=cli_anything.old.old_cli:main
+from setuptools import setup
+setup(name="x", entry_points={"console_scripts": ["cli-anything-new=cli_anything.new.new_cli:main"]})
+PY
+expect_custom "$eb" comment cli-anything-new
+cat > "$box/repo/guiscript/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+setup(name="x", entry_points={
+    "gui_scripts": ["gui-anything-gui=cli_anything.gui.gui_cli:main"],
+    "console_scripts": ["cli-anything-gui=cli_anything.gui.gui_cli:main"],
+})
+PY
+expect_custom "$eb" guiscript cli-anything-gui
+cat > "$box/repo/variable/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+SCRIPTS = ["cli-anything-var=cli_anything.var.var_cli:main"]
+setup(name="x", entry_points={"console_scripts": SCRIPTS})
+PY
+expect_fail "$eb" variable
+cat > "$box/repo/cfg/agent-harness/setup.cfg" <<'CFG'
+[options.entry_points]
+console_scripts =
+    cli-anything-cfg = cli_anything.cfg.cfg_cli:main
+CFG
+expect_fail "$eb" cfg
+cat > "$box/repo/noprefix/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+setup(name="x", entry_points={"console_scripts": ["othertool=cli_anything.other.other_cli:main"]})
+PY
+expect_custom "$eb" noprefix othertool
 
 # 2. gen_spec: -h and --help keep the order the command declares, under any PYTHONHASHSEED.
 fake="$box/repo/fakeh/agent-harness"
