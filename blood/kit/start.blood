@@ -194,6 +194,7 @@ fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { 
 /// body returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`. Ctrl-C
 /// prints `\nAborted!\n` and leaves 1, before any request or output it already saw, until the last byte is written.
 pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Poll, std.sys.ProcSys } {
+    ignore_xfsz()
     let ignored = sigint_ignored()
     let watch: Option<std.sys.SignalWatcher> = if ignored { .None } else {
         try { .Some(std.sys.Signals.open([.Int])?) } catch { _ => .None }

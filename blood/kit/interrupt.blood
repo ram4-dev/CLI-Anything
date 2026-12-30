@@ -24,6 +24,22 @@ fn sig_was_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
     false
 }
 
+/// Ignore SIGXFSZ like Python does: writing past a file-size limit fails with EFBIG instead of killing the process.
+fn ignore_xfsz() needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler: std.sys.SIG_IGN, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let _ = std.sys.ProcSys.linux_sigaction(25, Option.Some(act), mut old) catch { _ => 0 }
+    } else if std.os.macos() {
+        let act = std.os.DarwinSigaction { handler: std.sys.SIG_IGN, mask: 0, flags: 0 }
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let _ = std.sys.ProcSys.darwin_sigaction(25, Option.Some(act), mut old) catch { _ => 0 }
+    }
+}
+
+/// Whether SIGXFSZ is ignored now.
+pub fn xfsz_ignored() -> bool needs { std.sys.ProcSys } { sig_was_ignored(25) }
+
 /// Whether SIGINT was ignored when the process started, read once without changing the disposition.
 pub fn sigint_ignored() -> bool needs { std.sys.ProcSys } { sig_was_ignored(2) }
 
