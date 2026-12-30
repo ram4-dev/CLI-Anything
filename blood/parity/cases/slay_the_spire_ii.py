@@ -1,0 +1,228 @@
+import atexit, json, pathlib, shutil, sys, urllib.request
+from _server import start
+from _checks import interactive_not_ported
+from tmpdir import mkdtemp
+
+PORT = start("fake_slay_the_spire_ii.py")
+BASE = f"http://127.0.0.1:{PORT}"
+SERIAL = True
+
+def reset():
+    urllib.request.urlopen(BASE + "/__reset").read()
+
+def at(prefix, *args):
+    return ["--base-url", BASE + prefix, *map(str, args)]
+
+COMMANDS = ["abandon-game", "action", "advance-dialogue", "cancel-selection", "choose-map", "claim-reward",
+    "claim-treasure-relic", "combat-confirm-selection", "combat-select-card", "confirm-selection", "continue-game",
+    "end-turn", "event", "pick-card-reward", "play-card", "proceed", "raw-state", "rest", "return-to-main-menu",
+    "select-card", "select-relic", "shop-buy", "skip-card-reward", "skip-relic-selection", "start-game", "state",
+    "use-potion"]
+
+STATES = ["combat", "elite", "boss", "hand_select", "card_reward", "combat_rewards", "map", "event", "rest_site",
+    "shop", "card_select", "relic_select", "treasure", "game_over", "menu", "menu_missing", "overlay", "overlay_missing",
+    "unknown", "empty_type", "null_type", "zero_type", "int_type", "float_type", "bool_type", "list_type", "dict_type",
+    "no_type", "raw_non_dict", "combat_defaults", "shop_bad_item"]
+
+BYTES = ["invalidutf8", "partial", "trunc", "overlong", "mixed", "list", "string", "int", "float", "big", "bool", "null",
+    "numbers", "nan", "badjson", "badjsonlong", "empty", "whitespace", "bom", "dup", "unicode", "escapes", "nested",
+    "json_extra", "json_nan_msg"]
+
+# --- Ctrl-C through pty-less processes: the signal goes to the process we started, after the server says it arrived.
+BIN = pathlib.Path(mkdtemp("slay_the_spire_ii-ctrl-"))
+atexit.register(shutil.rmtree, BIN, True)
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-slay_the_spire_ii"
+HARNESS = pathlib.Path(__file__).resolve().parents[3] / "slay_the_spire_ii" / "agent-harness"
+RUN = BIN / "run-slay"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  PYTHONPATH="$PYTHONPATH:{HARNESS}" exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-sts2'; from cli_anything.slay_the_spire_ii.slay_the_spire_ii_cli import main; sys.exit(main())" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+CTRL = r'''import os, signal, subprocess, sys, time
+from pathlib import Path
+mode = sys.argv[1]
+marker = Path("arrived").resolve()
+try: marker.unlink()
+except FileNotFoundError: pass
+base = "http://127.0.0.1:__PORT__/delay" + ("5000" if mode == "abort" else "800") + "/" + str(marker)
+pre = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if mode == "ignored" else None
+proc = subprocess.Popen([__RUN__, "--base-url", base, "raw-state"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=pre)
+deadline = time.time() + 15
+while not marker.exists() and time.time() < deadline: time.sleep(0.02)
+if mode == "abort":
+    t0 = time.time()
+    os.kill(proc.pid, signal.SIGINT)
+    try:
+        out, err = proc.communicate(timeout=5)
+        dt = time.time() - t0
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        dt = None
+    Path("ctrl.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nfast={dt is not None and dt < 2}\n")
+else:
+    os.kill(proc.pid, signal.SIGINT)
+    out, err = proc.communicate(timeout=10)
+    Path("ctrl.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+'''.replace("__RUN__", repr(str(RUN))).replace("__PORT__", str(PORT))
+
+HITS = r'''import urllib.request
+open("hits.txt", "w").write(urllib.request.urlopen("__BASE__/__hits").read().decode())
+'''.replace("__BASE__", BASE)
+
+CASES = [
+    ("help everywhere", [["--help"]] + [[c, "--help"] for c in COMMANDS]),
+    ("usage errors", [
+        ["nope"], ["--json", "state"], ["--jsn", "state"], ["--describe", "extra"],
+        ["play-card"], ["play-card", "x"], ["play-card", "1", "--target"], ["play-card", "1", "--target", "a", "extra"],
+        ["play-card", "-5"], ["use-potion"], ["use-potion", "x"], ["choose-map"], ["choose-map", "x"],
+        ["claim-reward", "1.5"], ["start-game", "--ascension", "x"], ["start-game", "--ascension"],
+        ["start-game", "extra"], ["action"], ["action", "x", "--kv"], ["action", "x", "--base-url", ""],
+        ["--base-url"], ["--timeout"], ["--timeout", "abc", "raw-state"],
+        ["--base-url", BASE, "--timeout", "abc", "raw-state"], ["raw-state", "extra"], ["state", "extra"],
+        ["end-turn", "extra"], ["--base-url", BASE, "raw-state", "--json"],
+    ]),
+    ("interactive mode not ported", [[], ["repl"]]),
+    ("--describe", [["--describe"]]),
+    ("all action commands", [
+        at("", "play-card", 2, "--target", "ñ-0"), at("", "play-card", 0, "--target", ""),
+        at("", "play-card", "--", "-5"), at("", "use-potion", 1), at("", "use-potion", 0, "--target", "nibbit_0"),
+        at("", "end-turn"), at("", "continue-game"), at("", "abandon-game"), at("", "return-to-main-menu"),
+        at("", "choose-map", 3), at("", "claim-reward", 0), at("", "pick-card-reward", 1),
+        at("", "skip-card-reward"), at("", "proceed"), at("", "event", 2), at("", "advance-dialogue"),
+        at("", "rest", 1), at("", "shop-buy", 4), at("", "select-card", 0), at("", "confirm-selection"),
+        at("", "cancel-selection"), at("", "combat-select-card", 1), at("", "combat-confirm-selection"),
+        at("", "select-relic", 0), at("", "skip-relic-selection"), at("", "claim-treasure-relic", 2),
+        at("", "start-game"), at("", "start-game", "--character", "REGENT", "--ascension", "12"),
+        at("", "start-game", "--character", "", "--ascension", "-2"),
+        at("", "start-game", "--character", "ñ😀 \u2028", "--ascension", "999"),
+        at("", "action", "foo", "--kv", "n=007", "--kv", "neg=-3", "--kv", "t=true", "--kv", "f=FALSE",
+           "--kv", "s=hola mundo", "--kv", "u=ñ😀", "--kv", "n=8"),
+        at("", "action", "x", "--kv", "a=b=c", "--kv", "e=", "--kv", "=1", "--kv", "sp=True ", "--kv", "u=TrUe",
+           "--kv", "p=+1", "--kv", "us=1_0", "--kv", "z=-00", "--kv", "dup=1", "--kv", "dup=2"),
+        at("", "action", "unicode", "--kv", "a=ñ😀", "--kv", "b=١٢٣", "--kv", "c=１２３", "--kv", "d=-٥"),
+        at("", "action", "bools", "--kv", "a=", "--kv", "b=false", "--kv", "c=FaLsE"),
+        at("", "action", "", "--kv", "k=v"), at("/echo/prefix/deep", "play-card", 1),
+    ]),
+    ("states raw", [at(f"/state/{n}", "raw-state") for n in STATES]),
+    ("states normalized", [at(f"/state/{n}", "state") for n in STATES]),
+    ("server bodies", [at(f"/bytes/{n}", "raw-state") for n in BYTES] + [at("/bytes/unicode", "state")]),
+    ("http errors", [at(f"/http/{c}", "raw-state") for c in (400, 401, 404, 418, 422, 500, 503, 204, 201, 300, 304)]
+        + [at("/http/500", "play-card", "1"), at("/http/401", "state")]),
+    ("redirects", [at(f"/http/{c}", "raw-state") for c in (301, 302, 303, 307, 308)]
+        + [at(f"/http/{c}", "play-card", "1") for c in (301, 302, 303, 307, 308)]
+        + [at("/redir-uri", "raw-state"), at("/redir-badscheme", "raw-state"), at("/redir-rel", "raw-state"),
+           at("/loop", "raw-state"), at("/noloc", "raw-state")]),
+    ("bad urls", [
+        ["--base-url", "", "raw-state"], ["--base-url", "", "--timeout", "-1", "raw-state"],
+        ["--base-url", "", "--timeout", "nan", "raw-state"], ["--base-url", "localhost:1", "raw-state"],
+        ["--base-url", "localhost:1", "--timeout", "-1", "raw-state"], ["--base-url", "http://", "raw-state"],
+        ["--base-url", "http://", "--timeout", "-1", "raw-state"], ["--base-url", "ftp://127.0.0.1:1/x", "raw-state"],
+        ["--base-url", "http://127.0.0.1:1", "raw-state"], ["--base-url", "http://127.0.0.1:1///", "state"],
+        ["--base-url", "http://127.0.0.1:1", "play-card", "1"], ["--base-url", "http://127.0.0.1:99999", "raw-state"],
+        ["--base-url", "http://[::1]:1", "raw-state"], ["--base-url", " " + BASE, "raw-state"],
+        ["--base-url", BASE + " ", "raw-state"], ["--base-url", BASE + "///", "raw-state"],
+        ["--base-url", BASE + "/a b", "raw-state"], ["--base-url", BASE + "/a\tb", "raw-state"],
+        ["--base-url", BASE + "/ñ", "raw-state"], ["--base-url", BASE + "/á?x=1", "raw-state"],
+        ["--base-url", BASE + "/a%20b", "raw-state"], ["--base-url", BASE + "/x#frag", "raw-state"],
+        ["--base-url", BASE + "?x=1", "raw-state"], ["--base-url", BASE + "/x?y=1", "raw-state"],
+        ["--base-url", BASE + "/state/combat/", "state"], ["--base-url", "<URL:" + BASE + ">", "raw-state"],
+        ["--base-url", "<" + BASE + ">", "raw-state"], ["--base-url", "URL:" + BASE, "raw-state"],
+    ]),
+    ("timeouts", [
+        ["--base-url", BASE + "/delay800", "--timeout", "0.2", "raw-state"],
+        ["--base-url", BASE + "/delay100", "--timeout", "0", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "-0.0", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "-1", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "nan", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "inf", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "-inf", "raw-state"],
+        ["--base-url", BASE + "/delay0", "--timeout", "1e400", "raw-state"],
+        ["--base-url", BASE + "/a b", "--timeout", "-1", "raw-state"],
+        ["--base-url", BASE + "/ñ", "--timeout", "-1", "raw-state"],
+    ]),
+    ("action and url error order", [
+        ["--base-url", "", "action", "x", "--kv", "foo"],
+        ["--base-url", BASE, "action", "x", "--kv", "foo", "--kv", "action=2"],
+        ["--base-url", BASE, "action", "x", "--kv", "action=2"],
+        ["--base-url", BASE, "action", "x", "--kv", "a=²"],
+        ["--base-url", "", "action", "x", "--kv", "a=²"],
+        ["--base-url", "", "action", "x", "--kv", "a=١٢٣"],
+        ["--base-url", BASE, "action", "x", "--kv", "a=①"],
+        ["--base-url", BASE, "action", "x", "--kv", "a=½"],
+        ["--base-url", BASE, "action", "x", "--kv", "a=12²"],
+    ]),
+    ("empty url makes no request", [
+        ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],
+        ["--base-url", "", "play-card", "1"], ("write", "hits.py", HITS),
+        ("sh", f'"{sys.executable}" hits.py'),
+    ]),
+    ("ctrl-c aborts slow response", [
+        ("write", "ctrl.py", CTRL), ("sh", f'"{sys.executable}" ctrl.py abort'),
+    ]),
+    ("ctrl-c already ignored at start does not abort", [
+        ("write", "ctrl.py", CTRL), ("sh", f'"{sys.executable}" ctrl.py ignored'),
+    ]),
+]
+
+def fold_usage(s):
+    """Join the wrapped lines of a Usage: header, where the longer Blood name adds wraps at 80 columns."""
+    lines = s.split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("Usage: "):
+            parts = [lines[i].strip()]
+            i += 1
+            while i < len(lines) and lines[i].startswith(" ") and lines[i].strip():
+                parts.append(lines[i].strip())
+                i += 1
+            out.append(" ".join(parts))
+        else:
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out)
+
+def only_program_name(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    seen = False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc: return False
+        fixed_out = fold_usage(po.replace("cli-anything-sts2", "cli-anything-slay_the_spire_ii"))
+        fixed_err = fold_usage(pe.replace("cli-anything-sts2", "cli-anything-slay_the_spire_ii"))
+        if fixed_out != fold_usage(bo) or fixed_err != fold_usage(be): return False
+        if "cli-anything-sts2" in po or "cli-anything-sts2" in pe: seen = True
+    return seen
+
+def describe_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf: return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    if pa != ["--describe"] or ba != ["--describe"]: return False
+    if pc != 2 or po != "" or "No such option: --describe" not in pe or "Usage: cli-anything-sts2" not in pe: return False
+    if bc != 0 or be != "" or not bo.endswith("\n"): return False
+    try: answer = json.loads(bo)
+    except ValueError: return False
+    if answer.get("mechanism") != "--describe" or answer.get("distribution") != "cli-anything-slay_the_spire_ii": return False
+    paths = [c.get("path") for c in answer.get("commands", [])]
+    return paths == sorted(COMMANDS)
+
+ACCEPTED = {
+    "help everywhere": ("help names the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes its console script cli-anything-sts2", only_program_name),
+    "usage errors": ("usage lines name the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes cli-anything-sts2", only_program_name),
+    "--describe": ("--describe does not exist in Python; Blood prints its own description as JSON", describe_check),
+    "interactive mode not ported": ("Python opens its REPL; Blood refuses", interactive_not_ported("cli-anything-slay_the_spire_ii")),
+}
+
+IO = {
+    "plain": ["--help"], "json": ["--help"], "bad": ["nope"],
+    "own": [
+        {"name": "connection error stderr /dev/full", "args": ["--base-url", "http://127.0.0.1:1", "raw-state"], "err": "full", "exit": 120},
+        {"name": "connection error stderr closed pipe", "args": ["--base-url", "http://127.0.0.1:1", "raw-state"], "err": "closed", "exit": 120},
+    ],
+}
