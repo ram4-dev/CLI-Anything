@@ -521,39 +521,39 @@ def _bl_link_plan(kind, step):
 
 def _bl_link_norm(text, fields=()):
     out = []
-    for l in text.splitlines():
+    for l in text.splitlines(keepends=True):
         for field in fields:
             if re.match(r'^\s*' + re.escape(field) + r':', l):
                 l = re.sub(r'^(\s*' + re.escape(field) + r':)[^\r\n]*', r'\1 <LINK>', l)
                 break
         out.append(l)
-    return '\n'.join(out)
+    return ''.join(out)
 
 def _bl_field_lines(text, field):
     return sum(1 for l in text.splitlines() if re.match(r'^\s*' + re.escape(field) + r':', l))
 
 def _bl_drop_one_field_line(text, field):
     out, dropped = [], False
-    for l in text.splitlines():
+    for l in text.splitlines(keepends=True):
         if not dropped and re.match(r'^\s*' + re.escape(field) + r':', l):
             dropped = True; continue
         out.append(l)
-    return '\n'.join(out)
+    return ''.join(out)
 
 def _bl_summary_parts(text):
     lines, blocks, current = [], [], None
-    for l in text.splitlines():
+    for l in text.splitlines(keepends=True):
         if current is not None:
             if l.startswith('  '):
                 current.append(l); continue
-            blocks.append('\n'.join(current)); current = None
+            blocks.append(''.join(current)); current = None
         if l.strip() == 'trajectory_summary:':
             current = [l]; continue
         lines.append(l)
-    if current is not None: blocks.append('\n'.join(current))
-    return '\n'.join(lines), blocks
+    if current is not None: blocks.append(''.join(current))
+    return ''.join(lines), blocks
 
-BL_EMPTY_SUMMARY = 'trajectory_summary:\n  step_count: 0\n  recent_steps:'
+BL_EMPTY_SUMMARY = 'trajectory_summary:\n  step_count: 0\n  recent_steps:\n'
 
 def _bl_link_pair_ok(kind, step, po, pe, bo, be):
     fields, may_miss = _bl_link_plan(kind, step)
@@ -562,8 +562,12 @@ def _bl_link_pair_ok(kind, step, po, pe, bo, be):
         bnorm = _bl_link_norm(btext, fields)
         if may_miss and stdout:
             if _bl_field_lines(pnorm, "_trajectory_path") != 1: return False
-            if _bl_field_lines(bnorm, "_trajectory_path") not in (0, 1): return False
-            if _bl_field_lines(bnorm, "_trajectory_path") == 0:
+            blood_count = _bl_field_lines(bnorm, "_trajectory_path")
+            if blood_count not in (0, 1): return False
+            if blood_count == 0:
+                # The omitted line may go, but the rest of Python's output keeps its line endings.
+                dropped = next(l for l in pnorm.splitlines(keepends=True) if re.match(r'^\s*_trajectory_path:', l))
+                if not dropped.endswith('\n'): return False
                 pnorm = _bl_drop_one_field_line(pnorm, "_trajectory_path")
         pbase, psum = _bl_summary_parts(pnorm)
         bbase, bsum = _bl_summary_parts(bnorm)

@@ -230,11 +230,11 @@ def _os_logs_done(pl, blg):
 
 def _os_link_norm(text):
     out = []
-    for line in text.splitlines():
+    for line in text.splitlines(keepends=True):
         if re.match(r'^\s*_trajectory_path:', line):
-            line = re.sub(r'^(\s*_trajectory_path:).*$', r'\1 <PATH>', line)
+            line = re.sub(r'^(\s*_trajectory_path:)[^\r\n]*', r'\1 <PATH>', line)
         out.append(line)
-    return '\n'.join(out)
+    return ''.join(out)
 
 def _os_link_check(kind, py, bl):
     (pl, pf), (blg, bf) = py, bl
