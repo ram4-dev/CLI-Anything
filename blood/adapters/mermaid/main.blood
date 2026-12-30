@@ -18,6 +18,7 @@ fn zlib_compress9_b64(input: [u8]) -> str needs { Zlib } fails { kit.Fail } {
 
 const RENDER_DEFAULT: str = "https://mermaid.ink"
 const LIVE_DEFAULT: str = "https://mermaid.live"
+const DEFAULT_PROJECT: str = "diagram.mermaid.json"
 
 const SAMPLES: Vec<(str, str)> = [
     ("flowchart", "flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Run test]\n  B -->|No| D[Fix input]\n"),
@@ -99,7 +100,7 @@ fn Session.save_project(mut s: Session, path: Option<str>) needs { std.sys.Fs, s
     let .Some(state) = s.state else { fail no_project() }
     let given = match path { .Some(p) => p.clone(), .None => "" }
     let from_path = match s.path { .Some(p) => p.clone(), .None => "" }
-    let target = kit.abspath(if !given.is_empty() { given.clone() } else if !from_path.is_empty() { from_path.clone() } else { "diagram.mermaid.json" })
+    let target = kit.abspath(if !given.is_empty() { given.clone() } else if !from_path.is_empty() { from_path.clone() } else { DEFAULT_PROJECT.clone() })
     let body = kit.dumps(state, .{ indent: 2 })
     kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, path: blamed } => fail kit.os_fail(std.sys.io(kind, blamed)) }
     s.path = .Some(target)
@@ -263,12 +264,14 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let theme = inv.text("theme")
             s.new_project(sample.clone(), theme.clone())?
             let result = kit.dict([("action", kit.text("new_project")), ("sample", kit.text(sample)), ("theme", kit.text(theme)), ("line_count", kit.int(lines_of(state_of(s.state, "code")?)?))])
-            if !inv.text("output_path").is_empty() {
-                let output = inv.text("output_path")
+            let output = inv.text("output_path")
+            if !output.is_empty() {
                 if kit.exists(output) && !kit.is_dir(output) { fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $output" } }
                 s.save_project(.Some(output))?
                 let target = match s.path { .Some(p) => p.clone(), .None => "" }
                 result.set("path", kit.text(target))
+            } else if kit.exists(DEFAULT_PROJECT) && !kit.is_dir(DEFAULT_PROJECT) {
+                fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $DEFAULT_PROJECT" }
             }
             emit(result, "Created Mermaid project", js)
         },
@@ -400,7 +403,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     }
     if leaving is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
     let unsaved: Option<kit.Fail> = .None
-    if !dry_run && !given.is_empty() && s.is_open() && s.modified {
+    if !dry_run && !given.is_empty() && s.is_open() && s.modified && inv.path != "project new" && wrong is .None {
         try { s.save_project(.None)? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
     }
     // Python prints the command's output before Click's close callback tries to auto-save and fails.

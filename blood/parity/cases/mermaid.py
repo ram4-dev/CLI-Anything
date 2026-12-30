@@ -139,6 +139,39 @@ CASES = [
     ("credentials in URLs", [("env", {"MERMAID_LIVE_URL": "http://alice:s3cret@127.0.0.1:1/live"}), ["project", "new", "-o", "d.json"],
         *pr("d.json", "export", "share"), *pr("d.json", "export", "share", "--mode", "view"),
         ("env", {"MERMAID_RENDERER_URL": "http://alice:s3cret@127.0.0.1:1"}), *pr("d.json", "export", "render", "o.svg")]),
+    ("autosave leaves another project alone", [
+        ("write", "diagram.mermaid.json", '{"code": "otro\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ("write", "f.txt", "desde archivo\n"),
+        ["--project", "p.json", "diagram", "set", "--text", "uno"],
+        ["--project", "p.json", "session", "undo"],
+        ["--project", "p.json", "session", "redo"],
+        ["--project", "p.json", "diagram", "set", "--file", "f.txt"],
+        ["--project", "p.json", "diagram", "set"],
+        ["--project", "p.json", "diagram", "set", "--text", "x", "--file", "f.txt"],
+        ["--project", "p.json", "project", "save"],
+        ["--project", "p.json", "export", "share", "--mode", "view"],
+    ]),
+    ("project new refuses an existing default project", [
+        ("write", "diagram.mermaid.json", '{"code": "otro\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ["project", "new"],
+        ["--json", "project", "new"],
+        ["--project", "p.json", "project", "new"],
+        ["--json", "--project", "p.json", "project", "new"],
+    ]),
+    ("project new does not create a default project", [
+        ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ["--project", "p.json", "project", "new", "-o", "new.json"],
+        ["--project", "new.json", "project", "new"],
+        ["--json", "--project", "new.json", "project", "new", "-o", "new2.json"],
+    ]),
+    ("project new -o failure leaves the default project alone", [
+        ("write", "diagram.mermaid.json", '{"code": "otro\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ["--project", "p.json", "project", "new", "-o", "p.json"],
+        ["--json", "--project", "p.json", "project", "new", "-o", "p.json"],
+    ]),
     ("interactive mode", [[], ["--json"], ["repl"]]),
 ]
 
@@ -189,10 +222,62 @@ def new_no_overwrite_check(python, blood):
     if '"code": "x"' not in bf[d] or '"code": "x"' in pf[d]: return False
     return True
 
+def _suffix(files, ending):
+    hits = [k for k in files if k.endswith(ending)]
+    return hits[0] if len(hits) == 1 else None
+
+def new_default_refused_check(python, blood):
+    """Blood refuses `project new` while a diagram.mermaid.json exists; Python succeeds, and with --project
+    writes over that file."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or set(pf) != set(bf): return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if pc != 0 or bc != 1 or pe != "" or bo != "": return False
+        if not po or not be.startswith("CRASH FileExistsError: Output already exists: diagram.mermaid.json"): return False
+    pd, bd = _suffix(pf, "/diagram.mermaid.json"), _suffix(bf, "/diagram.mermaid.json")
+    pp, bp = _suffix(pf, "/p.json"), _suffix(bf, "/p.json")
+    if not pd or not bd or not pp or not bp: return False
+    if pf[pp] != bf[bp] or '"code": "p' not in bf[bp]: return False
+    if '"code": "otro' not in bf[bd] or pf[pd] == bf[bd]: return False
+    if '"code": "flowchart' not in pf[pd]: return False
+    return True
+
+def new_no_default_check(python, blood):
+    """Python's auto-save creates diagram.mermaid.json after `--project X project new`; Blood does not."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pl != bl: return False
+    changed = sorted(set(pf) ^ set(bf))
+    if len(changed) != 1 or not changed[0].endswith("/diagram.mermaid.json"): return False
+    pd = _suffix(pf, "/diagram.mermaid.json")
+    if not pd or '"code": "flowchart' not in pf[pd]: return False
+    for name in set(pf) & set(bf):
+        if pf[name] != bf[name]: return False
+    return True
+
+def new_fail_no_default_check(python, blood):
+    """On `--project p.json project new -o p.json`, Python replaces p.json and Blood refuses; neither writes
+    diagram.mermaid.json."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or set(pf) != set(bf): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba: return False
+        if pc != 0 or bc != 1 or pe != "" or bo != "": return False
+        if not po or not be.startswith("CRASH FileExistsError: Output already exists: p.json"): return False
+    pd, bd = _suffix(pf, "/diagram.mermaid.json"), _suffix(bf, "/diagram.mermaid.json")
+    pp, bp = _suffix(pf, "/p.json"), _suffix(bf, "/p.json")
+    if not pd or not bd or not pp or not bp: return False
+    if pf[pd] != bf[bd] or '"code": "otro' not in bf[bd]: return False
+    if '"code": "flowchart' not in pf[pp] or '"code": "p' not in bf[bp]: return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
     "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
+    "project new refuses an existing default project": ("Blood refuses project new when diagram.mermaid.json exists", new_default_refused_check),
+    "project new does not create a default project": ("Blood does not auto-save a default project after project new", new_no_default_check),
+    "project new -o failure leaves the default project alone": ("Neither writes diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
 }
 
 IO = {"plain": ["project", "samples"], "json": ["--json", "project", "samples"], "bad": ["nope"]}
