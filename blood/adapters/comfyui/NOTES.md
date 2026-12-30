@@ -134,8 +134,9 @@ existing file and a `0300` subfolder work as in Python.
 - The real ComfyUI application: it was not installed or run here (it needs PyTorch and a GPU); everything was compared
   against `parity/fake_comfyui.py`, local closed ports and reserved names. The fake covers every command and option,
   malformed model/queue/history shapes, 4xx/5xx, empty/204 replies, non-JSON, gzip, Latin-1 charset, BOM, invalid
-  UTF-8 and a body cut mid-character, redirects with and without `Location`, slow headers, a slow body, a dropped
-  connection and a connection cut mid-body.
+  UTF-8, NUL + hex text, a body cut mid-character, redirects with and without `Location`, slow headers, a slow body,
+  a dropped connection, a connection cut mid-body, links swapped while `/view` answers and a file appearing at the
+  destination during `/view`.
 - The 30 s and 60 s timeouts themselves: only their wording and exit code were reviewed, not waited out.
 - TLS: Blood's TLS is 1.3 only and unaudited; no HTTPS server was tried.
 - The default `http://localhost:8188` address was never contacted.
@@ -145,5 +146,5 @@ existing file and a `0300` subfolder work as in Python.
 Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a reserved name: every command and
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
 responses, symlinked destinations, non-UTF-8 paths and arguments, and URL path data compared with the Python harness.
-The code was last changed at commit `b5e65e25167c1a71b2c6687b73029a9ce19594d0`; parity then compared 41/41 cases and
-618 commands. Later commits only update these notes and comments.
+The code was last changed at commit `b8b0b2bcf0d7d60f28257af9891c172ba449eb33`; parity then compared 49/49 cases and
+666 commands. Later commits only update these notes and comments.
