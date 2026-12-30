@@ -149,7 +149,7 @@ At commits `7b254afb078771f59bbadcad46a34c6066b0c5e4`, `74de71d3b64fbe1c5f72256f
 only against the fake programs in the parity cases, with a temporary `HOME` and `TMPDIR` (those checks describe the
 old own-group behavior, replaced by the fixes below).
 
-At commit `7016074` (code and parity cases) and its documentation commit on Linux x86-64, the review fixes were
+At commits `7016074` (code and parity cases), `421157b` (notes) and `f55c2d6` (signal case timing) on Linux x86-64, the review fixes were
 checked only against the fake programs in the parity cases, with a temporary `HOME` and `TMPDIR`: a pty where the
 stand-in calls `tcsetattr`; `nohup`/SIGHUP ignored and a background/SIGINT ignored; SIGINT, SIGTERM and SIGHUP to
 the wrapper and to its group with a retry with `--overwrite` refused while a child still wrote; SIGKILL to the
