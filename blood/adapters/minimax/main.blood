@@ -21,10 +21,60 @@ fn api_key_for(parent: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.E
 
 fn require_key(key: Option<str>) -> str fails { kit.Fail } {
     match key {
-        .Some(k) => if !k.is_empty() { return k.clone() },
+        .Some(k) => if !k.is_empty() {
+            for c in k.chars() {
+                if c > 0x7fu32 || c == 10u32 || c == 13u32 {
+                    fail kit.runtime_error("API key must be ASCII and contain no line breaks")
+                }
+            }
+            return k.clone()
+        },
         .None => {}
     }
     fail kit.runtime_error(KEY_MISSING)
+}
+
+/// A non-finite temperature is refused before any request, as requests does when encoding the JSON body.
+fn reject_temperature(temp: kit.Value, command: str) fails { kit.Fail } {
+    if temp is .Float(x) {
+        if !std.f64.is_finite(x) {
+            if command == "chat" { fail kit.runtime_error("MiniMax API error: ") }
+            fail kit.runtime_error("MiniMax streaming error: Out of range float values are not JSON compliant: ${kit.float_repr(x)}")
+        }
+    }
+}
+
+/// True when the last `-o`/`--output` value in argv was not valid UTF-8 (kit decoded it with U+FFFD).
+fn output_path_not_utf8() -> bool needs { std.sys.Env } {
+    let raw = std.os.args_bytes()
+    let texts: Vec<str> = []
+    let valid: Vec<bool> = []
+    for b in raw {
+        texts.push(std.text.from_utf8_lossy(b.view_of()))
+        let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+        valid.push(s.is_some())
+    }
+    let seen = false
+    let bad = false
+    let i: u64 = 0
+    while i < texts.len() {
+        let t = texts[i].clone()
+        if t == "--" { break }
+        if t == "--output" || t == "-o" {
+            if i + 1 < texts.len() {
+                seen = true
+                bad = !valid[i + 1]
+            }
+            i += 2
+            continue
+        }
+        if t.starts_with("--output=") || t.starts_with("-o") {
+            seen = true
+            bad = !valid[i]
+        }
+        i += 1
+    }
+    seen && bad
 }
 
 fn pick_model(a: Option<str>, b: Option<str>) -> str {
@@ -165,6 +215,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             let request_messages = chat_messages(session)?
             request_messages.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))
             let body = chat_body(model, request_messages, inv.args.at("temperature"), inv.args.at("max_tokens"))
+            reject_temperature(inv.args.at("temperature"), "chat")?
             let result = completions(key, body, "/chat/completions")?
             let content = response_content(result)?
             let messages = session.at("messages")
@@ -186,6 +237,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             let request_messages = chat_messages(session)?
             request_messages.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))
             let body = stream_body(model, request_messages, inv.args.at("temperature"), inv.args.at("max_tokens"))
+            reject_temperature(inv.args.at("temperature"), "stream")?
             let base = api_base()?
             let full = ""
             let write_kind: Option<std.sys.IoKind> = .None
@@ -229,6 +281,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
         },
         "tts" => {
             let key = require_key(api_key_for(root_key(inv))?)?
+            if output_path_not_utf8() { fail kit.runtime_error("Output path is not valid UTF-8") }
             let model = inv.text("model_opt")
             let voice = inv.text("voice")
             let output_path = inv.text("output_path")

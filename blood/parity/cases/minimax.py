@@ -453,6 +453,90 @@ def home_empty(python, blood):
 def home_not_utf8(python, blood):
     return _home_case_not_utf8(python, blood)
 
+KEY_ERR = "API key must be ASCII and contain no line breaks"
+
+def _key_fail_log(args):
+    if "--json" in args:
+        return (json.dumps({"error": KEY_ERR, "type": "RuntimeError"}) + "\n", "", 1)
+    return ("", f"Error: {KEY_ERR}\n", 1)
+
+def api_key_non_ascii(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    stream_url = f"{BASE}/chat/completions"
+    tts_url = f"{BASE}/v1/t2a_v2"
+    want_py = [
+        (["chat", "-p", "notify-error:<WORK>/n-chat"], 1, "", "Error: MiniMax API error: falla\n"),
+        (["--json", "stream", "-p", "notify-error:<WORK>/n-stream"], 1,
+         _json_error(f"MiniMax streaming error: 500 Server Error: Internal Server Error for url: {stream_url}"), ""),
+        (["tts", "-t", "notify-error:<WORK>/n-tts", "-o", "n.mp3"], 1, "",
+         f"Error: MiniMax TTS error: 500 Server Error: Internal Server Error for url: {tts_url}\n"),
+        (["chat", "-p", "notify-error:<WORK>/e-chat"], 1, "",
+         "Error: 'latin-1' codec can't encode character '\\u20ac' in position 10: ordinal not in range(256)\n"),
+        (["chat", "-p", "notify-error:<WORK>/z-chat"], 1, "",
+         "Error: 'latin-1' codec can't encode character '\\u200b' in position 10: ordinal not in range(256)\n"),
+        (["chat", "-p", "notify-error:<WORK>/c-chat"], 1, "", "Error: MiniMax API error: falla\n"),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = _key_fail_log(exp[0])
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+        if "sk-" in bo or "sk-" in be:
+            return False
+    want_pf = {
+        "<WORK>/n-chat": "request", "<WORK>/n-stream": "request", "<WORK>/n-tts": "request",
+        "<WORK>/c-chat": "request",
+        "<BOX>/home/" + CONFIG_REL: '{"api_key": "sk-\u00f1"}',
+    }
+    want_bf = {"<BOX>/home/" + CONFIG_REL: '{"api_key": "sk-\u00f1"}'}
+    return pf == want_pf and bf == want_bf
+
+def api_key_newline(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or len(pl) != 4 or pf != bf or pf != {}:
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != 1:
+            return False
+        out, err, code = _key_fail_log(pa)
+        if (bc, bo, be) != (code, out, err):
+            return False
+        if "sk-a" in bo or "sk-a" in be:
+            return False
+    return True
+
+def tts_output_not_utf8(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    want_py = [
+        (["tts", "-t", "notify:<WORK>/sent-p", "-o", "f\udce9-p.mp3"], 1, "",
+         "Error: 'utf-8' codec can't encode character '\\udce9' in position 18: surrogates not allowed\n"),
+        (["--json", "tts", "-t", "notify:<WORK>/sent-j", "-o", "f\udce9-j.mp3"], 0,
+         '{\n  "output_file": "f\\udce9-j.mp3",\n  "size_bytes": 12,\n  "model": "speech-2.8-hd",\n  "voice": "English_Graceful_Lady"\n}\n', ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = _key_fail_log(exp[0]) if False else ("", "Error: Output path is not valid UTF-8\n", 1)
+        if "--json" in exp[0]:
+            out, err, code = json.dumps({"error": "Output path is not valid UTF-8", "type": "RuntimeError"}) + "\n", "", 1
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    want_pf = {
+        "<WORK>/f\udce9-p.mp3": audio_head,
+        "<WORK>/f\udce9-j.mp3": audio_head,
+        "<WORK>/sent-p": "request",
+        "<WORK>/sent-j": "request",
+    }
+    return pf == want_pf and bf == {}
+
 def interactive_exact(python, blood):
     """The not-ported REPL difference, with each side's exact output pinned."""
     if not interactive_not_ported("cli-anything-minimax")(python, blood):
@@ -620,6 +704,39 @@ CASES = [
         *tts2("tts-no-newline", "nn"), *tts2("tts-cr-only", "cr"),
         *tts2("tts-trailing-error", "te"), *tts2("tts-hex-space", "hs"),
         *tts2("tts-cut", "cut")]),
+    ("non-finite floats", [setenv(),
+        ["chat", "-p", "notify:{WORK}/nc", "--temperature", "nan"],
+        ["--json", "chat", "-p", "notify:{WORK}/ncj", "--temperature", "inf"],
+        ["stream", "-p", "notify:{WORK}/ns", "--temperature", "nan"],
+        ["--json", "stream", "-p", "notify:{WORK}/nsj", "--temperature", "inf"],
+        ["chat", "-p", "notify:{WORK}/nci", "--temperature=-inf"],
+        ["--json", "stream", "-p", "notify:{WORK}/nsji", "--temperature=-inf"],
+        ["tts", "-t", "notify:{WORK}/nts", "-o", "ns.mp3", "--speed", "nan"],
+        ["--json", "tts", "-t", "notify:{WORK}/ntsj", "-o", "nsj.mp3", "--speed", "inf"],
+        ["tts", "-t", "notify:{WORK}/ntv", "-o", "nv.mp3", "--vol", "nan"],
+        ["--json", "tts", "-t", "notify:{WORK}/ntvj", "-o", "nvj.mp3", "--vol", "inf"]]),
+    ("api key non-ascii", [setenv(),
+        ("env", {**ENV, "MINIMAX_API_KEY": "sk-\u00f1"}),
+        ["chat", "-p", "notify-error:{WORK}/n-chat"],
+        ["--json", "stream", "-p", "notify-error:{WORK}/n-stream"],
+        ["tts", "-t", "notify-error:{WORK}/n-tts", "-o", "n.mp3"],
+        ("env", {**ENV, "MINIMAX_API_KEY": "sk-\u20ac"}),
+        ["chat", "-p", "notify-error:{WORK}/e-chat"],
+        ("env", {**ENV, "MINIMAX_API_KEY": "sk-\u200b"}),
+        ["chat", "-p", "notify-error:{WORK}/z-chat"],
+        ("env", {**ENV, "MINIMAX_API_KEY": ""}),
+        whome(CONFIG_REL, '{"api_key": "sk-\u00f1"}'),
+        ["chat", "-p", "notify-error:{WORK}/c-chat"]]),
+    ("api key newline", [setenv(),
+        ("env", {**ENV, "MINIMAX_API_KEY": "sk-a\nb"}),
+        ["chat", "-p", "notify-error:{WORK}/lf-chat"],
+        ["--json", "stream", "-p", "notify-error:{WORK}/lf-stream"],
+        ["tts", "-t", "notify-error:{WORK}/lf-tts", "-o", "lf.mp3"],
+        ("env", {**ENV, "MINIMAX_API_KEY": "sk-a\rb"}),
+        ["chat", "-p", "notify-error:{WORK}/cr-chat"]]),
+    ("tts output non-utf8", [setenv(),
+        ["tts", "-t", "notify:{WORK}/sent-p", "-o", "f\udce9-p.mp3"],
+        ["--json", "tts", "-t", "notify:{WORK}/sent-j", "-o", "f\udce9-j.mp3"]]),
     ("tts output missing parent and directory", [setenv(),
         ["tts", "-t", "hola", "-o", "nodir/out.mp3"], ["--json", "tts", "-t", "hola", "-o", "nodir/out2.mp3"],
         ("sh", "mkdir outdir"), ["tts", "-t", "hola", "-o", "outdir"],
@@ -749,6 +866,9 @@ ACCEPTED = {
     "session damaged request": ("Blood refuses a damaged session before sending a paid request", session_damaged_request),
     "session protected file": ("Blood refuses an unreadable session before sending a request and leaves it untouched", session_protected_file),
     "session write-only file": ("Blood refuses a write-only session before sending a request and leaves it untouched", session_writeonly_file),
+    "api key non-ascii": ("Blood refuses a non-ASCII API key before any request and never shows the key", api_key_non_ascii),
+    "api key newline": ("Blood refuses an API key with a line break before any request and never shows the key", api_key_newline),
+    "tts output non-utf8": ("Blood refuses a non-UTF-8 output filename before any request instead of writing another name", tts_output_not_utf8),
     "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
     "home empty": ("Blood refuses an empty HOME before any request instead of using /", home_empty),

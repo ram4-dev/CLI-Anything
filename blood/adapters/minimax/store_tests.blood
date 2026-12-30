@@ -25,3 +25,10 @@ test "home_dir refuses a missing, empty or non-UTF-8 HOME" {
         assert home_dir()? == "/tmp/x"
     }
 }
+
+test "require_key refuses non-ASCII keys and line breaks without echoing them" {
+    for k in ["sk-\u{00f1}", "sk-\u{20ac}", "sk-\u{200b}", "sk-a\nb", "sk-a\rb"] {
+        assert try { let _ = require_key(.Some(k.clone()))?; false } catch { _ => true }
+    }
+    assert require_key(.Some("sk-ok_123".clone()))? == "sk-ok_123"
+}

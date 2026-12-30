@@ -4,6 +4,8 @@
 
 | Command | Python | Blood |
 |---|---|---|
+| API key with non-ASCII characters or CR/LF | — | refuses before any request with a clear error that never includes the key |
+| `tts --output` with a non-UTF-8 filename | — | refuses before any request with a clear error instead of writing under another name |
 | `HOME` unset, empty or not UTF-8 | uses the account folder when `HOME` is unset, and `/` when it is empty or not UTF-8 | refuses before any request or path with a clear error (std offers no account folder lookup without FFI); never uses `/` |
 | an existing `config.json` or `session.json` that can't be read or parsed | — | refuses with a clear error naming the file, before any request or save, and leaves it untouched |
 | `tts --output` pointing to an existing regular file or symlink (also a dangling link) | — | refuses with `Output file already exists: <path>` (exit 1, also `--json`) and leaves the file, link and target untouched |
@@ -61,6 +63,8 @@ which Blood's unaudited TLS does not have. No real MiniMax endpoint was contacte
   `--limit -1` drops the first entry) and, without `--json`, prints `str(data)` (Python repr) after the message.
 - An invalid UTF-8 session or config file propagates `UnicodeDecodeError`. A JSON value that isn't an object raises
   `AttributeError` on `.get`. A missing session file is still an empty session.
+- Non-finite `--temperature`, `--speed` or `--vol` values are refused before any request with Python's messages
+  (`chat` keeps the empty detail; `stream` and `tts` say `Out of range float values are not JSON compliant: <value>`).
 - `test` ignores the root `--api-key` and `--model`; it uses the key from env/config and its own `--model`.
 - `chat`/`stream` save the user and assistant messages as two writes; a failure in the request saves nothing.
 - `tts` treats invalid hex chunks and invalid JSON events as skipped, does not stop at `data: [DONE]` (it keeps

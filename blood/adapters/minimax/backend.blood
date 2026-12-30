@@ -218,6 +218,11 @@ struct TtsOptions {
 }
 
 fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    for v in [o.speed, o.vol] {
+        if !std.f64.is_finite(v) {
+            fail kit.runtime_error("MiniMax TTS error: Out of range float values are not JSON compliant: ${kit.float_repr(v)}")
+        }
+    }
     let body = kit.dict([
         ("model", kit.text(o.model)),
         ("text", kit.text(o.text)),
