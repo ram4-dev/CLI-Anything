@@ -7,9 +7,10 @@
 | `--describe` as the only argument | usage error (`No such option: --describe`) | answers Blood's own description, like every adapter; `--describe` with another word is the same usage error |
 | `compress` to an output that already exists (given, default `<input>_compressed.<ext>`, or `<input>.quietshrink.mov` with `--replace`) | — | refuses with `Error: Output file already exists: <path>. Use --overwrite to replace.` and exit 1, unless `--overwrite` is given; checked with `lstat`, so any entry counts, including a broken symlink, and `--replace` alone does not skip the check |
 | `compress --replace` when `<input>.quietshrink_backup` exists | — | refuses with `Error: Backup file already exists: <path>. It may be the only copy of the original; remove it first or compress without --replace.` and exit 1, also with `--overwrite`; the backup is checked with `lstat`, so any entry counts |
+| `compress --replace` when the output resolves to `<input>.quietshrink_backup` | — | refuses with `Error: Output file is the same as the backup file: <path>. Choose a different output path.` and exit 1, also with `--overwrite`, following a broken final symlink |
 | `compress` to the input file itself | — | refuses always, also with `--replace` or `--overwrite`: `Error: Output file is the same as the input file: <path>. Choose a different output path.` |
-| two `compress` runs at once | — | before the existing-file checks, each run takes a non-blocking `flock` on the input, real output and `<input>.quietshrink_backup` (their paths resolved as the kernel does, following links before `..`, duplicates once) in `$HOME/.cli-anything-quietshrink-locks`, a folder checked through its opened descriptor to be owned by the user, mode 0700 and not a link; its directory mutex is a non-blocking `flock` on the opened folder, retried for at most 0.5 s. A lock folder or lock file that fails the check exits 1 before the guards or script: `Error: Lock folder cannot be used: <dir>. It must be a folder you own with mode 0700, not a link.` / `Error: Lock file cannot be used: <path>. It must be a regular file you own with mode 0600, not a link.`; a busy folder exits 1 with `Error: Lock folder is busy: <dir>. Try again.`. The lock descriptors are made inheritable across `exec`, so `bash` and `ffmpeg` keep the locks held even if the wrapper is killed with SIGKILL; the wrapper releases and unlinks its lock files on every exit it handles, and a later run unlinks stale `.lock` files it can lock while holding the directory mutex. A second run colliding on any path exits 1 with `Error: Another compress is running on the <input|output|backup> file: <path>. Wait for it to finish and try again.` An empty output path is never created for locking |
-| `compress` with an input or output path starting with `-` | — | the bash script receives the path as `./<path>` so it is a positional path and never an option; the guards, the same-file check and the locks still use the path as given, and the client still needs `--` before it when Click would take it as an option |
+| two `compress` runs at once | — | before the existing-file checks, each run takes a non-blocking `flock` on the input, real output and `<input>.quietshrink_backup` (paths resolved as the kernel does, following links before `..`, without expanding `~`, duplicates once) in `$HOME/.cli-anything-quietshrink-locks` when `HOME` is set and usable, otherwise in `$TMPDIR/.cli-anything-quietshrink-locks-<uid>`. Both folders are checked through their opened descriptor to be owned by the user, mode 0700 and not a link; the directory mutex is a non-blocking `flock` on the opened folder, retried for at most 0.5 s. When `HOME` is unset, empty or the lock folder cannot be created there (for example a read-only HOME), it falls back to the TMPDIR folder; if neither location can hold the folder it exits 1 before the guards or script with `Error: Cannot keep compress locks: <home state>; in <dir>: <reason>.` An existing lock folder or lock file that fails the check exits 1 with `Error: Lock folder cannot be used: <dir>. It must be a folder you own with mode 0700, not a link.` / `Error: Lock file cannot be used: <path>. It must be a regular file you own with mode 0600, not a link.`; a busy folder exits 1 with `Error: Lock folder is busy: <dir>. Try again.`. The lock descriptors are made inheritable across `exec`, so the script and `ffmpeg` keep the locks held while they write, even if the wrapper is killed with SIGKILL or leaves on Ctrl-C; the wrapper closes and unlinks its lock files only when no other holder has them, and a later run unlinks stale `.lock` files it can lock while holding the directory mutex. A second run colliding on any path exits 1 with `Error: Another compress is running on the <input|output|backup> file: <path>. Wait for it to finish and try again.` An empty output path is never created for locking |
+| `compress` with an input or output path starting with `-` | — | the bash script receives the path as `./<path>` so it is a positional path and never an option; the guards and the same-file check use the input as given and compute the output from the same `./<path>` the script receives (so `-screen`'s default output is `_compressed./-screen.mov`), and the client still needs `--` before it when Click would take it as an option |
 | `compress --overwrite` | `No such option: --overwrite`, exit 2 | accepted for an existing output; handled by the wrapper and never passed to the bash script. `compress --help` lists `  --overwrite                     Overwrite an existing output file` between `--replace` and `--json` (the `[OPTIONS]` usage line is unchanged); the exact difference is checked in `ACCEPTED`. It also appears in `--describe` and in the error message |
 | an input that is a FIFO | passed to the bash script | the wrapper never opens the input to lock it, so it does not block; the FIFO reaches the script as in Python |
 | `probe`'s ffprobe child | `argv[0]` is the bare `"ffprobe"` | `argv[0]` is the path found on PATH; a script sees the same resolved `$0` on both sides (the kernel passes the script path) and ffprobe doesn't print a binary's `argv[0]` |
@@ -45,11 +46,18 @@ The output, backup and same-file guards and the per-path locks cover another `co
   soon as the child starts, and read through the descriptor the parent keeps open; a SIGTERM or SIGHUP sent to
   the wrapper while the child runs leaves no `cli-anything-quietshrink-*.err` file (only a signal in the instant
   between creating the file and starting the child can leave one).
-- Every child runs in its own process group (`own_group: true`). While a child runs the wrapper watches SIGINT,
-  SIGTERM and SIGHUP (polling every 10 ms, also after the child closed stdout). On any of them it sends the same
-  signal to the child's process group, gives it up to 0.25 s to finish, then sends SIGKILL to the whole group,
-  reaps the child and closes its watcher. SIGINT then prints `\nAborted!\n` on stderr with exit 1; SIGTERM and
-  SIGHUP restore the default disposition and re-raise the same signal, so the wrapper ends by that signal.
+- Every child stays in the wrapper's process group (`own_group: false`), as Python's `subprocess.run` does; in a
+  terminal it is in the same foreground group, so a program that calls `tcsetattr` (ffmpeg) works instead of
+  stopping on SIGTTOU.
+- A signal that arrived ignored stays ignored, decided once before the child starts: SIGINT, SIGTERM and SIGHUP
+  (`nohup`, a background command in a shell script). The wrapper watches SIGINT only when it was not ignored;
+  TERM and HUP are left to the inherited disposition, so a non-ignored TERM or HUP ends the wrapper by that signal
+  as Python does, without killing the child (a child in the same group also receives the group signal).
+- On SIGINT the wrapper lets a child that caught SIGINT finish for up to 0.25 s, then sends SIGKILL to the direct
+  child like `subprocess.run`, reaps it, closes its watcher and prints `\nAborted!\n` on stderr with exit 1. Its
+  grandchildren (ffmpeg) are not killed separately; they keep the inherited compress lock descriptors until they
+  exit, so a retry is refused while they write; lock files a still-running holder keeps are not unlinked, and the
+  next run sweeps stale ones once they are free.
 - If the wrapper itself is killed with SIGKILL neither it nor the child is stopped by it: the child keeps running
   and holds the inherited compress lock descriptors until it exits, and the next run sweeps the stale `.lock`
   files once it can lock them. A signal delivered before the watcher opens (a very short window before the child
@@ -137,12 +145,19 @@ the parity cases; no installed program was run for these fixes, and the real scr
 
 At commits `7b254afb078771f59bbadcad46a34c6066b0c5e4`, `74de71d3b64fbe1c5f72256f323e7f35b2271a55`,
 `049979e799533b85093266183356f3a2b64de8f1`, `7c13b13b07f419c2186b6ca1aacd0b87dc2718b9` and
-`b4e5a6074b85e77592e079f3a5340c70dd1f70f5` on Linux x86-64, the signal and lock changes were checked only
-against the fake programs in the parity cases, with a temporary `HOME` and `TMPDIR`: SIGINT, SIGTERM and SIGHUP
-to the wrapper alone and to its group, with a fake script that ignores the signals and spawns a child that keeps
-writing (the wrapper's group stop leaves no child alive, the backup still holds the original bytes); SIGKILL to the
-wrapper (the child kept writing and holding the locks, a retry with `--overwrite` was refused while it lived, and
-after it exited the run succeeded and left no `.lock` file); the lock folder location, mode, owner, symlink, a
-held directory mutex, a 0666 lock file, the `lnk/../o.mov` against `sub/o.mov` key, leading-dash paths and stale
-lock cleanup. No installed program was run for these fixes, and the real script/ffmpeg checks above predate them.
-`blood/verify.sh quietshrink` with `heavy-turn --mem 2G` ended `ALL GREEN` on the final commit.
+`b4e5a6074b85e77592e079f3a5340c70dd1f70f5` on Linux x86-64, the signal and lock changes of that time were checked
+only against the fake programs in the parity cases, with a temporary `HOME` and `TMPDIR` (those checks describe the
+old own-group behavior, replaced by the fixes below).
+
+At commit `7016074` (code and parity cases) and its documentation commit on Linux x86-64, the review fixes were
+checked only against the fake programs in the parity cases, with a temporary `HOME` and `TMPDIR`: a pty where the
+stand-in calls `tcsetattr`; `nohup`/SIGHUP ignored and a background/SIGINT ignored; SIGINT, SIGTERM and SIGHUP to
+the wrapper and to its group with a retry with `--overwrite` refused while a child still wrote; SIGKILL to the
+wrapper (the child kept writing and holding the locks, a retry was refused, and later runs swept the stale lock
+files); lock folder location, mode, owner, symlink, a held directory mutex, a 0666 lock file, `HOME` unset, empty
+and read-only falling back to a 0700 owner-checked folder in `TMPDIR`, and both `HOME` and `TMPDIR` unusable giving
+the error; the leading-dash default output guard, `~` as a folder in lock keys, an output resolving to the backup,
+portable liveness checks without `/proc` (run on Linux; macOS was not tried for these fixes) and signals only to
+live tracked pids. No installed program was run for these fixes, and the real script/ffmpeg checks above predate
+them. `blood/verify.sh quietshrink` with `heavy-turn --mem 2G` ended `ALL GREEN` plain and under `nohup` on the
+final commit (full HEAD in the PR).

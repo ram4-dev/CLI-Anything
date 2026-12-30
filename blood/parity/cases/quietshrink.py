@@ -1575,7 +1575,7 @@ ACCEPTED = {
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
     "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
-    "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
+    "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME, or in TMPDIR when HOME is not usable, and checks owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
 }
 
