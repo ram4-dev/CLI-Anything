@@ -32,22 +32,22 @@ valid marker copied with the session folder doesn't claim another session's poll
 On macOS `ps` joins the arguments with spaces and prints them through `strvis(VIS_TAB|VIS_NL|VIS_NOSLASH)`; it is asked for a UTF-8 locale, and the folder is compared with its raw text and its escaped forms (`M-C`, `\011`, `\012`, and the short `\t`/`\n`). A folder that begins or ends with a space, or whose escaped text is itself another existing folder that resolves elsewhere, can't be told apart and gets no signal.
 `kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
 around it; Blender's `publish` does, OpenScreen's `capture` doesn't. Files the tool owns (`session.json`, trajectories,
-`summary.json` and `manifest.json`) use `kit.write_owned`: it replaces a regular file whole keeping its mode, and a
-final link is replaced whole with the file it points at left untouched. `kit.save_project` writes a project file the
-person names: it makes the parent folders and follows a final link, writing through it. Both refuse a read-only
-regular file with `PermissionError`, a folder with `IsADirectoryError`, leave the file untouched when they fail, and
-give new files mode 0666 narrowed by the umask; a file with no read permission but write permission (0200) is
-replaced. When the folder won't take a new file (a writable file in a read-only folder) or the target isn't a regular
-file, they write in place instead of replacing whole, which is not atomic. `kit.write_new` holds the rules for a file
-the person names, including following a link chain to 40 hops (`ELOOP`). `kit.within`/`kit.stay_inside` guard preview
-folders: a link in the project folder or `.cli-anything` itself is followed, but a link below `.cli-anything` that leads
-outside is refused with `PermissionError` before making folders or writing. With `--root-dir`, its own links and links
-inside it are followed as before.
+`manifest.json`, `summary.json`, `poller.log` and OpenScreen session records) are read with `kit.read_owned`: a final
+link, in a chain or broken, counts as absent. On write they use `kit.write_owned`/`kit.open_owned`: a regular file is
+replaced whole keeping its mode, a final link is replaced by an own file and its target is left untouched. Folder
+links anywhere (the project folder, `.cli-anything`, `previews`, `--root-dir`, a session folder or any subfolder) are
+followed at every level. `kit.save_project` writes a project file the person names: it makes the parent folders and
+follows a final link, writing through it. Both refuse a read-only regular file with `PermissionError`, a folder with
+`IsADirectoryError`, leave the file untouched when they fail, and give new files mode 0666 narrowed by the umask; a
+file with no read permission but write permission (0200) is replaced. When the folder won't take a new file (a writable
+file in a read-only folder) or the target isn't a regular file, they write in place instead of replacing whole, which
+is not atomic. `kit.write_new` holds the rules for a file the person names, including following a link chain to 40 hops
+(`ELOOP`).
 Replacing a file whole breaks its hard links, makes the new file belong to the current user and group, and keeps only the 0777 permission bits (the setgid bit is lost).
 `kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
 Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
 keep running until it finishes, as in Python and the base branch.
-New files that Harnesses create whole (`session.json`, a trajectory) are born with mode 0666 narrowed by the umask
+New files that Harnesses create whole (`session.json`, trajectories, manifests, summaries, poller logs) are born with mode 0666 narrowed by the umask
 (0644/0664 as Python's `open`), and keep their mode when replaced; a SIGKILL during that whole-file replacement can
 leave a hidden `.<name>.blood-tmp-*` sibling behind; the target stays complete and nothing cleans the temp automatically.
 

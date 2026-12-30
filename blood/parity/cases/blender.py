@@ -233,88 +233,395 @@ ACCEPTED = {
 
 IO = {"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}
 
-# Session and trajectory files the harness owns: a link in place of one is replaced, its target left alone.
-BL_SEED = '{"keep": "afuera"}'
+# Session and trajectory files the harness owns: a direct, chained or broken link counts as absent and is replaced whole on write.
+BL_MARK = "marca-secreta-blender-8c41"
+BL_SEED = '{"marca": "marca-secreta-blender-8c41"}'
+BL_SESSION_SEED = '{"protocol_version": "preview-live/v1", "software": "blender", "recipe": "quick", "status": "active", "live_mode": "manual", "poller": {"running": false}}'
+
+BL_START_TRAJ = """{
+  "protocol_version": "preview-trajectory/v1",
+  "software": "blender",
+  "recipe": "quick",
+  "session_name": "s-<id>-quick",
+  "project_path": "s.json",
+  "project_name": "s.json",
+  "created_at": "<TIME>",
+  "updated_at": "<TIME>",
+  "step_count": 1,
+  "current_step_id": "step-0001",
+  "steps": [
+    {
+      "step_id": "step-0001",
+      "step_index": 1,
+      "bundle_id": "<id>_quick",
+      "bundle_dir": "<WORK>/root/blender/quick/<id>_quick",
+      "manifest_path": "<WORK>/root/blender/quick/<id>_quick/manifest.json",
+      "summary_path": "<WORK>/root/blender/quick/<id>_quick/summary.json",
+      "created_at": "<TIME>",
+      "status": "partial",
+      "cached": true,
+      "publish_reason": "live-start",
+      "command": "cli-anything-blender --project s.json preview live start --recipe quick",
+      "command_started_at": "<TIME>",
+      "command_finished_at": "<TIME>",
+      "source_fingerprint": "<id>"
+    }
+  ]
+}
+"""
+BL_PUSH_TRAJ = """{
+  "protocol_version": "preview-trajectory/v1",
+  "software": "blender",
+  "recipe": "quick",
+  "session_name": "s-<id>-quick",
+  "project_path": "s.json",
+  "project_name": "s.json",
+  "created_at": "<TIME>",
+  "updated_at": "<TIME>",
+  "step_count": 1,
+  "current_step_id": "step-0001",
+  "steps": [
+    {
+      "step_id": "step-0001",
+      "step_index": 1,
+      "bundle_id": "<id>_quick",
+      "bundle_dir": "<WORK>/root/blender/quick/<id>_quick",
+      "manifest_path": "<WORK>/root/blender/quick/<id>_quick/manifest.json",
+      "summary_path": "<WORK>/root/blender/quick/<id>_quick/summary.json",
+      "created_at": "<TIME>",
+      "status": "partial",
+      "cached": true,
+      "publish_reason": "manual-push",
+      "command": "cli-anything-blender --project s.json preview live push --recipe quick",
+      "command_started_at": "<TIME>",
+      "command_finished_at": "<TIME>",
+      "source_fingerprint": "<id>"
+    }
+  ]
+}
+"""
+BL_START_SESSION = """{
+  "protocol_version": "preview-live/v1",
+  "software": "blender",
+  "recipe": "quick",
+  "status": "active",
+  "live_mode": "manual",
+  "session_name": "s-<id>-quick",
+  "project_path": "s.json",
+  "project_name": "s.json",
+  "created_at": "<TIME>",
+  "updated_at": "<TIME>",
+  "refresh_hint_ms": 1500,
+  "source_poll_ms": 500,
+  "preview_root_dir": "root",
+  "current_link": "current",
+  "current_bundle_id": "<id>_quick",
+  "current_bundle_dir": "<WORK>/root/blender/quick/<id>_quick",
+  "current_manifest_path": "<WORK>/root/blender/quick/<id>_quick/manifest.json",
+  "current_summary_path": "<WORK>/root/blender/quick/<id>_quick/summary.json",
+  "current_cached": true,
+  "bundle_count": 1,
+  "history": [
+    {
+      "step_id": "step-0001",
+      "step_index": 1,
+      "bundle_id": "<id>_quick",
+      "bundle_dir": "<WORK>/root/blender/quick/<id>_quick",
+      "manifest_path": "<WORK>/root/blender/quick/<id>_quick/manifest.json",
+      "summary_path": "<WORK>/root/blender/quick/<id>_quick/summary.json",
+      "created_at": "<TIME>",
+      "status": "partial",
+      "cached": true,
+      "publish_reason": "live-start",
+      "command": "cli-anything-blender --project s.json preview live start --recipe quick",
+      "command_started_at": "<TIME>",
+      "command_finished_at": "<TIME>",
+      "source_fingerprint": "<id>"
+    }
+  ],
+  "trajectory_path": "trajectory.json",
+  "trajectory_protocol_version": "preview-trajectory/v1",
+  "trajectory_step_count": 1,
+  "current_step_id": "step-0001",
+  "latest_command": "cli-anything-blender --project s.json preview live start --recipe quick",
+  "latest_publish_reason": "live-start",
+  "source_state": {
+    "source_type": "project-file",
+    "project_path": "s.json",
+    "project_name": "Escena ñ 🗺",
+    "last_seen_fingerprint": "<id>",
+    "last_rendered_fingerprint": "<id>",
+    "last_rendered_at": "<TIME>",
+    "last_publish_reason": "live-start"
+  },
+  "poller": {
+    "running": false
+  },
+  "publish_command": "cli-anything-blender --project s.json preview live push --recipe quick --root-dir root",
+  "watch_command": "cli-hub previews watch <WORK>/root/blender/live/s-<id>-quick --open --poll-ms 1500",
+  "inspect_command": "cli-hub previews inspect <WORK>/root/blender/live/s-<id>-quick",
+  "html_command": "cli-hub previews html <WORK>/root/blender/live/s-<id>-quick",
+  "start_command": "cli-anything-blender --project s.json preview live start --recipe quick --mode manual --source-poll-ms 500 --root-dir root",
+  "monitor_command": "cli-anything-blender preview live monitor --session-dir <WORK>/root/blender/live/s-<id>-quick"
+}
+"""
+BL_PUSH_SESSION = BL_START_SESSION.replace('"live-start"', '"manual-push"').replace('"command": "cli-anything-blender --project s.json preview live start --recipe quick"', '"command": "cli-anything-blender --project s.json preview live push --recipe quick"').replace('"latest_command": "cli-anything-blender --project s.json preview live start --recipe quick"', '"latest_command": "cli-anything-blender --project s.json preview live push --recipe quick"')
+BL_STOP_SESSION = """{
+  "protocol_version": "preview-live/v1",
+  "software": "blender",
+  "recipe": "quick",
+  "status": "stopped",
+  "live_mode": "manual",
+  "poller": {
+    "running": false,
+    "stopped_at": "<TIME>",
+    "last_exit_reason": "manual-stop",
+    "terminated": false
+  },
+  "stopped_at": "<TIME>"
+}
+"""
 
 def _bl_json_paths(text):
     return re.sub(r'[^\n"\']*\.json', '<JSON>', str(text))
 
-def _bl_link_target(kind):
-    return {"outside": '"$HOME/afuera"', "broken": '"$HOME/roto"', "another": '"$PWD/otra"'}[kind]
+def _bl_link_ops():
+    return [("start", True, True), ("status", False, True), ("push", True, True), ("stop", False, True)]
 
-def _bl_link_setup(op, T, session_present, trajectory_present):
-    seed_s = f'printf \'%s\\n\' \'{BL_SEED}\' > "$T/session.json"' if session_present else 'rm -f "$T/session.json"'
-    seed_t = f'printf \'%s\\n\' \'{BL_SEED}\' > "$T/trajectory.json"' if trajectory_present else 'rm -f "$T/trajectory.json"'
-    read_s = 'if [ -e "$T/session.json" ]; then cat "$T/session.json"; else echo AUSENTE; fi'
-    read_t = 'if [ -e "$T/trajectory.json" ]; then cat "$T/trajectory.json"; else echo AUSENTE; fi'
-    return ("sh", f'T={T}; S=$(ls -d root/blender/live/* | head -1); mkdir -p "$T"; rm -f "$S/session.json" "$S/trajectory.json"; '
-        f'{seed_s}; {seed_t}; ln -s "$T/session.json" "$S/session.json"; ln -s "$T/trajectory.json" "$S/trajectory.json"; '
-        f'{read_s} > {op}-session-antes.txt; {read_t} > {op}-trajectory-antes.txt; '
-        f'(test -L "$S/session.json" && echo ENLACE || echo ARCHIVO) > {op}-session-forma-antes.txt; '
-        f'(test -L "$S/trajectory.json" && echo ENLACE || echo ARCHIVO) > {op}-trajectory-forma-antes.txt')
-
-def _bl_link_after(op, T):
-    read_s = 'if [ -e "$T/session.json" ]; then cat "$T/session.json"; else echo AUSENTE; fi'
-    read_t = 'if [ -e "$T/trajectory.json" ]; then cat "$T/trajectory.json"; else echo AUSENTE; fi'
-    return ("sh", f'T={T}; S=$(ls -d root/blender/live/* | head -1); '
-        f'{read_s} > {op}-session-despues.txt; {read_t} > {op}-trajectory-despues.txt; '
-        f'(test -L "$S/session.json" && echo ENLACE || echo ARCHIVO) > {op}-session-forma-despues.txt; '
-        f'(test -L "$S/trajectory.json" && echo ENLACE || echo ARCHIVO) > {op}-trajectory-forma-despues.txt')
-
-def _bl_link_ops(kind):
+def _bl_link_setup(op, kind, sp, tp):
+    tdir = '"$HOME/roto"' if kind == "broken" else '"$HOME/fuera"'
+    seed_target = ''
     if kind == "broken":
-        return [("start", False, False), ("push", False, False), ("stop", True, False)]
-    return [("start", True, True), ("push", True, True), ("stop", True, True)]
+        seed_target = 'mkdir -p "$HOME/roto"; rm -f "$HOME/roto/session.json" "$HOME/roto/trajectory.json"; '
+    else:
+        seed_target = ('mkdir -p "$HOME/fuera"; '
+            'printf \'%s\\n\' \'' + BL_SEED + '\' > "$HOME/fuera/session.json"; '
+            'printf \'%s\\n\' \'' + BL_SEED + '\' > "$HOME/fuera/trajectory.json"; '
+            'chmod 600 "$HOME/fuera/session.json" "$HOME/fuera/trajectory.json"; '
+            'touch -t 200101010000 "$HOME/fuera/session.json" "$HOME/fuera/trajectory.json"; ')
+    def link_one(name, wanted, seed_regular):
+        if not wanted:
+            return 'rm -f "$S/' + name + '"; printf \'%s\\n\' \'' + seed_regular + '\' > "$S/' + name + '"; '
+        if kind == "direct":
+            return 'rm -f "$S/' + name + '"; ln -s "$HOME/fuera/' + name + '" "$S/' + name + '"; '
+        if kind == "chain":
+            mid = name.replace('.json', '-mid.json')
+            return ('rm -f "$S/' + name + '" "$HOME/fuera/' + mid + '"; ln -s "$HOME/fuera/' + name + '" "$HOME/fuera/' + mid + '"; '
+                'ln -s "$HOME/fuera/' + mid + '" "$S/' + name + '"; ')
+        return 'rm -f "$S/' + name + '"; ln -s "$HOME/roto/' + name + '" "$S/' + name + '"; '
+    forms = ''
+    for name in ("session.json", "trajectory.json"):
+        forms += ('if [ -L "$S/' + name + '" ]; then echo ENLACE > ' + op + '-' + name.split('.')[0] + '-forma-antes.txt; '
+            'elif [ -e "$S/' + name + '" ]; then echo ARCHIVO > ' + op + '-' + name.split('.')[0] + '-forma-antes.txt; '
+            'else echo AUSENTE > ' + op + '-' + name.split('.')[0] + '-forma-antes.txt; fi; ')
+    snaps = ('meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e ' + tdir + '/session.json ]; then cat ' + tdir + '/session.json > ' + op + '-session.json-antes.txt; meta ' + tdir + '/session.json > ' + op + '-session.json-antes-meta.txt; else echo AUSENTE > ' + op + '-session.json-antes.txt; echo AUSENTE > ' + op + '-session.json-antes-meta.txt; fi; '
+        'if [ -e ' + tdir + '/trajectory.json ]; then cat ' + tdir + '/trajectory.json > ' + op + '-trajectory.json-antes.txt; meta ' + tdir + '/trajectory.json > ' + op + '-trajectory.json-antes-meta.txt; else echo AUSENTE > ' + op + '-trajectory.json-antes.txt; echo AUSENTE > ' + op + '-trajectory.json-antes-meta.txt; fi; ')
+    script = ('T=' + tdir + '; S=$(ls -d root/blender/live/* | head -1); ' + seed_target +
+        link_one('session.json', sp, BL_SESSION_SEED) + link_one('trajectory.json', tp, BL_SESSION_SEED) + forms + snaps)
+    return ("sh", script)
+
+def _bl_link_after(op, kind):
+    tdir = '"$HOME/roto"' if kind == "broken" else '"$HOME/fuera"'
+    script = ('T=' + tdir + '; S=$(ls -d root/blender/live/* | head -1); '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e ' + tdir + '/session.json ]; then cat ' + tdir + '/session.json > ' + op + '-session.json-despues.txt; meta ' + tdir + '/session.json > ' + op + '-session.json-despues-meta.txt; else echo AUSENTE > ' + op + '-session.json-despues.txt; echo AUSENTE > ' + op + '-session.json-despues-meta.txt; fi; '
+        'if [ -e ' + tdir + '/trajectory.json ]; then cat ' + tdir + '/trajectory.json > ' + op + '-trajectory.json-despues.txt; meta ' + tdir + '/trajectory.json > ' + op + '-trajectory.json-despues-meta.txt; else echo AUSENTE > ' + op + '-trajectory.json-despues.txt; echo AUSENTE > ' + op + '-trajectory.json-despues-meta.txt; fi; '
+        'for n in session trajectory; do '
+        'if [ -L "$S/$n.json" ]; then echo ENLACE > ' + op + '-$n-forma-despues.txt; echo ENLACE > ' + op + '-$n-contenido-despues.txt; '
+        'elif [ -e "$S/$n.json" ]; then echo ARCHIVO > ' + op + '-$n-forma-despues.txt; cat "$S/$n.json" > ' + op + '-$n-contenido-despues.txt; '
+        'else echo AUSENTE > ' + op + '-$n-forma-despues.txt; echo AUSENTE > ' + op + '-$n-contenido-despues.txt; fi; done')
+    return ("sh", script)
 
 def _bl_link_steps(kind):
-    T = _bl_link_target(kind)
     steps = [("env", {"PATH": FAKE}), NEW, run("preview", "live", "start", "--mode", "manual", "--root-dir", "root")]
-    for op, sp, tp in _bl_link_ops(kind):
-        steps.append(_bl_link_setup(op, T, sp, tp))
-        if op == "start": steps.append(run("preview", "live", "start", "--mode", "manual", "--root-dir", "root"))
-        elif op == "push": steps.append(run("preview", "live", "push", "--root-dir", "root"))
-        else: steps.append(run("preview", "live", "stop", "--root-dir", "root"))
-        steps.append(_bl_link_after(op, T))
+    for op, sp, tp in _bl_link_ops():
+        steps.append(_bl_link_setup(op, kind, sp, tp))
+        if op == "start":
+            steps.append(wait(1.02))
+            steps.append(run("preview", "live", "start", "--mode", "manual", "--root-dir", "root"))
+        elif op == "status":
+            steps.append(run("preview", "live", "status", "--root-dir", "root"))
+        elif op == "push":
+            steps.append(wait(1.02))
+            steps.append(run("preview", "live", "push", "--root-dir", "root"))
+        else:
+            steps.append(run("preview", "live", "stop", "--root-dir", "root"))
+        steps.append(_bl_link_after(op, kind))
     return steps
+
+def _bl_norm_id(text):
+    return re.sub(r'<id \d+>', '<id>', text)
 
 def _bl_link_check(kind, py, bl):
     (pl, pf), (blg, bf) = py, bl
+    def norm(s):
+        lines = []
+        skip = False
+        for l in s.splitlines():
+            st = l.strip()
+            if BL_MARK in l or st.startswith('_trajectory_path:'):
+                continue
+            if st == 'trajectory_summary:':
+                skip = True
+                continue
+            if skip and l.startswith('  '):
+                continue
+            skip = False
+            lines.append(_bl_json_paths(l))
+        return '\n'.join(lines)
     logs_ok = len(pl) == len(blg) and all(
-        pa == ba and pc == bc and _bl_json_paths(po) == _bl_json_paths(bo) and _bl_json_paths(pe) == _bl_json_paths(be)
+        pa == ba and pc == bc and bc == 0 and norm(po) == norm(bo) and norm(pe) == norm(be)
         for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
-    T = {"outside": "<BOX>/home/afuera", "broken": "<BOX>/home/roto", "another": "<WORK>/otra"}[kind]
-    target_keys = {f"{T}/session.json", f"{T}/trajectory.json"}
-    local_keys = {f for f in (set(pf) | set(bf)) if "/root/blender/live/" in f and (f.endswith("/session.json") or f.endswith("/trajectory.json"))}
-    recorded = set()
-    ok = logs_ok and len(local_keys) == 2
-    for op, sp, tp in _bl_link_ops(kind):
-        names = [f"{op}-session-antes.txt", f"{op}-trajectory-antes.txt", f"{op}-session-despues.txt", f"{op}-trajectory-despues.txt",
-                 f"{op}-session-forma-antes.txt", f"{op}-trajectory-forma-antes.txt", f"{op}-session-forma-despues.txt", f"{op}-trajectory-forma-despues.txt"]
-        recorded |= {f"<WORK>/{n}" for n in names}
-        exp_s = BL_SEED + "\n" if sp else "AUSENTE\n"
-        exp_t = BL_SEED + "\n" if tp else "AUSENTE\n"
-        ok = ok and pf.get(f"<WORK>/{op}-session-antes.txt") == bf.get(f"<WORK>/{op}-session-antes.txt") == exp_s
-        ok = ok and pf.get(f"<WORK>/{op}-trajectory-antes.txt") == bf.get(f"<WORK>/{op}-trajectory-antes.txt") == exp_t
-        ok = ok and bf.get(f"<WORK>/{op}-session-despues.txt") == exp_s and bf.get(f"<WORK>/{op}-trajectory-despues.txt") == exp_t
-        ok = ok and pf.get(f"<WORK>/{op}-session-despues.txt") != exp_s
-        if op in ("start", "push"):
-            ok = ok and pf.get(f"<WORK>/{op}-trajectory-despues.txt") != exp_t
-            ok = ok and bf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ARCHIVO\n"
-        else:
-            ok = ok and pf.get(f"<WORK>/{op}-trajectory-despues.txt") == exp_t
-            ok = ok and bf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ENLACE\n"
-        ok = ok and bf.get(f"<WORK>/{op}-session-forma-despues.txt") == "ARCHIVO\n"
-        ok = ok and pf.get(f"<WORK>/{op}-session-forma-despues.txt") == "ENLACE\n"
-        ok = ok and pf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ENLACE\n"
-        for name in (f"{op}-session-forma-antes.txt", f"{op}-trajectory-forma-antes.txt"):
-            ok = ok and pf.get(f"<WORK>/{name}") == bf.get(f"<WORK>/{name}") == "ENLACE\n"
-    known = target_keys | local_keys | recorded
+    blood_log_clean = all(BL_MARK not in po and BL_MARK not in pe for _, _, po, pe in blg)
+    expected_seed = (BL_SEED + "\n") if kind != "broken" else "AUSENTE\n"
+    known = set()
+    ok = logs_ok and blood_log_clean
+    local_keys = {f for f in (set(pf) | set(bf)) if '/root/blender/live/' in f and (f.endswith('/session.json') or f.endswith('/trajectory.json'))}
+    known |= local_keys
+    expected_local = {
+        "start": (BL_START_SESSION, BL_START_TRAJ),
+        "push": (BL_PUSH_SESSION, BL_PUSH_TRAJ),
+        "status": (BL_SESSION_SEED + "\n", "ENLACE\n"),
+        "stop": (BL_STOP_SESSION, "ENLACE\n"),
+    }
+    for op, sp, tp in _bl_link_ops():
+        for name in ("session", "trajectory"):
+            tag = f"{op}-{name}.json"
+            tkey = ("<BOX>/home/roto/" if kind == "broken" else "<BOX>/home/fuera/") + name + ".json"
+            known.add(tkey)
+            for sfx in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt"):
+                known.add(f"<WORK>/{tag}-{sfx}")
+            ok = ok and pf.get(f"<WORK>/{tag}-antes.txt") == bf.get(f"<WORK>/{tag}-antes.txt") == expected_seed
+            ok = ok and bf.get(f"<WORK>/{tag}-despues.txt") == expected_seed
+            before_meta = bf.get(f"<WORK>/{tag}-antes-meta.txt")
+            ok = ok and pf.get(f"<WORK>/{tag}-antes-meta.txt") == before_meta
+            ok = ok and bf.get(f"<WORK>/{tag}-despues-meta.txt") == before_meta
+            if kind != "broken":
+                ok = ok and before_meta is not None and before_meta.startswith("600 ")
+                ok = ok and bf.get(tkey) == BL_SEED + "\n"
+            else:
+                ok = ok and before_meta == "AUSENTE\n" and tkey not in bf
+            if op in ("start", "push"):
+                py_diff = pf.get(f"<WORK>/{tag}-despues.txt") != expected_seed
+                ok = ok and py_diff
+        for name, linked in (("session", sp), ("trajectory", tp)):
+            for sfx in ("forma-antes.txt", "forma-despues.txt", "contenido-despues.txt"):
+                known.add(f"<WORK>/{op}-{name}-{sfx}")
+            before_form = bf.get(f"<WORK>/{op}-{name}-forma-antes.txt")
+            after_form = bf.get(f"<WORK>/{op}-{name}-forma-despues.txt")
+            ok = ok and pf.get(f"<WORK>/{op}-{name}-forma-antes.txt") == before_form
+            ok = ok and before_form == ("ENLACE\n" if linked else "ARCHIVO\n")
+            expected_form = "ENLACE\n" if (name == "trajectory" and op in ("status", "stop")) else "ARCHIVO\n"
+            ok = ok and after_form == expected_form
+            content = bf.get(f"<WORK>/{op}-{name}-contenido-despues.txt", "")
+            expected_content = expected_local[op][0 if name == "session" else 1]
+            ok = ok and BL_MARK not in content and _bl_norm_id(content) == expected_content
+    mark_ok = not any(BL_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in known)
     rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
-    return ok and rest_ok
+    return ok and mark_ok and rest_ok
 
-for _kind, _title in (("outside", "live session link to an outside file"),
-                      ("broken", "live session broken link"),
-                      ("another", "live session link to another folder")):
+for _kind, _title in (("direct", "live session direct links"),
+                      ("chain", "live session chained links"),
+                      ("broken", "live session broken links")):
     CASES.append((_title, _bl_link_steps(_kind)))
-    ACCEPTED[_title] = ("Blood replaces session and trajectory links and leaves their targets alone",
+    ACCEPTED[_title] = ("Blood treats session and trajectory links as absent and replaces them whole on write",
                         (lambda k: lambda py, bl: _bl_link_check(k, py, bl))(_kind))
+
+def _bl_folder_steps():
+    return [("env", {"PATH": FAKE}),
+        ["scene", "new", "-n", "Escena", "-o", "p1/s.json"],
+        ("sh", 'mkdir -p disk1/.cli-anything disk2/previews; ln -s "$PWD/disk1/.cli-anything" p1/.cli-anything; ln -s "$PWD/disk2/previews" disk1/.cli-anything/previews'),
+        wait(1.02),
+        ["--project", "p1/s.json", "preview", "capture"],
+        wait(1.02),
+        ["--project", "p1/s.json", "preview", "live", "start", "--mode", "manual"],
+        ("sh", 'S=$(ls -d disk2/previews/blender/live/* | head -1); mkdir -p real-session; mv "$S" real-session/sesion; ln -s "$PWD/real-session/sesion" "$S"; test -L "$S"'),
+        ["--project", "p1/s.json", "preview", "live", "status"],
+        ["--project", "p1/s.json", "object", "add", "cone"],
+        wait(1.02),
+        ["--project", "p1/s.json", "preview", "live", "push"],
+        ["--project", "p1/s.json", "preview", "live", "status"],
+        ["--project", "p1/s.json", "preview", "live", "stop"],
+        ["--project", "p1/s.json", "preview", "live", "status"],
+        ["--project", "p1/s.json", "preview", "latest"]]
+def _bl_strip_traj(text):
+    t = re.sub(r'("trajectory_path": )"[^"]*"', r'\1"<TRAJ>"', str(text))
+    return re.sub(r'(?m)^(\s*trajectory_path: ).*$', r'\1<TRAJ>', t)
+
+def _bl_folder_check(py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and _bl_strip_traj(po) == _bl_strip_traj(bo) and _bl_strip_traj(pe) == _bl_strip_traj(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    files_ok = set(pf) == set(bf) and all(_bl_strip_traj(pf[k]) == _bl_strip_traj(bf[k]) for k in pf)
+    blood_has = any('trajectory_path: trajectory.json' in po for _, _, po, _ in blg) or any('"trajectory_path": "trajectory.json"' in v for v in bf.values() if isinstance(v, str))
+    py_diff = any('trajectory_path:' in po and 'trajectory_path: trajectory.json' not in po for _, _, po, _ in pl) or any('"trajectory_path":' in v and '"trajectory_path": "trajectory.json"' not in v for v in pf.values() if isinstance(v, str))
+    return logs_ok and files_ok and blood_has and py_diff
+
+CASES.append(("linked preview folders and live session", _bl_folder_steps()))
+ACCEPTED["linked preview folders and live session"] = ("Blood stores trajectory_path as trajectory.json", _bl_folder_check)
+
+# Poller logs the harness owns: a direct, chained or broken link is replaced by an own file before the poller starts.
+BL_LOG_MARK = "marca-secreta-blender-log-5a18"
+BL_LOG_SEED = '{"marca": "marca-secreta-blender-log-5a18"}'
+
+def _bl_log_steps(kind):
+    if kind == "broken":
+        setup = 'mkdir -p "$HOME/roto"; rm -f "$HOME/roto/poller-log.json"; target="$HOME/roto/poller-log.json"'
+    else:
+        setup = 'mkdir -p "$HOME/fuera"; printf \'%s\\n\' \'' + BL_LOG_SEED + '\' > "$HOME/fuera/poller-log.json"; chmod 600 "$HOME/fuera/poller-log.json"; touch -t 200101010000 "$HOME/fuera/poller-log.json"; target="$HOME/fuera/poller-log.json"'
+        if kind == "chain":
+            setup += '; rm -f "$HOME/fuera/poller-log-mid.json"; ln -s "$HOME/fuera/poller-log.json" "$HOME/fuera/poller-log-mid.json"; target="$HOME/fuera/poller-log-mid.json"'
+    before = (setup + '; S=$(ls -d root/blender/live/* | head -1); rm -f "$S/poller.log"; ln -s "$target" "$S/poller.log"; '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e "$HOME/fuera/poller-log.json" ]; then cat "$HOME/fuera/poller-log.json" > log-antes.txt; meta "$HOME/fuera/poller-log.json" > log-antes-meta.txt; else echo AUSENTE > log-antes.txt; echo AUSENTE > log-antes-meta.txt; fi; '
+        '(test -L "$S/poller.log" && echo ENLACE || echo ARCHIVO) > log-forma-antes.txt')
+    after = ('S=$(ls -d root/blender/live/* | head -1); '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e "$HOME/fuera/poller-log.json" ]; then cat "$HOME/fuera/poller-log.json" > log-despues.txt; meta "$HOME/fuera/poller-log.json" > log-despues-meta.txt; else echo AUSENTE > log-despues.txt; echo AUSENTE > log-despues-meta.txt; fi; '
+        'if [ -L "$S/poller.log" ]; then echo ENLACE > log-forma-despues.txt; echo ENLACE > log-local.txt; else echo ARCHIVO > log-forma-despues.txt; cat "$S/poller.log" > log-local.txt; fi')
+    return [("env", {"PATH": FAKE}), NEW,
+        run("preview", "live", "start", "--mode", "manual", "--root-dir", "root"),
+        ("sh", before),
+        wait(1.02),
+        J + P + ["preview", "live", "start", "--source-poll-ms", "250", "--root-dir", "root"],
+        wait(0.9),
+        J + P + ["preview", "live", "stop", "--root-dir", "root"],
+        wait(0.4),
+        ("sh", after)]
+
+def _bl_log_check(kind, py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    def strip(text):
+        return strip_extra_start(_bl_json_paths(text))[0]
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and strip(po) == strip(bo) and strip(pe) == strip(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    target_key = ("<BOX>/home/roto/poller-log.json" if kind == "broken" else "<BOX>/home/fuera/poller-log.json")
+    expected_seed = (BL_LOG_SEED + "\n") if kind != "broken" else "AUSENTE\n"
+    meta_ok = (pf.get("<WORK>/log-antes.txt") == bf.get("<WORK>/log-antes.txt") == expected_seed and
+        pf.get("<WORK>/log-antes-meta.txt") == bf.get("<WORK>/log-antes-meta.txt") and
+        bf.get("<WORK>/log-despues.txt") == expected_seed and bf.get("<WORK>/log-despues-meta.txt") == bf.get("<WORK>/log-antes-meta.txt"))
+    if kind != "broken":
+        meta_ok = meta_ok and bf.get("<WORK>/log-antes-meta.txt", "").startswith("600 ")
+        meta_ok = meta_ok and bf.get(target_key) == BL_LOG_SEED + "\n"
+    else:
+        meta_ok = meta_ok and bf.get("<WORK>/log-antes-meta.txt") == "AUSENTE\n" and target_key not in bf
+    log_keys_b = sorted(k for k, v in bf.items() if k.endswith("/poller.log"))
+    log_keys_p = sorted(k for k, v in pf.items() if k.endswith("/poller.log"))
+    log_ok = len(log_keys_b) == 1 and log_keys_p == log_keys_b and bf.get(log_keys_b[0]) == "" and pf.get(log_keys_b[0], "").startswith("-> ")
+    form_ok = bf.get("<WORK>/log-forma-antes.txt") == pf.get("<WORK>/log-forma-antes.txt") == "ENLACE\n" and bf.get("<WORK>/log-forma-despues.txt") == "ARCHIVO\n" and bf.get("<WORK>/log-local.txt") == ""
+    book = {f"<WORK>/{n}" for n in ("log-antes.txt", "log-despues.txt", "log-antes-meta.txt", "log-despues-meta.txt", "log-forma-antes.txt", "log-forma-despues.txt", "log-local.txt")}
+    doc_keys = {f"<WORK>/root/blender/live/s-<id {i}>-quick/poller.log" for i in range(1, 10)}
+    known = book | {target_key} | set(log_keys_b) | (doc_keys & (set(pf) | set(bf)))
+    mark_ok = not any(BL_LOG_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book and k not in log_keys_b)
+    rest_ok = all(strip(pf.get(f, "")) == strip(bf.get(f, "")) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and meta_ok and log_ok and form_ok and mark_ok and rest_ok
+
+for _kind, _title in (("direct", "poller log direct link"),
+                      ("chain", "poller log chained link"),
+                      ("broken", "poller log broken link")):
+    CASES.append((_title, _bl_log_steps(_kind)))
+    ACCEPTED[_title] = ("Blood replaces the poller log link with its own file",
+                        (lambda k: lambda py, bl: _bl_log_check(k, py, bl))(_kind))
