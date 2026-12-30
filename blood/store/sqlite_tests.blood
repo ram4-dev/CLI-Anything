@@ -1773,6 +1773,9 @@ fn open_wal_writer(path: str, go: str, out: str, val: i64) -> () needs { std.sys
     std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
 }
 
+const WAL_OPEN_WRITERS: u64 = 12
+const WAL_OPEN_ROUNDS: u64 = 75
+
 test "several writers open a WAL database with no live sidecars at once" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("wal-open")?
@@ -1780,26 +1783,53 @@ test "several writers open a WAL database with no live sidecars at once" {
         defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         setup_table(path.clone(), true)
-        for round in 0..100 {
+        for round in 0..WAL_OPEN_ROUNDS {
             let _ = std.sys.Fs.remove("${path}-wal") catch { _ => () }
             let _ = std.sys.Fs.remove("${path}-shm") catch { _ => () }
             let go = "$dir/go_${round}"
             let _ = std.sys.Fs.remove(go.clone()) catch { _ => () }
-            let o0 = "$dir/out_${round}_0"
-            let o1 = "$dir/out_${round}_1"
-            let o2 = "$dir/out_${round}_2"
-            let o3 = "$dir/out_${round}_3"
-            let o4 = "$dir/out_${round}_4"
+            let outs: Vec<str> = []
+            let i: u64 = 0
+            while i < WAL_OPEN_WRITERS {
+                outs.push("$dir/out_${round}_${i}")
+                i += 1
+            }
             let p0 = path.clone()
             let p1 = path.clone()
             let p2 = path.clone()
             let p3 = path.clone()
             let p4 = path.clone()
+            let p5 = path.clone()
+            let p6 = path.clone()
+            let p7 = path.clone()
+            let p8 = path.clone()
+            let p9 = path.clone()
+            let p10 = path.clone()
+            let p11 = path.clone()
+            let o0 = outs[0].clone()
+            let o1 = outs[1].clone()
+            let o2 = outs[2].clone()
+            let o3 = outs[3].clone()
+            let o4 = outs[4].clone()
+            let o5 = outs[5].clone()
+            let o6 = outs[6].clone()
+            let o7 = outs[7].clone()
+            let o8 = outs[8].clone()
+            let o9 = outs[9].clone()
+            let o10 = outs[10].clone()
+            let o11 = outs[11].clone()
             let g0 = go.clone()
             let g1 = go.clone()
             let g2 = go.clone()
             let g3 = go.clone()
             let g4 = go.clone()
+            let g5 = go.clone()
+            let g6 = go.clone()
+            let g7 = go.clone()
+            let g8 = go.clone()
+            let g9 = go.clone()
+            let g10 = go.clone()
+            let g11 = go.clone()
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 tasks.push(fork { open_wal_writer(p0.clone(), g0.clone(), o0.clone(), 0); () })
@@ -1807,23 +1837,31 @@ test "several writers open a WAL database with no live sidecars at once" {
                 tasks.push(fork { open_wal_writer(p2.clone(), g2.clone(), o2.clone(), 2); () })
                 tasks.push(fork { open_wal_writer(p3.clone(), g3.clone(), o3.clone(), 3); () })
                 tasks.push(fork { open_wal_writer(p4.clone(), g4.clone(), o4.clone(), 4); () })
+                tasks.push(fork { open_wal_writer(p5.clone(), g5.clone(), o5.clone(), 5); () })
+                tasks.push(fork { open_wal_writer(p6.clone(), g6.clone(), o6.clone(), 6); () })
+                tasks.push(fork { open_wal_writer(p7.clone(), g7.clone(), o7.clone(), 7); () })
+                tasks.push(fork { open_wal_writer(p8.clone(), g8.clone(), o8.clone(), 8); () })
+                tasks.push(fork { open_wal_writer(p9.clone(), g9.clone(), o9.clone(), 9); () })
+                tasks.push(fork { open_wal_writer(p10.clone(), g10.clone(), o10.clone(), 10); () })
+                tasks.push(fork { open_wal_writer(p11.clone(), g11.clone(), o11.clone(), 11); () })
                 let _ = kit.write_text(go.clone(), "1") catch { _ => () }
                 for task in move tasks { let _ = std.tasks.Task.join(task) }
                 ()
             }
-            let outs: Vec<str> = [o0, o1, o2, o3, o4]
-            for i in 0..5 {
-                let body = std.sys.Fs.read_text(outs[i]) catch { _ => "missing".clone() }
+            let k: u64 = 0
+            while k < WAL_OPEN_WRITERS {
+                let body = std.sys.Fs.read_text(outs[k]) catch { _ => "missing".clone() }
                 if !body.is_empty() {
-                    std.sys.Stdio.eprintln("round ${round} writer ${i}: ${body}")
+                    std.sys.Stdio.eprintln("round ${round} writer ${k}: ${body}")
                 }
                 assert body.is_empty()
+                k += 1
             }
         }
         let check = open(path)?
         defer Db.close(move check)
         let rows = check.query("SELECT COUNT(*) AS c FROM t", [])?
-        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "500"
+        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "${WAL_OPEN_WRITERS * WAL_OPEN_ROUNDS}"
     }
 }
 
