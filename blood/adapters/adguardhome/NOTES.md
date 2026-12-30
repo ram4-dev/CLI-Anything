@@ -19,6 +19,7 @@
 | `--host ::1` | — | reports `Invalid URL 'http://::1:1/control/status': No host supplied` |
 | `--host` with an overlong label | — | reports `invalid URL` |
 | `--host 127.1` or `0x7f.1` | — | only standard dotted-quad IPv4 and host names are accepted; these fail with `invalid URL` |
+| `--host` with a backslash in the username or password | — | sends the request with them as written, keeping the backslash in the credentials |
 | arguments with bytes that are not UTF-8 | — | decoded lossily, so the replacement character U+FFFD is sent; `--username` with such bytes is reported as `basic auth username or password is not latin-1` in the normal error envelope |
 | a deeply nested JSON answer (5000 levels) | — | printed as received |
 | several errors at once (`--config` unreadable plus a bad option or unknown command) | — | the command-line error is reported first; the unreadable `--config` error is reported when it is the only error |

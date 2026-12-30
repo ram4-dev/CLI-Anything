@@ -141,6 +141,11 @@ CASES = [
         *both("--config", "sub", "config", "save"),
         ("write", "pf", "x"),
         *both("--config", "pf/x.json", "config", "save"),
+        *both("--config", "pf/sub/x.json", "config", "save"),
+        ("write", "f", "x"),
+        *both("--config", "f/../c.json", "config", "save"),
+        ("sh", "ln -s missing a"),
+        *both("--config", "a/../c.json", "config", "save"),
         # link to a file, and permissions kept
         ("write", "real.json", '{"old": 1}'),
         ("sh", "ln -s real.json link.json"),
