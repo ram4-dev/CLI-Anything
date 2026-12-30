@@ -77,5 +77,6 @@ limitation of `api.minimaxi.com` comes from the issue/brief, not from a connecti
 exercised in parity (the Python side would reach the real host), only its default global endpoint is covered as
 the fallback name.
 
-Parity (`blood/parity/run.sh minimax`, 32 cases) and `io_test.py minimax` (22 checks) passed on commit
-`e0554695052c2d8f57fb106c4fe0ccbf8b676924` (only the case wording and this file changed after it).
+Parity (`blood/parity/run.sh minimax`, 33 cases) and `io_test.py minimax` (22 checks) passed in
+`blood/verify.sh minimax` on commit `ae19c3fe940e530e00a2cb623da8e1f3f75ea457`; the commit after it only updates
+this paragraph.
