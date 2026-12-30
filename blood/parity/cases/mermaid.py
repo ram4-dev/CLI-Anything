@@ -421,6 +421,11 @@ CASES = [
         ["--json", "--project", "d.json", "export", "render", "s2.svg"],
         ("env", {"MERMAID_RENDERER_URL": f"  HTTP://127.0.0.1:{PORT}  "}),
         ["--project", "d.json", "export", "render", "both.svg"],
+        *[step for i, bad in enumerate([f"\u00a0{URL}", f"\u3000{URL}", f"\u0085{URL}", f"\x1c{URL}",
+            f"{URL}\u00a0", f"{URL}\u0085"]) for step in (
+            ("env", {"MERMAID_RENDERER_URL": bad}),
+            ["--project", "d.json", "export", "render", f"ws{i}.svg"],
+        )],
         ("env", {"MERMAID_LIVE_URL": f"  HTTP://127.0.0.1:{PORT}/live  "}),
         ["--project", "d.json", "export", "share"],
         ["--json", "--project", "d.json", "export", "share", "--mode", "view"],

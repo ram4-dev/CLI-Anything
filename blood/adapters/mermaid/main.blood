@@ -179,7 +179,7 @@ fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } fails { kit.Fa
 /// whitespace and scheme-case cleanup urllib's Request applies.
 fn urlopen_check(raw_url: str) -> str fails { kit.Fail } {
     // urllib's unwrap: `str(url).strip()`, then its splittype lowercases the scheme.
-    let url = std.text.trim(raw_url)
+    let url = kit.strip(raw_url)
     let colon: i64 = -1
     let i: u64 = 0
     for c in url.chars() {
@@ -205,6 +205,19 @@ fn urlopen_check(raw_url: str) -> str fails { kit.Fail } {
     dialable_url(url)
 }
 
+/// Python's `str.strip()` white space at the end of `s`, the set `int()` also drops from a port.
+fn rstrip_space(s: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let width = std.text.from_scalar(c).len()
+        let space = c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+        if !space { end = at + width }
+        at += width
+    }
+    s[0..end].clone()
+}
+
 /// urllib strips outside whitespace; its HTTPConnection parses the port with int(), which also drops trailing
 /// whitespace, so `  http://host:port  ` reaches the same request.
 fn dialable_url(url: str) -> str {
@@ -216,7 +229,7 @@ fn dialable_url(url: str) -> str {
         if b == '/' || b == '?' || b == '#' { end = i; break }
     }
     let authority = url[start..end].clone()
-    let trimmed = std.text.trim_end(authority.clone())
+    let trimmed = rstrip_space(authority.clone())
     if trimmed.len() == authority.len() { return url.clone() }
     let colon = trimmed.rfind(":") catch { std.NotFound { .. } => return url.clone() }
     let port = trimmed[colon + 1..trimmed.len()].clone()

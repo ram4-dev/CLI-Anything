@@ -19,3 +19,12 @@ test "base_of reads environment bytes: absent falls back, empty stays empty, und
         assert failed_live
     }
 }
+
+test "renderer URL trims Python's white space at both ends" {
+    for ws in ["\u{a0}", "\u{3000}", "\u{85}", "\u{1c}"] {
+        let lead = urlopen_check("${ws}http://example:80/svg/x")?
+        assert lead == "http://example:80/svg/x"
+        let trail = urlopen_check("http://example:80${ws}/svg/x")?
+        assert trail == "http://example:80/svg/x"
+    }
+}
