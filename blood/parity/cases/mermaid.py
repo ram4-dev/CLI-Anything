@@ -382,6 +382,8 @@ CASES = [
         ["--json", "--project", "d.json", "export", "render", "/dev/null", "--overwrite"],
         ["--project", "d.json", "export", "render", "/dev/stdout", "--overwrite"],
         ["--json", "--project", "d.json", "export", "render", "/dev/stdout", "--overwrite"],
+        ["--project", "d.json", "export", "render", "/dev/full", "--overwrite"],
+        ["--json", "--project", "d.json", "export", "render", "/dev/full", "--overwrite"],
         ("write", "fifo-reader.py", FIFO_READER_SRC),
         ("sh", f'"{sys.executable}" fifo-reader.py "{RUN}"'),
     ]),

@@ -403,7 +403,14 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             // Python's `open(output_path, "wb")`: one open that creates with umask, follows links and truncates, so
             // a pipe, device or FIFO is never truncated separately with ftruncate (which fails with EINVAL).
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(output), .Truncate, 0o666) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, output)) }
-            std.sys.Fs.write_all(fd, data) catch { std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.io(kind, output)) } }
+            std.sys.Fs.write_all(fd, data) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    let full = match kind { .Other { code } => code == 28, _ => false }
+                    if full { fail kit.Fail { kind: "OSError", message: "[Errno 28] ${std.sys.IoKind.message(kind)}" } }
+                    fail kit.os_fail(std.sys.io(kind, output))
+                },
+            }
             std.sys.Fs.close_quiet(move fd)
             let result = kit.dict([
                 ("output", kit.text(target)), ("format", kit.text(fmt)), ("method", kit.text("mermaid-renderer")),
