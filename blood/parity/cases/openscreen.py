@@ -228,9 +228,19 @@ def _os_logs_done(pl, blg):
         all(pa == ba and pc == 0 for (pa, pc, _, _), (ba, _, _, _) in zip(pl, blg)) and
         all(bc == 0 for _, bc, _, _ in blg))
 
+def _os_link_norm(text):
+    out = []
+    for line in text.splitlines():
+        if re.match(r'^\s*_trajectory_path:', line):
+            line = re.sub(r'^(\s*_trajectory_path:).*$', r'\1 <PATH>', line)
+        out.append(line)
+    return '\n'.join(out)
+
 def _os_link_check(kind, py, bl):
-    (pl, _), (blg, bf) = py, bl
-    if not _os_logs_done(pl, blg): return False
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and _os_link_norm(po) == _os_link_norm(bo) and _os_link_norm(pe) == _os_link_norm(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
     bundle_dirs = sorted({k[:-len("/manifest.json")] for k in bf if k.startswith("<WORK>/.cli-anything/previews/openscreen/quick/") and k.endswith("/manifest.json")})
     local_traj = f"<WORK>/{TRAJ}"
     if len(bundle_dirs) != 1: return False
@@ -246,19 +256,25 @@ def _os_link_check(kind, py, bl):
             if f.get("_trajectory_path") != [local_traj]: return False
             if f.get("trajectory_path") != ["../trajectory.json"]: return False
     target_key = {"direct": "<BOX>/home/fuera/trajectory.json", "chain": "<BOX>/home/fuera/trajectory.json", "broken": "<BOX>/home/roto/trajectory.json"}[kind]
-    expected_seed = (OS_SEED + "\n") if kind != "broken" else "AUSENTE\n"
-    meta_ok = (bf.get("<WORK>/antes.txt") == expected_seed and
-        bf.get("<WORK>/despues.txt") == expected_seed and
-        bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
+    expected_seed = (OS_SEED + "\n") if kind != "broken" else None
+    expected_mark = "AUSENTE\n" if expected_seed is None else expected_seed
+    meta_ok = (pf.get("<WORK>/antes.txt") == bf.get("<WORK>/antes.txt") == expected_mark and
+        pf.get("<WORK>/antes-meta.txt") == bf.get("<WORK>/antes-meta.txt") and
+        pf.get("<WORK>/forma-antes.txt") == bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and
+        bf.get("<WORK>/despues.txt") == expected_mark and bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
     if kind != "broken":
-        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ") and bf.get(target_key) == OS_SEED + "\n"
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ")
     else:
-        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n" and target_key not in bf
-    form_ok = bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and bf.get("<WORK>/forma.txt") == "ARCHIVO\n"
-    exact_ok = bf.get(local_traj) == OS_TRAJ_EXPECTED and bf.get("<WORK>/local.txt") == OS_TRAJ_EXPECTED
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n"
+    blood_keep = (bf.get(target_key) == expected_seed) if kind != "broken" else (target_key not in bf)
+    local_key = f"<WORK>/{TRAJ}"
+    blood_form = bf.get("<WORK>/forma.txt") == "ARCHIVO\n" and not bf.get(local_key, "").startswith("-> ")
+    blood_exact = bf.get(local_key) == OS_TRAJ_EXPECTED and bf.get("<WORK>/local.txt") == OS_TRAJ_EXPECTED
     book = {f"<WORK>/{n}" for n in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt", "forma.txt", "forma-antes.txt", "local.txt")}
     mark_ok = not any(OS_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book)
-    return meta_ok and form_ok and exact_ok and mark_ok
+    known = {target_key, local_key} | book
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and meta_ok and blood_keep and blood_form and blood_exact and mark_ok and rest_ok
 
 for _kind, _title in (("direct", "preview trajectory direct link"),
                       ("chain", "preview trajectory chained link"),
@@ -333,28 +349,35 @@ def _os_record_steps(kind):
         ("sh", after)]
 
 def _os_record_check(kind, py, bl):
-    (pl, _), (blg, bf) = py, bl
-    if not _os_logs_done(pl, blg): return False
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and po == bo and pe == be
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
     target_key = {"direct": "<BOX>/home/fuera/record-fija.json", "chain": "<BOX>/home/fuera/record-fija.json", "broken": "<BOX>/home/roto/record-fija.json"}[kind]
     local_key = "<BOX>/home/.openscreen-cli/sessions/fija.json"
-    expected_seed = (OS_RECORD_SEED + "\n") if kind != "broken" else "AUSENTE\n"
+    expected_seed = (OS_RECORD_SEED + "\n") if kind != "broken" else None
+    expected_mark = "AUSENTE\n" if expected_seed is None else expected_seed
     text = "".join(out + err for _, _, out, err in blg)
     if OS_RECORD_MARK in text or "/home/fuera/" in text or "/home/roto/" in text: return False
     f = _os_fields(text)
     if f.get("path") != [local_key] or f.get("status") != ["saved"]: return False
-    meta_ok = (bf.get("<WORK>/antes.txt") == expected_seed and
-        bf.get("<WORK>/despues.txt") == expected_seed and
-        bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
+    meta_ok = (pf.get("<WORK>/antes.txt") == bf.get("<WORK>/antes.txt") == expected_mark and
+        pf.get("<WORK>/antes-meta.txt") == bf.get("<WORK>/antes-meta.txt") and
+        pf.get("<WORK>/forma-antes.txt") == bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and
+        bf.get("<WORK>/despues.txt") == expected_mark and bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
     if kind != "broken":
-        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ") and bf.get(target_key) == OS_RECORD_SEED + "\n"
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ")
     else:
-        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n" and target_key not in bf
-    form_ok = bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and bf.get("<WORK>/forma.txt") == "ARCHIVO\n"
-    exact_ok = bf.get(local_key) == OS_RECORD_EXPECTED and bf.get("<WORK>/local.txt") == OS_RECORD_EXPECTED
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n"
+    blood_keep = (bf.get(target_key) == expected_seed) if kind != "broken" else (target_key not in bf)
+    blood_form = bf.get("<WORK>/forma.txt") == "ARCHIVO\n" and not bf.get(local_key, "").startswith("-> ")
+    blood_exact = bf.get(local_key) == OS_RECORD_EXPECTED and bf.get("<WORK>/local.txt") == OS_RECORD_EXPECTED
     book = {f"<WORK>/{n}" for n in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt", "forma.txt", "forma-antes.txt", "local.txt")}
     mark_ok = not any(OS_RECORD_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book)
     mark_ok = mark_ok and OS_RECORD_MARK not in bf.get(local_key, "")
-    return meta_ok and form_ok and exact_ok and mark_ok
+    known = {target_key, local_key} | book
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and meta_ok and blood_keep and blood_form and blood_exact and mark_ok and rest_ok
 
 for _kind, _title in (("direct", "session record direct link"),
                       ("chain", "session record chained link"),
