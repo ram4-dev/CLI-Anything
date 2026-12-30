@@ -1,12 +1,109 @@
 /// What `providers set-current` writes for each app.
 namespace cc_switch
 
+// ── saved provider outputs, to recognize a file that is not hand-written ─────
+
+fn parse_config_opt(text: str) -> Option<kit.Value> {
+    let parsed: Result<kit.Value, ()> = try { .Ok(kit.loads(text.clone())?) } catch { kit.BadJson { message: _ } => .Err(()) }
+    match parsed { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+fn provider_configs(mut db: store.sqlite.Db, app: str) -> Vec<(str, kit.Value)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let rows = rows_of(mut db, "SELECT id, settings_config FROM providers WHERE app_type=?", [kit.text(app.clone())])?
+    let out: Vec<(str, kit.Value)> = []
+    for r in rows {
+        let id = col(field(r.clone(), "id")?)
+        let raw = field(r, "settings_config")?
+        if raw is .Str(text) {
+            if parse_config_opt(text) is .Some(cfg) { out.push((id, cfg)) }
+        }
+    }
+    out
+}
+
+fn json_key_candidates(configs: Vec<(str, kit.Value)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs {
+        if pair.1 is .Dict(d) && d.has(key.clone()) {
+            let v = pair.1.at(key.clone())
+            if v is .Dict(_) { out.push(json_config_body(v)) }
+        }
+    }
+    out
+}
+
+fn gemini_settings_candidates(configs: Vec<(str, kit.Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs {
+        if pair.1 is .Dict(d) && d.has("config".clone()) {
+            let v = pair.1.at("config".clone())
+            if v is .Dict(_) { out.push(json_config_body(v)) }
+            else { out.push(text_config_body(shown(v))) }
+        }
+    }
+    out
+}
+
+fn text_key_candidates(configs: Vec<(str, kit.Value)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs {
+        if pair.1 is .Dict(d) && d.has(key.clone()) {
+            out.push(text_config_body(shown(pair.1.at(key.clone()))))
+        }
+    }
+    out
+}
+
+fn claude_candidates(configs: Vec<(str, kit.Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs {
+        if pair.1 is .Dict(d) {
+            let env = if d.has("env".clone()) && pair.1.at("env".clone()) is .Dict(_) { pair.1.at("env".clone()) } else { pair.1.clone() }
+            out.push(json_config_body(kit.dict([("env", env)])))
+        }
+    }
+    out
+}
+
+fn opencode_candidates(configs: Vec<(str, kit.Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs {
+        if pair.1 is .Dict(d) {
+            if d.has("config".clone()) {
+                out.push(text_config_body(shown(pair.1.at("config".clone()))))
+            }
+            if d.has("settingsConfig".clone()) {
+                let provider = kit.dict([(pair.0.clone(), pair.1.at("settingsConfig".clone()))])
+                out.push(json_config_body(kit.dict([
+                    ("$$schema", kit.text("https://opencode.ai/config.json")),
+                    ("provider", provider.clone()),
+                ])))
+                out.push(json_config_body(kit.dict([("provider", provider)])))
+            }
+        }
+    }
+    out
+}
+
+fn openclaw_candidates(configs: Vec<(str, kit.Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in configs { out.push(json_config_body(pair.1)) }
+    out
+}
+
+fn backup_warnings(backups: Vec<str>) -> str {
+    let out = ""
+    for b in backups { out.push("Backed up existing live config to: $b\n") }
+    out
+}
+
 // ── the live config dispatch ─────────────────────────────────────────────────
 
-/// `_write_live_config`: writes the current provider's config for the app and answers what it echoed.
-fn write_live_config(app: str, mut db: store.sqlite.Db) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+/// `_write_live_config`: writes the current provider's config for the app and answers what it echoed and any
+/// stderr warning for a backup made beside a hand-written file.
+fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let rows = rows_of(mut db, "SELECT * FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
-    if rows.is_empty() { return "".clone() }
+    if rows.is_empty() { return ("".clone(), "".clone()) }
     let row = rows[0].clone()
     let config = loads_text(field(row.clone(), "settings_config")?)?
     let home = user_home()?
@@ -17,78 +114,112 @@ fn write_live_config(app: str, mut db: store.sqlite.Db) -> str needs { std.sys.F
         "opencode" => join_path(home.clone(), ".config/opencode/opencode.json"),
         "openclaw" => join_path(home.clone(), ".openclaw/openclaw.json"),
         "hermes" => join_path(home.clone(), ".hermes/config.yaml"),
-        _ => return "".clone(),
+        _ => return ("".clone(), "".clone()),
     }
     let out = ""
+    let err = ""
     match app {
         "claude" => {
             let env = env_config(config)?
-            write_json_env_config(target.clone(), env)?
+            let (body, reset) = claude_config_body(target.clone(), env)?
+            let candidates = if reset { claude_candidates(provider_configs(mut db, "claude".clone())?) } else { Vec<str>.new() }
+            let backups = run_ops([live_plan(target.clone(), body, reset, candidates)])?
+            err = backup_warnings(backups)
             out.push("  Written live config to: $target\n")
         },
         "codex" => {
+            let ops: Vec<LivePlan> = []
             let wrote = false
             if config is .Dict(d) {
-                if d.has("config") {
-                    merge_codex_provider_toml(target.clone(), shown(config.at("config")))?
+                if d.has("config".clone()) {
+                    let body = codex_toml_body(target.clone(), shown(config.at("config".clone())))?
+                    ops.push(live_plan(target.clone(), text_config_body(body), false, Vec<str>.new()))
                     wrote = true
                 }
-                let auth = kit.get(config, "auth", .Null)?
+                let auth = kit.get(config.clone(), "auth", .Null)?
                 if auth is .Dict(_) {
-                    write_json_config(join_path(home.clone(), ".codex/auth.json"), auth)?
+                    let auth_target = join_path(home.clone(), ".codex/auth.json")
+                    let candidates = json_key_candidates(provider_configs(mut db, "codex".clone())?, "auth".clone())
+                    ops.push(live_plan(auth_target, json_config_body(auth.clone()), true, candidates))
                     wrote = true
                 }
             } else if config is .List(items) {
-                for it in items { if it is .Str(s) && s == "config" {
-                    merge_codex_provider_toml(target.clone(), shown(kit.nth(config.clone(), 0)?))?
-                    wrote = true
-                } }
-                fail kit.no_attribute(config, "get")
+                for it in items {
+                    if it is .Str(s) && s == "config" {
+                        let body = codex_toml_body(target.clone(), shown(kit.nth(config.clone(), 0)?))?
+                        let _ = body
+                        wrote = true
+                    }
+                }
+                fail kit.no_attribute(config.clone(), "get")
             } else {
-                fail kit.no_attribute(config, "get")
+                fail kit.no_attribute(config.clone(), "get")
             }
-            if wrote { out.push("  Written live config to: $target\n") }
-            else { out.push("  (Note: no supported $app live config payload found)\n") }
+            if wrote {
+                let backups = run_ops(ops)?
+                err = backup_warnings(backups)
+                out.push("  Written live config to: $target\n")
+            } else {
+                out.push("  (Note: no supported $app live config payload found)\n")
+            }
         },
         "gemini" => {
+            let ops: Vec<LivePlan> = []
             let written: Vec<str> = []
-            let env = gemini_env_config(config)?
+            let env = gemini_env_config(config.clone())?
             if env.truthy() {
-                write_env_config(target.clone(), env)?
+                let body = env_config_body(target.clone(), env)?
+                ops.push(live_plan(target.clone(), body, false, Vec<str>.new()))
                 written.push(target.clone())
             }
-            if config is .Dict(d) && d.has("config") {
+            if config is .Dict(d) && d.has("config".clone()) {
                 let settings_target = join_path(home.clone(), ".gemini/settings.json")
-                let cfg = config.at("config")
-                if cfg is .Dict(_) { write_json_config(settings_target.clone(), cfg)? }
-                else { write_text_if_unchanged(settings_target.clone(), shown(cfg))? }
+                let cfg = config.at("config".clone())
+                let body = if cfg is .Dict(_) { json_config_body(cfg) } else { text_config_body(shown(cfg)) }
+                let candidates = gemini_settings_candidates(provider_configs(mut db, "gemini".clone())?)
+                ops.push(live_plan(settings_target.clone(), body, true, candidates))
                 written.push(settings_target)
             }
-            if written.is_empty() { out.push("  (Note: no supported $app live config payload found)\n") }
-            else { out.push("  Written live config to: ${std.text.join(written, ", ")}\n") }
+            if written.is_empty() {
+                out.push("  (Note: no supported $app live config payload found)\n")
+            } else {
+                let backups = run_ops(ops)?
+                err = backup_warnings(backups)
+                out.push("  Written live config to: ${std.text.join(written, ", ")}\n")
+            }
         },
         "opencode" => {
-            if config is .Dict(d) && d.has("config") {
-                write_text_if_unchanged(target.clone(), shown(config.at("config")))?
-            } else if config is .Dict(d) && d.has("settingsConfig") {
-                write_opencode_provider_config(target.clone(), col(field(row, "id")?), config.at("settingsConfig"))?
+            if config is .Dict(d) && d.has("config".clone()) {
+                let candidates = opencode_candidates(provider_configs(mut db, "opencode".clone())?)
+                let body = text_config_body(shown(config.at("config".clone())))
+                let backups = run_ops([live_plan(target.clone(), body, true, candidates)])?
+                err = backup_warnings(backups)
+            } else if config is .Dict(d) && d.has("settingsConfig".clone()) {
+                let (body, reset) = opencode_config_body(target.clone(), col(field(row.clone(), "id")?), config.at("settingsConfig".clone()))?
+                let candidates = if reset { opencode_candidates(provider_configs(mut db, "opencode".clone())?) } else { Vec<str>.new() }
+                let backups = run_ops([live_plan(target.clone(), body, reset, candidates)])?
+                err = backup_warnings(backups)
             } else {
-                return "  (Note: no supported $app live config payload found)\n"
+                return ("  (Note: no supported $app live config payload found)\n", "".clone())
             }
             out.push("  Written live config to: $target\n")
         },
         "openclaw" => {
-            write_json_config(target.clone(), config.clone())?
+            let candidates = openclaw_candidates(provider_configs(mut db, "openclaw".clone())?)
+            let backups = run_ops([live_plan(target.clone(), json_config_body(config.clone()), true, candidates)])?
+            err = backup_warnings(backups)
             out.push("  Written live config to: $target\n")
         },
         "hermes" => {
-            let has_cfg = if config is .Dict(d) { d.has("config") } else { kit.contains(config.clone(), "config")? }
-            if !has_cfg { return "  (Note: no supported $app live config payload found)\n" }
+            let has_cfg = if config is .Dict(d) { d.has("config".clone()) } else { kit.contains(config.clone(), "config")? }
+            if !has_cfg { return ("  (Note: no supported $app live config payload found)\n", "".clone()) }
             let cfg = kit.member(config.clone(), "config")?
-            write_text_if_unchanged(target.clone(), shown(cfg))?
+            let candidates = text_key_candidates(provider_configs(mut db, "hermes".clone())?, "config".clone())
+            let backups = run_ops([live_plan(target.clone(), text_config_body(shown(cfg)), true, candidates)])?
+            err = backup_warnings(backups)
             out.push("  Written live config to: $target\n")
         },
         _ => (),
     }
-    out
+    (out, err)
 }

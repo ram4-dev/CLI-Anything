@@ -1,0 +1,230 @@
+/// Safe staged writes and backups for the live config files of `providers set-current`.
+namespace cc_switch
+
+struct LivePlan {
+    target: str,
+    body: str,
+    backup_if_lost: bool,
+    candidates: Vec<str>,
+}
+
+struct PreparedOp {
+    target: str,
+    full: str,
+    shown: str,
+    body: str,
+    backup_path: str,
+    temp: str,
+    in_place: bool,
+}
+
+fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>) -> LivePlan {
+    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone() }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// Creates the first free `ARCHIVO.bak`, `ARCHIVO.bak.1`, ... beside `full` with mode 0600, never replacing or
+/// following a link, holding the file's raw bytes. Answers the backup path.
+fn make_backup(full: str, shown: str) -> str  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let raw = std.sys.Fs.read(full.clone()) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
+    let index: u64 = 0
+    while true {
+        let candidate = if index == 0 { "$full.bak" } else { "$full.bak.$index" }
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate.clone()), .CreateNew, 0o600)
+        let fd = match opened {
+            .Ok(f) => f,
+            .Err(e) => {
+                if e.kind is .Exists { index += 1; continue }
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(candidate.clone()) })
+            },
+        }
+        std.sys.set_file_mode(fd, 0o600) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove(candidate.clone())
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(candidate.clone()) })
+            },
+        }
+        std.sys.Fs.write_all(fd, raw.view_of()) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove(candidate.clone())
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(candidate.clone()) })
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        return kit.abspath(candidate)
+    }
+    "".clone()
+}
+
+/// Prepares a temp file with mode 0600 next to `full`; .None means the folder takes no new files, so the
+/// existing writable file is written in place later.
+fn stage_temp(full: str, shown: str, body: str, existing: bool) -> Option<str>  needs { std.sys.Fs } fails { kit.Fail } {
+    let new = std.sys.AtomicFile.create(full.clone(), 0o600) catch {
+        e => {
+            if e.kind is .Denied && existing { return .None }
+            fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() })
+        },
+    }
+    std.sys.AtomicFile.write_all(new, body) catch {
+        e => {
+            std.sys.AtomicFile.abort(move new)
+            fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() })
+        },
+    }
+    let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+    std.sys.set_file_mode(fd, 0o600) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_os(temporary)
+            fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() })
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let temp = std.path.OsPath.to_str(temporary) catch {
+        _ => fail kit.runtime_error("temporary path is not valid UTF-8")
+    }
+    .Some(temp)
+}
+
+fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    refuse_link_loop(plan.target.clone())?
+    let full = kit.resolve(plan.target.clone())
+    let shown = kit.abspath(plan.target.clone())
+    kit.make_dirs(kit.parent(shown.clone())) catch { e => fail kit.os_fail(e) }
+    if kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
+    let existing = kit.exists(full.clone())
+    let is_file = existing && kit.is_file(full.clone())
+    let backup_path = ""
+    if existing {
+        let old = read_file(plan.target.clone())?
+        if is_file {
+            let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        if is_file && old != plan.body && plan.backup_if_lost && !plan.candidates.contains(old.clone()) {
+            backup_path = make_backup(full.clone(), shown.clone())?
+        }
+    }
+    let temp = ""
+    let in_place = false
+    if !existing || is_file {
+        let staged: Result<Option<str>, kit.Fail> = try stage_temp(full.clone(), shown.clone(), plan.body.clone(), existing)
+        match staged {
+            .Ok(opt) => match opt {
+                .Some(t) => temp = t,
+                .None => in_place = true,
+            },
+            .Err(e) => {
+                remove_quiet(backup_path.clone())
+                fail e
+            },
+        }
+    } else {
+        in_place = true
+    }
+    PreparedOp {
+        target: plan.target.clone(),
+        full: full,
+        shown: shown,
+        body: plan.body.clone(),
+        backup_path: backup_path,
+        temp: temp,
+        in_place: in_place,
+    }
+}
+
+fn cleanup_prepared(ops: Vec<PreparedOp>) needs { std.sys.Fs } {
+    for op in ops {
+        remove_quiet(op.temp.clone())
+        remove_quiet(op.backup_path.clone())
+    }
+}
+
+fn write_in_place(full: str, shown: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail io_fail(e.kind, shown.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, shown.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, shown.clone()) }
+}
+
+fn rename_into(temp: str, full: str, shown: str) needs { std.sys.Fs } fails { kit.Fail } {
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(full)) catch {
+        e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() })
+    }
+}
+
+/// Prepares every temporary before replacing any target, then renames each into place. On failure before any
+/// rename, everything prepared is removed and the error is unchanged; after a partial rename the error names
+/// the files that already changed and any backups kept.
+fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let prepared: Vec<PreparedOp> = []
+    for plan in plans {
+        let result: Result<PreparedOp, kit.Fail> = try prepare_op(plan)
+        match result {
+            .Ok(op) => prepared.push(op),
+            .Err(e) => {
+                cleanup_prepared(prepared)
+                fail e
+            },
+        }
+    }
+    let done: Vec<str> = []
+    let warnings: Vec<str> = []
+    let i: u64 = 0
+    while i < prepared.len() {
+        let shown = prepared[i].shown.clone()
+        let backup = prepared[i].backup_path.clone()
+        if prepared[i].in_place {
+            let result: Result<(), kit.Fail> = try write_in_place(prepared[i].full.clone(), shown.clone(), prepared[i].body.clone())
+            match result {
+                .Ok(_) => (),
+                .Err(e) => {
+                    // The current file may be partly written: keep its backup and name it.
+                    for j in i + 1..prepared.len() {
+                        remove_quiet(prepared[j].temp.clone())
+                        remove_quiet(prepared[j].backup_path.clone())
+                    }
+                    if !backup.is_empty() { warnings.push(backup.clone()) }
+                    fail partial_fail(e, done.clone(), shown.clone(), warnings.clone())
+                },
+            }
+        } else {
+            let result: Result<(), kit.Fail> = try rename_into(prepared[i].temp.clone(), prepared[i].full.clone(), shown.clone())
+            match result {
+                .Ok(_) => (),
+                .Err(e) => {
+                    remove_quiet(prepared[i].temp.clone())
+                    remove_quiet(prepared[i].backup_path.clone())
+                    for j in i + 1..prepared.len() {
+                        remove_quiet(prepared[j].temp.clone())
+                        remove_quiet(prepared[j].backup_path.clone())
+                    }
+                    fail partial_fail(e, done.clone(), "".clone(), warnings.clone())
+                },
+            }
+        }
+        done.push(shown)
+        if !backup.is_empty() { warnings.push(backup) }
+        i += 1
+    }
+    warnings
+}
+
+fn partial_fail(e: kit.Fail, changed: Vec<str>, maybe_changed: str, backups: Vec<str>) -> kit.Fail {
+    let message = e.message.clone()
+    let msg = message
+    let changed_all = changed.clone()
+    if !maybe_changed.is_empty() { changed_all.push(maybe_changed.clone()) }
+    if !changed_all.is_empty() {
+        msg = "${msg} (already changed: ${std.text.join(changed_all, ", ")})"
+    }
+    if !backups.is_empty() {
+        msg = "${msg} (backup: ${std.text.join(backups, ", ")})"
+    }
+    kit.Fail { kind: e.kind.clone(), message: msg }
+}

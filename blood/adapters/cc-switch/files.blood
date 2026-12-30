@@ -1,4 +1,4 @@
-/// The live config files `providers set-current` writes under the user's HOME, and safe writes for them.
+/// Config bodies for the live files `providers set-current` writes under the user's HOME.
 namespace cc_switch
 
 fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
@@ -27,105 +27,39 @@ fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { kit.Fail
     .Some(read_file(path)?)
 }
 
-/// Writes `path` whole with mode 0600, following links, refusing a read-only target and a folder that takes
-/// no new files (then it writes in place as Python's replace does not?). Never returns while a partial file is
-/// at `path`: an atomic replace, like `tempfile.mkstemp` + `os.replace` in Python.
-fn write_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    refuse_link_loop(path)?
-    let full = kit.resolve(path)
-    let shown = kit.abspath(path)
-    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(e) }
-    if kit.is_dir(full) { fail io_fail(.IsDir, shown.clone()) }
-    if !kit.exists(full) || kit.is_file(full) {
-        if kit.exists(full) {
-            let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
-            std.sys.Fs.close_quiet(move fd)
-        }
-        try {
-            let new = std.sys.AtomicFile.create(full, 0o600) catch { e => fail std.sys.IoError { kind: e.kind, path: shown.clone() } }
-            std.sys.AtomicFile.write_all(new, body) catch { e => { std.sys.AtomicFile.abort(move new); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
-            let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
-            std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
-            std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { e => { let _ = try std.sys.Fs.remove_os(temporary); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) } }
-            return
-        } catch {
-            std.sys.IoError { kind, .. } => if !(kind is .Denied && kit.exists(full)) { fail kit.os_fail(std.sys.IoError { kind, path: shown.clone() }) },
-            kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() },
-        }
-    }
-    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail io_fail(e.kind, shown.clone()) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, shown.clone()) }
-    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, shown.clone()) }
-}
-
-fn write_text_config(path: str, content: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+/// `_write_text_config`'s newline rule: non-empty text ends with one newline.
+fn text_config_body(content: str) -> str {
     let body = content.clone()
     if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
-    write_private(path, body)?
+    body
 }
 
 fn json_config_body(config: kit.Value) -> str {
     "${kit.dumps(config, .{ indent: 2, ascii: false })}\n"
 }
 
-/// `_write_json_config`: the file is replaced whole; an existing file is only allowed when it already holds the
-/// same bytes, so an existing file with different contents is never replaced.
-fn write_json_config(path: str, config: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let body = json_config_body(config)
-    if kit.exists(path) {
-        if kit.is_dir(kit.resolve(path)) { fail io_fail(.IsDir, kit.abspath(path)) }
-        let old = read_file(path)?
-        if old != body { fail refuse_overwrite(path) }
-        return
-    }
-    write_private(path, body)?
-}
-
-fn refuse_overwrite(path: str) -> kit.Fail {
-    kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite existing file $path: it has different contents and would be lost" }
-}
-
-/// `_write_text_config` for a whole-file config: an existing file is only allowed when its bytes already match.
-fn write_text_if_unchanged(path: str, content: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let body = content.clone()
-    if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
-    if kit.exists(path) {
-        if kit.is_dir(kit.resolve(path)) { fail io_fail(.IsDir, kit.abspath(path)) }
-        let old = read_file(path)?
-        if old != body { fail refuse_overwrite(path) }
-        return
-    }
-    write_private(path, body)?
-}
-
 /// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
-fn write_json_env_config(path: str, env: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+/// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
+fn claude_config_body(path: str, env: kit.Value) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
     let existing: kit.Value = match read_file_opt(path)? {
         .Some(text) if !text.is_empty() => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
         _ => kit.dict([]),
     }
-    if !(existing is .Dict(_)) {
-        fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing JSON is not an object and would be lost" }
-    }
-    let current = existing.at("env")
-    let existing_env: kit.Dict = match current {
-        .Dict(d) => d.clone(),
-        .Null => kit.Dict.new(),
-        _ => if !current.truthy() { kit.Dict.new() } else {
-            fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing env is not an object and would be lost" }
-        },
-    }
+    let root_reset = !(existing is .Dict(_))
+    let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    let had_env = base.has("env")
+    let current = match base.index("env") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+    let env_reset = had_env && !(current is .Dict(_))
+    let existing_env: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
     let merged = kit.Value.Dict { dict: existing_env }
     let env_d = match env { .Dict(x) => x.clone(), _ => kit.Dict.new() }
     for i in 0..env_d.len() {
         merged.set(env_d.keys[i].clone(), env_d.values[i].clone())
     }
-    let out = existing.clone()
+    let out = kit.Value.Dict { dict: base }
     out.set("env", merged.clone())
-    write_private(path, json_config_body(out))?
+    (json_config_body(out), root_reset || env_reset)
 }
 
 /// `_env_config(config)`
@@ -172,7 +106,7 @@ fn parse_env_file(content: str) -> kit.Dict {
 
 /// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
 /// they are, overridden keys take the new value and new keys are appended sorted.
-fn write_env_config(path: str, env: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn env_config_body(path: str, env: kit.Value) -> str  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "items") }
     let incoming = kit.Dict.new()
     let d = if env is .Dict(x) { x } else { kit.Dict.new() }
@@ -209,29 +143,25 @@ fn write_env_config(path: str, env: kit.Value) needs { std.sys.Fs, std.sys.Env }
         let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
         lines.push("$key=${shown(v)}")
     }
-    write_text_config(path, std.text.join(lines, "\n"))?
+    text_config_body(std.text.join(lines, "\n"))
 }
 
 /// `_write_opencode_provider_config`: merges a provider into `provider` of the existing JSON.
-fn write_opencode_provider_config(path: str, provider_id: str, provider_config: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let existing: kit.Value = match read_file_opt(path)? {
-        .Some(text) => {
-            let parsed = kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
-            if !(parsed is .Dict(_)) {
-                fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing JSON is not an object and would be lost" }
-            }
-            parsed
-        },
+/// Answers the body and whether existing content is replaced rather than merged (a non-object document or provider).
+fn opencode_config_body(path: str, provider_id: str, provider_config: kit.Value) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
+    let existing_text = read_file_opt(path)?
+    let existed = existing_text is .Some(_)
+    let existing: kit.Value = match existing_text {
+        .Some(text) => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
         .None => kit.dict([("$$schema", kit.text("https://opencode.ai/config.json"))]),
     }
-    let providers = match existing.at("provider") {
-        .Dict(d) => kit.Value.Dict { dict: d },
-        .Null => kit.dict([]),
-        other => if !other.truthy() { kit.dict([]) } else {
-            fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing provider is not an object and would be lost" }
-        },
-    }
+    let root_reset = existed && !(existing is .Dict(_))
+    let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    let had_provider = base.has("provider")
+    let current = match base.index("provider") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+    let provider_reset = had_provider && !(current is .Dict(_))
+    let providers: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
     providers.set(provider_id, provider_config.clone())
-    existing.set("provider", providers)
-    write_private(path, json_config_body(existing))?
+    base.set("provider", kit.Value.Dict { dict: providers })
+    (json_config_body(kit.Value.Dict { dict: base }), root_reset || provider_reset)
 }

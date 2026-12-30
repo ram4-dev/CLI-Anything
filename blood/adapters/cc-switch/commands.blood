@@ -106,7 +106,7 @@ fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> 
     out
 }
 
-fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail, kit.Exit } {
+fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail, kit.Exit } {
     let provider_id = inv.text("provider_id")
     let app = match resolve_app(.Some(inv.text("app")), inv)? { .Some(a) => a, .None => "" }
     let rows = rows_of(mut db, "SELECT id, name FROM providers WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?
@@ -117,10 +117,11 @@ fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> st
     let none: Vec<kit.Value> = []
     let _ = exec_of(mut db, "UPDATE providers SET is_current=0 WHERE app_type=?", [kit.text(app.clone())])?
     let _ = exec_of(mut db, "UPDATE providers SET is_current=1 WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?
-    let out = write_live_config(app.clone(), mut db)?
+    let (out, err) = write_live_config(app.clone(), mut db)?
     commit_db(mut db)?
+    let out = out
     out.push("Switched $app to provider: ${col(field(row, "name")?)}\n")
-    out
+    kit.Outcome.Done { out: out, err: err }
 }
 
 fn enabled_columns(mut db: store.sqlite.Db, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {

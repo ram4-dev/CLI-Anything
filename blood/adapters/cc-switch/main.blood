@@ -1,7 +1,8 @@
 /// cli-anything-cc-switch: inspect and switch CC Switch providers, proxy, MCP, skills, usage, settings and sessions.
 ///
 /// Same commands as the Python harness, with the differences in NOTES.md: live config files are written whole
-/// (0600), read-only targets are refused and an existing file is never replaced by one with different contents.
+/// (0600), read-only targets are refused, hand-written content replaced by `set-current` is copied to a 0600
+/// `.bak` beside it, and two-file apps stage both writes before replacing either.
 namespace cc_switch
 
 fn valid_apps() -> Vec<str> { managed_apps() }
@@ -11,51 +12,52 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     if check_raw_int_limit(inv) is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
     if check_int_limit(inv) is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
-    try {
-        .Ok(kit.Outcome.Done { out: run(inv, js)? })
-    } catch {
-        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
-        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    let o: kit.Outcome = try { run(inv, js)? } catch {
+        kit.Fail { kind, message } => return .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
     }
+    .Ok(o)
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+fn done(out: str) -> kit.Outcome { kit.Outcome.Done { out: out.clone() } }
+
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     match inv.path {
-        "" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_status(mut db, js)? },
-        "status" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_status(mut db, js)? },
+        "" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_status(mut db, js)?) },
+        "status" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_status(mut db, js)?) },
          "providers list" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_providers_list(mut db, inv, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_providers_list(mut db, inv, js)?) },
          "providers get" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_providers_get(mut db, inv, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_providers_get(mut db, inv, js)?) },
          "providers set-current" => {
             pre_app(inv, "app")?
             let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_providers_set_current(mut db, inv)? },
          "proxy status" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_proxy_status(mut db, inv, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_proxy_status(mut db, inv, js)?) },
          "proxy config" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_proxy_config(mut db, inv)? },
-        "mcp list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_mcp_list(mut db, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_proxy_config(mut db, inv)?) },
+        "mcp list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_mcp_list(mut db, js)?) },
          "mcp enable" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_mcp_enable(mut db, inv)? },
-        "skills list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_skills_list(mut db, js)? },
-        "skills repos" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_skills_repos(mut db, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_mcp_enable(mut db, inv)?) },
+        "skills list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_skills_list(mut db, js)?) },
+        "skills repos" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_skills_repos(mut db, js)?) },
          "usage stats" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_usage_stats(mut db, inv, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_usage_stats(mut db, inv, js)?) },
          "usage logs" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_usage_logs(mut db, inv, js)? },
-        "settings list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_settings_list(mut db, js)? },
-        "settings get" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_settings_get(mut db, inv, js)? },
-        "settings set" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_settings_set(mut db, inv)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_usage_logs(mut db, inv, js)?) },
+        "settings list" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_settings_list(mut db, js)?) },
+        "settings get" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_settings_get(mut db, inv, js)?) },
+        "settings set" => { let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_settings_set(mut db, inv)?) },
          "sessions list" => {
             pre_app(inv, "app")?
-            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); cmd_sessions_list(mut db, inv, js)? },
+            let db = open_db(inv)?; defer store.sqlite.Db.close(move db); done(cmd_sessions_list(mut db, inv, js)?) },
         _ => fail kit.no_repl(inv.prog),
     }
 }

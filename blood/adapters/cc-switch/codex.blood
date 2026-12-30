@@ -165,7 +165,7 @@ fn render_entries(entries: Vec<(str, str)>) -> Vec<str> {
 }
 
 /// Merges the provider's TOML fields into the existing config without deleting other settings.
-fn merge_codex_provider_toml(target: str, provider_config: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
+fn codex_toml_body(target: str, provider_config: str) -> str  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
     let existing_text = match (try read_file_opt(target)) {
         .Ok(v) => match v { .Some(t) => t.clone(), .None => "".clone() },
         .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
@@ -195,7 +195,7 @@ fn merge_codex_provider_toml(target: str, provider_config: str) needs { std.sys.
             text = set_root_or_replace(text, existing_doc.at("model_providers"), "model_providers", raw)?
         }
     }
-    write_text_config(target, text)?
+    text
 }
 
 fn try_parse_toml(text: str) -> Result<kit.Value, kit.Fail> {

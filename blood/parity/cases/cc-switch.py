@@ -308,6 +308,13 @@ def put_in(name, content, dest):
 def sh_in(cmd):
     return ("sh", cmd)
 
+MODE_PY = """import os, stat, sys
+home = os.environ["HOME"]
+for rel in sys.argv[1:]:
+    p = home + "/" + rel
+    print(oct(stat.S_IMODE(os.stat(p).st_mode)) if os.path.exists(p) else "missing")
+"""
+
 FILE_CASES = [
     ("files: idempotent", [
         ("write", "seed.py", SEED), sh_in(SEED_IN),
@@ -370,9 +377,11 @@ FILE_CASES = [
         *put_in("config.yaml", 'old: true\n', ".hermes/config.yaml"),
         *put_in("settings.json", '{"old": true}', ".gemini/settings.json"),
         *put_in("auth.json", '{"old": true}', ".codex/auth.json"),
+        ("write", "modes.py", MODE_PY),
         sh_in(SEED_IN),
         ["providers", "set-current", "w1", "-a", "openclaw"], ["providers", "set-current", "h1", "-a", "hermes"],
         ["providers", "set-current", "g1", "-a", "gemini"], ["providers", "set-current", "x1", "-a", "codex"],
+        sh_in('python3 modes.py .openclaw/openclaw.json.bak .hermes/config.yaml.bak .gemini/settings.json.bak .codex/auth.json.bak > bakmodes.txt'),
         ["providers", "list", "-a", "openclaw"], ["providers", "list", "-a", "gemini"],
     ]),
     ("files: overwrite existing same", [
@@ -386,6 +395,7 @@ FILE_CASES = [
         *put_in("settings.json", '[1, 2]', ".claude/settings.json"),
         *put_in("opencode.json", '[1, 2]', ".config/opencode/opencode.json"),
         *put_in("gsettings.json", '[1, 2]', ".gemini/settings.json"),
+        ("write", "modes.py", MODE_PY),
         sh_in(SEED_IN),
         ["providers", "set-current", "c1", "-a", "claude"], ["providers", "set-current", "o1", "-a", "opencode"],
         ["providers", "set-current", "g1", "-a", "gemini"],
@@ -393,6 +403,7 @@ FILE_CASES = [
         ["providers", "set-current", "c1", "-a", "claude"],
         *put_in("opencode2.json", '{"provider": "bad", "keep": 1}', ".config/opencode/opencode.json"),
         ["providers", "set-current", "o1", "-a", "opencode"],
+        sh_in('python3 modes.py .claude/settings.json.bak .claude/settings.json.bak.1 .config/opencode/opencode.json.bak .config/opencode/opencode.json.bak.1 .gemini/settings.json.bak > bakmodes.txt'),
     ]),
     ("files: parent is file", [
         ("write", "seed.py", SEED),
@@ -521,49 +532,60 @@ def overwrite_differs_ok(python, blood):
         "gemini": _json_body({"theme": "dark"}),
         "codex": _json_body({"OPENAI_API_KEY": "sk-abcdef1234567890"}),
     }
+    old = {
+        "openclaw": '{"old": true}',
+        "hermes": "old: true\n",
+        "gemini": '{"old": true}',
+        "codex": '{"old": true}',
+    }
+    allowed = {"<WORK>/bakmodes.txt"}
     for i, name in enumerate(names):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
-        if pa != ba or bc != 1 or bo != "" or pe != "": return False
-        if pc != 0 or not po.startswith("  Written live config to: ") or "Switched " not in po: return False
-        msg = "Refusing to overwrite existing file " + paths[name] + ": it has different contents and would be lost"
-        if be != _crash("RuntimeError", msg): return False
+        if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
+        if not po.startswith("  Written live config to: ") or "Switched " not in po: return False
+        bak = paths[name] + ".bak"
+        if be != "Backed up existing live config to: " + bak + "\n": return False
         if pf.get(paths[name]) != expected_new[name]: return False
-        if bf.get(paths[name]) == expected_new[name]: return False
-        if not bf.get(paths[name]): return False
-    # OpenClaw, Hermes and Gemini settings are untouched; Codex auth too.
-    if pf.get(paths["openclaw"]) != expected_new["openclaw"]: return False
-    if bf.get(paths["openclaw"]) != '{"old": true}': return False
-    if bf.get(paths["hermes"]) != 'old: true\n': return False
-    if bf.get(paths["gemini"]) != '{"old": true}': return False
-    if bf.get(paths["codex"]) != '{"old": true}': return False
-    # The gemini .env and codex config.toml written before the refusal are the same on both sides.
-    changed = set(paths.values())
-    for key, val in pf.items():
-        if key not in changed and bf.get(key) != val: return False
-    for key in bf:
-        if key not in changed and pf.get(key) != bf[key]: return False
-    if pl[4][1:] != bl[4][1:] or pl[5][1:] != bl[5][1:]: return False
+        if bf.get(paths[name]) != expected_new[name]: return False
+        if bf.get(bak) != old[name]: return False
+        if bak in pf: return False
+        allowed.add(bak)
+    if pl[4] != bl[4] or pl[5] != bl[5]: return False
+    if bf.get("<WORK>/bakmodes.txt") != "0o600\n" * 4: return False
+    if pf.get("<WORK>/bakmodes.txt") != "missing\n" * 4: return False
+    for key in set(pf) | set(bf):
+        if key in allowed: continue
+        if pf.get(key) != bf.get(key): return False
     return True
 
 def odd_shapes_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 5 or len(bl) != 5: return False
-    msgs = [
-        "Refusing to overwrite <BOX>/home/.claude/settings.json: existing JSON is not an object and would be lost",
-        "Refusing to overwrite <BOX>/home/.config/opencode/opencode.json: existing JSON is not an object and would be lost",
-        "Refusing to overwrite existing file <BOX>/home/.gemini/settings.json: it has different contents and would be lost",
-        "Refusing to overwrite <BOX>/home/.claude/settings.json: existing env is not an object and would be lost",
-        "Refusing to overwrite <BOX>/home/.config/opencode/opencode.json: existing provider is not an object and would be lost",
+    backups = [
+        ("<BOX>/home/.claude/settings.json.bak", "[1, 2]"),
+        ("<BOX>/home/.config/opencode/opencode.json.bak", "[1, 2]"),
+        ("<BOX>/home/.gemini/settings.json.bak", "[1, 2]"),
+        ("<BOX>/home/.claude/settings.json.bak.1", '{"env": ["x"], "model": "keep"}'),
+        ("<BOX>/home/.config/opencode/opencode.json.bak.1", '{"provider": "bad", "keep": 1}'),
     ]
-    for i, msg in enumerate(msgs):
+    allowed = {"<WORK>/bakmodes.txt"}
+    for i, (bak, old) in enumerate(backups):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
-        if pa != ba or pc != 0 or bc != 1 or bo != "" or pe != "": return False
+        if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
         if not po.startswith("  Written live config to: ") or "Switched " not in po: return False
-        if be != _crash("RuntimeError", msg): return False
-    if bf.get("<BOX>/home/.claude/settings.json") != '{"env": ["x"], "model": "keep"}': return False
-    if bf.get("<BOX>/home/.config/opencode/opencode.json") != '{"provider": "bad", "keep": 1}': return False
-    if bf.get("<BOX>/home/.gemini/settings.json") != '[1, 2]': return False
+        if be != "Backed up existing live config to: " + bak + "\n": return False
+        if bf.get(bak) != old: return False
+        if bak in pf: return False
+        allowed.add(bak)
+    if bf.get("<WORK>/bakmodes.txt") != "0o600\n" * 5: return False
+    if pf.get("<WORK>/bakmodes.txt") != "missing\n" * 5: return False
+    # The targets themselves are replaced exactly like Python, including non-object JSON and env/provider values.
     if pf.get("<BOX>/home/.claude/settings.json") != _json_body({"env": {"ANTHROPIC_TOKEN": "sk-1234567890abcdef", "MODEL": "claude", "SHORT_TOKEN": "abc"}, "model": "keep"}): return False
+    if pf.get("<BOX>/home/.config/opencode/opencode.json") != _json_body({"provider": {"o1": {"type": "openai", "options": {"apiKey": "sk-opencode-1234567890abcdef"}}}, "keep": 1}): return False
+    if bf.get("<BOX>/home/.gemini/settings.json") != _json_body({"theme": "dark"}): return False
+    for key in set(pf) | set(bf):
+        if key in allowed: continue
+        if pf.get(key) != bf.get(key): return False
     return True
 
 def readonly_folder_ok(python, blood):
@@ -604,8 +626,8 @@ ACCEPTED.update({
     "files: symlink": ("Blood keeps the symbolic link and writes its target", symlink_ok),
     "files: dangling symlink": ("Blood keeps a dangling symbolic link and creates its target", dangling_ok),
     "files: link loop": ("Blood fails with ELOOP before touching a self-referential link", link_loop_ok),
-    "files: overwrite existing differs": ("Blood refuses to replace an existing live config whose contents differ and leaves it untouched", overwrite_differs_ok),
-    "files: odd existing shapes": ("Blood refuses to drop existing JSON values that are not objects and leaves them untouched", odd_shapes_ok),
+    "files: overwrite existing differs": ("Blood replaces hand-written live configs and keeps a 0600 .bak copy of each, naming it on stderr", overwrite_differs_ok),
+    "files: odd existing shapes": ("Blood replaces non-object JSON and env/provider values like Python, keeping 0600 .bak copies of what it dropped", odd_shapes_ok),
     "files: read-only folder": ("Blood writes the existing writable file in place when the folder accepts no new files", readonly_folder_ok),
     "files: read-only folder new file": ("A new file in a read-only folder fails with PermissionError naming the target path", readonly_folder_new_ok),
     "files: empty home": ("Blood refuses an empty HOME and reports the absolute path for a blank one", empty_home_ok),
@@ -682,3 +704,264 @@ def merges_existing_ok(python, blood):
     return True
 
 ACCEPTED["set-current merges existing"] = ("Blood keeps comments, blank lines and unknown lines of an existing .env instead of rewriting it sorted", merges_existing_ok)
+
+# ── set-current: A B A for every app, hand-written backups, atomic two-file writes ─────────────
+
+AB_PY = r'''
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+def prov(i, app, name, cfg):
+    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, None, 0, 9, json.dumps(cfg)))
+prov("x2", "codex", "Codex Two", {"config": "model = \"gpt-5-mini\"\nbase_url = \"http://y\"\n[model_providers.y]\nbase_url = \"http://y\"\n", "auth": {"OPENAI_API_KEY": "sk-two-1234567890abcdef"}})
+prov("g2", "gemini", "Gemini Two", {"env": {"GEMINI_API_KEY": "sk-gemini-two-1234567890abcdef", "OTHER_KEY": "two"}, "config": {"theme": "light", "x": 1}})
+prov("o2", "opencode", "OpenCode Two", {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-opencode-two-1234567890abcd"}}})
+prov("w2", "openclaw", "OpenClaw Two", {"gateway": {"port": 19000}, "api_key": "sk-openclaw-two-1234567890abcd"})
+prov("h2", "hermes", "Hermes Two", {"config": "model: hermes-two\n"})
+db.commit(); db.close()
+'''
+
+AB_SETUP = 'python3 ab.py "$HOME/.cc-switch/cc-switch.db"'
+AB_APPS = [
+    ("claude", "c1", "c2", [".claude/settings.json"], "claude"),
+    ("codex", "x1", "x2", [".codex/config.toml", ".codex/auth.json"], "codex"),
+    ("gemini", "g1", "g2", [".gemini/.env", ".gemini/settings.json"], "gemini"),
+    ("opencode", "o1", "o2", [".config/opencode/opencode.json"], "opencode"),
+    ("openclaw", "w1", "w2", [".openclaw/openclaw.json"], "openclaw"),
+    ("hermes", "h1", "h2", [".hermes/config.yaml"], "hermes"),
+]
+_ab_steps = [("write", "seed.py", SEED), ("write", "ab.py", AB_PY), sh_in(SEED_IN + " && " + AB_SETUP)]
+for _app, _a, _b, _rels, _tag in AB_APPS:
+    for _step, _pid in (("1", _a), ("2", _b), ("3", _a)):
+        _ab_steps.append(["providers", "set-current", _pid, "-a", _app])
+        for _rel in _rels:
+            _name = f"{_tag}-{_step}-{_rel.replace('/', '_')}"
+            _ab_steps.append(sh_in(f'mkdir -p snap && cp "$HOME/{_rel}" "snap/{_name}"'))
+CASES.append(("set-current A B A six apps", _ab_steps))
+
+def backup_naming_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or po != bo: return False
+    target = "<BOX>/home/.openclaw/openclaw.json"
+    new = _json_body({"gateway": {"port": 18789}, "api_key": "sk-openclaw-1234567890abcd"})
+    if pf.get(target) != new or bf.get(target) != new: return False
+    bak = target + ".bak.2"
+    if be != "Backed up existing live config to: " + bak + "\n": return False
+    secret = "sk-handwritten-secret-1234567890"
+    if bf.get(bak) != '{"api_key": "' + secret + '"}': return False
+    if secret in be or secret in bo: return False
+    if bak in pf: return False
+    if bf.get("<BOX>/home/.openclaw/openclaw.json.bak") != "-> ../keep.txt": return False
+    if bf.get("<BOX>/home/keep.txt") != "KEEP" or bf.get("<BOX>/home/.openclaw/openclaw.json.bak.1") != "OLDBAK": return False
+    if pf.get("<BOX>/home/keep.txt") != "KEEP" or pf.get("<BOX>/home/.openclaw/openclaw.json.bak.1") != "OLDBAK": return False
+    if bf.get("<WORK>/bakmodes.txt") != "0o600\n" or pf.get("<WORK>/bakmodes.txt") != "missing\n": return False
+    allowed = {bak, "<WORK>/bakmodes.txt"}
+    for key in set(pf) | set(bf):
+        if key in allowed: continue
+        if pf.get(key) != bf.get(key): return False
+    return True
+
+CASES.append(("files: backup naming and links", [
+    ("write", "seed.py", SEED), ("write", "modes.py", MODE_PY),
+    *put_in("openclaw.json", '{"api_key": "sk-handwritten-secret-1234567890"}', ".openclaw/openclaw.json"),
+    *put_in("keep.txt", "KEEP", "keep.txt"),
+    *put_in("oldbak", "OLDBAK", ".openclaw/openclaw.json.bak.1"),
+    sh_in(SEED_IN + ' && ln -s ../keep.txt "$HOME/.openclaw/openclaw.json.bak"'),
+    ["providers", "set-current", "w1", "-a", "openclaw"],
+    sh_in('python3 modes.py .openclaw/openclaw.json.bak.2 > bakmodes.txt'),
+]))
+ACCEPTED["files: backup naming and links"] = ("Blood skips existing .bak names and links without following or overwriting them, keeping the copy 0600 and naming it on stderr", backup_naming_ok)
+
+def backup_json_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or po != bo: return False
+    target = "<BOX>/home/.openclaw/openclaw.json"
+    if bf.get(target + ".bak") != '{"mine": 2}': return False
+    if be != "Backed up existing live config to: " + target + ".bak\n": return False
+    if target + ".bak" in pf: return False
+    if bf.get("<WORK>/bakmodes.txt") != "0o600\n" or pf.get("<WORK>/bakmodes.txt") != "missing\n": return False
+    allowed = {target + ".bak", "<WORK>/bakmodes.txt"}
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
+
+CASES.append(("files: backup with --json", [
+    ("write", "seed.py", SEED), ("write", "modes.py", MODE_PY),
+    *put_in("openclaw.json", '{"mine": 2}', ".openclaw/openclaw.json"),
+    sh_in(SEED_IN),
+    ["--json", "providers", "set-current", "w1", "-a", "openclaw"],
+    sh_in('python3 modes.py .openclaw/openclaw.json.bak > bakmodes.txt'),
+]))
+ACCEPTED["files: backup with --json"] = ("Blood keeps stdout and --json unchanged, warning on stderr and keeping the 0600 .bak copy", backup_json_ok)
+
+def backup_failure_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 1 or bc != 1 or po != bo or po != "": return False
+    if not pe.startswith("CRASH PermissionError: "): return False
+    if be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.openclaw/openclaw.json.bak'"): return False
+    if pl[1] != bl[1]: return False
+    if bf.get("<BOX>/home/.openclaw/openclaw.json") != '{"mine": 3}': return False
+    if pf.get("<BOX>/home/.openclaw/openclaw.json") != '{"mine": 3}': return False
+    if pf != bf: return False
+    return True
+
+CASES.append(("files: backup failure leaves all", [
+    ("write", "seed.py", SEED), ("write", "ab.py", AB_PY),
+    *put_in("openclaw.json", '{"mine": 3}', ".openclaw/openclaw.json"),
+    sh_in(SEED_IN + " && " + AB_SETUP + ' && chmod 555 "$HOME/.openclaw"'),
+    ["providers", "set-current", "w2", "-a", "openclaw"],
+    sh_in('chmod 755 "$HOME/.openclaw"'),
+    ["providers", "list", "-a", "openclaw"],
+]))
+ACCEPTED["files: backup failure leaves all"] = ("A failed backup copy leaves the live file and database untouched and names the .bak path", backup_failure_ok)
+
+def unreadable_live_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 1 or bo != "" or pe != "": return False
+    if not po.startswith("  Written live config to: ") or "Switched " not in po: return False
+    if be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.openclaw/openclaw.json'"): return False
+    target = "<BOX>/home/.openclaw/openclaw.json"
+    if bf.get(target) != '{"mine": 4}': return False
+    if pf.get(target) == '{"mine": 4}': return False
+    if target + ".bak" in bf or target + ".bak" in pf: return False
+    pa, pc, po, pe = pl[1]; ba, bc, bo, be = bl[1]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
+    if not any("w2" in line and "*" in line for line in po.splitlines()): return False
+    if not any("w1" in line and "*" in line for line in bo.splitlines()): return False
+    if any("w2" in line and "*" in line for line in bo.splitlines()): return False
+    return True
+
+CASES.append(("files: unreadable live config", [
+    ("write", "seed.py", SEED), ("write", "ab.py", AB_PY),
+    *put_in("openclaw.json", '{"mine": 4}', ".openclaw/openclaw.json"),
+    sh_in(SEED_IN + " && " + AB_SETUP + ' && chmod 000 "$HOME/.openclaw/openclaw.json"'),
+    ["providers", "set-current", "w2", "-a", "openclaw"],
+    sh_in('chmod 644 "$HOME/.openclaw/openclaw.json"'),
+    ["providers", "list", "-a", "openclaw"],
+]))
+ACCEPTED["files: unreadable live config"] = ("Blood refuses an unreadable live config with PermissionError and rolls the database back", unreadable_live_ok)
+
+def two_file_readonly_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 4 or len(bl) != 4: return False
+    # gemini
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 1 or bo != "" or pe != "": return False
+    if not po.startswith("  Written live config to: ") or "Switched " not in po: return False
+    if be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.gemini/settings.json'"): return False
+    pa, pc, po, pe = pl[1]; ba, bc, bo, be = bl[1]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
+    if not any("g2" in line and "*" in line for line in po.splitlines()): return False
+    if not any("g1" in line and "*" in line for line in bo.splitlines()): return False
+    if any("g2" in line and "*" in line for line in bo.splitlines()): return False
+    # codex
+    pa, pc, po, pe = pl[2]; ba, bc, bo, be = bl[2]
+    if pa != ba or pc != 0 or bc != 1 or bo != "" or pe != "": return False
+    if not po.startswith("  Written live config to: ") or "Switched " not in po: return False
+    if be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.codex/auth.json'"): return False
+    pa, pc, po, pe = pl[3]; ba, bc, bo, be = bl[3]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
+    if not any("x2" in line and "*" in line for line in po.splitlines()): return False
+    if not any("x1" in line and "*" in line for line in bo.splitlines()): return False
+    if any("x2" in line and "*" in line for line in bo.splitlines()): return False
+    # Blood leaves both files of each app as they were, and no temporary or backup files.
+    if bf.get("<BOX>/home/.gemini/.env") != "# mine\nKEEP=1\nGEMINI_API_KEY=old\n": return False
+    if bf.get("<BOX>/home/.gemini/settings.json") != '{"mine": true}': return False
+    if bf.get("<BOX>/home/.codex/config.toml") != 'model = "old"\nother = 1\n': return False
+    if bf.get("<BOX>/home/.codex/auth.json") != '{"mine": true}': return False
+    if symlink_extra := [k for k in bf if ".settings.json." in k or ".auth.json." in k or k.endswith(".bak")]: return False
+    if not any("g1" in line and "*" in line for line in bl[1][2].splitlines()): return False
+    if not any("x1" in line and "*" in line for line in bl[3][2].splitlines()): return False
+    # Python did change both files (the second is replaced despite being read-only), which proves staging matters.
+    if pf.get("<BOX>/home/.gemini/.env") == "# mine\nKEEP=1\nGEMINI_API_KEY=old\n": return False
+    expected_files = {
+        "<BOX>/home/.gemini/.env", "<BOX>/home/.gemini/settings.json",
+        "<BOX>/home/.codex/config.toml", "<BOX>/home/.codex/auth.json",
+    }
+    for key in set(pf) | set(bf):
+        if key not in expected_files and pf.get(key) != bf.get(key): return False
+    return True
+
+CASES.append(("files: two-file read-only keeps both", [
+    ("write", "seed.py", SEED), ("write", "ab.py", AB_PY),
+    *put_in("gem_env", "# mine\nKEEP=1\nGEMINI_API_KEY=old\n", ".gemini/.env"),
+    *put_in("gem_settings.json", '{"mine": true}', ".gemini/settings.json"),
+    *put_in("codex.toml", 'model = "old"\nother = 1\n', ".codex/config.toml"),
+    *put_in("codex_auth.json", '{"mine": true}', ".codex/auth.json"),
+    sh_in(SEED_IN + " && " + AB_SETUP + ' && chmod 444 "$HOME/.gemini/settings.json" "$HOME/.codex/auth.json"'),
+    ["providers", "set-current", "g2", "-a", "gemini"],
+    ["providers", "list", "-a", "gemini"],
+    ["providers", "set-current", "x2", "-a", "codex"],
+    ["providers", "list", "-a", "codex"],
+]))
+ACCEPTED["files: two-file read-only keeps both"] = ("When the second file of gemini or codex is read-only, Blood leaves both files and the database as they were", two_file_readonly_ok)
+
+def _blood_concurrency_and_kill():
+    import os, pathlib, stat, sqlite3, subprocess, tempfile, shutil, signal, time, json as _json
+    if os.environ.get("PYTHONPATH", ""):
+        return
+    binary = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-cc-switch"
+    assert binary.exists(), f"missing {binary}"
+    box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-conc-"))
+    try:
+        home = box / "home"; home.mkdir()
+        cc = home / ".cc-switch"; cc.mkdir()
+        db = sqlite3.connect(cc / "cc-switch.db")
+        db.execute("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, category TEXT, is_current INTEGER, sort_index INTEGER, settings_config TEXT)")
+        pad = "A" * 2_000_000
+        cfgs = [("w1", {"a": 1, "pad": pad}), ("w2", {"b": 2, "pad": pad})]
+        for i, (pid, cfg) in enumerate(cfgs):
+            db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (pid, "openclaw", pid, None, 1 if i == 0 else 0, i + 1, _json.dumps(cfg)))
+        db.commit(); db.close()
+        env = dict(os.environ, HOME=str(home))
+        bodies = [_json.dumps(cfg, indent=2, ensure_ascii=False) + "\n" for _, cfg in cfgs]
+        for _ in range(4):
+            ps = [subprocess.Popen([str(binary), "providers", "set-current", pid, "-a", "openclaw"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for pid in ("w1", "w2")]
+            outs = [p.communicate(timeout=60) for p in ps]
+            assert [p.returncode for p in ps] == [0, 0], [o[1][:200] for o in outs]
+            target = home / ".openclaw" / "openclaw.json"
+            assert target.read_text() in bodies
+            names = sorted(f.name for f in (home / ".openclaw").iterdir())
+            assert names == ["openclaw.json"], names
+        target = home / ".openclaw" / "openclaw.json"
+        kills = 0
+        for trial in range(6):
+            # Remove leftover temps of earlier trials so the watcher only sees this run's temp.
+            for f in (home / ".openclaw").iterdir():
+                if f.name.startswith(".openclaw.json."):
+                    f.unlink()
+            old = _json.dumps({"old": trial}, indent=2) + "\n"
+            target.write_text(old)
+            p = subprocess.Popen([str(binary), "providers", "set-current", "w2", "-a", "openclaw"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            seen = None
+            deadline = time.time() + 30
+            while time.time() < deadline and p.poll() is None:
+                for f in (home / ".openclaw").iterdir():
+                    if f.name.startswith(".openclaw.json."):
+                        mode = stat.S_IMODE(f.lstat().st_mode)
+                        assert mode & 0o077 == 0, oct(mode)
+                        seen = f.name
+                        os.kill(p.pid, signal.SIGKILL)
+                        break
+                if seen: break
+            p.communicate(timeout=30)
+            if seen:
+                assert p.returncode == -signal.SIGKILL
+                kills += 1
+            now = target.read_text()
+            assert now in (old, bodies[1]), "target became partial after SIGKILL"
+            for f in (home / ".openclaw").iterdir():
+                if f.name.startswith(".openclaw.json."):
+                    assert stat.S_IMODE(f.lstat().st_mode) & 0o077 == 0, oct(f.lstat().st_mode)
+            if kills:
+                break
+        assert kills > 0, "could not catch a temp file while writing"
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+CASES.append(("set-current concurrency and SIGKILL", [["--help"], ("call", _blood_concurrency_and_kill)]))
