@@ -6,7 +6,7 @@
 |---|---|---|
 | no subcommand, `repl` | interactive mode | refuses with `kit.no_repl` (exit 2) |
 | `project new -o` at an existing file or link | writes the new project over it | refuses with `FileExistsError: Output already exists: <path>` and leaves it as it was |
-| `export share` with userinfo in `MERMAID_LIVE_URL` | keeps the userinfo in the printed URL | leaves the userinfo out of the printed URL |
+| `export share` with userinfo in `MERMAID_LIVE_URL` | — | the printed URL has no userinfo |
 
 `MERMAID_RENDERER_URL` with userinfo is never dialed: both fail with `<urlopen error [Errno -2] Name or service not known>` and exit 1, without printing the userinfo (parity case `credentials in URLs`, commit 7635cad).
 
