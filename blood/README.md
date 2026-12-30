@@ -75,6 +75,12 @@ Python installs; `tools/entry.py --prog NAME` prints it, and `build.sh`, `spec.s
 `io_test.py` all use it. The folder under `adapters/` keeps its own name: `slay_the_spire_ii` builds
 `dist/cli-anything-sts2`, `cc-switch` builds `dist/cli-anything-ccswitch`, `3MF` builds `dist/cli-anything-3mf` and
 `QGIS` builds `dist/cli-anything-qgis`. `verify.sh` fails if `spec.blood` or the built program names a different one.
+`parity.py` starts Python under that same name, so `--help` and usage errors match without an `ACCEPTED` — except
+when the harness's `main()` gives Click its own `prog_name`: `cc-switch` calls `cli(prog_name="ccswitch")`, so Python
+shows `Usage: ccswitch`, not `cli-anything-ccswitch`; the adapter rewrites the program name in its spec with
+`SPEC.replace(...)` so Blood shows `Usage: ccswitch` too, and the `--describe` distribution carries that name, which
+its parity case accepts. A harness with no console script fails naming its folder; `sketch` is listed as not a Python
+package (a Node package, command `sketch-cli`).
 Each checkout gets its own compiler store in `~/.cache/cli-anything-blood/db/<number>`. A store remembers the checkout
 it belongs to (`.checkout`) and when it was last used (`.used`), and how recently it was used is the newest of `.used`,
 the store folder and its direct entries, so a store a build is writing to is never taken for old, even when it comes

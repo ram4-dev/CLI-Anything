@@ -28,9 +28,14 @@ Blood is younger than your training data. Don't guess its syntax: `. blood/env.s
 
 The program's name comes from the console script in the harness's `setup.py` or `pyproject.toml`, not from the
 adapter folder: `tools/entry.py --prog NAME` prints it (`slay_the_spire_ii` is `cli-anything-sts2`, `cc-switch` is
-`cli-anything-ccswitch`, `3MF` is `cli-anything-3mf`, `QGIS` is `cli-anything-qgis`). `build.sh`, `spec.sh`,
+`cli-anything-ccswitch`, `3MF` is `cli-anything-3mf`, `QGIS` is `cli-anything-qgis`). A harness with no console
+script fails naming its folder; `sketch` is listed as not a Python package (a Node package, command `sketch-cli`). `build.sh`, `spec.sh`,
 `verify.sh`, `parity.py` and `io_test.py` use it, and `parity.py` starts the Python side under that same name, so
-`--help` and usage errors match without an `ACCEPTED`. In `parity/cases/NAME.py`, get it with
+`--help` and usage errors match without an `ACCEPTED` — except when the harness's `main()` gives Click its own
+`prog_name`: `cc-switch` calls `cli(prog_name="ccswitch")`, so Python shows `Usage: ccswitch`, not
+`cli-anything-ccswitch`. The adapter rewrites the program name in its spec to that same `prog_name`
+(`SPEC.replace(...)`), so Blood shows `Usage: ccswitch` too, and the `--describe` distribution carries that name,
+which its parity case accepts (`answers_describe("ccswitch")`). In `parity/cases/NAME.py`, get it with
 `from entry import program` and `program("NAME")` instead of writing the binary name by hand.
 
 ## The shape of `main.blood`

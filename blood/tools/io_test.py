@@ -11,7 +11,7 @@ Reads each adapter's declaration from parity/cases/NAME.py, so adding an adapter
   }
 A declaration with an unknown key (also inside an "own" case), an empty list or command, a mode that isn't "pipe",
 "full" or "closed", or that ends up running no checks fails, saying what is wrong.
-Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
+Runs each built program (dist/<command name from the harness's setup.py>) with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
 plus a usage error on stderr. "contains", "nonempty" and "output" (the whole text) on an own case are checks too. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
 import importlib.util, os, pathlib, shutil, subprocess, sys
