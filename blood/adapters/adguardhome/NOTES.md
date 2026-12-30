@@ -39,7 +39,7 @@ is not watched and the request runs to its answer.
 
 - `config save` overwrites an existing config file, replacing unknown keys with the five it knows.
 - `--config` pointing to a link writes through it (the link stays and its target changes).
-- A config file that is not valid JSON or cannot be opened (the default path, or a directory) is silently ignored and defaults apply; an existing unreadable file given to `--config` is refused with Click's usage error before any request; a non-UTF-8 config file crashes. A path whose bytes are not UTF-8 is read and written under its exact bytes; it writes in place, like Python.
+- A config file that is not valid JSON or cannot be opened (the default path, or a directory) is silently ignored and defaults apply; an existing unreadable file given to `--config` is refused with Click's usage error before any request; a non-UTF-8 config file crashes. `--config` paths are used as the system resolves them: `~` is literal, `..` goes through links, and a dangling link is written through to its target. A path whose bytes are not UTF-8 is read and written under its exact bytes.
 - `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600).
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.

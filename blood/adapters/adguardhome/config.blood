@@ -302,72 +302,85 @@ fn json_body(s: Settings) -> str {
 
 /// Writes the config whole where it can, keeping its permissions and link (like Python, which writes through a link),
 /// refusing a read-only file and a folder. A new file is 0600 (it may hold a password). Errors name the path given.
-fn atomic_write(full: str, body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } {
-    let new = std.sys.AtomicFile.create(full, mode) catch { std.sys.IoError { .. } => return false }
+fn atomic_write(full: [u8], body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_bytes(full)
+    let new = std.sys.AtomicFile.create_os(path, mode) catch { std.sys.IoError { .. } => return false }
     std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move new); return false } }
     if exists {
         let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
         let _ = try std.sys.set_file_mode(fd, mode)
         std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_os(temporary); return false } }
+        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_bytes(full)) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_os(temporary); return false } }
     } else {
         std.sys.AtomicFile.commit(move new) catch { std.sys.IoError { .. } => return false }
     }
     true
 }
 
-fn write_person_file_bytes(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let text: Option<str> = try std.text.from_utf8_slice(raw)
-    match text {
-        .Some(path) => write_person_file(path, body)?,
-        .None => write_person_file_raw(raw, shown, body)?,
-    }
+fn lstat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_os(std.path.OsPath.from_bytes(raw))
+    st
 }
 
-/// Raw-byte paths write in place, like Python: links and hard links keep working and a self-link fails with ELOOP.
-fn write_person_file_raw(raw: [u8], shown: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
+fn follow_stat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw))
+    st
+}
+
+fn write_in_place(raw: [u8], shown: str, body: str, truncate: bool) needs { std.sys.Fs } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let fd = if truncate {
+        std.sys.Fs.open_os(os, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    } else {
+        std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+}
+
+/// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
+fn write_person_file_bytes(raw: [u8], shown: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
     let parent = parent_bytes(raw)
     if !parent.is_empty() {
         make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, display_bytes(parent.view_of()))) }
     }
-    let os = std.path.OsPath.from_bytes(raw)
-    if is_dir_raw(raw) { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
-    let exists = exists_raw(raw)
-    let fd = if exists {
-        std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-    } else {
-        let f = std.sys.Fs.open_mode_os(os, .ReadWriteCreate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        let _ = std.sys.set_file_mode(f, 0o600) catch { _ => {} }
-        f
-    }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.Fs.truncate(fd, 0) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-}
-
-fn write_person_file(shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = if shown.is_empty() { "." } else { shown.clone() }
-    let parent = kit.parent(path)
-    if !parent.is_empty() {
-        kit.make_dirs(parent) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, parent)) }
-    }
-    let link_stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    if link_stat is .Some(st) && st.kind is .Symlink {
-        let fd = std.sys.Fs.open(path, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let is_link = match lstat_raw(raw) { .Some(st) => st.kind is .Symlink, .None => false }
+    let follow = follow_stat_raw(raw)
+    if follow is .Some(st) && st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
+    if follow is .Some(st) && st.kind is .File && !is_link && st.nlink <= 1u64 {
+        let probe = std.path.OsPath.from_bytes(raw)
+        let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
+        let mode: u32 = st.mode.to_u32() & 0o777
+        if atomic_write(raw, body, mode, true) { return }
+        write_in_place(raw, shown, body, true)?
+        return
     }
-    let full = kit.resolve(path)
-    if kit.is_dir(full) { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
-    let exists = kit.exists(full)
-    if exists {
-        let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    if follow is .Some(st) && st.kind is .File {
+        // A link or a hard link keeps its inode.
+        let probe = std.path.OsPath.from_bytes(raw)
+        let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
+        write_in_place(raw, shown, body, true)?
+        return
     }
-    let old: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
-    let mode: u32 = if old is .Some(st) { st.mode.to_u32() & 0o777 } else if exists { 0o666 } else { 0o600 }
-    let linked = if old is .Some(st) { st.nlink > 1u64 } else { false }
-    if !linked && atomic_write(full, body, mode, exists) { return }
-    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    if follow is .Some(_) || is_link {
+        // A FIFO, a device or a link to one; a dangling link is created through the link.
+        if is_link && follow is .None {
+            let probe = std.path.OsPath.from_bytes(raw)
+            let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+            let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
+            defer { std.sys.Fs.close_quiet(move fd) }
+            std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+            return
+        }
+        write_in_place(raw, shown, body, false)?
+        return
+    }
+    if atomic_write(raw, body, 0o600, false) { return }
+    let probe = std.path.OsPath.from_bytes(raw)
+    let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
     defer { std.sys.Fs.close_quiet(move fd) }
     std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
 }

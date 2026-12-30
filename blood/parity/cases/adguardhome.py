@@ -624,6 +624,16 @@ CASES.append(("HOME unset fails clearly on save", [
     ("sh", shlex.quote(sys.executable) + " unset_home.py"),
 ]))
 
+CASES.append(("config save follows the path the system resolves", [
+    ("sh", "mkdir -p \"$HOME\"; printf homekeep > \"$HOME/x\"; mkdir -p real/sub; ln -s real/sub a; printf keep > c.json; printf old > real/c.json; ln -s target.json dangling.json"),
+    *both("--config=~/x", "--host", "h", "config", "save"),
+    *both("--config=~/x", "config", "show"),
+    *both("--config", "a/../c.json", "--host", "h", "config", "save"),
+    *both("--config", "a/../c.json", "config", "show"),
+    *both("--config", "dangling.json", "--host", "h", "config", "save"),
+    *both("--config", "dangling.json", "config", "show"),
+]))
+
 CASES.append(("config save keeps hard links and refuses a self link", [
     ("write", "hard1.json", "{}"),
     ("sh", "ln hard1.json hard2.json"),
