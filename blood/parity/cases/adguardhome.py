@@ -1036,6 +1036,7 @@ CASES.append(("credentials in --host stay out of outputs and errors", [
     RESET, PLAIN,
     *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "config", "show"),
     *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "config", "test"),
+    fetch("hits-cred.txt"),
     *both("--host", "aghuser:SECRETPW@bad host", "--port", str(PORT), "server", "status"),
     *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", "99999", "server", "status"),
     *both("--host", "aghuser:SECRETPW@", "--port", str(PORT), "server", "status"),
@@ -1053,6 +1054,12 @@ CASES.append(("credentials in --host stay out of outputs and errors", [
 def credentials_hidden(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if pf != bf: return False
+    try:
+        got = json.loads(pf.get("<WORK>/hits-cred.txt", "[]"))
+    except ValueError:
+        return False
+    wanted = "Basic " + base64.b64encode(b"aghuser:SECRETPW").decode()
+    if not got or any(h.get("auth") != wanted for h in got): return False
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
     def strip(s): return s.replace("aghuser:SECRETPW@", "")
     def error_text(args, out, err):
