@@ -1,0 +1,341 @@
+/// The HTTP side of the STS2 bridge: URL checks as Python's urllib does them, redirects, Ctrl-C and the
+/// strict UTF-8/JSON decoding of the Python harness.
+namespace slay_the_spire_ii
+
+const CONNECT_MESSAGE: str = "Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?"
+
+fn rstrip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if n >= 65 && n <= 90 { std.text.push_scalar(mut out, (n + 32)) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// urllib.parse.unwrap: trim, then unwrap <URL:...>.
+fn unwrap_url(url: str) -> str {
+    let u = kit.strip(url)
+    if u.starts_with("<") && u.ends_with(">") && u.len() >= 2 { u = kit.strip(u[1..u.len() - 1].clone()) }
+    if u.starts_with("URL:") { u = kit.strip(u[4..u.len()].clone()) }
+    u
+}
+
+struct Target { full: str, scheme: str, host: str, selector: str, request_url: str }
+
+/// urllib.request.Request._parse: _splittype and _splithost, then the selector without its fragment.
+fn parse_target(raw: str) -> Target fails { kit.Fail } {
+    let full = unwrap_url(raw)
+    let bs: [u8] = full
+    let colon: Option<u64> = .None
+    let i: u64 = 0
+    while i < bs.len {
+        let b = bs[i]
+        if b == ':' { colon = .Some(i); break }
+        if b == '/' { break }
+        i += 1
+    }
+    let .Some(ci) = colon else { fail kit.value_error("unknown url type: ${kit.str_repr(full)}") }
+    if ci == 0 { fail kit.value_error("unknown url type: ${kit.str_repr(full)}") }
+    let scheme = lower_ascii(full[0..ci].clone())
+    if scheme != "http" && scheme != "https" { fail kit.runtime_error(CONNECT_MESSAGE) }
+    let rest = full[ci + 1..full.len()].clone()
+    if !rest.starts_with("//") { fail kit.runtime_error(CONNECT_MESSAGE) }
+    let after = rest[2..rest.len()].clone()
+    let ab: [u8] = after
+    let h: u64 = 0
+    while h < ab.len && ab[h] != '/' && ab[h] != '#' && ab[h] != '?' { h += 1 }
+    let host = after[0..h].clone()
+    if host.is_empty() { fail kit.runtime_error(CONNECT_MESSAGE) }
+    let mut_path = if h < after.len() { after[h..after.len()].clone() } else { "".clone() }
+    let mut_path = if mut_path.starts_with("/") { mut_path } else if mut_path.is_empty() { "/".clone() } else { "/$mut_path" }
+    // Request._parse keeps the fragment out of the selector.
+    let hash_at: Option<u64> = .None
+    let j: u64 = 0
+    let pb: [u8] = mut_path
+    while j < pb.len { if pb[j] == '#' { hash_at = .Some(j); break }; j += 1 }
+    let selector = if hash_at is .Some(k) { mut_path[0..k].clone() } else { mut_path }
+    let req_host = clean_host(host.clone())?
+    let request_url = "${scheme}://${req_host}${selector}"
+    Target { full: full, scheme: scheme, host: host, selector: selector, request_url: request_url }
+}
+
+/// http.client._get_hostport: a port's surrounding whitespace is read by int(), and the cleaned host and
+/// port are what the request uses.
+fn clean_host(host: str) -> str fails { kit.Fail } {
+    let bs: [u8] = host
+    let last_colon: Option<u64> = .None
+    let last_bracket: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == ':' { last_colon = .Some(i) }
+        if bs[i] == ']' { last_bracket = .Some(i) }
+    }
+    let .Some(ci) = last_colon else { return host.clone() }
+    if last_bracket is .Some(j) && ci < j { return host.clone() }
+    let port_text = host[ci + 1..host.len()].clone()
+    if port_text.is_empty() { return host[0..ci].clone() }
+    match kit.parse_int(port_text.clone()) {
+        .Some(v) => match v {
+            .Int(n) => "${host[0..ci]}${if n >= 0 { ":$n" } else { "" }}",
+            .Big(d) => "${host[0..ci]}:$d",
+            _ => host.clone(),
+        },
+        .None => fail kit.Fail { kind: "http.client.InvalidURL", message: "nonnumeric port: '${port_text}'" },
+    }
+}
+
+fn hex_escape(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..width {
+        let shift = (width - 1 - i) * 4
+        let d = ((n >> shift.to_u32()) & 15u32).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+fn unicode_escape(cp: u32) -> str {
+    if cp <= 0xff { "\\x${hex_escape(cp, 2)}" }
+    else if cp <= 0xffff { "\\u${hex_escape(cp, 4)}" }
+    else { "\\U${hex_escape(cp, 8)}" }
+}
+
+/// http.client.HTTPConnection.putrequest: _validate_path and _encode_request('ascii').
+fn check_selector(method: str, selector: str) fails { kit.Fail } {
+    for c in selector.chars() {
+        let n: u32 = c
+        if n <= 0x20 || n == 0x7f {
+            let shown = std.text.from_scalar(c)
+            fail kit.Fail { kind: "http.client.InvalidURL", message: "URL can't contain control characters. ${kit.str_repr(selector)} (found at least ${kit.str_repr(shown)})" }
+        }
+    }
+    let offset: u64 = 0
+    for c in selector.chars() {
+        let n: u32 = c
+        if n > 0x7f {
+            let pos = method.char_count() + 1 + offset
+            fail kit.value_error("'ascii' codec can't encode character '${unicode_escape(n)}' in position $pos: ordinal not in range(128)")
+        }
+        offset += 1
+    }
+}
+
+/// socket.settimeout's checks, in order, and Python's timeout 0 (a non-blocking connect fails as a URLError).
+fn check_timeout(t: f64) fails { kit.Fail } {
+    if std.f64.is_nan(t) { fail kit.value_error("Invalid value NaN (not a number)") }
+    if std.f64.is_infinite(t) { fail kit.Fail { kind: "OverflowError", message: "timestamp out of range for platform time_t" } }
+    if t < 0.0 { fail kit.value_error("Timeout value out of range") }
+    if t == 0.0 { fail kit.runtime_error(CONNECT_MESSAGE) }
+}
+
+fn timeout_ms_of(t: f64) -> u64 {
+    let ms = t * 1000.0
+    if ms >= 1.8e19 { std.u64.MAX } else if ms < 1.0 { 1u64 } else { ms.to_u64() }
+}
+
+/// True when SIGINT was ignored before this process started (Python keeps it ignored; Click never aborts).
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(2, old) }
+    old == std.sys.SIG_IGN
+}
+
+enum Sent { Reply { reply: net.Reply }, Failed { error: net.Error }, Aborted }
+
+fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
+
+/// One request that Ctrl-C aborts (Click turns KeyboardInterrupt into a leading newline, Aborted! and exit 1).
+fn send_interruptible(req: net.Request) -> Sent needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let out: Sent = Sent.Aborted
+    let ignored = sigint_ignored()
+    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+            match opened {
+                .Some(w) => {
+                    loop {
+                        if tok.is_cancelled() { break }
+                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
+                        if got is .Some(.Int) { tok.cancel(); break }
+                    }
+                    let _ = try std.sys.Signals.close(w)
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(net.send(req.clone())?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() { out = Sent.Aborted } else if reply is .Some(r) { out = Sent.Reply { reply: r.clone() } } else if failure is .Some(e) { out = Sent.Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    match guard {
+        .Some(w) => { let _ = try std.sys.Signals.close(w) },
+        .None => {},
+    }
+    out
+}
+
+/// resp.read().decode("utf-8") with CPython's UnicodeDecodeError message (no line-ending conversion).
+fn decode_strict(bytes: Vec<u8>) -> str fails { kit.Fail } {
+    let s: Option<str> = try std.text.from_utf8_slice(bytes)
+    if s is .Some(whole) { return whole }
+    let n = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        let need: u64 = if b < 0x80 { 0 } else if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { fail bad_byte(bytes, at, 1, "invalid start byte") }
+        let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        for k in 1..need + 1 {
+            if at + k >= n { fail bad_byte(bytes, at, bytes.len() - at, "unexpected end of data") }
+            let c = bytes[at + k]
+            if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { fail bad_byte(bytes, at, k, "invalid continuation byte") }
+        }
+        at += need + 1
+    }
+    ""
+}
+
+fn bad_byte(bytes: Vec<u8>, at: u64, n: u64, why: str) -> kit.Fail {
+    let where = if n == 1 { "byte 0x${std.text.to_hex([bytes[at]])} in position $at" } else { "bytes in position $at-${at + n - 1}" }
+    kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $where: $why" }
+}
+
+fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= n { break }
+        std.text.push_scalar(mut out, c)
+        i += 1
+    }
+    out
+}
+
+fn parse_object(reply: net.Reply) -> kit.Value fails { kit.Fail } {
+    let text = decode_strict(reply.body.clone())?
+    let data = kit.loads(text.clone()) catch { kit.BadJson { .. } => fail kit.runtime_error("Expected JSON response, got: ${first_chars(text, 200)}") }
+    if !(data is .Dict(_)) { fail kit.runtime_error("Expected object response, got: ${kit.type_name(data)}") }
+    data
+}
+
+fn http_error(reply: net.Reply) -> kit.Fail {
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    kit.runtime_error("HTTP ${reply.status}: $text")
+}
+
+fn header_first(reply: net.Reply, name: str) -> Option<str> {
+    for h in reply.headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+fn location_header(reply: net.Reply) -> Option<str> {
+    match header_first(reply, "location") {
+        .Some(v) => .Some(v),
+        .None => header_first(reply, "uri"),
+    }
+}
+
+fn scheme_of_url(url: str) -> str {
+    let bs: [u8] = url
+    let i: u64 = 0
+    while i < bs.len {
+        let b = bs[i]
+        if b == ':' {
+            if i == 0 { return "".clone() }
+            let first = bs[0]
+            if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return "".clone() }
+            for k in 1..i {
+                let c = bs[k]
+                let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+                if !ok { return "".clone() }
+            }
+            return lower_ascii(url[0..i].clone())
+        }
+        if b == '/' || b == '?' || b == '#' { return "".clone() }
+        i += 1
+    }
+    "".clone()
+}
+
+fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    check_timeout(timeout)?
+    let headers: Vec<(str, str)> = if method == "POST" { [("Content-Type", "application/json")] } else { [] }
+    let sent: Option<str> = match body { .Some(v) => .Some(kit.dumps(v)), .None => .None }
+    let req = net.Request { method: method.clone(), url: target.request_url.clone(), headers: headers, body: sent, timeout_ms: timeout_ms_of(timeout), allow_redirects: false }
+    let sent_reply = send_interruptible(req)
+    match sent_reply {
+        .Aborted => fail abort_fail(),
+        .Failed { error } => match error {
+            net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
+            net.Error.Connect { .. } => fail kit.runtime_error(CONNECT_MESSAGE),
+            net.Error.Other { .. } => fail kit.runtime_error(CONNECT_MESSAGE),
+        },
+        .Reply { reply } => reply,
+    }
+}
+
+fn do_request(method_in: str, url: str, body: Option<kit.Value>, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let method = method_in.clone()
+    let current = url.clone()
+    let payload = body.clone()
+    let visited: Vec<(str, u64)> = []
+    while true {
+        let target = parse_target(current.clone())?
+        check_selector(method.clone(), target.selector.clone())?
+        let reply = send_hop(method.clone(), target, payload.clone(), timeout)?
+        let status = reply.status
+        let is_redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+        if is_redirect {
+            let .Some(location) = location_header(reply.clone()) else { fail http_error(reply) }
+            let scheme = scheme_of_url(location.clone())
+            if scheme != "http" && scheme != "https" && scheme != "ftp" && !scheme.is_empty() { fail http_error(reply) }
+            let method_ok = method == "GET" || method == "HEAD" || (method == "POST" && (status == 301 || status == 302 || status == 303))
+            if !method_ok { fail http_error(reply) }
+            let next: std.url.Url = std.url.resolve(current.clone(), location.clone()) catch { _ => fail http_error(reply) }
+            let newurl = next.href()
+            let seen: u64 = {
+                let found = 0u64
+                for v in visited { if v.0 == newurl { found = v.1 } }
+                found
+            }
+            if seen >= 4 || visited.len() >= 10 { fail http_error(reply) }
+            let updated = false
+            for i in 0..visited.len() {
+                if visited[i].0 == newurl { visited[i].1 = seen + 1; updated = true }
+            }
+            if !updated { visited.push((newurl.clone(), 1u64)) }
+            method = "GET".clone()
+            payload = .None
+            current = newurl
+            continue
+        }
+        if status < 200 || status >= 300 { fail http_error(reply) }
+        return parse_object(reply)?
+    }
+    kit.Value.Null
+}
+
+fn api_url(base: str) -> str { "${rstrip_slashes(base)}/api/v1/singleplayer" }
+
+fn get_state(base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    do_request("GET".clone(), "${api_url(base)}?format=json", .None, timeout)?
+}
+
+fn post_action(base: str, timeout: f64, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    do_request("POST".clone(), api_url(base), .Some(body.clone()), timeout)?
+}

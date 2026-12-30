@@ -1,0 +1,91 @@
+/// cli-anything-slay_the_spire_ii: the Slay the Spire 2 bridge CLI, command for command as in Python.
+namespace slay_the_spire_ii
+
+fn body_with_action(move pairs: Vec<(str, kit.Value)>, action: str) -> kit.Value {
+    let body = kit.dict(move pairs)
+    body.set("action", kit.text(action))
+    body
+}
+
+fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+    let path = inv.path
+    if path.is_empty() { fail kit.no_repl(inv.prog) }
+    match path {
+        "raw-state" => get_state(base, timeout)?,
+        "state" => {
+            let raw = get_state(base, timeout)?
+            normalize_state(raw)?
+        },
+        "action" => {
+            let name = inv.text("name")
+            let (payload, has_action) = parse_kv(inv.texts("kv"))?
+            if has_action {
+                fail kit.Fail { kind: "TypeError", message: "Sts2RawClient.post_action() got multiple values for argument 'action'" }
+            }
+            payload.set("action", kit.text(name))
+            post_action(base, timeout, payload)?
+        },
+        "play-card" => {
+            let pairs: Vec<(str, kit.Value)> = [("card_index", kit.int(inv.int("card_index")))]
+            match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
+            post_action(base, timeout, body_with_action(move pairs, "play_card"))?
+        },
+        "use-potion" => {
+            let pairs: Vec<(str, kit.Value)> = [("slot", kit.int(inv.int("slot")))]
+            match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
+            post_action(base, timeout, body_with_action(move pairs, "use_potion"))?
+        },
+        "end-turn" => post_action(base, timeout, body_with_action([], "end_turn"))?,
+        "continue-game" => post_action(base, timeout, body_with_action([], "continue_game"))?,
+        "abandon-game" => post_action(base, timeout, body_with_action([], "abandon_game"))?,
+        "return-to-main-menu" => post_action(base, timeout, body_with_action([], "return_to_main_menu"))?,
+        "start-game" => {
+            let pairs: Vec<(str, kit.Value)> = [
+                ("character", kit.text(inv.text("character"))),
+                ("ascension", kit.int(inv.int("ascension"))),
+            ]
+            post_action(base, timeout, body_with_action(move pairs, "start_new_game"))?
+        },
+        "choose-map" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "choose_map_node"))?,
+        "claim-reward" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "claim_reward"))?,
+        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", kit.int(inv.int("index")))], "select_card_reward"))?,
+        "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"))?,
+        "proceed" => post_action(base, timeout, body_with_action([], "proceed"))?,
+        "event" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "choose_event_option"))?,
+        "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"))?,
+        "rest" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "choose_rest_option"))?,
+        "shop-buy" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "shop_purchase"))?,
+        "select-card" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "select_card"))?,
+        "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"))?,
+        "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"))?,
+        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", kit.int(inv.int("card_index")))], "combat_select_card"))?,
+        "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"))?,
+        "select-relic" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "select_relic"))?,
+        "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"))?,
+        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", kit.int(inv.int("index")))], "claim_treasure_relic"))?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let base = inv.root.at("base_url").as_text()
+    let timeout = inv.root.at("timeout").as_f64()
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        let value = run(inv, base, timeout)?
+        .Ok(kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}\n" })
+    } catch {
+        kit.Fail { kind, message } => if kind == "__aborted" {
+            .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 })
+        } else {
+            .Err(kit.Fail { kind, message })
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

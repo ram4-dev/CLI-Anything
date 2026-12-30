@@ -1,0 +1,89 @@
+/// _parse_kv_pairs and _coerce_value: Python's str.isdigit, int() on Unicode digits, and true/false.
+namespace slay_the_spire_ii
+
+const ND_ZEROS: [u32; 64] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6,
+    0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0,
+    0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30,
+    0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0,
+    0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1e140, 0x1e2f0,
+    0x1e4f0, 0x1e950, 0x1fbf0,
+]
+
+/// The characters where Python str.isdigit() is true but int() refuses them (Numeric_Type=Digit).
+const EXTRA_DIGITS: [(u32, u32); 21] = [
+    (0xb2, 0xb3), (0xb9, 0xb9), (0x1369, 0x1371), (0x19da, 0x19da), (0x2070, 0x2070), (0x2074, 0x2079),
+    (0x2080, 0x2089), (0x2460, 0x2468), (0x2474, 0x247c), (0x2488, 0x2490), (0x24ea, 0x24ea), (0x24f5, 0x24fd),
+    (0x24ff, 0x24ff), (0x2776, 0x277e), (0x2780, 0x2788), (0x278a, 0x2792), (0x10a40, 0x10a43),
+    (0x10e60, 0x10e68), (0x11052, 0x1105a), (0x1f100, 0x1f10a), (0, 0),
+]
+
+fn decimal_of(cp: u32) -> Option<u32> {
+    for zero in ND_ZEROS {
+        if cp >= zero && cp < zero + 10 { return .Some(cp - zero) }
+    }
+    .None
+}
+
+fn is_extra_digit(cp: u32) -> bool {
+    for r in EXTRA_DIGITS {
+        if cp >= r.0 && cp <= r.1 { return true }
+    }
+    false
+}
+
+fn is_digit_char(c: std.text.Char) -> bool {
+    let cp: u32 = c
+    decimal_of(cp) is .Some(_) || is_extra_digit(cp)
+}
+
+fn is_digit_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if !is_digit_char(c) { return false } }
+    true
+}
+
+fn lower_ascii_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if n >= 65 && n <= 90 { std.text.push_scalar(mut out, (n + 32)) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+fn coerce_value(raw: str) -> kit.Value fails { kit.Fail } {
+    let neg_digits = raw.starts_with("-") && is_digit_str(raw[1..raw.len()].clone())
+    if is_digit_str(raw) || neg_digits {
+        let neg = raw.starts_with("-")
+        let body = if neg { raw[1..raw.len()].clone() } else { raw.clone() }
+        let digits = ""
+        for c in body.chars() {
+            let cp: u32 = c
+            match decimal_of(cp) {
+                .Some(d) => digits.push(std.text.from_scalar((48 + d))),
+                .None => fail kit.value_error("invalid literal for int() with base 10: ${kit.str_repr(raw)}"),
+            }
+        }
+        let signed = if neg { "-$digits" } else { digits }
+        return kit.parse_int(signed) ?? kit.text(raw)
+    }
+    let low = lower_ascii_text(raw)
+    if low == "true" { return kit.boolean(true) }
+    if low == "false" { return kit.boolean(false) }
+    kit.text(raw)
+}
+
+/// _parse_kv_pairs with its order of errors; also says whether a key named "action" was given.
+fn parse_kv(entries: Vec<str>) -> (kit.Value, bool) fails { kit.Fail } {
+    let d = kit.dict([])
+    let has_action = false
+    for entry in entries {
+        let pair = entry.split_once("=") catch { std.NotFound { .. } => fail kit.value_error("Expected key=value, got: $entry") }
+        let key = pair.before.clone()
+        let value = coerce_value(pair.after.clone())?
+        if key == "action" { has_action = true }
+        d.set(key, value)
+    }
+    (d, has_action)
+}

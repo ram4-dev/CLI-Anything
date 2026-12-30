@@ -1,0 +1,291 @@
+/// core/state_adapter.py: normalize_state, branch for branch with the same keys in the same order.
+namespace slay_the_spire_ii
+
+fn copy_dict(v: kit.Value) -> kit.Value { if v is .Dict(_) { v.clone() } else { kit.dict([]) } }
+fn copy_list(v: kit.Value) -> kit.Value { if v is .List(_) { v.clone() } else { kit.list([]) } }
+fn get_or(d: kit.Value, key: str, def: kit.Value) -> kit.Value { if d.has(key) { d.at(key) } else { def.clone() } }
+fn item_get(item: kit.Value, key: str) -> kit.Value fails { kit.Fail } {
+    if item is .Dict(_) { item.at(key) } else { fail kit.no_attribute(item, "get") }
+}
+fn category_is(item: kit.Value, name: str) -> bool fails { kit.Fail } {
+    let cat = item_get(item, "category")?
+    if cat is .Str(s) { s == name } else { false }
+}
+
+fn normalize_state(raw_state: kit.Value) -> kit.Value fails { kit.Fail } {
+    let stv = raw_state.at("state_type")
+    let state_type = if stv.truthy() { kit.show(stv) } else { "unknown".clone() }
+    let run = copy_dict(raw_state.at("run"))
+    let context = kit.dict([
+        ("act", run.at("act")),
+        ("floor", run.at("floor")),
+        ("ascension", run.at("ascension")),
+    ])
+    let types = ["monster", "elite", "boss"]
+    for t in types {
+        if state_type == t { return _normalize_combat(raw_state, state_type, context) }
+    }
+    if state_type == "hand_select" { return _normalize_hand_select(raw_state, context) }
+    if state_type == "card_reward" { return _normalize_card_reward(raw_state, context) }
+    if state_type == "combat_rewards" { return _normalize_combat_rewards(raw_state, context) }
+    if state_type == "map" { return _normalize_map(raw_state, context) }
+    if state_type == "event" { return _normalize_event(raw_state, context) }
+    if state_type == "rest_site" { return _normalize_rest_site(raw_state, context) }
+    if state_type == "shop" { return _normalize_shop(raw_state, context)? }
+    if state_type == "card_select" { return _normalize_card_select(raw_state, context) }
+    if state_type == "relic_select" { return _normalize_relic_select(raw_state, context) }
+    if state_type == "treasure" { return _normalize_treasure(raw_state, context) }
+    if state_type == "game_over" { return _normalize_game_over(raw_state, context) }
+    if state_type == "menu" {
+        let menu = copy_dict(raw_state.at("menu"))
+        return kit.dict([
+            ("type", kit.text("status")),
+            ("decision", kit.text("menu")),
+            ("context", context.clone()),
+            ("run", run),
+            ("message", raw_state.at("message")),
+            ("screen", menu.at("screen")),
+            ("can_continue_game", get_or(menu, "can_continue_game", kit.boolean(false))),
+            ("can_start_new_game", get_or(menu, "can_start_new_game", kit.boolean(false))),
+            ("can_abandon_game", get_or(menu, "can_abandon_game", kit.boolean(false))),
+            ("characters", copy_list(menu.at("characters"))),
+            ("ascension", menu.at("ascension")),
+            ("menu", menu),
+        ])
+    }
+    if state_type == "overlay" {
+        return kit.dict([
+            ("type", kit.text("status")),
+            ("decision", kit.text("overlay")),
+            ("context", context.clone()),
+            ("run", run),
+            ("overlay", copy_dict(raw_state.at("overlay"))),
+        ])
+    }
+    kit.dict([
+        ("type", kit.text("status")),
+        ("decision", kit.text("unknown")),
+        ("context", context.clone()),
+        ("run", run),
+        ("raw_state_type", kit.text(state_type)),
+        ("message", raw_state.at("message")),
+        ("raw", raw_state.clone()),
+    ])
+}
+
+fn _normalize_combat(raw_state: kit.Value, state_type: str, context: kit.Value) -> kit.Value {
+    let battle = copy_dict(raw_state.at("battle"))
+    let player = copy_dict(battle.at("player"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("combat_play")),
+        ("room_type", kit.text(state_type)),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("round", battle.at("round")),
+        ("turn", battle.at("turn")),
+        ("is_play_phase", battle.at("is_play_phase")),
+        ("energy", get_or(player, "energy", kit.int(0))),
+        ("max_energy", get_or(player, "max_energy", kit.int(0))),
+        ("hand", copy_list(player.at("hand"))),
+        ("enemies", copy_list(battle.at("enemies"))),
+        ("player", player.clone()),
+        ("draw_pile_count", get_or(player, "draw_pile_count", kit.int(0))),
+        ("discard_pile_count", get_or(player, "discard_pile_count", kit.int(0))),
+        ("exhaust_pile_count", get_or(player, "exhaust_pile_count", kit.int(0))),
+        ("battle", battle),
+    ])
+}
+
+fn _normalize_hand_select(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let hand_select = copy_dict(raw_state.at("hand_select"))
+    let battle = copy_dict(raw_state.at("battle"))
+    let player = copy_dict(battle.at("player"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("hand_select")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("mode", hand_select.at("mode")),
+        ("prompt", hand_select.at("prompt")),
+        ("cards", copy_list(hand_select.at("cards"))),
+        ("selected_cards", copy_list(hand_select.at("selected_cards"))),
+        ("can_confirm", get_or(hand_select, "can_confirm", kit.boolean(false))),
+        ("player", player),
+        ("battle", battle),
+        ("hand_select", hand_select),
+    ])
+}
+
+fn _normalize_card_reward(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let reward = copy_dict(raw_state.at("card_reward"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("card_reward")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("cards", copy_list(reward.at("cards"))),
+        ("can_skip", get_or(reward, "can_skip", kit.boolean(false))),
+        ("player", copy_dict(reward.at("player"))),
+        ("card_reward", reward),
+    ])
+}
+
+fn _normalize_combat_rewards(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let rewards = copy_dict(raw_state.at("rewards"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("combat_rewards")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("items", copy_list(rewards.at("items"))),
+        ("can_proceed", get_or(rewards, "can_proceed", kit.boolean(false))),
+        ("player", copy_dict(rewards.at("player"))),
+        ("rewards", rewards),
+    ])
+}
+
+fn _normalize_map(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let map_state = copy_dict(raw_state.at("map"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("map_select")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("choices", copy_list(map_state.at("next_options"))),
+        ("player", copy_dict(map_state.at("player"))),
+        ("current_position", copy_dict(map_state.at("current_position"))),
+        ("visited", copy_list(map_state.at("visited"))),
+        ("nodes", copy_list(map_state.at("nodes"))),
+        ("boss", copy_dict(map_state.at("boss"))),
+        ("map", map_state),
+    ])
+}
+
+fn _normalize_event(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let event = copy_dict(raw_state.at("event"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("event_choice")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("event_name", event.at("event_name")),
+        ("event_id", event.at("event_id")),
+        ("description", event.at("body")),
+        ("options", copy_list(event.at("options"))),
+        ("player", copy_dict(event.at("player"))),
+        ("in_dialogue", get_or(event, "in_dialogue", kit.boolean(false))),
+        ("is_ancient", get_or(event, "is_ancient", kit.boolean(false))),
+        ("event", event),
+    ])
+}
+
+fn _normalize_rest_site(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let rest = copy_dict(raw_state.at("rest_site"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("rest_site")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("options", copy_list(rest.at("options"))),
+        ("player", copy_dict(rest.at("player"))),
+        ("can_proceed", get_or(rest, "can_proceed", kit.boolean(false))),
+        ("rest_site", rest),
+    ])
+}
+
+fn _normalize_shop(raw_state: kit.Value, context: kit.Value) -> kit.Value fails { kit.Fail } {
+    let shop = copy_dict(raw_state.at("shop"))
+    let items = copy_list(shop.at("items"))
+    let cards: Vec<kit.Value> = []
+    let relics: Vec<kit.Value> = []
+    let potions: Vec<kit.Value> = []
+    let removal: Option<kit.Value> = .None
+    for item in items.items() {
+        if category_is(item.clone(), "card")? { cards.push(item.clone()) }
+        if category_is(item.clone(), "relic")? { relics.push(item.clone()) }
+        if category_is(item.clone(), "potion")? { potions.push(item.clone()) }
+        if removal is .None && category_is(item.clone(), "card_removal")? { removal = .Some(item.clone()) }
+    }
+    let card_removal: kit.Value = match removal { .Some(v) => v, .None => .Null }
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("shop")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("items", items),
+        ("cards", kit.list(move cards)),
+        ("relics", kit.list(move relics)),
+        ("potions", kit.list(move potions)),
+        ("card_removal", card_removal),
+        ("player", copy_dict(shop.at("player"))),
+        ("can_proceed", get_or(shop, "can_proceed", kit.boolean(false))),
+        ("shop", shop),
+    ])
+}
+
+fn _normalize_card_select(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let card_select = copy_dict(raw_state.at("card_select"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("card_select")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("screen_type", card_select.at("screen_type")),
+        ("prompt", card_select.at("prompt")),
+        ("cards", copy_list(card_select.at("cards"))),
+        ("player", copy_dict(card_select.at("player"))),
+        ("preview_showing", get_or(card_select, "preview_showing", kit.boolean(false))),
+        ("can_skip", get_or(card_select, "can_skip", kit.boolean(false))),
+        ("can_confirm", get_or(card_select, "can_confirm", kit.boolean(false))),
+        ("can_cancel", get_or(card_select, "can_cancel", kit.boolean(false))),
+        ("card_select", card_select),
+    ])
+}
+
+fn _normalize_relic_select(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let relic_select = copy_dict(raw_state.at("relic_select"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("relic_select")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("prompt", relic_select.at("prompt")),
+        ("relics", copy_list(relic_select.at("relics"))),
+        ("player", copy_dict(relic_select.at("player"))),
+        ("can_skip", get_or(relic_select, "can_skip", kit.boolean(false))),
+        ("relic_select", relic_select),
+    ])
+}
+
+fn _normalize_treasure(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let treasure = copy_dict(raw_state.at("treasure"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("treasure")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("relics", copy_list(treasure.at("relics"))),
+        ("player", copy_dict(treasure.at("player"))),
+        ("can_proceed", get_or(treasure, "can_proceed", kit.boolean(false))),
+        ("message", treasure.at("message")),
+        ("treasure", treasure),
+    ])
+}
+
+fn _normalize_game_over(raw_state: kit.Value, context: kit.Value) -> kit.Value {
+    let game_over = copy_dict(raw_state.at("game_over"))
+    kit.dict([
+        ("type", kit.text("decision")),
+        ("decision", kit.text("game_over")),
+        ("context", context.clone()),
+        ("run", copy_dict(raw_state.at("run"))),
+        ("player", copy_dict(game_over.at("player"))),
+        ("screen_type", game_over.at("screen_type")),
+        ("can_return_to_main_menu", get_or(game_over, "can_return_to_main_menu", kit.boolean(false))),
+        ("can_continue", get_or(game_over, "can_continue", kit.boolean(false))),
+        ("can_view_run", get_or(game_over, "can_view_run", kit.boolean(false))),
+        ("options", copy_list(game_over.at("options"))),
+        ("game_over", game_over),
+    ])
+}
