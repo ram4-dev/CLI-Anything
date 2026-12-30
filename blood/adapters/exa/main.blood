@@ -839,34 +839,16 @@ fn plain_outcome(data: kit.Value) -> kit.Outcome {
     }
 }
 
-/// `_handle_errors` of the Python harness: Click's `echo` gives exit 1 on a closed stderr pipe there, so the write
-/// runs here and a failed write decides the code.
-fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
-    if e.kind == "Aborted" { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
-    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
-    if js {
-        let line = "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n"
-        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
-        return kit.Outcome.Done { code: 1 }
-    }
-    let line = plain_error_line(e)
-    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
-    kit.Outcome.Done { code: 1 }
-}
-
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    let result = try { run(inv, js)? } catch {
-        e => error_outcome(e, js),
-    }
-    .Ok(result)
+    try { .Ok(run(inv, js)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
-            kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+            kit.start(SPEC, kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "RuntimeError")], error: "Error", unknown_error: "Error: Unexpected error", json_type: false, stderr_broken_pipe: 1 }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
         }
     }
 }

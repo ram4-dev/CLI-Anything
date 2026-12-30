@@ -29,6 +29,10 @@ pub struct Naming {
     unknown_error: str = "Unexpected error",
     /// An unknown class prints as Python's uncaught exception: `Traceback (most recent call last):` and its name.
     traceback: bool = false,
+    /// Whether a JSON error carries `"type"` beside `"error"`.
+    json_type: bool = true,
+    /// Exit code when writing to stderr fails with a closed pipe (120, or 1 for harnesses that catch it).
+    stderr_broken_pipe: u8 = 120,
 }
 
 /// The immediate base class of a Python exception, as CPython 3.12 has it: the builtins, plus the `json`,
@@ -85,7 +89,10 @@ pub fn python_class(kind: str) -> str {
 pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
     let (kind, known) = Naming.label(n, e.kind)
     if !known && n.traceback { return crash_lines(e) }
-    if js { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
+    if js {
+        if n.json_type { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
+        return ("${dumps(dict([("error", text(e.message))]))}\n", "")
+    }
     let prefix = if known { n.error.clone() } else { n.unknown_error.clone() }
     ("", "$prefix: ${e.message}\n")
 }
@@ -130,12 +137,12 @@ fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sy
     match write_echo_watched(1, e.out, ctrl_fd) {
         .Ok => (),
         .Aborted => return write_aborted(),
-        .Failed { code } => return code,
+        .Failed { code, .. } => return code,
     }
     match write_echo_watched(2, e.err, ctrl_fd) {
         .Ok => (),
         .Aborted => return write_aborted(),
-        .Failed { code } => return code,
+        .Failed { code, .. } => return code,
     }
     if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
     e.code
@@ -147,17 +154,17 @@ fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std
             match write_echo_watched(1, out, ctrl_fd) {
                 .Ok => (),
                 .Aborted => return write_aborted(),
-                .Failed { code } => return code,
+                .Failed { code, .. } => return code,
             }
             match write_watched(1, raw, ctrl_fd) {
                 .Ok => (),
                 .Aborted => return write_aborted(),
-                .Failed { code } => return code,
+                .Failed { code, .. } => return code,
             }
             match write_echo_watched(2, err, ctrl_fd) {
                 .Ok => (),
                 .Aborted => return write_aborted(),
-                .Failed { code } => return code,
+                .Failed { code, .. } => return code,
             }
             if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
             code
@@ -171,12 +178,12 @@ fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { 
     match write_echo_watched(1, out, ctrl_fd) {
         .Ok => (),
         .Aborted => return write_aborted(),
-        .Failed { code } => return code,
+        .Failed { code, .. } => return code,
     }
     match write_echo_watched(2, err, ctrl_fd) {
         .Ok => (),
         .Aborted => return write_aborted(),
-        .Failed { code } => return code,
+        .Failed { code, broken_pipe } => return if broken_pipe { n.stderr_broken_pipe } else { code },
     }
     if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
     1

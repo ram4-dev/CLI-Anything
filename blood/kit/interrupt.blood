@@ -3,7 +3,7 @@
 namespace kit
 
 /// What writing one stream left: done, cut by Ctrl-C, or the exit code of a failed write.
-pub enum Written { Ok, Aborted, Failed { code: u8 } }
+pub enum Written { Ok, Aborted, Failed { code: u8, broken_pipe: bool = false } }
 
 /// The failure a command reports when Ctrl-C cut it; kit.start prints it as Click's `\nAborted!\n` and exit 1.
 pub fn aborted() -> Fail { Fail { kind: "Aborted", message: "" } }
@@ -71,13 +71,13 @@ pub fn write_step(fd: i32) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-fn write_chunk(fd: i32, bytes: [u8]) -> Option<u8> needs { std.sys.Stdio } {
+fn write_chunk(fd: i32, bytes: [u8]) -> Option<(u8, bool)> needs { std.sys.Stdio } {
     let failed: Option<std.sys.IoError> = try {
         if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bytes)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
         .None
     } catch { e => .Some(e) }
     match failed {
-        .Some(e) => .Some(write_code(e.kind, fd != 1)),
+        .Some(e) => .Some((write_code(e.kind, fd != 1), e.kind is .BrokenPipe)),
         .None => .None,
     }
 }
@@ -87,7 +87,7 @@ fn write_chunk(fd: i32, bytes: [u8]) -> Option<u8> needs { std.sys.Stdio } {
 pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if text.is_empty() { return .Ok }
     if ctrl_fd < 0 {
-        return match write_chunk(fd, text) { .Some(code) => .Failed { code }, .None => .Ok }
+        return match write_chunk(fd, text) { .Some((code, b)) => .Failed { code, broken_pipe: b }, .None => .Ok }
     }
     if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
     let p = std.sys.Poll.open() catch { _ => return .Failed { code: 120 } }
@@ -116,7 +116,7 @@ pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sy
             let _ = n
             let end = if at + step < bs.len { at + step } else { bs.len }
             match write_chunk(fd, bs[at..end]) {
-                .Some(code) => return .Failed { code },
+                .Some((code, b)) => return .Failed { code, broken_pipe: b },
                 .None => { at = end },
             }
         }
@@ -141,7 +141,7 @@ pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sy
         if writable {
             let end = if at + step < bs.len { at + step } else { bs.len }
             match write_chunk(fd, bs[at..end]) {
-                .Some(code) => return .Failed { code },
+                .Some((code, b)) => return .Failed { code, broken_pipe: b },
                 .None => { at = end },
             }
         }
@@ -160,7 +160,7 @@ fn write_unpolled(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.S
         if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
         let end = if at + step < bs.len { at + step } else { bs.len }
         match write_chunk(fd, bs[at..end]) {
-            .Some(code) => return .Failed { code },
+            .Some((code, b)) => return .Failed { code, broken_pipe: b },
             .None => { at = end },
         }
     }

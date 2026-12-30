@@ -156,6 +156,9 @@ test "a failed write to stderr exits 120, for a full disk and for a closed pipe 
         assert err_code == 120
         let echo_kind = try { echo_err("x")?; "" } catch { std.sys.IoError { kind, .. } => if kind is .BrokenPipe { "pipe" } else { "other" } }
         assert echo_kind == "pipe"
+        let caught = Naming { json_flag: "use_json", stderr_broken_pipe: 1 }
+        let caught_code = start(SPEC_S, caught, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => { let _ = inv; let _ = js; .Err(value_error("mal")) } })
+        assert caught_code == 1
     }
     // A failed write from an error reported as JSON (stdout) is 120 on a full disk, 1 on a closed pipe.
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemProcess, std.sys.ProcSys } {
@@ -181,4 +184,8 @@ test "a kept or renamed class covers its Python subclasses, as except does" {
     assert Naming.label(Naming { json_flag: "j", keep: ["Exception"] }, "KeyError") == ("KeyError", true)
     assert Naming.label(Naming { json_flag: "j" }, "FileNotFoundError") == ("unexpected", false)
     assert Naming.label(Naming { json_flag: "j", traceback: true }, "KeyError") == ("unexpected", false)
+    let bare = Naming { json_flag: "j", json_type: false, error: "Error", unknown_error: "Error: Unexpected error", renames: [("RuntimeError", "RuntimeError")] }
+    assert error_lines(bare, Fail { kind: "RuntimeError", message: "x" }, true) == ("{\"error\": \"x\"}\n", "")
+    assert error_lines(bare, Fail { kind: "RuntimeError", message: "x" }, false) == ("", "Error: x\n")
+    assert error_lines(bare, Fail { kind: "ValueError", message: "x" }, false) == ("", "Error: Unexpected error: x\n")
 }
