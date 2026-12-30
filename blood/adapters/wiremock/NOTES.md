@@ -9,7 +9,8 @@ All 25 commands and options are ported (no interactive mode exists in this harne
 |---|---|---|
 | `WIREMOCK_HOST`, `WIREMOCK_PORT`, `WIREMOCK_SCHEME`, `WIREMOCK_USER`, `WIREMOCK_PASSWORD` or `WIREMOCK_JSON` set to bytes that aren't UTF-8 | not compared | refuses with `✗ Environment variable NAME is not valid UTF-8` (JSON: `{"status": "error", "message": ...}`) and exit 1, before any request. A CLI option still overrides that variable |
 | A stub id or scenario name in a path (`stub get`, `stub delete`, `scenario set`) with `/`, `?`, `#`, `%`, `.` or `..` | — | ids are escaped as one path segment |
-| An argument whose bytes aren't UTF-8 | not compared | refuses with `✗ Argument is not valid UTF-8` (JSON: `{"status": "error", "message": ...}`) and exit 1, before any request |
+| `stub import FILE` or `stub create @FILE` whose file name isn't UTF-8 | opens the file (`non-UTF-8 file paths` compares success) | opens the file from the raw bytes with the same output |
+| Any other argument whose bytes aren't UTF-8 | decodes it with `surrogateescape`; `non-UTF-8 arguments` compares the difference | refuses with `✗ Argument is not valid UTF-8` (JSON: `{"status": "error", "message": ...}`) and exit 1, before any request |
 | `--describe` | `No such option: --describe`, exit 2 | prints its own description as JSON, exit 0 (as every Blood port) |
 | `[link=URL]` markup in a terminal | OSC 8 link with a random numeric id (`getrandbits(24)`) | OSC 8 link with id `1`; same URL, text and styles. Parity masks only the link's `\x1b]8;id=\d+;` on both sides |
 
@@ -74,8 +75,8 @@ with `FORCE_COLOR=1` is in `column env odd`. The links' random ids are masked on
 - `stub import` reads the response as JSON. WireMock 3.9.1 answers `/__admin/mappings/import` with an empty body:
   the stubs are imported and then both Python and Blood fail with `Expecting value: line 1 column 1 (char 0)`
   (checked on the real server, both sides).
-- `stub create` accepts `@file` with strict UTF-8; `stub import` and the `@file` path normalize line endings as Python
-  text mode does, and missing files give Python's `FileNotFoundError` message.
+- `stub create` accepts `@file` with strict UTF-8; `stub import` and the `@file` path normalize line endings as Python text mode does, and missing files give Python's `FileNotFoundError` message. Both open the file from the argument's raw bytes when its name isn't UTF-8.
+- With a dict as stub id in `stub get`, Python 3.12 says `slice(None, 8, None)`; Blood says `unhashable type: 'slice'`.
 - `request find` and `request count` take a JSON string only (no `@file`), as in Python.
 
 ## Shared kit and net
@@ -100,28 +101,20 @@ and emits Click's exit-2 boolean error, matching Python. The shared parser also 
 
 Other shared `net` and `kit` differences noted by the review, not changed here:
 
-- The status phrase of a server error is not used: Blood prints its own `Internal Server Error` for a 500 where the
-  server (Jetty) says `Server Error`.
+- The server's reason phrase is not used: Blood takes it from its own status table for 4xx and 5xx (418 becomes `I'm a Teapot`; on Jetty 400, 404 and 422 coincide, 500 becomes `Internal Server Error` where Jetty says `Server Error`).
 - `http_proxy`, `HTTP_PROXY` and `ALL_PROXY` are ignored: the port always connects directly and sends no proxy
   credentials.
 - `~/.netrc` is not read: the port sends Basic auth only from `--user`/`--password` or their environment variables.
-- Error texts differ from Python for `--port 0` (port 0 is used as written, not 80), `--host 127.1` (not accepted as
-  a shorthand), hosts with space, newline or IDN, and for truncated, malformed chunked or broken gzip responses.
+- Error texts differ from Python for `--port 0` (port 0 is used as written, not 80), `--port 80800`, `--port -1` and `--host localhost:8080` (`invalid URL: bad port` where Python says `Failed to parse: …`), `--host 127.1` (not accepted as a shorthand), hosts with space, newline or IDN, and for truncated, malformed chunked or broken gzip responses. A failed redirect to https names the original host and port.
+- A 60,000-level JSON argument or response crashes Blood with SIGSEGV in the shared `kit.loads`; Python gives its recursion error. A lone `\ud800` typed by the user reaches the server as U+FFFD. A UTF-16 or latin-1 response body without `Content-Type` is decoded differently. With forced color and at most 15 columns, Blood bolds empty header cells and Python does not (rich tables are unchanged).
 - A Basic password outside latin-1 such as `pa€` is refused with a different error message.
 - Lone surrogates in JSON output become U+FFFD with `--json`.
 - `ß` and `ﬀ` are not expanded by upper-case (see Defects kept).
 
 ## Ctrl-C, files and write failures
 
-- Ctrl-C in every command, including while waiting at the `shutdown` prompt, during `status`, during
-  `shutdown --yes` and while writing a table or a large JSON to a full pipe, prints `\nAborted!\n` on stderr and exits 1,
-  matching Click in Python, plain and `--json`. At the confirmation prompt it prints `Aborted!\n` without the leading
-  newline, as Click's `confirmation_option` does, and exits 1 without waiting for a line. Requests run on a worker with
-  a signal watcher; the prompt reads with `StdinLineReader` one line at a time and shows the question before reading;
-  output goes in chunks only when `Poll` says the stream is writable, watching SIGINT. With SIGINT already ignored by
-  the parent, neither cuts the request: both wait for the delayed answer and exit 0. Implementation and cases:
-  `2689f0e6e82890738f1127337969a187e71e0f06` and `2a2720f254e661adedd5b09b7dc1d654fcf0327f`; parity cases
-  `shutdown prompt`, `ctrl-c mid request`, `ctrl-c status and shutdown`, `ctrl-c while printing`.
+- Ctrl-C while waiting at the `shutdown` prompt, during `status`, during `shutdown --yes` and while writing a table or a large JSON to a full pipe prints `\nAborted!\n` on stderr and exits 1, matching Click in Python, plain and `--json`. At the confirmation prompt it prints `Aborted!\n` without the leading newline, as Click's `confirmation_option` does, and exits 1 without waiting for a line.
+- Requests run on a worker with a signal watcher. The prompt reads only bytes poll says are available, keeps later lines for the next prompt and checks SIGINT on every poll, after each read and before sending the request. Output goes in chunks only when `Poll` says the stream is writable, watching SIGINT. With SIGINT already ignored by the parent, neither cuts the request: both wait for the delayed answer and exit 0. Parity cases: `shutdown prompt`, `shutdown prompt interrupted` (pipe with a partial line, line completed after Ctrl-C, an open FIFO, and pty `y`, Ctrl-D, Ctrl-C), `ctrl-c mid request`, `ctrl-c status and shutdown`, `ctrl-c while printing`.
 - Exception: while `stub create @FILE` or `stub import FILE` waits for a FIFO or another blocking file read to produce bytes, Ctrl-C kills Blood with signal 2 and no message; no request is sent. Python prints `\nAborted!\n` and exits 1.
 - The harness writes no files of a person; it only reads `@file`/import files. No overwrite, symlink or read-only case
   applies.
@@ -136,27 +129,12 @@ Other shared `net` and `kit` differences noted by the review, not changed here:
 ## Tried on the real thing
 
 WireMock 3.9.1 standalone (`wiremock-standalone-3.9.1.jar`) with a portable Temurin JRE 21.0.13.1 in a temporary
-folder with its own `HOME` and root dir, against the Blood binary built from commit
-`1a4bf20b255b54df630c9631eb5938672326ebd2`: `status`, `settings get`/`version`, `stub quick/create/list/get` (with
-markup and emoji in a name, table output), `stub save/import/delete`, `request list/find/count/unmatched/reset` after
-traffic served by a real stub, `scenario list/set` on a stub with `scenarioName`, `record
-status/start/stop/snapshot`, `reset`, and `shutdown --yes` (normal 200 response and the server stopped).
+folder with its own `HOME` and root dir, against the Blood binary built from the commit of the initial port (before the review fixes): `status`, `settings get`/`version`, `stub quick/create/list/get` (with markup and emoji in a name, table output), `stub save/import/delete`, `request list/find/count/unmatched/reset` after traffic served by a real stub, `scenario list/set` on a stub with `scenarioName`, `record status/start/stop/snapshot`, `reset`, and `shutdown --yes` (normal 200 response and the server stopped).
 `stub import` on real WireMock returns an empty body and both sides then report the JSON decode error noted above.
 
 Not tried on the real thing: admin Basic auth (only the stand-in checks the `Authorization` header and that
-credentials are not printed), WireMock TLS, and the 30 s timeout. The review's fixes (path-segment escaping, rich
-license headers, emoji skipping, Ctrl-C prompt/status/printing, link mask, non-finite JSON, big integers and
-non-UTF-8 arguments) were checked against the stand-in and in pty/pipe runs, not retried on WireMock 3.9.1. On macOS
-`verify.sh` was not run here.
+credentials are not printed), WireMock TLS, and the 30 s timeout. The earlier review's fixes (path-segment escaping, rich license headers, emoji skipping, Ctrl-C prompt/status/printing, link mask, non-finite JSON, big integers and non-UTF-8 arguments) were checked against the stand-in and in pty/pipe runs, not retried on WireMock 3.9.1. The same holds for this round's confirmation, whitespace `WIREMOCK_JSON` and non-UTF-8 file path fixes: checked against the stand-in and pty/pipe/FIFO runs on the final commit of the PR; the file-read Ctrl-C exception is noted above, not fixed. On macOS `verify.sh` was not run here.
 
 ## Commits of the checks
 
-The port, stand-in, environment-byte / Ctrl-C / prompt checks, rich tables (plain and pty) and the real server run
-were at `1a4bf20b255b54df630c9631eb5938672326ebd2`. The review fixes and their cases were added in
-`2689f0e6e82890738f1127337969a187e71e0f06` (shutdown prompt),
-`1f952e6f2e237707bd0918328b2af233fb371777` (ids in paths, raw request paths),
-`b508cf8f3e2cd1e59d53ecb14f938ab3269bd966` (rich license),
-`2a2720f254e661adedd5b09b7dc1d654fcf0327f` (emoji and Ctrl-C),
-`450dfa6e1c94776ec365074679bbd73fbbbaa08a` (link mask and environment note),
-`889ce44b46040d79760962780c853166ee8dd665` (non-finite JSON, big integers, non-UTF-8 arguments).
-The final `verify.sh wiremock` runs on the notes commit that follows.
+The port, stand-in, environment-byte / Ctrl-C / prompt checks, rich tables (plain and pty) and the real server run were done before the review fixes, at the state of the initial port. Review fixes and cases were added in separate commits: shutdown prompt, ids in paths, rich license, emoji and Ctrl-C, link mask and environment note, non-finite JSON, big integers and non-UTF-8 arguments; then this round's confirmation, whitespace `WIREMOCK_JSON`, non-UTF-8 file paths, notes and the file-read Ctrl-C exception note. The final `verify.sh wiremock` runs on the final commit.
