@@ -148,7 +148,10 @@ fn py_hex(s: str) -> Option<Vec<u8>> {
     while i < s.len() {
         let b = s.byte(i)
         i += 1
-        if b == 32 || (b >= 9 && b <= 13) { continue }
+        if b == 32 || (b >= 9 && b <= 13) {
+            if hi >= 0 { return .None }
+            continue
+        }
         if b >= 0x80 { return .None }
         let v = hex_digit(b)
         if v < 0 { return .None }
@@ -228,29 +231,37 @@ fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, s
     ])
     let base = api_base()?
     let tts_path = if base_override_present() { "/v1/t2a_v2" } else { "/t2a_v2" }
-    let audio: Vec<u8> = []
-    let api_error: Option<str> = .None
-    let cb_fail: Option<kit.Fail> = .None
-    let reply = match stream_post("$base$tts_path", api_key, body, 120000, { line =>
-        if api_error is .Some(_) || cb_fail is .Some(_) { return false }
-        if !line.starts_with("data:") { return true }
-        let json_str = kit.strip(line[5..line.len()].clone())
-        if json_str.is_empty() || json_str == "[DONE]" { return true }
-        let piece = parse_tts_line(json_str) catch { f => { cb_fail = .Some(f); return false } }
-        match piece {
-            TtsPiece.Skip => {},
-            TtsPiece.Audio { bytes } => { for b in bytes { audio.push(b) } },
-            TtsPiece.ApiError { message } => { api_error = .Some(message.clone()); return false },
-        }
-        true
-    }) {
+    let reply = match post_json("$base$tts_path", api_key, body, 120000) {
         HttpResult.Aborted => fail abort_fail(),
-        HttpResult.Failed { error } => fail kit.runtime_error("MiniMax TTS error: ${request_detail(error)}"),
+        HttpResult.Failed { error } => match error {
+            net.Error.Other { detail } => if detail == "connection closed before the response ended" || detail == "malformed response: unexpected EOF before response body completed" {
+                fail kit.Fail { kind: "requests.exceptions.ChunkedEncodingError", message: "Response ended prematurely".clone() }
+            } else { fail kit.runtime_error("MiniMax TTS error: $detail") },
+            net.Error.Connect { detail } => fail kit.runtime_error("MiniMax TTS error: $detail"),
+            net.Error.Timeout => fail kit.runtime_error("MiniMax TTS error: timed out"),
+        },
         HttpResult.Reply { reply } => reply,
     }
     if reply.status >= 400u16 { fail kit.runtime_error("MiniMax TTS error: ${http_error_text(reply)}") }
-    if cb_fail is .Some(f) { fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() } }
-    if api_error is .Some(message) { fail kit.runtime_error("MiniMax TTS API error: $message") }
+    // Python splits the decoded body only on LF and never processes the trailing piece (a line without its LF).
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    let pieces = text.split("\n")
+    let audio: Vec<u8> = []
+    let n = pieces.len()
+    if n > 1u64 {
+        for i in 0..n - 1u64 {
+            let line = pieces[i].clone()
+            if !line.starts_with("data:") { continue }
+            let json_str = kit.strip(line[5..line.len()].clone())
+            if json_str.is_empty() || json_str == "[DONE]" { continue }
+            let piece = parse_tts_line(json_str)?
+            match piece {
+                TtsPiece.Skip => {},
+                TtsPiece.Audio { bytes } => { for b in bytes { audio.push(b) } },
+                TtsPiece.ApiError { message } => fail kit.runtime_error("MiniMax TTS API error: $message"),
+            }
+        }
+    }
     if !o.output_path.is_empty() { write_audio_output(o.output_path, audio.clone())? }
     audio
 }

@@ -65,7 +65,10 @@ which Blood's unaudited TLS does not have. No real MiniMax endpoint was contacte
 - `chat`/`stream` save the user and assistant messages as two writes; a failure in the request saves nothing.
 - `tts` treats invalid hex chunks and invalid JSON events as skipped, does not stop at `data: [DONE]` (it keeps
   parsing later events), checks `base_resp.status_code != 0` with Python equality (so `0.0` is fine, `"0"` is an
-  error), and turns a non-string `audio` into Python's `TypeError`.
+  error), and turns a non-string `audio` into Python's `TypeError`. It splits the decoded response only on LF and
+  drops the final piece without a trailing LF; whitespace inside a hex pair is invalid (whitespace between complete
+  bytes is ignored), and a body cut mid-response ends in the same uncaught `ChunkedEncodingError` as Python. The
+  response body is read whole before parsing, so valid UTF-8 split across server chunks decodes as one character.
 - Streaming uses `click.echo` semantics: plain output drops ANSI terminal codes that come with the chunks, while
   `--json` content (and the saved session) keeps them.
 - `config get ""` shows all configuration because the empty key is falsy; `api_key` is only shown as `***`.

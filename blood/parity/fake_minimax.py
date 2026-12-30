@@ -261,9 +261,40 @@ class H(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
             time.sleep(30)
+        if text == "tts-cut":
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            data = ("data: " + json.dumps({"base_resp": {"status_code": 0}, "data": {"audio": "6162"}}) + "\n\n").encode("utf-8")
+            try:
+                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         self.sse_start()
         def event(obj):
             self.sse("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n")
+        if text == "tts-no-newline":
+            event({"base_resp": {"status_code": 0}, "data": {"audio": "6162"}})
+            self.sse("data: " + json.dumps({"base_resp": {"status_code": 0}, "data": {"audio": "6364"}}, ensure_ascii=False))
+            return
+        if text == "tts-cr-only":
+            self.sse("data: " + json.dumps({"base_resp": {"status_code": 0}, "data": {"audio": "6162"}}, ensure_ascii=False) + "\r")
+            self.sse("data: " + json.dumps({"base_resp": {"status_code": 0}, "data": {"audio": "6364"}}, ensure_ascii=False) + "\r")
+            return
+        if text == "tts-trailing-error":
+            event({"base_resp": {"status_code": 0}, "data": {"audio": "6162"}})
+            self.sse("data: " + json.dumps({"base_resp": {"status_code": 1004, "status_msg": "falló ñ"}}, ensure_ascii=False))
+            return
+        if text == "tts-hex-space":
+            event({"base_resp": {"status_code": 0}, "data": {"audio": "6 162"}})
+            event({"base_resp": {"status_code": 0}, "data": {"audio": "6364"}})
+            self.sse("data: [DONE]\n\n")
+            return
         if text == "empty":
             event({"base_resp": {"status_code": 0}, "data": {"status": 2}})
             self.sse("data: [DONE]\n\n")
