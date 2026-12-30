@@ -1,7 +1,7 @@
 """A deterministic stand-in for AdGuardHome's REST API, so both implementations see the same answers.
 Control endpoints (not recorded, no auth): /_reset clears hits and mode, /_mode?k=v sets behavior,
 /_hits returns what was received (method, path, query, body, auth, cookie, content-type)."""
-import base64, http.server, json, sys, urllib.parse
+import base64, http.server, json, sys, time, urllib.parse
 
 MODE = {}
 HITS = []
@@ -69,8 +69,24 @@ class H(http.server.BaseHTTPRequestHandler):
             ans = {"method": self.command, "path": p, "query": u.query}
             if body is not None: ans["body"] = body
             return self.out(200, ans)
+        if resp == "big":
+            return self.out(200, {"data": "ñ" * 500000})
+        if resp == "delay_body":
+            part1 = b'{"version": "v0.107.0", "pad": "'
+            part2 = b'x' * 100 + b'"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(part1) + len(part2)))
+            self.end_headers()
+            try:
+                self.wfile.write(part1); self.wfile.flush()
+                time.sleep(float(MODE.get("seconds", "0.3")))
+                self.wfile.write(part2); self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if resp == "delay":
-            import time; time.sleep(float(MODE.get("seconds", "0.3")))
+            time.sleep(float(MODE.get("seconds", "0.3")))
         # Normal fixtures
         if self.command == "GET":
             if p == "/control/status":

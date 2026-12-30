@@ -1,6 +1,6 @@
 """Every command against parity/fake_adguardhome.py. Control calls reset/mode the shared server, and the `sh`
 steps copy its hit log into the work folder (hits*.txt) so parity compares what each version sent."""
-import base64, json, os, pathlib, shlex, sys, urllib.parse, urllib.request
+import atexit, base64, json, os, pathlib, shlex, shutil, sys, urllib.parse, urllib.request
 from _server import start
 from _checks import interactive_not_ported, answers_describe
 from tmpdir import mkdtemp
@@ -220,30 +220,94 @@ CASES = [
 # Ctrl-C while a request is in flight: the shared server delays its answer, the wrapper gets SIGINT like a terminal.
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-adguardhome"
 BIN = pathlib.Path(mkdtemp("agh-ctrl-"))
+atexit.register(shutil.rmtree, BIN, True)
 RUN = BIN / "run-agh"
 RUN.write_text("#!/bin/sh\nif [ -n \"$PYTHONPATH\" ]; then\n  exec " + shlex.quote(sys.executable) + " -c \"import sys; sys.argv[0]='cli-anything-adguardhome'; from cli_anything.adguardhome.adguardhome_cli import main; main()\" \"$@\"\nelse\n  exec " + shlex.quote(str(BLOOD)) + " \"$@\"\nfi\n")
 RUN.chmod(0o755)
-CTRL_SRC = r"""import os, signal, subprocess, sys, time, urllib.request
+CTRL_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.request
 from pathlib import Path
 def default_sigint():
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN if __MODE__ == "ignored" else signal.SIG_DFL)
+mode = sys.argv[2]
 outname = sys.argv[1]
 args = __ARGS__
+U = __U__
+try: urllib.request.urlopen(U + "/_reset", timeout=1).read()
+except Exception: pass
 proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
-time.sleep(0.5)
-os.killpg(proc.pid, signal.SIGINT)
+deadline = time.time() + 10
+seen = False
+while time.time() < deadline:
+    try:
+        if json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()):
+            seen = True; break
+    except Exception: pass
+    time.sleep(0.02)
+time.sleep(0.2)
+t0 = time.time()
+if seen:
+    os.killpg(proc.pid, signal.SIGINT)
 try:
-    out, err = proc.communicate(timeout=10)
+    out, err = proc.communicate(timeout=5)
+    dt = time.time() - t0
 except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     out, err = proc.communicate()
     out += b"<TIMEOUT>"
-Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+    dt = None
+Path(outname).write_text(f"seen={seen}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\n")
 """
-for name, extra in (("plain", []), ("json", ["--json"])):
-    code = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", repr(extra + H + ["server", "status"]))
-    CASES.append((f"ctrl-c mid request {name}", [RESET, mode(respond="delay", seconds="1.5"),
-        ("write", f"ctrl-{name}.py", code), ("sh", shlex.quote(sys.executable) + f" ctrl-{name}.py out-{name}.txt")]))
+FULLPIPE_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.request
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+U = __U__
+args = __ARGS__
+try: urllib.request.urlopen(U + "/_reset", timeout=1).read()
+except Exception: pass
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 10
+seen = False
+while time.time() < deadline:
+    try:
+        if json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()):
+            seen = True; break
+    except Exception: pass
+    time.sleep(0.02)
+time.sleep(0.5)
+t0 = time.time()
+if seen:
+    os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+    dt = time.time() - t0
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    err += b"<TIMEOUT>"
+    dt = None
+Path("fullpipe.txt").write_text(f"seen={seen}\nrc={proc.returncode}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\nnonempty={bool(out)}\n")
+"""
+args_main = repr(H + ["server", "status"])
+ctrl_plain = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", args_main).replace("__U__", repr(U)).replace("__MODE__", '"plain"')
+ctrl_json = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", repr(["--json", *H, "server", "status"])).replace("__U__", repr(U)).replace("__MODE__", '"json"')
+ctrl_body = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", args_main).replace("__U__", repr(U)).replace("__MODE__", '"body"')
+ctrl_ignored = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", args_main).replace("__U__", repr(U)).replace("__MODE__", '"ignored"')
+fullpipe = FULLPIPE_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", repr(["--json", *H, "server", "status"])).replace("__U__", repr(U))
+CASES.append(("ctrl-c aborts slow responses at once", [RESET, mode(respond="delay", seconds="4"),
+    ("write", "ctrl-plain.py", ctrl_plain),
+    ("write", "ctrl-json.py", ctrl_json),
+    ("write", "ctrl-body.py", ctrl_body),
+    ("sh", shlex.quote(sys.executable) + " ctrl-plain.py out-plain.txt plain"),
+    ("sh", shlex.quote(sys.executable) + " ctrl-json.py out-json.txt json"),
+    mode(respond="delay_body", seconds="4"),
+    ("sh", shlex.quote(sys.executable) + " ctrl-body.py out-body.txt body")]))
+CASES.append(("ctrl-c already ignored at start does not abort", [RESET, mode(respond="delay", seconds="1"),
+    ("write", "ctrl-ignored.py", ctrl_ignored),
+    ("sh", shlex.quote(sys.executable) + " ctrl-ignored.py out-ignored.txt ignored")]))
+CASES.append(("ctrl-c with stdout blocked on a full pipe", [RESET, mode(respond="big"),
+    ("write", "fullpipe.py", fullpipe),
+    ("sh", shlex.quote(sys.executable) + " fullpipe.py")]))
 
 # New config files are created 0600.
 def config_mode(python, blood):
