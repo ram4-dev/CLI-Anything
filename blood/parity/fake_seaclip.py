@@ -4,12 +4,13 @@ Paths start with an optional mode segment: /err500/api/issues, /badjson/health, 
 Without a mode they behave as the normal stateful backend. /__reset clears the state."""
 import http.server, json, sys, time, urllib.parse
 
-STATE = {"issues": {}, "next_issue": 1, "schedules": {}, "next_schedule": 1, "pipelines": {}}
+STATE = {"issues": {}, "next_issue": 1, "schedules": {}, "next_schedule": 1, "pipelines": {}, "slow_received": 0}
 
 def reset():
     STATE["issues"] = {}; STATE["next_issue"] = 1
     STATE["schedules"] = {}; STATE["next_schedule"] = 1
     STATE["pipelines"] = {}
+    STATE["slow_received"] = 0
 
 MODES = {"err500", "status404", "badjson", "badjson2", "emptyjson", "healthlist", "badtype",
          "baditem", "echo", "echobody", "creatednoid", "pipemissing", "pipestring", "slowness",
@@ -54,7 +55,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if mode == "slowness":
             time.sleep(0.12)
         if mode == "slow":
-            time.sleep(1.0)
+            STATE["slow_received"] += 1
+            time.sleep(1.2)
         if mode == "err500":
             return self.send_body(500, "boom", "text/plain", raw=True)
         if mode == "status404":

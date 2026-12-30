@@ -80,18 +80,37 @@ with open(out_file, "wb") as f:
     f.write(b"rc=%d\n" % rc + b"".join(chunks) + b"\n--err--\n" + err)
 """
 
-# Sends SIGINT while the CLI waits for a 1 s response, with the disposition it inherits from its parent.
-CTRL_SRC = r"""import os, signal, subprocess, sys, time
+# Sends SIGINT once the server reports it received the slow request, with the disposition inherited from the parent.
+CTRL_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
-out_file, mode = sys.argv[1], sys.argv[2]
+out_file, mode, url = sys.argv[1], sys.argv[2], sys.argv[3]
 def pre():
     if mode == "ignore":
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     else:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-args = ["./run-cli.sh", "--url", sys.argv[3], *sys.argv[4:]]
+parsed = urllib.parse.urlsplit(url)
+state_url = f"{parsed.scheme}://{parsed.netloc}/__state"
+def slow_count():
+    with urllib.request.urlopen(state_url, timeout=2) as r:
+        return json.loads(r.read().decode("utf-8")).get("slow_received", 0)
+before = slow_count()
+args = ["./run-cli.sh", "--url", url, *sys.argv[4:]]
 proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=pre)
-time.sleep(0.3)
+deadline = time.time() + 15
+seen = False
+while time.time() < deadline:
+    if slow_count() > before:
+        seen = True
+        break
+    if proc.poll() is not None:
+        break
+    time.sleep(0.01)
+if not seen:
+    proc.kill()
+    out, err = proc.communicate()
+    Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + "saw_slow=False\n")
+    raise SystemExit("the slow request never reached the server")
 t0 = time.time()
 os.kill(proc.pid, signal.SIGINT)
 try:
@@ -101,7 +120,7 @@ except subprocess.TimeoutExpired:
     proc.kill()
     out, err = proc.communicate()
     dt = None
-Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + f"aborted_fast={dt is not None and dt < 0.7}\n")
+Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + f"aborted_fast={dt is not None and dt < 0.7}\n" + "saw_slow=True\n")
 """
 
 GROUPS = [
