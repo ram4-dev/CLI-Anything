@@ -6,7 +6,7 @@
 |---|---|---|
 | no arguments or `repl` | prints the placeholder banner (two lines, exit 0) | refuses like every port (`kit.no_repl`, exit 2); there is no `repl` command (the generated spec drops it); accepted in parity |
 | `--describe` | exit 2, `No such option: --describe` | answers Blood's own description, like every adapter; accepted in parity |
-| `HOME` unset, relative or not UTF-8 | uses the system user's home, the relative path, or surrogates decoded from the bytes | refuses with `RuntimeError` before opening the session; accepted in parity |
+| `HOME` unset, relative or not UTF-8 | uses the system user's home, the relative path, or surrogates decoded from the bytes | refuses with `RuntimeError` before opening the session, so the session never goes to a folder the person didn't name; accepted in parity |
 
 Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
 and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python

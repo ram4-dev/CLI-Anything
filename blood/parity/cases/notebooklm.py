@@ -703,9 +703,9 @@ DESCRIBE_COMMANDS = [
 ACCEPTED = {
     "interactive placeholder": ("Blood refuses the placeholder REPL and has no repl command", placeholder_not_ported("cli-anything-notebooklm")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-notebooklm", DESCRIBE_COMMANDS)),
-    "HOME unset does not read or write the current folder": ("Blood refuses without a home directory; Python uses the system user's home", home_check("unset", "HOME is not set and no home directory is available", "fake_home_session")),
-    "HOME relative does not read or write the current folder": ("Blood refuses a relative HOME; Python uses it under the work folder", home_check("relative", "HOME must be an absolute path", "rel_home_session")),
-    "HOME not UTF-8 does not read or write the current folder": ("Blood refuses a non-UTF-8 HOME; Python uses its bytes under the box", home_check("nonutf8", "HOME is not valid UTF-8", "nonutf_home_session")),
+    "HOME unset does not read or write the current folder": ("Blood refuses without a home directory, so the session never goes to a folder the person didn't name; Python uses the system user's home", home_check("unset", "HOME is not set and no home directory is available", "fake_home_session")),
+    "HOME relative does not read or write the current folder": ("Blood refuses a relative HOME, so the session never goes to a folder the person didn't name; Python uses it under the work folder", home_check("relative", "HOME must be an absolute path", "rel_home_session")),
+    "HOME not UTF-8 does not read or write the current folder": ("Blood refuses a non-UTF-8 HOME, so the session never goes to a folder the person didn't name; Python uses its bytes under the box", home_check("nonutf8", "HOME is not valid UTF-8", "nonutf_home_session")),
 }
 
 OK = pathlib.Path(mkdtemp("fake-notebooklm-ok-"))
