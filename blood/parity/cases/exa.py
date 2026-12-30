@@ -62,6 +62,18 @@ except subprocess.TimeoutExpired:
     dt = None
 Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\n")
 """.replace("__RUN__", repr(str(RUN)))
+ORDER = r'''import os, subprocess, sys
+cases = [("warn", ["search", "warn"], None), ("json", ["--json", "search", "warn"], None),
+    ("err", ["search", "warn_noresults"], None), ("errjson", ["--json", "search", "warn_noresults"], None),
+    ("status", ["server", "status"], {"EXA_API_KEY": "warnkey"}),
+    ("statuserr", ["server", "status"], {"EXA_API_KEY": "warnerrkey"})]
+text = ""
+for name, args, extra in cases:
+    env = dict(os.environ, **(extra or {}))
+    p = subprocess.run([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    text += f"---{name} rc={p.returncode}\n" + p.stdout.decode("utf8", "replace")
+open("order.txt", "w").write(text)
+'''.replace("__RUN__", repr(str(RUN)))
 ENV = {"EXA_API_KEY": "testkey", "EXA_BASE_URL": BASE}
 MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\.py:51): ExaWarning: )", "")]
 both = lambda *a: [list(a), ["--json", *a]]
@@ -110,9 +122,14 @@ CASES = [
     ("http and body errors", [step for q in ("http500", "http401", "badjson", "longbad", "emptybody", "spaces", "noresults",
         "nullresults", "strresults", "intresults", "bigresults", "resultnum", "badcost", "nullcost") for step in both("search", q)]
         + [step for u in ("http500", "badjson", "emptybody", "noresults", "resultnum") for step in both("contents", u)]),
-    ("search warnings", [step for q in ("warn", "warn2", "warnbad", "warnobj", "warnitem") for step in both("search", q)]
+    ("search warnings", [step for q in ("warn", "warn2", "warnbad", "warnobj", "warnitem", "warnansi", "warn_noresults") for step in both("search", q)]
         + both("contents", "warn")),
-    ("server status warnings", [("env", {"EXA_API_KEY": "warnkey"}), *both("server", "status")]),
+    ("server status warnings", [("env", {"EXA_API_KEY": "warnkey"}), *both("server", "status"),
+        ("env", {"EXA_API_KEY": "warnerrkey"}), *both("server", "status")]),
+    ("warnings before results and errors, raw", [
+        ("write", "order.py", ORDER),
+        ("sh", f'"{sys.executable}" order.py'),
+    ]),
     ("non-utf8 api key", [("env", {"EXA_API_KEY": "key\udcff"}), *both("search", "q"), *both("server", "status")]),
     ("non-utf8 base url stays on the configured server", [
         ("env", {"EXA_BASE_URL": BASE + "/\udcff"}), *both("search", "q"), *both("contents", "https://x"),

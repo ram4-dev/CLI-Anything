@@ -563,6 +563,17 @@ fn body_warnings(data: kit.Value, file: str, line: u64, source: str) -> str {
     out
 }
 
+/// Writes warnings to stderr as Python's warnings module does, raw (terminal codes kept, no SIGPIPE death).
+/// Returns 0 when written, or the write failure's exit code.
+fn emit_warnings(s: str) -> u8 needs { std.sys.Stdio } {
+    if s.is_empty() { return 0 }
+    let code: u8 = 0
+    try { std.sys.Stdio.write_err_bytes_no_sigpipe(s)? } catch {
+        std.sys.IoError { kind, .. } => { code = kit.write_code(kind, true) },
+    }
+    code
+}
+
 fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(move w)
 }
@@ -720,7 +731,7 @@ fn out_value(v: kit.Value, js: bool) -> str {
 }
 
 /// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
-fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     let ok = false
     let message = ""
     let warnings = ""
@@ -752,6 +763,8 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
         try {
             let raw = api(base, trimmed, "/search", body)?
             warnings = body_warnings(raw, "cli_anything/exa/utils/exa_backend.py", 51u64, "client.search(\"test\", num_results=1)")
+            let wcode = emit_warnings(warnings.clone())
+            if wcode != 0 { return kit.Outcome.Done { code: wcode } }
             let _ = response_to_dict(raw, false)?
             ok = true
             message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
@@ -765,10 +778,10 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
     }
     if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
-    kit.Outcome.Done { out: out_value(result, js), err: warnings, code: if ok { 0 } else { 1 } }
+    kit.Outcome.Done { out: out_value(result, js), code: if ok { 0 } else { 1 } }
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     match inv.path {
         "server status" => status(inv, js),
         "search" => {
@@ -776,8 +789,10 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let base = base_url()
             let raw = api(base, key, "/search", search_body(inv))?
             let warnings = body_warnings(raw, "cli_anything/exa/core/search.py", 58u64, "response = client.search(query, **kwargs)")
+            let wcode = emit_warnings(warnings)
+            if wcode != 0 { return kit.Outcome.Done { code: wcode } }
             let data = response_to_dict(raw, false)?
-            kit.Outcome.Done { out: out_value(data, js), err: warnings }
+            kit.Outcome.Done { out: out_value(data, js) }
         },
         "contents" => {
             let key = api_key()?

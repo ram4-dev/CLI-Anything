@@ -126,6 +126,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {"error": "bad key"})
         if headers.get("x-api-key") == "warnkey":
             return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
+        if headers.get("x-api-key") == "warnerrkey":
+            return self.reply(200, {"warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
         if headers.get("x-api-key") == "topkey":
             return self.reply(200, [])
         if self.path.startswith("/bad/"):
@@ -182,6 +184,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if special == "warnbad": return self.reply(200, {"results": [], "warnings": "abc"})
         if special == "warnobj": return self.reply(200, {"results": [], "warnings": {"code": "A", "path": "/a", "message": "x"}})
         if special == "warnitem": return self.reply(200, {"results": [], "warnings": [1, None, {"code": "A", "path": "/a", "message": "x"}]})
+        if special == "warnansi": return self.reply(200, {"results": [], "warnings": [{"code": "A", "path": "/a", "message": "C\x1b[2Jrest"}]})
+        if special == "warn_noresults": return self.reply(200, {"warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
         if special == "toplist": return self.reply(200, [])
         if special == "topstr": return self.reply(200, "hi")
         if special == "topnull": return self.reply(200, None)
