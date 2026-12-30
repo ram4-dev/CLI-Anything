@@ -576,6 +576,11 @@ def env_for(pathdir, tag, secs="1.6"):
     env["SLOW_SECS"] = secs
     return env
 
+def default_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
 def read_pid(name, deadline=5):
     end = time.time() + deadline
     while time.time() < end:
@@ -613,7 +618,7 @@ def run_matrix():
             gate = f"gate-{tag}"
             env = env_for(SLOW, tag)
             env["SLOW_GATE"] = gate
-            proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+            proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_signals)
             ppid = read_pid(f"p-{tag}")
             cpid = read_pid(f"c-{tag}")
             time.sleep(0.2)
@@ -666,7 +671,7 @@ def run_sigkill():
     gate = "gate-kill"
     env = env_for(SLOW, tag, "2.0")
     env["SLOW_GATE"] = gate
-    proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_signals)
     ppid = read_pid(f"p-{tag}"); cpid = read_pid(f"c-{tag}")
     time.sleep(0.2)
     os.kill(proc.pid, signal.SIGKILL)
