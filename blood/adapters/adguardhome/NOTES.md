@@ -6,7 +6,8 @@
 |---|---|---|
 | credentials embedded in `--host` (`user:pass@host`) | — | never appear in output or errors; the host is shown and reported without them |
 | `config save` with a new file | — | creates it 0600; an existing file keeps its permissions |
-| `config save` | — | replaces the file whole in its folder; a link, direct or chained, is resolved by the system and its destination is replaced whole with the link kept; falls back to truncating in place only for a hard link, a non-regular file or a folder that refuses a new file; a failed temporary write reports the error and keeps the original; refuses a read-only file or a folder with the same error |
+| `config save` | — | replaces the file whole in its folder: the temporary is created 0600, then its owner, group and then its mode are set by descriptor (`fchown` before `fchmod`), it is fsynced, and it is renamed over the target; a link, direct or chained, is resolved by the system and its destination is replaced whole with the link kept. For a hard link, a folder that refuses a new file or an owner/group that cannot be restored, a regular file is rewritten in place under `flock` without truncating first: grows the file to the new length with spaces, writes the new body padded with spaces in one call and truncates to the new length, so a cut leaves the old or new JSON and a failed write keeps the original. Refuses a read-only file or a folder with the same error; no temporary remains after success, error or SIGTERM; a SIGKILL before the rename can leave one temporary with the configuration inside and the file's mode (0600 until its `fchmod`) |
+| SIGTERM while `config save` writes | killed by SIGTERM with exit `-15`; a cut may leave the target truncated | removes its temporary and exits 143; the target stays the old or the new config whole |
 | server unreachable, closed, reset or answering garbage | the last line is requests' `ConnectionError` detail | the same `Cannot connect to AdGuardHome at ...` message; the last line is `net`'s detail (`Connection refused`, `connection closed before the response ended`, `malformed response: ...`, `connection lost: ...`); exit code 1 and the `--json` envelope are the same |
 | request times out | waiting for headers prints requests' bare `{HTTP|HTTPS}ConnectionPool(...): Read timed out. (read timeout=10)`; a body that stalls prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out.` | `net` does not tell the two phases apart: with https it prints the bare `HTTPSConnectionPool(...): Read timed out. (read timeout=10)`; with http it prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out. (read timeout=10)` (the detail keeps the suffix) |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
@@ -41,6 +42,8 @@ any further output. In every case it prints `\nAborted!\n` on stderr and exits 1
 chunks when poll says it is writable). When SIGINT was already ignored when the process started, it is not watched and
 the request runs to its answer.
 
+SIGTERM is watched only while the temporary config file exists: when it arrives the temporary is removed and the process exits 143; when SIGTERM was already ignored it stays ignored. A SIGTERM outside that window ends the process as the system does (no temporary exists then).
+
 The watcher opens in the adapter body, after `kit` parses the arguments and writes `--help` or a usage error. A Ctrl-C
 in that first instant, or while `kit` writes `--help` on a full stdout, ends the process with exit 130 and no `Aborted!`;
 covering that would need the watcher opened in `kit.start`. A signal arriving between the last check and closing the
@@ -61,6 +64,7 @@ still let that request start; no run stayed hung.
 
 - `config save` overwrites an existing config file, replacing unknown keys with the five it knows.
 - `--config` pointing to a link writes through it (the link stays and its target changes).
+- A SIGKILL during `config save` before the rename leaves the temporary `.NAME.blood-tmp-PID-N` in the config folder with the configuration (password included) and the file's mode (0600 until its `fchmod`, then the original mode); a later save does not remove it. `fsync` is called on the temporary before the rename and on the in-place file after its truncate, but the folder is not fsynced, so a power cut right after the rename can still lose the directory entry; power loss was not tried.
 - A config file that is not valid JSON or cannot be opened (the default path, or a directory) is silently ignored and defaults apply; an existing unreadable file given to `--config` is refused with Click's usage error before any request; a non-UTF-8 config file crashes. `--config` paths are used as the system resolves them: `~` is literal, `..` goes through links, and a dangling link is written through to its target. A path whose bytes are not UTF-8 is read and written under its exact bytes.
 - `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600).
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
@@ -73,9 +77,18 @@ still let that request start; no run stayed hung.
 Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
 answers, config files (load/save, links, hard links, self-links, read-only, folders, bad types, an unreadable `--config` and default file, non-UTF-8 `--config` and `HOME` bytes, `HOME` unset, invalid URLs), environment overrides (including non-UTF-8 bytes
 and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection, stalls a body past 10 s (plain and `--json`), times out waiting for headers over http and https, Ctrl-C during a delayed request, while config waits on a FIFO and the stand-in's hit log are covered
-against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
-(new 0600, existing 0600 kept), literal `~` and `..` through a link, a dangling link, a process substitution, direct and
-chained links replaced whole, a full disk with `ulimit -f` keeping the original, and a save cut by SIGKILL. Credentials in `--host` were checked across output and every error kind the stand-in produces. With `HOME` unset the port refuses before any request and works with `--config`. Raw local sockets were used to check the broken gzip, cut body, ftp redirect, 1xx status, custom reason phrase, overlong label, `127.1`/`0x7f.1`, non-UTF-8 username and 5000-level JSON answers listed above.
+against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked against `parity/fake_adguardhome.py` for file modes
+(new 0600, existing owner, group, mode and links kept), literal `~` and `..` through a link, a dangling link, a process
+substitution, direct and chained links replaced whole, a folder without search permission for `--config` matching
+Python's `PermissionError` with no request, a hard link and a protected folder with a full disk (`ulimit -f`) keeping
+the original, `fchown` before `fchmod` and `fsync` before the rename by syscall trace, a held `flock`, two processes
+at once on one hard link, and SIGKILL and SIGTERM at every syscall (Linux only; the distinct-group branch runs only
+where the user can use another group, and was skipped on the verify machine). No temporary remained after success,
+error or SIGTERM; a SIGKILL before the rename left one. The Ctrl-C cases set the server mode after the reset, require
+the process alive at the signal (reading one output byte for the full pipe) and wait for a blocked FIFO read on Linux;
+a copy built to ignore Ctrl-C failed every aborting Ctrl-C case (the already-ignored case passed it, as expected), and
+80 runs of the FIFO read were stable. Code and tests were checked at commit `b9d51ad`; this note is the only change
+after it. Credentials in `--host` were checked across output and every error kind the stand-in produces. With `HOME` unset the port refuses before any request and works with `--config`. Raw local sockets were used to check the broken gzip, cut body, ftp redirect, 1xx status, custom reason phrase, overlong label, `127.1`/`0x7f.1`, non-UTF-8 username and 5000-level JSON answers listed above.
 
 Also tried with the official AdGuardHome v1.0.3 Linux amd64 binary in a temporary folder on 127.0.0.1 (high web and DNS
 ports, configured through its install wizard, test credentials): both versions gave the same stdout, stderr and exit
