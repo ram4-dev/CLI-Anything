@@ -120,24 +120,32 @@ pub const MAX_TIMEOUT_MS: i64 = 2_147_483_647
 
 priv fn clamp_timeout(ms: i64) -> i64 { std.num.clamp(ms, 0, MAX_TIMEOUT_MS) }
 
+/// Follows symlinks, including a chain and the target of a dangling link, so the database, its
+/// `-wal`/`-shm`/`-journal` sidecars and the folder permission checks all use the real path as
+/// SQLite does. A link loop fails like SQLite with unable to open database file.
+priv fn resolve_open_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.resolve(path) catch { _ => fail Error { kind: "OperationalError", message: "unable to open database file" } }
+}
+
 /// Opens a read-only database, waiting up to `timeout_ms` for another writer to let go. A write
 /// transaction in another process holds a lock that `bsqlite` cannot open across, so the open is
 /// retried until the timeout, as CPython's sqlite3 waits for locks.
 pub fn open_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let timeout = clamp_timeout(timeout_ms)
+    let real_path = if path == ":memory:" { path.clone() } else { resolve_open_path(path.clone())? }
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
-        let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
-        let attempt = try bsqlite.Database.open(path)
+        let dir_lock = take_shared_dir_lock(real_path.clone(), timeout)?
+        let attempt = try bsqlite.Database.open(real_path)
         release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
+                break Db { inner, rw: false, timeout_ms: timeout, path: real_path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
             },
             .Err(e) => {
-                if !(e is .Busy) { fail open_failure(path, e, false) }
-                if wal_index_not_writable(path.clone()) { fail wal_readonly_error() }
+                if !(e is .Busy) { fail open_failure(real_path, e, false) }
+                if wal_index_not_writable(real_path.clone()) { fail wal_readonly_error() }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },
@@ -231,8 +239,16 @@ priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs 
 /// is not a writer another process holds, so it must not wait the busy timeout; a writable WAL
 /// database (or one with a live writable pair) that is busy keeps waiting as before.
 priv fn wal_index_not_writable(path: str) -> bool needs { std.sys.Fs } {
-    header_is_wal(path) && !existing_file_writable(path)
-        && !(existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm"))
+    if !header_is_wal(path) { return false }
+    let wal_path = "${path}-wal"
+    let shm_path = "${path}-shm"
+    let wal_ok = existing_file_writable(wal_path.clone())
+    let shm_ok = existing_file_writable(shm_path.clone())
+    if wal_ok && shm_ok { return false }
+    // A writable main file can create a missing pair, and a sidecar being created is writable
+    // already; only an existing sidecar that cannot be opened for writing is stuck.
+    if !existing_file_writable(path.clone()) { return true }
+    (kit.is_file(wal_path) && !wal_ok) || (kit.is_file(shm_path) && !shm_ok)
 }
 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.
@@ -245,8 +261,9 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
         inner.set_busy_timeout(std.time.millis(timeout))
         return Db { inner, rw: true, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: false }
     }
-    if kit.is_dir(path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
-    let parent = kit.parent(path)
+    let real_path = resolve_open_path(path.clone())?
+    if kit.is_dir(real_path) { fail Error { kind: "OperationalError", message: "unable to open database file" } }
+    let parent = kit.parent(real_path.clone())
     if !parent.is_empty() && !kit.is_dir(parent) {
         fail Error { kind: "OperationalError", message: "unable to open database file" }
     }
@@ -255,51 +272,51 @@ pub fn open_rw_with_timeout(path: str, timeout_ms: i64) -> Db needs { std.sys.Fs
     // sees it half-written and gets `database is locked` or `disk I/O error`). With the empty
     // file already in place `bsqlite` initialises it under its lock, so the second process waits
     // like CPython's. Errors are left for `open_rw` to report as before.
-    if !kit.exists(path) {
-        match (try std.sys.Fs.open(path, .CreateNew)) {
+    if !kit.exists(real_path) {
+        match (try std.sys.Fs.open(real_path, .CreateNew)) {
             .Ok(fd) => std.sys.close_quiet(move fd),
             .Err(_) => (),
         }
-        if !kit.exists(path) {
+        if !kit.exists(real_path) {
             fail Error { kind: "OperationalError", message: "unable to open database file" }
         }
     }
-    let wal = header_is_wal(path.clone())
-    let dir_ok = dir_takes_new_files(path.clone())
+    let wal = header_is_wal(real_path.clone())
+    let dir_ok = dir_takes_new_files(real_path.clone())
     // With WAL, an existing writable -wal/-shm pair is enough to write even in a folder that takes
     // no new files, as in CPython.
-    let sidecars_ok = wal && existing_file_writable("${path}-wal") && existing_file_writable("${path}-shm")
-    let read_only = if wal { !dir_ok && !sidecars_ok } else { kit.is_file(path) && !dir_ok }
-    let blocked = wal && !dir_ok && !sidecars_ok && existing_file_writable(path.clone())
+    let sidecars_ok = wal && existing_file_writable("${real_path}-wal") && existing_file_writable("${real_path}-shm")
+    let read_only = if wal { !dir_ok && !sidecars_ok } else { kit.is_file(real_path) && !dir_ok }
+    let blocked = wal && !dir_ok && !sidecars_ok && existing_file_writable(real_path.clone())
     let deadline = std.sys.Clock.now() + timeout.to_u64() * 1_000_000
     loop {
-        let dir_lock = take_shared_dir_lock(path.clone(), timeout)?
+        let dir_lock = take_shared_dir_lock(real_path.clone(), timeout)?
         let attempt = if read_only {
-            try bsqlite.Database.open(path)
+            try bsqlite.Database.open(real_path)
         } else {
-            try bsqlite.Database.open_rw(path)
+            try bsqlite.Database.open_rw(real_path)
         }
         release_fd(move dir_lock)
         match attempt {
             .Ok(inner) => {
                 inner.set_busy_timeout(std.time.millis(timeout))
-                break Db { inner, rw: !read_only, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
+                break Db { inner, rw: !read_only, timeout_ms: timeout, path: real_path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
             },
             .Err(e) => {
                 // A readable database that cannot be opened for writing (a 0444 file) opens
                 // read-only as SQLite does: reads work and the first write fails as readonly.
-                if !read_only && e is .Io && kit.is_file(path) {
-                    let attempt_ro = try bsqlite.Database.open(path)
+                if !read_only && e is .Io && kit.is_file(real_path) {
+                    let attempt_ro = try bsqlite.Database.open(real_path)
                     match attempt_ro {
                         .Ok(inner) => {
                             inner.set_busy_timeout(std.time.millis(timeout))
-                            break Db { inner, rw: false, timeout_ms: timeout, path: path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
+                            break Db { inner, rw: false, timeout_ms: timeout, path: real_path.clone(), immutable: false, synthetic_savepoint: .None, blocked_readonly: blocked }
                         },
-                        .Err(re) => if !(re is .Busy) { fail open_failure(path, re, true) } else if wal_index_not_writable(path.clone()) { fail wal_readonly_error() },
+                        .Err(re) => if !(re is .Busy) { fail open_failure(real_path, re, true) } else if wal_index_not_writable(real_path.clone()) { fail wal_readonly_error() },
                     }
                 } else if !(e is .Busy) {
-                    fail open_failure(path, e, true)
-                } else if wal_index_not_writable(path.clone()) {
+                    fail open_failure(real_path, e, true)
+                } else if wal_index_not_writable(real_path.clone()) {
                     fail wal_readonly_error()
                 }
                 if std.sys.Clock.now() >= deadline { fail Error { kind: "OperationalError", message: "database is locked" } }
