@@ -21,7 +21,7 @@
 - JSON flag: `as_json` (`--json`).
 - In JSON: only `{"error": ...}` from `main`'s `except (RuntimeError, RequestException)`; usage errors stay Click's plain text on stderr.
 - Unknown class in Blood: Python's traceback header and class on stderr (`Traceback (most recent call last):` + `Class: message`), matching Python's uncaught exceptions (`ValueError` from `AGH_PORT`, `TypeError` from a config file that isn't a dict, `UnicodeDecodeError` from a
-  non-UTF-8 config file, `PermissionError`/`IsADirectoryError` from `config save`, `UnicodeEncodeError`...). `kit.Naming` has `traceback: true`.
+  non-UTF-8 config file, `PermissionError`/`IsADirectoryError` from `config save`). `kit.Naming` has `traceback: true`.
 
 ## Defects kept for compatibility
 
