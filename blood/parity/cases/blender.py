@@ -606,8 +606,10 @@ def _bl_link_check(kind, py, bl):
     for f in local_keys:
         if f.endswith('/session.json'):
             ok = ok and _bl_norm_id(bf.get(f, "")) == BL_STOP_SESSION
+            if kind == "broken":
+                ok = ok and _bl_norm_id(pf.get(f, "")) == BL_STOP_SESSION
         elif f.endswith('/trajectory.json'):
-            ok = ok and bf.get(f) == "-> " + expected_traj_link
+            ok = ok and pf.get(f) == bf.get(f) == "-> " + expected_traj_link
     for op, sp, tp in _bl_link_ops():
         for name in ("session", "trajectory"):
             tag = f"{op}-{name}.json"
@@ -620,11 +622,14 @@ def _bl_link_check(kind, py, bl):
             before_meta = bf.get(f"<WORK>/{tag}-antes-meta.txt")
             ok = ok and pf.get(f"<WORK>/{tag}-antes-meta.txt") == before_meta
             ok = ok and before_meta is not None and bf.get(f"<WORK>/{tag}-despues-meta.txt") == before_meta
+            if op in ("status", "stop"):
+                ok = ok and pf.get(f"<WORK>/{tag}-despues.txt") == expected_seed
+                ok = ok and pf.get(f"<WORK>/{tag}-despues-meta.txt") == before_meta
             if kind != "broken":
                 ok = ok and before_meta.startswith("600 ")
-                ok = ok and bf.get(tkey) == BL_SEED + "\n"
+                ok = ok and pf.get(tkey) == bf.get(tkey) == BL_SEED + "\n"
             else:
-                ok = ok and before_meta == "AUSENTE\n" and tkey not in bf
+                ok = ok and before_meta == "AUSENTE\n" and tkey not in pf and tkey not in bf
         for name, linked in (("session", sp), ("trajectory", tp)):
             for sfx in ("forma-antes.txt", "forma-despues.txt", "contenido-despues.txt"):
                 known.add(f"<WORK>/{op}-{name}-{sfx}")
@@ -634,9 +639,13 @@ def _bl_link_check(kind, py, bl):
             ok = ok and before_form == ("ENLACE\n" if linked else "ARCHIVO\n")
             expected_form = "ENLACE\n" if (name == "trajectory" and op in ("status", "stop")) else "ARCHIVO\n"
             ok = ok and after_form == expected_form
+            if op in ("status", "stop"):
+                ok = ok and pf.get(f"<WORK>/{op}-{name}-forma-despues.txt") == after_form
             content = bf.get(f"<WORK>/{op}-{name}-contenido-despues.txt", "")
             expected_content = expected_local[op][0 if name == "session" else 1]
             ok = ok and BL_MARK not in content and _bl_norm_id(content) == expected_content
+            if op == "status" or (op == "stop" and (name == "trajectory" or kind == "broken")):
+                ok = ok and pf.get(f"<WORK>/{op}-{name}-contenido-despues.txt") == content
     mark_ok = not any(BL_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in known)
     rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
     return ok and mark_ok and rest_ok
