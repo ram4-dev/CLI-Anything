@@ -1238,6 +1238,161 @@ def lock_save_check(python, blood):
     if not pr or not pr.get("after") or pr.get("after") == json.dumps({"old": True}): return False
     return True
 
+NEW_RACE_SAVE_SRC = r"""import json, os, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+A = {"host": "a", "port": 3000, "username": "", "password": "", "https": False}
+B = {"host": "b" * 55, "port": 3000, "username": "", "password": "", "https": False}
+iters = int(sys.argv[1]) if len(sys.argv) > 1 else 200
+bad = []
+modes = set()
+d = WORK / "newrace"; d.mkdir()
+a = d / "cfg.json"
+for i in range(iters):
+    if a.exists() or a.is_symlink(): a.unlink()
+    args = [["--config", str(a), "--host", "a", "config", "save"],
+            ["--config", str(a), "--host", "b" * 55, "config", "save"]]
+    ps = [subprocess.Popen([RUN, *ar], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for ar in args]
+    out = [p.communicate(timeout=20) for p in ps]
+    rcs = [p.returncode for p in ps]
+    why = []
+    if rcs != [0, 0]: why.append("rc=" + repr(rcs))
+    try:
+        text = a.read_text()
+        val = json.loads(text)
+        if val not in (A, B): why.append("wrong json")
+    except Exception as e:
+        why.append("read:" + type(e).__name__)
+    try:
+        st = os.stat(a)
+        modes.add(format(st.st_mode & 0o7777, "o"))
+        if st.st_mode & 0o7777 != 0o600: why.append("mode")
+    except OSError:
+        why.append("stat")
+    if why: bad.append({"i": i, "why": why})
+if a.exists() or a.is_symlink(): a.unlink()
+d.rmdir()
+res = {"iters": iters, "bad": len(bad), "first": bad[:3], "modes": sorted(modes)}
+Path("new-race.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save from two processes creating the same file leaves one whole config", [
+    ("write", "new-race-save.py", NEW_RACE_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " new-race-save.py 200"),
+]))
+def new_race_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/new-race.json"])
+        br = json.loads(bf["<WORK>/new-race.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if br.get("iters") != 200 or br.get("bad") != 0: return False
+    if br.get("modes") != ["600"]: return False
+    if pr.get("iters") != 200: return False
+    if pr.get("bad", 0) > 200: return False
+    if pr.get("modes") == ["600"]: return False
+    return True
+
+DELAY_CREATE_SRC = r"""import ctypes, json, os, signal, subprocess, sys, time
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+ARCH = os.uname().machine
+if ARCH == "x86_64": NR_FLOCK = 73
+elif ARCH in ("aarch64", "arm64"): NR_FLOCK = 32
+else: NR_FLOCK = -1
+class SyscallInfo(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_uint8), ("pad", ctypes.c_uint8 * 3), ("arch", ctypes.c_uint32),
+                ("ip", ctypes.c_uint64), ("sp", ctypes.c_uint64), ("nr", ctypes.c_uint64),
+                ("args", ctypes.c_uint64 * 6), ("ret", ctypes.c_int64)]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+TRACEME, SYSCALL, SETOPTIONS, GETINFO = 0, 24, 0x4200, 0x420e
+A = {"host": "a", "port": 3000, "username": "", "password": "", "https": False}
+B = {"host": "b" * 55, "port": 3000, "username": "", "password": "P" * 500, "https": False}
+d = WORK / "delay"; d.mkdir()
+cfg = d / "cfg.json"
+args_a = ["--config", str(cfg), "--host", "a", "config", "save"]
+args_b = ["--config", str(cfg), "--host", "b" * 55, "--password", "P" * 500, "config", "save"]
+def pre():
+    if libc.ptrace(TRACEME, 0, None, None) != 0: os._exit(126)
+pa = subprocess.Popen([RUN, *args_a], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, start_new_session=True)
+os.waitpid(pa.pid, 0)
+libc.ptrace(SETOPTIONS, pa.pid, None, ctypes.c_void_p(1))
+stopped = False
+reaped = None
+deadline = time.time() + 20
+while time.time() < deadline:
+    if libc.ptrace(SYSCALL, pa.pid, None, None) != 0: break
+    wpid, st = os.waitpid(pa.pid, 0)
+    if os.WIFEXITED(st) or os.WIFSIGNALED(st): reaped = st; break
+    if os.WIFSTOPPED(st):
+        info = SyscallInfo()
+        n = libc.ptrace(GETINFO, pa.pid, ctypes.c_void_p(ctypes.sizeof(info)), ctypes.byref(info))
+        if n >= 0 and info.op == 1 and int(info.nr) == NR_FLOCK:
+            stopped = True
+            break
+if stopped:
+    pb = subprocess.run([RUN, *args_b], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    b_rc = pb.returncode
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if libc.ptrace(SYSCALL, pa.pid, None, None) != 0: break
+        wpid, st = os.waitpid(pa.pid, 0)
+        if os.WIFEXITED(st) or os.WIFSIGNALED(st): reaped = st; break
+else:
+    pb = None
+    b_rc = None
+try:
+    if reaped is not None:
+        pa.returncode = os.waitstatus_to_exitcode(reaped)
+    else:
+        pa.wait(timeout=10)
+except Exception:
+    pass
+try:
+    out_a, err_a = pa.communicate(timeout=10)
+except Exception:
+    try: os.kill(pa.pid, signal.SIGKILL)
+    except OSError: pass
+    out_a, err_a = pa.communicate()
+if not stopped:
+    pb = subprocess.run([RUN, *args_b], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+    b_rc = pb.returncode
+try:
+    text = cfg.read_text(); val = json.loads(text)
+except Exception as e:
+    val = None
+try:
+    mode = format(os.stat(cfg).st_mode & 0o7777, "o")
+except OSError:
+    mode = None
+res = {"stopped": stopped, "a_rc": pa.returncode, "b_rc": b_rc, "is_a": val == A, "is_b": val == B,
+       "valid": val is not None, "mode": mode, "a_err": err_a.decode("utf8", "replace")[:300]}
+Path("delay-create.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+if sys.platform.startswith("linux"):
+    CASES.append(("config save delays one creation between open and flock", [
+        ("write", "delay-create.py", DELAY_CREATE_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " delay-create.py"),
+    ]))
+def delay_create_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/delay-create.json"])
+        br = json.loads(bf["<WORK>/delay-create.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if not br.get("stopped"): return False
+    if br.get("a_rc") != 0 or br.get("b_rc") != 0: return False
+    if not br.get("valid") or not br.get("is_a"): return False
+    if br.get("mode") != "600": return False
+    if pr.get("stopped") is not False: return False
+    if pr.get("b_rc") != 0 or not pr.get("valid") or not pr.get("is_b"): return False
+    return True
+
 KILL_SWEEP_SRC = r"""import ctypes, json, os, signal, subprocess, sys, time
 from pathlib import Path
 RUN = __RUN__
@@ -2130,6 +2285,8 @@ ACCEPTED = {
     "config save in place keeps the original when the disk is full": ("The port rewrites the config in place without truncating, so a failed write keeps the original; Python truncates first and loses it", rewrite_disk_check),
     "config save from two processes on a hard link leaves one whole config": ("The port serializes in-place saves with a lock and writes whole; Python can interleave writes on the shared inode", race_save_check),
     "config save waits for the flock on a hard link": ("The port locks an in-place save with flock; Python writes without waiting for another holder of the lock", lock_save_check),
+    "config save from two processes creating the same file leaves one whole config": ("The port creates the config 0600 and serializes two creations with flock; Python creates it 0644 and can interleave writes", new_race_save_check),
+    "config save delays one creation between open and flock": ("The port opens with O_RDWR|O_CREAT, locks with flock and only then measures; Python truncates and writes without a lock", delay_create_check),
 
     "config save in place never leaves half a config when killed at any step": ("The port grows with spaces, writes once and truncates last under a lock, so a kill at any syscall leaves the old or new JSON; Python truncates first", kill_sweep_check),
 

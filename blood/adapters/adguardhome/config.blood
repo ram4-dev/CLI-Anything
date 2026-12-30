@@ -441,7 +441,7 @@ fn json_body(s: Settings) -> str {
 /// the new JSON with trailing spaces at most for a file of one page, and a failed write keeps the old length.
 fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
     let os = std.path.OsPath.from_bytes(raw)
-    let fd = std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let fd = std.sys.Fs.open_mode_os(os, .ReadWriteCreate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     defer { std.sys.Fs.close_quiet(move fd) }
     std.sys.Fs.lock(fd, .Exclusive) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     let old_len = std.sys.Fs.size(fd) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
@@ -613,8 +613,9 @@ fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs }
 }
 
 /// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
-/// An existing regular file is rewritten in place under `flock`, keeping its owner, group, mode, ACLs, attributes,
-/// links and inode; a new file is created 0600 with `O_EXCL`.
+/// The target is opened `O_RDWR|O_CREAT` mode 0600, locked with `flock` and only then measured and rewritten in
+/// place, so an existing file keeps its owner, group, mode, ACLs, attributes, links and inode, and two creations of
+/// the same new path are ordered by the lock.
 fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
     let parent = parent_bytes(raw)
@@ -636,31 +637,8 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
     let raw_st = stat_lstat_checked(raw, shown)?
     let target = bytes_from_slice(raw)
     if raw_st is .Some(st) && st.kind is .Symlink {
-        match resolve_dest_bytes(raw) {
-            .Some(resolved) => { target = resolved },
-            .None => {
-                // A link that cannot be resolved is written through, failing as the system does.
-                let probe = std.path.OsPath.from_bytes(raw)
-                let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-                let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
-                defer { std.sys.Fs.close_quiet(move fd) }
-                std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-                if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-                return
-            },
-        }
+        if resolve_dest_bytes(raw) is .Some(resolved) { target = resolved }
     }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(target.view_of()), .CreateNew, 0o600) catch { e => {
-        if e.kind is .Exists {
-            rewrite_in_place(target.view_of(), shown, body)?
-            return
-        }
-        fail kit.os_fail(std.sys.io(e.kind, shown))
-    } }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
-    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
-    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+    rewrite_in_place(target.view_of(), shown, body)?
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
 }
