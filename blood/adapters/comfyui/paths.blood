@@ -45,6 +45,22 @@ fn real_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     found
 }
 
+/// An I/O error's "[Errno N] message" text as Python prints it.
+fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other(code) => "[Errno $code] ${std.sys.IoKind.message(kind)}",
+        .BrokenPipe => "[Errno 32] Broken pipe".clone(),
+        .Denied => "[Errno 13] Permission denied".clone(),
+        .NotFound => "[Errno 2] No such file or directory".clone(),
+        .Exists => "[Errno 17] File exists".clone(),
+        .IsDir => "[Errno 21] Is a directory".clone(),
+        .NotDir => "[Errno 20] Not a directory".clone(),
+        .NotPermitted => "[Errno 1] Operation not permitted".clone(),
+        .Invalid => "[Errno 22] Invalid argument".clone(),
+        k => std.sys.IoKind.message(k),
+    }
+}
+
 /// Python's `v.get(key, default)`: fails like Python when v is not a dict.
 fn dict_get(v: kit.Value, key: str, default: kit.Value) -> kit.Value fails { kit.Fail } {
     if !(v is .Dict(_)) { fail kit.no_attribute(v, "get") }

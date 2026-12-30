@@ -187,8 +187,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
                     .Aborted => fail kit.Fail { kind: "Abort", message: "" },
                     .WriteFailed { kind } => {
                         if js { fail kit.Fail { kind: "Abort", message: "" } }
-                        let msg = match kind { .Other(code) => "[Errno $code] ${std.sys.IoKind.message(kind)}", k => std.sys.IoKind.message(k) }
-                        return kit.Outcome.Done { err: "Error: $msg\n", code: 120 }
+                        return kit.Outcome.Done { err: "Error: ${io_text(kind)}\n", code: 120 }
                     },
                 }
             }

@@ -5,11 +5,7 @@ fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails {
     let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        let msg = match e.kind {
-            .Other(code) => "[Errno $code] ${std.sys.IoKind.message(e.kind)}",
-            k => std.sys.IoKind.message(k),
-        }
-        fail kit.Fail { kind: "OSError", message: msg }
+        fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
     } }
     std.sys.Fs.close_quiet(move fd)
 }
