@@ -1,26 +1,20 @@
 /// What `providers set-current` writes for each app.
 namespace cc_switch
-
 // ── saved provider outputs, to recognize a file that is not hand-written ─────
-
 fn parse_config_opt(text: str) -> Option<kit.Value> {
     let parsed: Result<kit.Value, ()> = try { .Ok(kit.loads(text.clone())?) } catch { kit.BadJson { message: _ } => .Err(()) }
     match parsed { .Ok(v) => .Some(v), .Err(_) => .None }
 }
-
 fn provider_configs(mut db: store.sqlite.Db, app: str) -> Vec<(str, kit.Value)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
-    let rows = rows_of(mut db, "SELECT id, settings_config FROM providers WHERE app_type=?", [kit.text(app.clone())])?
-    let out: Vec<(str, kit.Value)> = []
+    let rows = rows_of(mut db, "SELECT id, settings_config FROM providers WHERE app_type=?", [kit.text(app.clone())])?; let out: Vec<(str, kit.Value)> = []
     for r in rows {
-        let id = col(field(r.clone(), "id")?)
-        let raw = field(r, "settings_config")?
+        let id = col(field(r.clone(), "id")?); let raw = field(r, "settings_config")?
         if raw is .Str(text) {
             if parse_config_opt(text) is .Some(cfg) { out.push((id, cfg)) }
         }
     }
     out
 }
-
 /// Existing bytes of a live target, or None when there is no regular file to preserve.
 fn read_old_for_safe(target: str) -> (bool, Option<str>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let full = kit.resolve(target)
@@ -29,12 +23,10 @@ fn read_old_for_safe(target: str) -> (bool, Option<str>) needs { std.sys.Fs, std
     let decoded: Option<str> = try { .Some(kit.decode_text(raw)?) } catch { e => .None }
     (true, decoded)
 }
-
 fn matches_any(v: kit.Value, choices: Vec<kit.Value>) -> bool {
     for c in choices { if kit.equal(v.clone(), c) { return true } }
     false
 }
-
 fn claude_effective_env(cfg: kit.Value) -> Option<kit.Value> {
     if cfg is .Dict(d) {
         if d.has("env".clone()) {
@@ -45,13 +37,11 @@ fn claude_effective_env(cfg: kit.Value) -> Option<kit.Value> {
     }
     .None
 }
-
 fn env_file_first_value(text: str, key: str) -> Option<str> {
     let vals = env_file_values(text.clone(), key)
     if vals.is_empty() { return .None }
     .Some(vals[0].clone())
 }
-
 fn gemini_effective_env(cfg: kit.Value) -> Option<kit.Value> {
     if cfg is .Dict(d) {
         if d.has("env".clone()) {
@@ -63,7 +53,6 @@ fn gemini_effective_env(cfg: kit.Value) -> Option<kit.Value> {
     }
     .None
 }
-
 fn gemini_saved_env_has(configs: Vec<(str, kit.Value)>, key: str, value: str) -> bool {
     for pair in configs {
         match gemini_effective_env(pair.1) {
@@ -78,7 +67,6 @@ fn gemini_saved_env_has(configs: Vec<(str, kit.Value)>, key: str, value: str) ->
     }
     false
 }
-
 /// Claude merges `env`: only existing keys that the provider changes are examined.
 fn claude_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
@@ -113,7 +101,6 @@ fn claude_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>
     }
     true
 }
-
 fn gemini_env_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     if env is .Dict(inc) {
@@ -130,7 +117,6 @@ fn gemini_env_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Val
     }
     true
 }
-
 fn gemini_settings_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     let old_val = parse_config_opt(old_text.clone())
@@ -146,7 +132,6 @@ fn gemini_settings_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bo
     }
     false
 }
-
 fn text_key_old_safe(old_text: str, key: str, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     let old_body = text_config_body(old_text.clone())
@@ -158,7 +143,6 @@ fn text_key_old_safe(old_text: str, key: str, configs: Vec<(str, kit.Value)>) ->
     }
     false
 }
-
 fn opencode_saved_config_text(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     for pair in configs {
         if pair.1 is .Dict(d) && d.has("config".clone()) {
@@ -168,7 +152,6 @@ fn opencode_saved_config_text(old_text: str, configs: Vec<(str, kit.Value)>) -> 
     }
     false
 }
-
 /// The file `opencode_config_body` writes for a settingsConfig provider over `existing_text`, or None if
 /// the existing text is not valid JSON.
 fn opencode_settings_merged(existing_text: str, pid: str, cfg: kit.Value) -> Option<str> {
@@ -180,19 +163,16 @@ fn opencode_settings_merged(existing_text: str, pid: str, cfg: kit.Value) -> Opt
     let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
     let current = match base.index("provider".clone()) { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
     let providers: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
-    providers.set(pid, cfg.clone())
-    base.set("provider", kit.Value.Dict { dict: providers })
+    providers.set(pid, cfg.clone()); base.set("provider", kit.Value.Dict { dict: providers })
     .Some(json_config_body(kit.Value.Dict { dict: base }))
 }
-
 /// Whether `old_text` is a file written by some saved opencode provider: a saved `config` text, a fresh
 /// settingsConfig output, or a settingsConfig merge over a saved `config` text.
 fn opencode_saved_output(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     if opencode_saved_config_text(old_text.clone(), configs.clone()) { return true }
     for pair in configs.clone() {
         if pair.1 is .Dict(d) && d.has("settingsConfig".clone()) {
-            let pid = pair.0.clone()
-            let cfg = pair.1.at("settingsConfig".clone())
+            let pid = pair.0.clone(); let cfg = pair.1.at("settingsConfig".clone())
             match opencode_settings_merged("".clone(), pid.clone(), cfg.clone()) {
                 .Some(out) => if old_text == out { return true },
                 .None => (),
@@ -210,7 +190,6 @@ fn opencode_saved_output(old_text: str, configs: Vec<(str, kit.Value)>) -> bool 
     }
     false
 }
-
 fn opencode_settings_values(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     let out: Vec<kit.Value> = []
     for pair in configs {
@@ -218,7 +197,6 @@ fn opencode_settings_values(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     }
     out
 }
-
 fn opencode_old_safe(old_text: str, provider_id: str, new_cfg: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     if opencode_saved_config_text(old_text.clone(), configs.clone()) { return true }
@@ -238,14 +216,12 @@ fn opencode_old_safe(old_text: str, provider_id: str, new_cfg: kit.Value, config
     }
     true
 }
-
 fn openclaw_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     let old = match parse_config_opt(old_text.clone()) { .Some(v) => v, .None => return false }
     for pair in configs { if kit.equal(old.clone(), pair.1.clone()) { return true } }
     false
 }
-
 fn codex_auth_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     let old = match parse_config_opt(old_text.clone()) { .Some(v) => v, .None => return false }
@@ -257,7 +233,6 @@ fn codex_auth_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     }
     false
 }
-
 fn saved_codex_docs(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     let out: Vec<kit.Value> = []
     for pair in configs {
@@ -270,7 +245,6 @@ fn saved_codex_docs(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     }
     out
 }
-
 fn doc_value_at(v: kit.Value, path: Vec<str>) -> Option<kit.Value> {
     let cur = v.clone()
     for p in path {
@@ -283,7 +257,6 @@ fn doc_value_at(v: kit.Value, path: Vec<str>) -> Option<kit.Value> {
     }
     .Some(cur)
 }
-
 fn saved_matches_path(docs: Vec<kit.Value>, path: Vec<str>, old: kit.Value) -> bool {
     for doc in docs {
         match doc_value_at(doc, path.clone()) {
@@ -293,7 +266,6 @@ fn saved_matches_path(docs: Vec<kit.Value>, path: Vec<str>, old: kit.Value) -> b
     }
     false
 }
-
 /// Codex merges root keys and provider tables: only the values it replaces or drops are examined.
 fn codex_config_old_safe(old_text: str, provider_doc: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
     let old_doc = match try_parse_toml(old_text.clone()) { .Ok(v) => v, .Err(_) => return false }
@@ -342,23 +314,18 @@ fn codex_config_old_safe(old_text: str, provider_doc: kit.Value, configs: Vec<(s
     }
     true
 }
-
 fn backup_warnings(backups: Vec<str>) -> str {
     let out = ""
     for b in backups { out.push("Backed up existing live config to: $b\n") }
     out
 }
-
 // ── the live config dispatch ─────────────────────────────────────────────────
-
 /// `_write_live_config`: writes the current provider's config for the app and answers what it echoed and any
 /// stderr warning for a backup made beside a hand-written file.
 fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.Value>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let rows = rows_of(mut db, "SELECT * FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
     if rows.is_empty() { return ("".clone(), "".clone()) }
-    let row = rows[0].clone()
-    let config = loads_text(field(row.clone(), "settings_config")?)?
-    let home = user_home()?
+    let row = rows[0].clone(); let config = loads_text(field(row.clone(), "settings_config")?)?; let home = user_home()?
     let target = match app {
         "claude" => join_path(home.clone(), ".claude/settings.json"),
         "codex" => join_path(home.clone(), ".codex/config.toml"),
@@ -368,61 +335,48 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
         "hermes" => join_path(home.clone(), ".hermes/config.yaml"),
         _ => return ("".clone(), "".clone()),
     }
-    let out = ""
-    let err = ""
+    let out = ""; let err = ""
     match app {
         "claude" => {
-            let env = env_config(config)?
-            let (body, _reset) = claude_config_body(target.clone(), env.clone(), old_config.clone())?
-            let configs = provider_configs(mut db, "claude".clone())?
+            let env = env_config(config)?; let (body, _reset) = claude_config_body(target.clone(), env.clone(), old_config.clone())?; let configs = provider_configs(mut db, "claude".clone())?
             let (reg, old_text) = read_old_for_safe(target.clone())?;
             let old_ok = match old_text {
                 .Some(t) => claude_old_safe(t, env, configs),
                 .None => !reg,
             }
-            let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?
-            err = backup_warnings(backups)
-            out.push("  Written live config to: $target\n")
+            let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups); out.push("  Written live config to: $target\n")
         },
         "codex" => {
-            let ops: Vec<LivePlan> = []
-            let wrote = false
-            let configs = provider_configs(mut db, "codex".clone())?
+            let ops: Vec<LivePlan> = []; let wrote = false; let configs = provider_configs(mut db, "codex".clone())?
             if config is .Dict(d) {
                 if d.has("config".clone()) {
-                    let provider_text = shown(config.at("config".clone()))
-                    let body = codex_toml_body(target.clone(), provider_text.clone())?
+                    let provider_text = shown(config.at("config".clone())); let body = codex_toml_body(target.clone(), provider_text.clone())?
                     let provider_doc = match try_parse_toml(provider_text) { .Ok(v) => v, .Err(_) => kit.dict([]) }
                     let (reg, old_text) = read_old_for_safe(target.clone())?;
                     let old_ok = match old_text {
                         .Some(t) => codex_config_old_safe(t, provider_doc, configs.clone()),
                         .None => !reg,
                     }
-                    ops.push(live_plan(target.clone(), text_config_body(body), true, Vec<str>.new(), old_ok))
-                    wrote = true
+                    ops.push(live_plan(target.clone(), text_config_body(body), true, Vec<str>.new(), old_ok)); wrote = true
                 }
                 let auth = kit.get(config.clone(), "auth", .Null)?
                 if auth is .Dict(_) {
-                    let auth_target = join_path(home.clone(), ".codex/auth.json")
-                    let (reg, old_text) = read_old_for_safe(auth_target.clone())?;
+                    let auth_target = join_path(home.clone(), ".codex/auth.json"); let (reg, old_text) = read_old_for_safe(auth_target.clone())?;
                     let old_ok = match old_text {
                         .Some(t) => codex_auth_old_safe(t, configs.clone()),
                         .None => !reg,
                     }
-                    ops.push(live_plan(auth_target, json_config_body(auth.clone()), true, Vec<str>.new(), old_ok))
-                    wrote = true
+                    ops.push(live_plan(auth_target, json_config_body(auth.clone()), true, Vec<str>.new(), old_ok)); wrote = true
                 } else if old_config is .Some(oc) {
                     if oc is .Dict(od) {
                         if od.has("auth") {
                             let oa = match od.index("auth") { .Some(j) => od.values[j].clone(), .None => kit.Value.Null }
                             if oa is .Dict(_) {
-                                let auth_target = join_path(home.clone(), ".codex/auth.json")
-                                let (_, old_text) = read_old_for_safe(auth_target.clone())?;
+                                let auth_target = join_path(home.clone(), ".codex/auth.json"); let (_, old_text) = read_old_for_safe(auth_target.clone())?;
                                 if old_text is .Some(t) {
                                     match parse_config_opt(t) {
                                         .Some(v) => if kit.equal(v, oa) {
-                                            ops.push(live_delete(auth_target))
-                                            wrote = true
+                                            ops.push(live_delete(auth_target)); wrote = true
                                         },
                                         .None => (),
                                     }
@@ -434,9 +388,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
             } else if config is .List(items) {
                 for it in items {
                     if it is .Str(s) && s == "config" {
-                        let body = codex_toml_body(target.clone(), shown(kit.nth(config.clone(), 0)?))?
-                        let _ = body
-                        wrote = true
+                        let body = codex_toml_body(target.clone(), shown(kit.nth(config.clone(), 0)?))?; let _ = body; wrote = true
                     }
                 }
                 fail kit.no_attribute(config.clone(), "get")
@@ -444,18 +396,13 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                 fail kit.no_attribute(config.clone(), "get")
             }
             if wrote {
-                let backups = run_ops(ops)?
-                err = backup_warnings(backups)
-                out.push("  Written live config to: $target\n")
+                let backups = run_ops(ops)?; err = backup_warnings(backups); out.push("  Written live config to: $target\n")
             } else {
                 out.push("  (Note: no supported $app live config payload found)\n")
             }
         },
         "gemini" => {
-            let ops: Vec<LivePlan> = []
-            let written: Vec<str> = []
-            let configs = provider_configs(mut db, "gemini".clone())?
-            let env = gemini_env_config(config.clone())?
+            let ops: Vec<LivePlan> = []; let written: Vec<str> = []; let configs = provider_configs(mut db, "gemini".clone())?; let env = gemini_env_config(config.clone())?
             let old_has_env = match old_config.clone() {
                 .Some(oc) => match gemini_effective_env(oc) {
                     .Some(oe) => if oe is .Dict(od) { od.len() > 0 } else { oe.truthy() },
@@ -464,85 +411,68 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                 .None => false,
             }
             if env.truthy() || old_has_env {
-                let body = env_config_body(target.clone(), env.clone(), old_config.clone())?
-                let (reg, old_text) = read_old_for_safe(target.clone())?;
+                let body = env_config_body(target.clone(), env.clone(), old_config.clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => gemini_env_old_safe(t, env, configs.clone()),
                     .None => !reg,
                 }
-                ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok))
-                written.push(target.clone())
+                ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(target.clone())
             }
             if config is .Dict(d) && d.has("config".clone()) {
-                let settings_target = join_path(home.clone(), ".gemini/settings.json")
-                let cfg = config.at("config".clone())
+                let settings_target = join_path(home.clone(), ".gemini/settings.json"); let cfg = config.at("config".clone())
                 let body = if cfg is .Dict(_) { json_config_body(cfg) } else { text_config_body(shown(cfg)) }
                 let (reg, old_text) = read_old_for_safe(settings_target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => gemini_settings_old_safe(t, configs.clone()),
                     .None => !reg,
                 }
-                ops.push(live_plan(settings_target.clone(), body, true, Vec<str>.new(), old_ok))
-                written.push(settings_target)
+                ops.push(live_plan(settings_target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(settings_target)
             }
             if written.is_empty() {
                 out.push("  (Note: no supported $app live config payload found)\n")
             } else {
-                let backups = run_ops(ops)?
-                err = backup_warnings(backups)
-                out.push("  Written live config to: ${std.text.join(written, ", ")}\n")
+                let backups = run_ops(ops)?; err = backup_warnings(backups); out.push("  Written live config to: ${std.text.join(written, ", ")}\n")
             }
         },
         "opencode" => {
             let configs = provider_configs(mut db, "opencode".clone())?
             if config is .Dict(d) && d.has("config".clone()) {
-                let body = text_config_body(shown(config.at("config".clone())))
-                let (reg, old_text) = read_old_for_safe(target.clone())?;
+                let body = text_config_body(shown(config.at("config".clone()))); let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => opencode_saved_output(t, configs),
                     .None => !reg,
                 }
-                let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?
-                err = backup_warnings(backups)
+                let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups)
             } else if config is .Dict(d) && d.has("settingsConfig".clone()) {
-                let provider_cfg = config.at("settingsConfig".clone())
-                let (body, _reset) = opencode_config_body(target.clone(), col(field(row.clone(), "id")?), provider_cfg.clone())?
+                let provider_cfg = config.at("settingsConfig".clone()); let (body, _reset) = opencode_config_body(target.clone(), col(field(row.clone(), "id")?), provider_cfg.clone())?
                 let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => opencode_old_safe(t, col(field(row.clone(), "id")?), provider_cfg, configs),
                     .None => !reg,
                 }
-                let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?
-                err = backup_warnings(backups)
+                let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups)
             } else {
                 return ("  (Note: no supported $app live config payload found)\n", "".clone())
             }
             out.push("  Written live config to: $target\n")
         },
         "openclaw" => {
-            let configs = provider_configs(mut db, "openclaw".clone())?
-            let (reg, old_text) = read_old_for_safe(target.clone())?;
+            let configs = provider_configs(mut db, "openclaw".clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
             let old_ok = match old_text {
                 .Some(t) => openclaw_old_safe(t, configs),
                 .None => !reg,
             }
-            let backups = run_ops([live_plan(target.clone(), json_config_body(config.clone()), true, Vec<str>.new(), old_ok)])?
-            err = backup_warnings(backups)
-            out.push("  Written live config to: $target\n")
+            let backups = run_ops([live_plan(target.clone(), json_config_body(config.clone()), true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups); out.push("  Written live config to: $target\n")
         },
         "hermes" => {
             let has_cfg = if config is .Dict(d) { d.has("config".clone()) } else { kit.contains(config.clone(), "config")? }
             if !has_cfg { return ("  (Note: no supported $app live config payload found)\n", "".clone()) }
-            let cfg = kit.member(config.clone(), "config")?
-            let configs = provider_configs(mut db, "hermes".clone())?
-            let (reg, old_text) = read_old_for_safe(target.clone())?;
+            let cfg = kit.member(config.clone(), "config")?; let configs = provider_configs(mut db, "hermes".clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
             let old_ok = match old_text {
                 .Some(t) => text_key_old_safe(t, "config".clone(), configs),
                 .None => !reg,
             }
-            let backups = run_ops([live_plan(target.clone(), text_config_body(shown(cfg)), true, Vec<str>.new(), old_ok)])?
-            err = backup_warnings(backups)
-            out.push("  Written live config to: $target\n")
+            let backups = run_ops([live_plan(target.clone(), text_config_body(shown(cfg)), true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups); out.push("  Written live config to: $target\n")
         },
         _ => (),
     }

@@ -1,18 +1,9 @@
 /// The commands of cli-anything-cc-switch, one match arm each.
 namespace cc_switch
-
 fn cmd_status(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
-    let none: Vec<kit.Value> = []
-    let prov_rows = rows_of(mut db, "SELECT COUNT(*) FROM providers", none)?
-    let prov_count = prov_rows[0].values[0].clone()
-    let none2: Vec<kit.Value> = []
-    let cur = rows_of(mut db, "SELECT app_type, name FROM providers WHERE is_current=1 ORDER BY app_type", none2)?
-    let none3: Vec<kit.Value> = []
-    let skill_rows = rows_of(mut db, "SELECT COUNT(*) FROM skills", none3)?
-    let skill_count = skill_rows[0].values[0].clone()
-    let none4: Vec<kit.Value> = []
-    let mcp_rows = rows_of(mut db, "SELECT COUNT(*) FROM mcp_servers", none4)?
-    let mcp_count = mcp_rows[0].values[0].clone()
+    let none: Vec<kit.Value> = []; let prov_rows = rows_of(mut db, "SELECT COUNT(*) FROM providers", none)?; let prov_count = prov_rows[0].values[0].clone(); let none2: Vec<kit.Value> = []
+    let cur = rows_of(mut db, "SELECT app_type, name FROM providers WHERE is_current=1 ORDER BY app_type", none2)?; let none3: Vec<kit.Value> = []; let skill_rows = rows_of(mut db, "SELECT COUNT(*) FROM skills", none3)?
+    let skill_count = skill_rows[0].values[0].clone(); let none4: Vec<kit.Value> = []; let mcp_rows = rows_of(mut db, "SELECT COUNT(*) FROM mcp_servers", none4)?; let mcp_count = mcp_rows[0].values[0].clone()
     if js {
         let current = kit.Dict.new()
         for r in cur { current.set(col(field(r, "app_type")?), field(r, "name")?) }
@@ -26,12 +17,10 @@ fn cmd_status(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.
     }
     let out = "CC Switch Status\n${std.text.repeat("-", 40)}\n  Providers: ${shown(prov_count)}\n  Skills: ${shown(skill_count)}\n  MCP Servers: ${shown(mcp_count)}\n\n  Current providers:\n"
     for r in cur {
-        let app = col(field(r, "app_type")?)
-        out.push("    ${padded_left(app, 10)}: ${col(field(r, "name")?)}\n")
+        let app = col(field(r, "app_type")?); out.push("    ${padded_left(app, 10)}: ${col(field(r, "name")?)}\n")
     }
     out
 }
-
 fn cmd_providers_list(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let app = resolve_app(inv.opt_text("app"), inv)?
     let rows = match app {
@@ -71,7 +60,6 @@ fn cmd_providers_list(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) ->
     }
     "${table(["App", "ID", "Name", "Category", "Current", "Sort"], out)}\n"
 }
-
 fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let provider_id = inv.text("provider_id")
     let app = match resolve_app(.Some(inv.text("app")), inv)? { .Some(a) => a, .None => "" }
@@ -79,12 +67,9 @@ fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> 
     if rows.is_empty() {
         fail kit.Exit { code: 1, err: "Provider '$provider_id' not found for app '$app'\n" }
     }
-    let row = rows[0].clone()
-    let settings = loads_text(field(row, "settings_config")?)?
+    let row = rows[0].clone(); let settings = loads_text(field(row, "settings_config")?)?
     if js {
-        let data = dict_value(row.clone())
-        let masked = mask_value(settings, "")
-        data.set("settings_config", masked)
+        let data = dict_value(row.clone()); let masked = mask_value(settings, ""); data.set("settings_config", masked)
         return kit.dumps(data, .{ indent: 2 })
     }
     let out = "Provider: ${col(field(row, "name")?)}\n  ID: ${col(field(row, "id")?)}\n  App: ${col(field(row, "app_type")?)}\n  Category: "
@@ -100,12 +85,10 @@ fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> 
     let keys: Vec<str> = if settings is .Dict(sd) { sd.keys.clone() } else { Vec<str>.new() }
     keys.sort()
     for k in keys {
-        let v = settings.at(k.clone())
-        out.push("    $k: ${format_masked_value(mask_value(v, k))}\n")
+        let v = settings.at(k.clone()); out.push("    $k: ${format_masked_value(mask_value(v, k))}\n")
     }
     out
 }
-
 fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> kit.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail, kit.Exit } {
     let provider_id = inv.text("provider_id")
     let app = match resolve_app(.Some(inv.text("app")), inv)? { .Some(a) => a, .None => "" }
@@ -113,27 +96,21 @@ fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> ki
     if rows.is_empty() {
         fail kit.Exit { code: 1, err: "Provider '$provider_id' not found for '$app'\n" }
     }
-    let row = rows[0].clone()
-    let prev_rows = rows_of(mut db, "SELECT settings_config FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
+    let row = rows[0].clone(); let prev_rows = rows_of(mut db, "SELECT settings_config FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
     let old_config: Option<kit.Value> = if prev_rows.is_empty() { .None } else {
         match field(prev_rows[0].clone(), "settings_config")? {
             .Str(text) => parse_config_opt(text),
             _ => .None,
         }
     }
-    let none: Vec<kit.Value> = []
-    let _ = exec_of(mut db, "UPDATE providers SET is_current=0 WHERE app_type=?", [kit.text(app.clone())])?
-    let _ = exec_of(mut db, "UPDATE providers SET is_current=1 WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?
-    let (out, err) = write_live_config(app.clone(), mut db, old_config)?
+    let none: Vec<kit.Value> = []; let _ = exec_of(mut db, "UPDATE providers SET is_current=0 WHERE app_type=?", [kit.text(app.clone())])?
+    let _ = exec_of(mut db, "UPDATE providers SET is_current=1 WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?; let (out, err) = write_live_config(app.clone(), mut db, old_config)?
     commit_db(mut db)?
-    let out = out
-    out.push("Switched $app to provider: ${col(field(row, "name")?)}\n")
+    let out = out; out.push("Switched $app to provider: ${col(field(row, "name")?)}\n")
     kit.Outcome.Done { out: out, err: err }
 }
-
 fn enabled_columns(mut db: store.sqlite.Db, name: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
-    let rows = rows_of(mut db, "PRAGMA table_info($name)", [])?
-    let cols: Vec<str> = []
+    let rows = rows_of(mut db, "PRAGMA table_info($name)", [])?; let cols: Vec<str> = []
     for r in rows { cols.push(col(field(r, "name")?)) }
     let parts: Vec<str> = []
     for app in managed_apps() {
@@ -142,7 +119,6 @@ fn enabled_columns(mut db: store.sqlite.Db, name: str) -> str needs { std.sys.Fs
     }
     std.text.join(parts, ", ")
 }
-
 fn enabled_apps_str(row: kit.Dict) -> str fails { kit.Fail } {
     let apps: Vec<str> = []
     for app in managed_apps() {
@@ -150,5 +126,4 @@ fn enabled_apps_str(row: kit.Dict) -> str fails { kit.Fail } {
     }
     if apps.is_empty() { "-".clone() } else { std.text.join(apps, ",") }
 }
-
 fn cmd_providers_placeholder() -> str { "" }

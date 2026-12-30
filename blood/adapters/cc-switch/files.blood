@@ -1,10 +1,8 @@
 /// Config bodies for the live files `providers set-current` writes under the user's HOME.
 namespace cc_switch
-
 fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
     kit.os_fail(std.sys.io(kind, path))
 }
-
 /// A link that leads back to itself fails like Python's `open`: OSError ELOOP, before anything is touched.
 fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let fd = std.sys.Fs.open(path.clone(), .Read) catch {
@@ -17,27 +15,22 @@ fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fai
     }
     std.sys.Fs.close_quiet(move fd)
 }
-
 fn read_file(path: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
     try { kit.read_text(path)? } catch { kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() } }
 }
-
 fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { kit.Fail } {
     if !kit.exists(path) { return .None }
     .Some(read_file(path)?)
 }
-
 /// `_write_text_config`'s newline rule: non-empty text ends with one newline.
 fn text_config_body(content: str) -> str {
     let body = content.clone()
     if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
     body
 }
-
 fn json_config_body(config: kit.Value) -> str {
     "${kit.dumps(config, .{ indent: 2, ascii: false })}\n"
 }
-
 /// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
 /// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
 fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
@@ -78,7 +71,6 @@ fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) 
     out.set("env", merged.clone())
     (json_config_body(out), root_reset || env_reset)
 }
-
 /// `_env_config(config)`
 fn env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
     if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
@@ -86,7 +78,6 @@ fn env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
     if env is .Dict(_) { return env }
     config.clone()
 }
-
 /// `_gemini_env_config(config)`
 fn gemini_env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
     if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
@@ -95,7 +86,6 @@ fn gemini_env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
     if config.has("config") || config.has("auth") || config.has("settingsConfig") { return kit.dict([]) }
     config.clone()
 }
-
 fn is_valid_env_key(key: str) -> bool {
     if key.is_empty() { return false }
     for b in std.bytes.of_str(key.clone()) {
@@ -103,12 +93,10 @@ fn is_valid_env_key(key: str) -> bool {
     }
     true
 }
-
 fn env_value(v: kit.Value) -> str {
     let text = if v is .Null { "" } else { shown(v) }
     text.replace("\r", "\\r").replace("\n", "\\n")
 }
-
 fn parse_env_file(content: str) -> kit.Dict {
     let parsed = kit.Dict.new()
     for raw_line in content.lines() {
@@ -119,26 +107,20 @@ fn parse_env_file(content: str) -> kit.Dict {
     }
     parsed
 }
-
 /// The value of a dotenv line: trims spaces, strips matching quotes, and drops a trailing `# comment`.
 fn env_parse_value(raw: str) -> str {
-    let n = raw.len()
-    let start: u64 = 0
+    let n = raw.len(); let start: u64 = 0
     while start < n && (raw.byte(start) == ' ' || raw.byte(start) == '\t' || raw.byte(start) == '\r') { start += 1 }
     let end: u64 = n
     while end > start && (raw.byte(end - 1) == '\r' || raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') { end -= 1 }
     if start >= end { return "".clone() }
     let first = raw.byte(start)
     if first == '"' || first == '\'' || first == 96 {
-        let quote = first
-        let out = ""
-        let seg = start + 1
-        let i = start + 1
+        let quote = first; let out = ""; let seg = start + 1; let i = start + 1
         while i < end {
             let b = raw.byte(i)
             if b == '\\' && (quote == '"' || quote == 96) && i + 1 < end {
-                out.push(raw[seg..i].clone())
-                let next = raw.byte(i + 1)
+                out.push(raw[seg..i].clone()); let next = raw.byte(i + 1)
                 if next == 'n' { out.push("\n") }
                 else if next == 'r' { out.push("\r") }
                 else if next == 't' { out.push("\t") }
@@ -156,8 +138,7 @@ fn env_parse_value(raw: str) -> str {
         out.push(raw[seg..end].clone())
         return out
     }
-    let v_end = end
-    let i = start
+    let v_end = end; let i = start
     while i < end {
         if raw.byte(i) == '#' && (i == start || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
             v_end = i
@@ -168,7 +149,6 @@ fn env_parse_value(raw: str) -> str {
     while v_end > start && (raw.byte(v_end - 1) == ' ' || raw.byte(v_end - 1) == '\t') { v_end -= 1 }
     raw[start..v_end].clone()
 }
-
 /// Key and parsed value of a `.env` assignment, accepting `export`, spaces around `=` and trailing comments.
 fn env_line_parts(raw_line: str) -> Option<(str, str)> {
     let line = kit.strip(raw_line.clone())
@@ -177,8 +157,7 @@ fn env_line_parts(raw_line: str) -> Option<(str, str)> {
     if rest.starts_with("export") && rest.len() > 6 && (rest.byte(6) == ' ' || rest.byte(6) == '\t') {
         rest = kit.strip(rest[6..rest.len()].clone())
     }
-    let delim: i64 = -1
-    let i: u64 = 0
+    let delim: i64 = -1; let i: u64 = 0
     while i < rest.len() {
         let b = rest.byte(i)
         if b == '=' { delim = i.to_i64(); break }
@@ -189,12 +168,10 @@ fn env_line_parts(raw_line: str) -> Option<(str, str)> {
         i += 1
     }
     if delim < 0 { return .None }
-    let d = delim.to_u64()
-    let key = kit.strip(rest[0..d].clone())
+    let d = delim.to_u64(); let key = kit.strip(rest[0..d].clone())
     if !is_valid_env_key(key.clone()) { return .None }
     .Some((key, env_parse_value(rest[d + 1..rest.len()].clone())))
 }
-
 /// Every old value a `.env` file gives to `key`, in line order.
 fn env_file_values(text: str, key: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -206,7 +183,6 @@ fn env_file_values(text: str, key: str) -> Vec<str> {
     }
     out
 }
-
 /// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
 /// they are, overridden keys take the new value and new keys are appended sorted.
 fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> str  needs { std.sys.Fs } fails { kit.Fail } {
@@ -228,8 +204,7 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
         }
     }
     let existing_text = match read_file_opt(path)? { .Some(t) => t.clone(), .None => "".clone() }
-    let seen = kit.Dict.new()
-    let lines: Vec<str> = []
+    let seen = kit.Dict.new(); let lines: Vec<str> = []
     for raw_line in existing_text.lines() {
         match env_line_parts(raw_line.clone()) {
             .Some(pair) => {
@@ -237,8 +212,7 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
                 if incoming.has(key.clone()) {
                     if !seen.has(key.clone()) {
                         let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
-                        lines.push("$key=${shown(v)}")
-                        seen.set(key, kit.boolean(true))
+                        lines.push("$key=${shown(v)}"); seen.set(key, kit.boolean(true))
                     }
                     continue
                 }
@@ -246,8 +220,7 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
                     let oldv = match old_env.index(key.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
                     if kit.equal(kit.text(pair.1.clone()), oldv) { continue }
                 }
-                seen.set(key, kit.boolean(true))
-                lines.push(raw_line.clone())
+                seen.set(key, kit.boolean(true)); lines.push(raw_line.clone())
             },
             .None => lines.push(raw_line.clone()),
         }
@@ -263,12 +236,10 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
     }
     text_config_body(std.text.join(lines, "\n"))
 }
-
 /// `_write_opencode_provider_config`: merges a provider into `provider` of the existing JSON.
 /// Answers the body and whether existing content is replaced rather than merged (a non-object document or provider).
 fn opencode_config_body(path: str, provider_id: str, provider_config: kit.Value) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
-    let existing_text = read_file_opt(path)?
-    let existed = existing_text is .Some(_)
+    let existing_text = read_file_opt(path)?; let existed = existing_text is .Some(_)
     let existing: kit.Value = match existing_text {
         .Some(text) => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
         .None => kit.dict([("$$schema", kit.text("https://opencode.ai/config.json"))]),
@@ -279,7 +250,6 @@ fn opencode_config_body(path: str, provider_id: str, provider_config: kit.Value)
     let current = match base.index("provider") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
     let provider_reset = had_provider && !(current is .Dict(_))
     let providers: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
-    providers.set(provider_id, provider_config.clone())
-    base.set("provider", kit.Value.Dict { dict: providers })
+    providers.set(provider_id, provider_config.clone()); base.set("provider", kit.Value.Dict { dict: providers })
     (json_config_body(kit.Value.Dict { dict: base }), root_reset || provider_reset)
 }
