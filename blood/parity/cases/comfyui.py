@@ -114,6 +114,28 @@ finish()
 Path(sys.argv[1]).write_text(f"rc={proc.returncode}\ntty={buf!r}\n")
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+PRINTCTRL = r"""import json, os, select, signal, subprocess, sys, time
+run, base, mode, result = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+args = ["--url", base + "/big"] + (["--json"] if mode == "json" else []) + ["system", "stats"]
+p = subprocess.Popen([run, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+deadline = time.time() + 8
+while time.time() < deadline:
+    r, _, _ = select.select([p.stdout], [], [], 0.05)
+    if r or p.poll() is not None: break
+time.sleep(0.3)
+if p.poll() is None:
+    os.killpg(os.getpgid(p.pid), signal.SIGINT)
+try:
+    out, err = p.communicate(timeout=12)
+    code = p.returncode
+except subprocess.TimeoutExpired:
+    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+    out, err = p.communicate()
+    code = "timeout"
+data = {"code": code, "start": out.decode("utf8", "replace")[:200], "printed": len(out) > 0, "err": err.decode("utf8", "replace")}
+open(result, "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=True, indent=1))
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
 FIFO = r"""import hashlib, os, subprocess, sys
 from pathlib import Path
 BASE = __BASE__
@@ -368,6 +390,11 @@ CASES = [
         ("write", "ttycase.py", PTY),
         *[("sh", f'"{sys.executable}" ttycase.py {m}.txt {m}') for m in
           ["yes", "no", "empty", "upper", "spaces", "no_upper", "invalid", "eof", "sigint", "json_yes", "json_no", "json_invalid"]],
+    ]),
+    ("ctrl-c while printing blocked output", [
+        ("write", "printctrl.py", PRINTCTRL),
+        ("sh", f'"{sys.executable}" printctrl.py "{RUN}" "{BASE}" plain r-plain.json'),
+        ("sh", f'"{sys.executable}" printctrl.py "{RUN}" "{BASE}" json r-json.json'),
     ]),
     ("ctrl-c on slow requests", [
         ("write", "wf.json", WF), ("write", "ctrl.py", CTRL),
