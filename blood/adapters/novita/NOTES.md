@@ -7,7 +7,7 @@
 | `config set` (the file holding the API key) | writes the JSON in place | writes the file whole (atomic replace, a reader never sees half) and it is 0600 from the moment it is created; still follows links and refuses a read-only file |
 | saving `session.json` | truncates the file in place under a lock | replaces the file whole, still refusing a read-only file and keeping a symbolic link's target in place |
 | Ctrl-C while saving `session.json` or the config file | stops in place and can leave the file damaged | finishes the save (no temporary file is left behind), then prints `Aborted!` and exits 1 |
-| an API key with non-ASCII characters | sends it over the wire (or reports the other error first) | refuses it first, in every command and before any other error (a non-finite temperature, a saved non-finite message, a bad or unreachable address), with `Error: Novita API key must contain only ASCII characters` (or its `--json` error envelope), exit 1, before any request and without echoing the key (checked in `ACCEPTED`) |
+| an API key with non-ASCII characters | sends it over the wire (or reports the other error first) | refuses it before a non-finite temperature, a saved non-finite message or a bad or unreachable address, in every command (a damaged config or session file is reported first, as in Python), with `Error: Novita API key must contain only ASCII characters` (or its `--json` error envelope), exit 1, before any request and without echoing the key (checked in `ACCEPTED`) |
 | `--describe` as the only argument | does not exist: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 | no subcommand, `repl` | opens the interactive REPL | refuses with exit 2 and one line on stderr (`kit.no_repl`); `repl` is not a command (checked in `ACCEPTED`) |
 
@@ -57,6 +57,8 @@
 - If `~/.config/cli-anything-novita` is a file, Blood's `FileExistsError` names `.../config.json` while Python's
   names the folder; if `~/.cli-anything-novita` is a file, Blood raises `FileExistsError` naming the folder and
   Python `NotADirectoryError` naming `session.json`.
+- In `stream`, a base with an `httpx`-like scheme and no host (`httpx://`) together with a non-finite temperature reports the
+  temperature error, not the address error.
 - Creating the config folder for the first time with two processes at once (for example `config set` and `chat`)
   can make one of them fail with `FileExistsError` from the shared `kit.make_dirs`; the other run writes the
   files correctly and no data is lost. The fix is tracked in issue #4.
@@ -126,7 +128,7 @@ touching the file, and a saved `1e400` message refused before any request.
 
 The streamed body is read in chunks of up to 64 KiB and the SIGINT watcher waits in 10 ms slices (`Poll.wait`),
 checked on Linux. Parity also covers an API key with non-ASCII characters refused before any request and before
-any other error (both checked in `ACCEPTED`), a config or session file that is a link to itself (`OSError`
+a temperature, message or address error (both checked in `ACCEPTED`), a config or session file that is a link to itself (`OSError`
 `[Errno 40]`, file left as the link),
 Ctrl-C while printing a large answer or a long session history (`Aborted!`, exit 1), and the environment
 variables read as bytes (unit tests in `env_tests.blood`).
