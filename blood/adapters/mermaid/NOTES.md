@@ -5,10 +5,26 @@
 | Command | Python | Blood |
 |---|---|---|
 | no subcommand, `repl` | interactive mode | refuses with `kit.no_repl` (exit 2) |
-| `project new -o` at an existing file or link | writes the new project over it | refuses with `FileExistsError: Output already exists: <path>` and leaves it as it was |
+| `project new -o` at an existing file or link | — | refuses with `FileExistsError: Output already exists: <path>` and leaves it as it was |
+| `project new` without `-o` while `diagram.mermaid.json` exists | — | refuses with `FileExistsError: Output already exists: diagram.mermaid.json` and leaves it as it was |
+| `project new` or any failed command with `--project` | — | does not auto-save; no default `diagram.mermaid.json` is created or changed |
 | `export share` with userinfo in `MERMAID_LIVE_URL` | — | the printed URL has no userinfo |
+| `MERMAID_RENDERER_URL` or `MERMAID_LIVE_URL` is not valid UTF-8 | — | fails with `UnicodeDecodeError` before any request; the default public address is never used |
+| `export share` / `export render` pako payload | — | compresses with `std.compress.deflate` (zlib format); the compressed bytes differ from Python's zlib level 9 but both decompress with zlib to the same JSON state |
 
-`MERMAID_RENDERER_URL` with userinfo is never dialed: both fail with `<urlopen error [Errno -2] Name or service not known>` and exit 1, without printing the userinfo (parity case `credentials in URLs`, commit 7635cad).
+Empty `--text` or `--file` are chosen by whether each option has a non-empty value, as Python does (parity case
+`diagram`, commit 3dab797). The project-new and auto-save differences are parity cases `project new refuses an
+existing default project`, `project new does not create a default project`, `project new -o failure leaves the
+default project alone` and `autosave leaves another project alone` (commit 5f7ac94). Environment values are read
+raw as bytes and tested in `main_tests.blood` (commit 7885443). The pako difference is checked in parity by
+decompressing both sides and comparing the JSON state (commit 694829d).
+
+A renderer URL with userinfo is never dialed and its userinfo is not printed: Blood reports
+`<urlopen error [Errno -2] Name or service not known>` with or without a port. Without a port the Python client
+reports `http.client.InvalidURL: nonnumeric port: 's3cret@host'`, so the earlier claim that both give Errno -2
+there was wrong; parity covers the case with a port (case `credentials in URLs`, commit 7635cad) and the URL forms
+with uppercase scheme, spaces and `//` userinfo (case `credentials in every URL form`, commit c24327b). No
+output or saved file of the port carries the user and password.
 
 ### Error names
 
@@ -25,11 +41,27 @@
   every render in parity points to `parity/fake_mermaid.py` on 127.0.0.1, and the bad-URL case also tries the empty
   address, unknown schemes, a missing host and bare paths, all refused before dialing (parity case `renderer url is
   not a url`).
+- An environment variable is used when present, even empty; the default is used only when it is absent. A value
+  that is not valid UTF-8 fails before dialing instead of falling back to the default public server.
+- The scheme is accepted in any case and leading/trailing whitespace around the URL is accepted, as urllib's
+  Request does; the printed URL keeps the original base (parity case `renderer url with uppercase scheme or
+  spaces`, commit c24327b).
+- A non-2xx response raises `urllib.error.HTTPError` and no output file is written. Status 300, 304 and 399 use
+  Python's standard HTTPStatus phrases (`Multiple Choices`, `Not Modified`, empty for 399) (parity case `3xx
+  responses are HTTP errors`, commit c24327b).
+- net does not expose the server's reason phrase, so a custom 4xx/5xx reason is printed as the standard phrase
+  (for example `Not Found` for a server that said `Nope Nada`). HTTP replies that are incomplete or malformed in
+  the ways Python names `IncompleteRead`, `BadStatusLine` or `RemoteDisconnected` surface as
+  `urllib.error.URLError`; the exit code is still 1.
+- A port above 65535 fails with `urllib.error.URLError: invalid URL: bad port`. A non-ASCII path (`ü`) in the
+  base URL is percent-encoded by net and requested.
 - Ctrl-C during `export render` cancels the request: stderr gets Click's `Aborted!` line, exit code 1 and no output
   file. A SIGINT ignored when the program starts stays ignored and the render completes (parity case `ctrl-c aborts
-  a render`, commit ceef9ad). The watcher is opened in `fetch.blood` on the calling thread before the worker task, so
-  the worker inherits the blocked mask; task cancellation wakes the HTTP client. No child program is launched, so
-  there are no PATH or child-environment cases.
+  a render`, commit ceef9ad). When the parent starts Blood with SIGINT blocked (signal mask, not ignored), Blood's
+  watcher still receives it and aborts the render with `Aborted!` and exit 1, while the Python CLI completes the
+  render; that blocked case is not in parity. The watcher is opened in `fetch.blood` on the calling thread before
+  the worker task, so the worker inherits the signal state; task cancellation wakes the HTTP client. No child
+  program is launched, so there are no PATH or child-environment cases.
 - `export render` writes like Python's `open(output, "wb")`: through links, with the umask. An existing output is
   refused without `--overwrite`; with `--overwrite` it is replaced, including when it is the open project file by
   another path or a symlink (parity case `render`).
@@ -40,6 +72,8 @@
   error.
 - `project new -o` refuses an existing file or symlink (parity case `project new does not overwrite`, commit
   7635cad); an existing directory still fails as a directory from saving.
+- Auto-save runs only after a successful command other than `project new`, and only when `--project` opened a
+  project (parity case `autosave leaves another project alone`, commit 5f7ac94).
 
 ## Defects kept for compatibility
 
@@ -50,10 +84,17 @@
 - A write error on the output (for example a read-only file with `--overwrite`) happens after the renderer answered,
   as in Python.
 
+## Limits of the shared kit seen here
+
+- A lone surrogate (`"\ud83d"`) in a project is saved as U+FFFD.
+- A non-UTF-8 argument becomes U+FFFD: `-o $'\xff.json'` creates `�.json`.
+- Auto-save uses kit's atomic replace, so a hard link to the project stops sharing with the saved file.
+- A JSON project with 100000 levels of nesting crashes Blood with SIGSEGV (signal 11).
+
 ## Tried on the real thing
 
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
-SVG and PNG bodies; parity compares every command with and without `--json`, including the share URL's exact `pako:`
-payload (19 cases, 274 commands with the full suite green at 7635cad). A local Mermaid renderer was not installed or
-run, so no real render was made.
+SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
+with zlib and requiring the same decompressed state (26 cases, 334 commands with the full parity suite green at
+c24327b). A local Mermaid renderer was not installed or run, so no real render was made.

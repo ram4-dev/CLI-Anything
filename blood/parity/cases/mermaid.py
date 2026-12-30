@@ -270,8 +270,7 @@ def _suffix(files, ending):
     return hits[0] if len(hits) == 1 else None
 
 def new_default_refused_check(python, blood):
-    """Blood refuses `project new` while a diagram.mermaid.json exists; Python succeeds, and with --project
-    writes over that file."""
+    """Blood refuses `project new` while a diagram.mermaid.json exists and leaves that file as it was."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or set(pf) != set(bf): return False
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
@@ -287,7 +286,7 @@ def new_default_refused_check(python, blood):
     return True
 
 def new_no_default_check(python, blood):
-    """Python's auto-save creates diagram.mermaid.json after `--project X project new`; Blood does not."""
+    """Blood does not create or touch diagram.mermaid.json after project new."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or pl != bl: return False
     changed = sorted(set(pf) ^ set(bf))
@@ -299,8 +298,8 @@ def new_no_default_check(python, blood):
     return True
 
 def new_fail_no_default_check(python, blood):
-    """On `--project p.json project new -o p.json`, Python replaces p.json and Blood refuses; neither writes
-    diagram.mermaid.json."""
+    """When `project new -o p.json` fails because p.json exists, Blood leaves both files as they were and writes
+    no diagram.mermaid.json."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or set(pf) != set(bf): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
@@ -324,7 +323,7 @@ def _decoded_pako(text):
     except Exception: return None
 
 def pako_same_check(python, blood):
-    """Only the compressed pako bytes differ: both streams decompress to the same JSON state."""
+    """Both pako streams decompress with zlib to the same JSON state."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or set(pf) != set(bf): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
@@ -345,7 +344,7 @@ def _without_creds(s):
     return s.replace("alice:s3cret@", "").replace("alice", "").replace("s3cret", "")
 
 def creds_variants_check(python, blood):
-    """Blood prints no userinfo; Python does, and the pako streams decode to the same state."""
+    """No Blood output or file carries userinfo, and both pako streams decode to the same state."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or set(pf) != set(bf): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
@@ -369,7 +368,7 @@ ACCEPTED = {
     "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
     "project new refuses an existing default project": ("Blood refuses project new when diagram.mermaid.json exists", new_default_refused_check),
     "project new does not create a default project": ("Blood does not auto-save a default project after project new", new_no_default_check),
-    "project new -o failure leaves the default project alone": ("Neither writes diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
+    "project new -o failure leaves the default project alone": ("Blood writes no diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
     "export share": ("the pako payload is zlib-compatible with the same decompressed state", pako_same_check),
     "render": ("the renderer URL carries a different zlib stream for the same state", pako_same_check),
     "renderer url is not a url": ("the reported bad URL carries a different zlib stream for the same state", pako_same_check),
