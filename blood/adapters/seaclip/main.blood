@@ -256,10 +256,35 @@ fn split_base(base: str) -> (str, str, str, str) {
     (scheme, host, port, prefix)
 }
 
-fn transport_fail(e: net.Error, base: str, path: str, params: kit.Value) -> kit.Fail {
-    let (scheme, host, port, prefix) = split_base(base)
+/// The request target requests would send: its path and query after preparation, without fragment
+/// or userinfo, and with the query parameters joined by `&` when the URL already has a query.
+fn request_uri(base: str, path: str, params: kit.Value) -> str {
     let q = query_string(params)
-    let fullpath = if q.is_empty() { "$prefix$path" } else { "$prefix$path?$q" }
+    let fallback = if q.is_empty() { path.clone() } else { "$path?$q" }
+    match (try net.parse_normalized("$base$path")) {
+        .Ok(first) => {
+            let parts = first.0
+            let with_query = if q.is_empty() { parts } else { net.combine_query(parts, q) }
+            let full = net.requote_parts(with_query)
+            match (try net.parse_normalized(full)) {
+                .Ok(second) => {
+                    let p = second.0
+                    let out = if p.path.is_empty() { "/".clone() } else { p.path.clone() }
+                    match p.query {
+                        .Some(query) => "$out?$query",
+                        .None => out,
+                    }
+                },
+                .Err(_) => fallback,
+            }
+        },
+        .Err(_) => fallback,
+    }
+}
+
+fn transport_fail(e: net.Error, base: str, path: str, params: kit.Value) -> kit.Fail {
+    let (scheme, host, port, _prefix) = split_base(base)
+    let fullpath = request_uri(base, path, params)
     let pool = if scheme == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
     let conn = if scheme == "https" { "HTTPSConnection" } else { "HTTPConnection" }
     match e {
