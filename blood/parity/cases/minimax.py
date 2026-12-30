@@ -77,8 +77,32 @@ def tts_readonly_output(python, blood):
         and be == "Error: Output file already exists: ro.mp3\n" \
         and pf.get("<WORK>/ro.mp3") == bf.get("<WORK>/ro.mp3") == "ro"
 
+def api_key_not_utf8(python, blood):
+    """A non-UTF-8 MINIMAX_API_KEY is refused before the request; the message differs."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf:
+        return False
+    want_py = "Error: 'latin-1' codec can't encode character '\\udcff' in position 10: ordinal not in range(256)\n"
+    want_bl = "Error: MINIMAX_API_KEY is not valid UTF-8\n"
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != 1 or bc != 1:
+            return False
+        if "--json" in pa:
+            if pe != "" or be != "":
+                return False
+            try:
+                pj, bj = json.loads(po), json.loads(bo)
+            except ValueError:
+                return False
+            if pj.get("type") != "UnicodeEncodeError" or bj != {"error": "MINIMAX_API_KEY is not valid UTF-8", "type": "RuntimeError"}:
+                return False
+        else:
+            if po != "" or bo != "" or pe != want_py or be != want_bl:
+                return False
+    return True
+
 def config_api_key_masked(python, blood):
-    """Python prints the first 10 characters of an API key (or all of a short one); Blood prints only ***."""
+    """Blood shows an API key only as *** in config output; every other part of the output matches."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or pf != bf:
         return False
@@ -259,6 +283,8 @@ CASES = [
         setenv(MINIMAX_BASE_URL=BASE + "/\udce9/"),
         ["--json", "chat", "-p", "echo"],
         ["tts", "-t", "echo-request", "-o", "u8-p.mp3"], ["--json", "tts", "-t", "echo-request", "-o", "u8-j.mp3"]]),
+    ("api key not utf-8", [setenv(MINIMAX_API_KEY="sk-\udcff"),
+        *both("chat", "-p", "echo"), *both("tts", "-t", "hola", "-o", "k.mp3")]),
     ("redirects drop the key", [setenv(),
         ["chat", "-p", "redirect-same"],
         ["chat", "-p", f"redirect:{PORT2}"],
@@ -360,7 +386,8 @@ ACCEPTED = {
     "tts output symlink": ("Python follows the link and overwrites its target; Blood refuses it", tts_symlink_output),
     "tts output dangling symlink": ("Python creates the link's target; Blood refuses the link", tts_dangling_symlink),
     "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
-    "config api key": ("Python prints an API key from config (10 characters or the whole short key); Blood prints ***", config_api_key_masked),
+    "api key not utf-8": ("A non-UTF-8 MINIMAX_API_KEY is refused before any request", api_key_not_utf8),
+    "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),
