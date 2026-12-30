@@ -1762,8 +1762,31 @@ def two_runs_tilde(python, blood):
 def signal_lock_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     try:
+        pr = json.loads(pf.get("<WORK>/result.txt") or "{}")
         br = json.loads(bf.get("<WORK>/result.txt") or "{}")
     except ValueError:
+        return False
+    keys = sorted(["int-pid", "int-group", "term-pid", "term-group", "hup-pid", "hup-group"])
+    pm = pr.get("matrix") or {}
+    if sorted(pm) != keys:
+        return False
+    for name, rc, err in (("int", 1, "\nAborted!\n"), ("term", -15, ""), ("hup", -1, "")):
+        for target in ("pid", "group"):
+            r = pm[f"{name}-{target}"]
+            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("elapsed", 99) > 5:
+                return False
+            retry = r.get("retry") or {}
+            if retry.get("rc") != 0 or retry.get("out") != "ok: 1\n" or retry.get("err") != "":
+                return False
+    ps = pr.get("sigkill") or {}
+    if ps.get("wrapper_rc") != -9 or not ps.get("writing") or ps.get("backup_during") != "ORIGINAL\n":
+        return False
+    if (ps.get("retry") or {}).get("rc") != 2:
+        return False
+    final = ps.get("final") or ""
+    if not ps.get("finished") or final == "" or final.count("NEW") * 3 != len(final) or not ps.get("backup_gone") or ps.get("after_rc") != 0:
+        return False
+    if ps.get("other_rc") != 0 or ps.get("stale") != [] or ps.get("after_other_locks") != [] or ps.get("lock_files") != [] or pr.get("matrix_locks") != []:
         return False
     matrix = br.get("matrix") or {}
     if sorted(matrix) != keys:
@@ -1797,8 +1820,24 @@ def signal_lock_ok(python, blood):
 def lock_dir_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     try:
+        pr = json.loads(pf.get("<WORK>/result.txt") or "{}")
         br = json.loads(bf.get("<WORK>/result.txt") or "{}")
     except ValueError:
+        return False
+    ok = {"rc": 0, "out": "ok: 1\n", "err": "", "timed": False, "out_exists": False}
+    pn = pr.get("normal") or {}
+    if any(pn.get(k) != v for k, v in ok.items()) or pn.get("dir_exists"):
+        return False
+    for tag in ("mode755", "mode555", "symlink", "filepath", "create_denied", "mutex_busy"):
+        r = pr.get(tag) or {}
+        if any(r.get(k) != v for k, v in ok.items()):
+            return False
+        if tag == "symlink" and r.get("target_entries") != []:
+            return False
+        if tag == "filepath" and r.get("file_content") != "keep\n":
+            return False
+    pb = pr.get("bad_lock") or {}
+    if pb.get("rc") != 0 or pb.get("out") != "ok: 1\n" or pb.get("err") != "" or pb.get("found") != 0 or pb.get("out2_exists"):
         return False
     lockdir = str(LOCK_ROOTS["secure"] / f".cli-anything-quietshrink-locks-{os.geteuid()}")
     n = br.get("normal") or {}
@@ -1835,8 +1874,12 @@ def lock_dir_ok(python, blood):
 def symlink_key_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     try:
+        pr = json.loads(pf.get("<WORK>/result.txt") or "{}")
         br = json.loads(bf.get("<WORK>/result.txt") or "{}")
     except ValueError:
+        return False
+    ps = pr.get("second") or {}
+    if ps.get("rc") != 0 or ps.get("out") != "ok: 1\n" or ps.get("err") != "":
         return False
     s = br.get("second") or {}
     err = s.get("err", "")
@@ -1960,7 +2003,7 @@ ACCEPTED = {
     "compress refuses an output that resolves to the backup": ("Blood refuses an output that resolves to <input>.quietshrink_backup", backup_output_ok),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
-    "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
+    "child group signals and lock lifetime": ("Blood keeps compress locks held by the script and its children, refuses a second compress while they hold them, and sweeps stale lock files once they exit", signal_lock_ok),
     "compress lock folder security": ("Blood keeps compress locks in one private folder per user under /tmp and checks its owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
     "two compress runs ignore HOME, TMPDIR and working folder": ("Blood locks the same fixed folder per user regardless of HOME, TMPDIR or working folder and refuses the second run", lock_env_ok),
