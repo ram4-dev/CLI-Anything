@@ -39,8 +39,49 @@ fn is_connection_detail(detail: str) -> bool {
     detail.starts_with("connection closed before the response ended") || detail.starts_with("malformed response: ") || detail.starts_with("connection lost: ")
 }
 
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+fn first_bad_host_char(host: str) -> str {
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b <= 32 || b == 127 || b == 47 || b == 63 || b == 35 || b == 92 || b == 64 || b == 124 {
+            return kit.str_repr(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    ""
+}
+
+/// Python's requests/urllib3 wording for an invalid URL, where net reports its own detail.
+fn python_url_error(c: Client, full_url: str, detail: str) -> Option<str> {
+    if detail == "invalid URL: no host" { return .Some("Invalid URL ${kit.str_repr(full_url)}: No host supplied") }
+    if detail == "invalid URL: invalid character in host" {
+        let bad = first_bad_host_char(c.host)
+        return .Some("Failed to parse: Host ${kit.str_repr(c.host)} contains invalid character ${bad}")
+    }
+    if detail == "invalid URL: bad port" {
+        let port = c.port.clone()
+        let big = false
+        if all_digits(port) {
+            let n: u64 = 0u64
+            for i in 0..port.len { n = n * 10u64 + (port.byte(i) - 48).to_u64() }
+            if n > 65535u64 { big = true }
+        }
+        if big { return .Some("Failed to parse: ${full_url}") }
+        return .Some("Failed to parse: ${kit.str_repr("${c.host}:${port}")} is not a valid host or port")
+    }
+    .None
+}
+
 fn timeout_detail(c: Client) -> str {
-    "HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"
+    let pool = if c.base_url.starts_with("https://") { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    "${pool}(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"
 }
 
 /// Runs one request in a task scope; the run's single Ctrl-C watcher cancels it at once.
@@ -94,13 +135,17 @@ fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value
         method: method.clone(), url: "${c.base_url}/${trim_slash(path)}", params: params.clone(),
         json: if send_json { body.clone() } else { .Null }, timeout_ms: 10_000,
     }
+    let full_url = req.url.clone()
     let reply = match send_interruptible(mut c, req) {
         .Reply { reply } => reply,
         .Aborted => fail abort_fail(),
         .Failed { error } => match error {
             net.Error.Connect { detail } => fail connection_error(c, detail),
-            net.Error.Timeout => fail connection_error(c, timeout_detail(c)),
-            net.Error.Other { detail } => if is_connection_detail(detail) { fail connection_error(c, detail) } else { fail kit.runtime_error(detail) },
+            net.Error.Timeout => if c.base_url.starts_with("https://") { fail kit.runtime_error(timeout_detail(c)) } else { fail connection_error(c, timeout_detail(c)) },
+            net.Error.Other { detail } => match python_url_error(c, full_url.clone(), detail.clone()) {
+                .Some(message) => fail kit.runtime_error(message),
+                .None => if is_connection_detail(detail) { fail connection_error(c, detail) } else { fail kit.runtime_error(detail) },
+            },
         },
     }
     if ctrl_interrupted(c.ctrl) { fail abort_fail() }

@@ -351,6 +351,11 @@ fn write_person_file(shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fa
     if !parent.is_empty() {
         kit.make_dirs(parent) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, parent)) }
     }
+    let link_stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if link_stat is .Some(st) && st.kind is .Symlink {
+        let fd = std.sys.Fs.open(path, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        std.sys.Fs.close_quiet(move fd)
+    }
     let full = kit.resolve(path)
     if kit.is_dir(full) { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
     let exists = kit.exists(full)
@@ -360,7 +365,8 @@ fn write_person_file(shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fa
     }
     let old: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
     let mode: u32 = if old is .Some(st) { st.mode.to_u32() & 0o777 } else if exists { 0o666 } else { 0o600 }
-    if atomic_write(full, body, mode, exists) { return }
+    let linked = if old is .Some(st) { st.nlink > 1u64 } else { false }
+    if !linked && atomic_write(full, body, mode, exists) { return }
     let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     defer { std.sys.Fs.close_quiet(move fd) }
     std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }

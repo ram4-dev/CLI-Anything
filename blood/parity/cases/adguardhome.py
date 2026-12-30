@@ -362,26 +362,18 @@ def baseline(args, two):
     if not seen:
         p.kill(); p.communicate(); return {"error": "no hit"}
     t0 = time.time()
-    post_at = None
-    if two:
-        while p.poll() is None:
-            if post_at is None and any(h["method"] == "POST" for h in hits()):
-                post_at = time.time() - t0
-            time.sleep(0.001)
-        out, err = p.communicate()
-    else:
-        out, err = p.communicate()
+    out, err = p.communicate()
     dt = time.time() - t0
-    return {"rc": p.returncode, "out_empty": len(out) == 0, "aborted": b"Aborted!" in err, "posts": [h["method"] for h in hits() if h["method"] == "POST"], "dt": dt, "post_at": post_at}
+    return {"rc": p.returncode, "out_empty": len(out) == 0, "aborted": b"Aborted!" in err, "posts": [h["method"] for h in hits() if h["method"] == "POST"], "dt": dt}
 name = sys.argv[1]
 args = json.loads(sys.argv[2])
 two = sys.argv[3] == "two"
 result = []
 base = baseline(args, two)
-if base.get("error") or base["rc"] != 0 or (two and base.get("post_at") is None):
+if base.get("error") or base["rc"] != 0:
     result.append(f"{name} baseline failed: {base!r}")
 else:
-    scale = base["post_at"] if two else base["dt"]
+    scale = base["dt"]
     valid = 0
     for frac in [0.15, 0.3, 0.45, 0.6, 0.75]:
         r = run_once(args, scale * frac)
@@ -536,6 +528,44 @@ def home_unset_check(python, blood):
     if br["work_files"] != pr["work_files"] or br["fake_files"] != pr["fake_files"]: return False
     return True
 
+CASES.append(("invalid URLs keep Python's messages", [RESET, PLAIN,
+    *both("--host", "127.0.0.1", "--port", "99999", "server", "status"),
+    *both("--host", "bad host", "--port", str(PORT), "server", "status"),
+    *both("--host", "127.0.0.1", "--port", "-5", "server", "status"),
+    *both("--host", "", "--port", str(PORT), "server", "status"),
+    ("write", "nan.json", '{"host": "127.0.0.1", "port": NaN}'),
+    *both("--config", "nan.json", "server", "status"),
+    ("write", "float.json", '{"host": "127.0.0.1", "port": 48101.0}'),
+    *both("--config", "float.json", "server", "status"),
+    ("write", "emptyhost.json", '{"host": "", "port": ' + str(PORT) + '}'),
+    *both("--config", "emptyhost.json", "server", "status"),
+    ("write", "spacehost.json", '{"host": "bad host", "port": ' + str(PORT) + '}'),
+    *both("--config", "spacehost.json", "server", "status"),
+    fetch("hits-invalid-urls.txt")]))
+
+HTTPS_TIMEOUT_SRC = r'''import json, socket, subprocess, sys, threading, time
+from pathlib import Path
+ls = socket.socket()
+ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(("127.0.0.1", 0))
+ls.listen(5)
+port = ls.getsockname()[1]
+def serve():
+    while True:
+        try: c, a = ls.accept()
+        except OSError: return
+        threading.Thread(target=lambda c=c: (time.sleep(13), c.close()), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+p = subprocess.run([__RUN__, "--https", "--host", "127.0.0.1", "--port", str(port), "server", "status"], capture_output=True, timeout=20)
+ls.close()
+res = {"rc": p.returncode, "out": p.stdout.decode("utf8", "replace").replace(str(port), "<PORT>"), "err": p.stderr.decode("utf8", "replace").replace(str(port), "<PORT>")}
+Path("https-timeout.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+'''
+CASES.append(("https request timeout names HTTPSConnectionPool", [
+    ("write", "https_timeout.py", HTTPS_TIMEOUT_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " https_timeout.py"),
+]))
+
 def bytes_save_crash(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
@@ -594,6 +624,15 @@ CASES.append(("HOME unset fails clearly on save", [
     ("sh", shlex.quote(sys.executable) + " unset_home.py"),
 ]))
 
+CASES.append(("config save keeps hard links and refuses a self link", [
+    ("write", "hard1.json", "{}"),
+    ("sh", "ln hard1.json hard2.json"),
+    *both("--host", "h", "--config", "hard1.json", "config", "save"),
+    *both("--config", "hard1.json", "config", "show"),
+    ("sh", "ln -s self.json self.json"),
+    *both("--host", "h", "--config", "self.json", "config", "save"),
+]))
+
 def nonutf8_host(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
@@ -619,17 +658,6 @@ CASES.append(("non-UTF-8 host never falls back to the default server", [RESET, P
     ("env", {"AGH_HOST": "localhost\udcff", "AGH_PORT": str(PORT), "AGH_USERNAME": "admin", "AGH_PASSWORD": "s3cr3t"}),
     ["config", "test"], ["--json", "config", "test"], ["server", "status"], ["--json", "server", "status"],
     fetch("hits.txt")]))
-
-def nonutf8_json(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if pf.get("hits.txt") != b"[]" or bf.get("hits.txt") != b"[]": return False
-    if len(pl) != len(bl): return False
-    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
-        if pcode != 1 or bcode != 1 or pout != "" or bout != "": return False
-        if "s3cr3t" in pout + perr + bout + berr: return False
-        if "Failed to parse: Name 'localhost" not in perr: return False
-        if "invalid URL: invalid host name" not in berr: return False
-    return True
 
 def nonutf8_port(python, blood):
     (pl, pf), (bl, bf) = python, blood

@@ -5,13 +5,14 @@
 | Command | Python | Blood |
 |---|---|---|
 | `config save` with a new file | — | creates it 0600; an existing file keeps its permissions |
-| `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place), and refuses a read-only file or a folder with the same error |
+| `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place for a hard link or when the folder refuses a new file), and refuses a read-only file or a folder with the same error |
 | server unreachable, closed, reset or answering garbage | the last line is requests' `ConnectionError` detail | the same `Cannot connect to AdGuardHome at ...` message; the last line is `net`'s detail (`Connection refused`, `connection closed before the response ended`, `malformed response: ...`, `connection lost: ...`); exit code 1 and the `--json` envelope are the same |
-| request times out | the same `Cannot connect` message; its last line is requests' `HTTPConnectionPool(...): Read timed out.` text | the same message with `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` as its last line |
+| request times out | waiting for headers prints requests' bare `{HTTP|HTTPS}ConnectionPool(...): Read timed out. (read timeout=10)`; a body that stalls prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out.` | `net` does not tell the two phases apart: with https it prints the bare `HTTPSConnectionPool(...): Read timed out. (read timeout=10)`; with http it prints the `Cannot connect` message with `HTTPConnectionPool(...): Read timed out. (read timeout=10)` (the detail keeps the suffix) |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
-| --config or HOME with bytes that are not UTF-8 | uses the raw bytes; plain config save crashes under PYTHONIOENCODING=utf-8 printing the surrogate, --json prints it as \udcXX | touches the same raw file or folder; plain config save prints the lossy path, --json prints the same \udcXX escapes |
-| HOME unset | uses the system user's home directory | config show uses the defaults; config save fails with HOME is not set and no home directory is available without touching any folder |
+| `--config` or `HOME` with bytes that are not UTF-8 | uses the raw bytes; plain config save crashes under PYTHONIOENCODING=utf-8 printing the surrogate, `--json` prints it as `\udcXX` | touches the same raw file or folder; plain config save prints the lossy path, `--json` prints the same `\udcXX` escapes |
+| `HOME` unset | uses the system user's home directory | `config show` uses the defaults; `config save` fails with `HOME is not set and no home directory is available` without touching any folder |
 | a usage error | Click's hint says `Try 'cli-anything-adguardhome -h' for help.` (this harness defines `-h`) | `Try 'cli-anything-adguardhome --help' for help.` (shared `kit` always writes `--help`) |
+| HTTP proxies and `~/.netrc` | requests reads `http_proxy`/`https_proxy`/`no_proxy` and `~/.netrc` credentials | ignored: net connects directly and uses only the credentials from the command or config, never a proxy or netrc |
 | interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
 | `--describe` | does not exist | Blood's own description |
 
@@ -48,8 +49,8 @@ is not watched and the request runs to its answer.
 ## Tried on the real thing
 
 Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
-answers, config files (load/save, links, read-only, folders, bad types, an unreadable `--config` and default file, non-UTF-8 `--config` and `HOME` bytes, `HOME` unset), environment overrides (including non-UTF-8 bytes
-and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection or stalls a body past 10 s (plain and `--json`), Ctrl-C during a delayed request and the stand-in's hit log are covered
+answers, config files (load/save, links, hard links, self-links, read-only, folders, bad types, an unreadable `--config` and default file, non-UTF-8 `--config` and `HOME` bytes, `HOME` unset, invalid URLs), environment overrides (including non-UTF-8 bytes
+and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection, stalls a body past 10 s (plain and `--json`), times out over https naming `HTTPSConnectionPool`, Ctrl-C during a delayed request and the stand-in's hit log are covered
 against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
 (new 0600, existing 0600 kept).
 
