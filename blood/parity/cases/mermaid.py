@@ -203,6 +203,7 @@ CASES = [
         + both("project", "open", "roto.json") + both("project", "open", "dir") + both("project", "open", "")
         + pr("roto.json", "project", "info") + pr("lista.json", "project", "info") + pr("vac.json", "project", "info")
         + pr("d.json", "project", "save", "dir") + pr("d.json", "project", "save", "dir/x/y.json")
+        + pr("d.json", "project", "save", "/dev/full")
         + [("write", "obj.json", "{\"code\": \"x\\n\\n\", \"mermaid\": \"m\", \"updateDiagram\": false}")] + pr("obj.json", "project", "info")),
     ("diagram show with null code", [
         ("write", "ncode.json", '{"code": null, "mermaid": "m", "updateDiagram": false}'),

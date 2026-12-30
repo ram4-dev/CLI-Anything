@@ -107,7 +107,13 @@ fn Session.save_project(mut s: Session, path: Option<str>) needs { std.sys.Fs, s
     if !parent.is_empty() { kit.make_dirs(parent) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) } }
     refuse_symlink_loop(target.clone())?
     let body = kit.dumps(state, .{ indent: 2 })
-    kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, path: blamed } => fail kit.os_fail(std.sys.io(kind, blamed)) }
+    kit.save_project(target.clone(), body) catch {
+        std.sys.IoError { kind, path: blamed } => {
+            let full = match kind { .Other { code } => code == 28, _ => false }
+            if full { fail kit.Fail { kind: "OSError", message: "[Errno 28] ${std.sys.IoKind.message(kind)}" } }
+            fail kit.os_fail(std.sys.io(kind, blamed))
+        },
+    }
     s.path = .Some(target)
     s.modified = false
 }
