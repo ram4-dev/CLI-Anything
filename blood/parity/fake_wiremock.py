@@ -11,7 +11,7 @@ def fresh():
         {"id": "s3", "name": "a/b ñ?&#", "state": "Started", "possibleStates": []},
         {"id": "s4", "name": 123, "state": None, "possibleStates": {"b": 1, "a": 2}},
     ], "settings": {"fixedDelay": 0, "proxyPass": None, "extra": 1.5},
-        "recording": {"status": "NeverStarted"}, "next": 1, "hits": []}
+        "recording": {"status": "NeverStarted"}, "next": 1, "hits": [], "slow_health": False, "slow_shutdown": False}
 
 class H(http.server.BaseHTTPRequestHandler):
     st = fresh()
@@ -54,7 +54,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/__seed" and self.command == "POST":
             body, _ = self.read_json()
             if isinstance(body, dict):
-                for key in ("stubs", "requests", "unmatched", "scenarios", "settings", "recording"):
+                for key in ("stubs", "requests", "unmatched", "scenarios", "settings", "recording", "slow_health", "slow_shutdown"):
                     if key in body: H.st[key] = body[key]
                 if "next" in body: H.st["next"] = body["next"]
                 if "hits" in body: H.st["hits"] = body["hits"]
@@ -69,7 +69,9 @@ class H(http.server.BaseHTTPRequestHandler):
         H.st["hits"].append(hit)
         st = H.st
         rest = p[len("/__admin"):]
-        if rest == "/health": return self.out(200, {"status": "healthy"})
+        if rest == "/health":
+            if st.get("slow_health"): import time; time.sleep(2)
+            return self.out(200, {"status": "healthy"})
         if rest == "/version": return self.out(200, {"version": "3.9.9"})
         if rest == "/settings":
             if self.command == "GET": return self.out(200, st["settings"])
@@ -85,6 +87,10 @@ class H(http.server.BaseHTTPRequestHandler):
             if q.get("limit", [None])[0] == "556": return self.out(200, {"mappings": [], "total": "Titulo muy largo con [bold]marcado[/] y ñ 🗺️ " * 2})
             if q.get("limit", [None])[0] == "557": return self.out(200, {"mappings": [], "total": "[/bad]"})
             if q.get("limit", [None])[0] == "558": return self.out(200, {"mappings": [], "total": "linea1\nlinea2"})
+            if q.get("limit", [None])[0] == "560":
+                big = [{"id": "%08x-0000-4000-8000-000000000000" % i, "name": "nombre " + str(i) + " " + "x" * 70,
+                        "request": {"method": "GET", "url": "/u/" + "y" * 50}, "response": {"status": 200}} for i in range(4000)]
+                return self.out(200, {"mappings": big, "total": len(big)})
             items = st["stubs"]
             total = len(items)
             off = int(q.get("offset", ["0"])[0] or 0)
@@ -176,6 +182,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if rest == "/recordings/snapshot" and self.command == "POST":
             return self.out(200, {"mappings": [{"request": {"method": "GET", "url": "/snap"}, "response": {"status": 204}}]})
         if rest == "/shutdown" and self.command == "POST":
+            if st.get("slow_shutdown"): import time; time.sleep(2)
             self.connection.close(); return
         return self.out(404, {"errors": [{"code": 404, "title": "Not found"}]})
     def serve_mapping(self, p, q, auth):

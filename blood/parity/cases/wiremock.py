@@ -60,6 +60,52 @@ with open(result, "w", encoding="utf-8") as f:
 """
 
 
+CTRL_EXTRA = r'''import json, os, select, signal, subprocess, sys, time, urllib.request
+mode, result, blood, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+if os.environ.get("PYTHONPATH"):
+    cmd = [sys.executable, "-c", "import sys; from cli_anything.wiremock.wiremock_cli import cli; cli()"]
+else:
+    cmd = [blood]
+base = ["--host", "127.0.0.1", "--port", port]
+if mode == "status": args = base + ["status"]
+elif mode == "shutdown": args = base + ["shutdown", "--yes"]
+elif mode == "print-table": args = base + ["stub", "list", "--limit", "560"]
+elif mode == "print-json": args = ["--json"] + base + ["stub", "list", "--limit", "560"]
+else: raise SystemExit("bad mode")
+def hits_count():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/__hits", timeout=1) as r:
+            return len(json.load(r)["hits"])
+    except Exception:
+        return 0
+p = subprocess.Popen(cmd + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                     start_new_session=True, env=os.environ)
+if mode in ("status", "shutdown"):
+    deadline = time.time() + 5
+    while time.time() < deadline and hits_count() == 0: time.sleep(0.02)
+    time.sleep(0.1)
+else:
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        r, _, _ = select.select([p.stdout], [], [], 0.05)
+        if r or p.poll() is not None: break
+    time.sleep(0.2)
+if p.poll() is None: os.killpg(p.pid, signal.SIGINT)
+try:
+    out, err = p.communicate(timeout=12)
+    code = p.returncode
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    out, err = p.communicate()
+    code = "timeout"
+if mode in ("print-table", "print-json"):
+    text = out.decode("utf-8", "replace")
+    data = {"code": code, "stdout_start": text[:200], "stdout_printed": len(out) > 0, "stderr": err.decode("utf-8", "replace")}
+else:
+    data = {"code": code, "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace")}
+with open(result, "w", encoding="utf-8") as f:
+    f.write(json.dumps(data, ensure_ascii=True, indent=1))
+'''
 CASES = [
     ("help", [["--help"], ["stub", "--help"], ["request", "--help"], ["scenario", "--help"], ["record", "--help"], ["settings", "--help"],
         ["stub", "list", "--help"], ["stub", "quick", "--help"], ["record", "start", "--help"], ["shutdown", "--help"], ["status", "--help"]]),
@@ -341,6 +387,31 @@ CASES += [
         sh(f'"{sys.executable}" ctrl.py ignored out-ignored.txt "{BLOOD}" {PORT}')]),
 ]
 
+
+CASES += [
+    ("emoji after non-emoji code", [
+        ("call", lambda: seed_rich(stubs=[
+            {"id": "1", "name": "/v1/jobs:run:smile:", "request": {"method": "GET", "url": "/1"}, "response": {"status": 200}},
+            {"id": "2", "name": "10:30:smile:x", "request": {"method": "GET", "url": "/2"}, "response": {"status": 200}},
+            {"id": "3", "name": "::smile:", "request": {"method": "GET", "url": "/3"}, "response": {"status": 200}},
+            {"id": "4", "name": ":smile: :nope: :smile:", "request": {"method": "GET", "url": "/4"}, "response": {"status": 200}},
+        ])),
+        ("env", {"COLUMNS": "200"}), H + ["stub", "list"],
+    ]),
+    ("ctrl-c status and shutdown", [
+        RESET, ("write", "ctrl_extra.py", CTRL_EXTRA),
+        ("call", lambda: _post("/__seed", {"slow_health": True})),
+        sh(f'"{sys.executable}" ctrl_extra.py status res-status.json "{BLOOD}" {PORT}'),
+        RESET,
+        ("call", lambda: _post("/__seed", {"slow_shutdown": True})),
+        sh(f'"{sys.executable}" ctrl_extra.py shutdown res-shutdown.json "{BLOOD}" {PORT}'),
+    ]),
+    ("ctrl-c while printing", [
+        RESET, ("write", "ctrl_extra.py", CTRL_EXTRA),
+        sh(f'"{sys.executable}" ctrl_extra.py print-table res-table.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" ctrl_extra.py print-json res-json.json "{BLOOD}" {PORT}'),
+    ]),
+]
 
 CASES += [
     ("shutdown prompt", [RESET, ("write", "shut_run.py", SHUTDOWN_RUN),

@@ -99,7 +99,7 @@ fn emoji_replace(s: str) -> str {
                 last = close + 1
                 search = close + 1
             },
-            .None => { search = colon + 1 },
+            .None => { search = close + 1 },
         }
     }
     out.push(s[last..n].clone())
