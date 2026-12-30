@@ -126,6 +126,8 @@ mode, path = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(path, isolation_level=None)
 if mode == "wal":
     c.execute("PRAGMA journal_mode=WAL")
+else:
+    c.execute("PRAGMA journal_mode=DELETE")
 c.execute("DROP TABLE IF EXISTS c")
 c.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)")
 c.execute("INSERT INTO c VALUES(1, 0)")
@@ -243,6 +245,9 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
         let bar = body.rfind("|") catch { std.NotFound { .. } => 0u64 }
         let done = body[0..bar].clone()
         let err = if bar < body.len() { body[bar + 1..body.len()].clone() } else { "".clone() }
+        if !(done == "${WRITER_ROUNDS}" && err.is_empty()) {
+            std.sys.Stdio.eprintln("  ${label}: blood writer ${i} done=${done} err=${err}")
+        }
         assert done == "${WRITER_ROUNDS}" && err.is_empty()
     }
     // Every CPython writer exited 0, and every reader made reads with no failure.
