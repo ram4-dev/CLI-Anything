@@ -17,9 +17,18 @@ root="$box/blood"
 mkdir -p "$root/tools" "$root/parity/cases" "$root/dist"
 cp "$here/tools/io_test.py" "$here/tools/entry.py" "$here/tools/py_iso.py" "$here/tools/tmpdir.py" "$here/tools/py.sh" "$here/tools/requirements.txt" "$root/tools/"
 cp "$here/dist/cli-anything-blender" "$root/dist/cli-anything-zz"
+# mkharness NAME: that harness's setup.py, declaring cli-anything-NAME as its console script.
+mkharness() { # NAME
+  mkdir -p "$box/$1/agent-harness"
+  cat > "$box/$1/agent-harness/setup.py" <<PY
+from setuptools import setup
+setup(name="cli-anything-$1", version="0.1.0",
+      entry_points={"console_scripts": ["cli-anything-$1=cli_anything.x.x_cli:main"]})
+PY
+}
 # write NAME TEXT: a case file with this IO declaration (evaluated as Python source text after IO =), and a binary
 # with that name (the blender one, which answers the generic commands).
-write() { printf '%s\n' "$2" > "$root/parity/cases/$1.py"; ln -sf cli-anything-zz "$root/dist/cli-anything-$1"; }
+write() { printf '%s\n' "$2" > "$root/parity/cases/$1.py"; ln -sf cli-anything-zz "$root/dist/cli-anything-$1"; mkharness "$1"; }
 # rejects NAME TEXT WHY: io_test.py must exit 1 and say WHY.
 rejects() {
   local name="$1" text="$2" why="$3" out
@@ -44,6 +53,7 @@ printf 'ok\n' 2>/dev/null || true
 exit 0
 EOF
 chmod +x "$root/dist/cli-anything-zzlie"
+mkharness zzlie
 if out="$(cd "$root" && "$root/tools/py.sh" python "$root/tools/io_test.py" zzlie 2>&1)"; then
   bad "a binary that exits 0 after a failed write passed io_test"
 elif printf '%s' "$out" | grep -q '✖ zzlie'; then
