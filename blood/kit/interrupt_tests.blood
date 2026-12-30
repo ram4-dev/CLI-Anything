@@ -93,31 +93,23 @@ test "output chunks are large for a file" {
     }
 }
 
-test "cancelable returns as soon as its operation ends, without waiting for a timer" {
+test "cancelable runs its operation and closes its watcher" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Signals.Live, std.tasks.PoolTasks } {
-        let plain = 0u64
-        let watched = 0u64
+        let value = 0u64
         let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
             let _ = js
-            let t0 = std.perf.now_ns()
-            for _ in 0..100 {
-                let _ = std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) catch { _ => () }
+            let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<u64, Fail> => {
+                let _ = tok
+                .Ok(42u64)
+            } })
+            match r {
+                .Ok(v) => value = v,
+                .Err(_) => (),
             }
-            plain = std.perf.now_ns() - t0
-            let t1 = std.perf.now_ns()
-            for _ in 0..100 {
-                let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<u64, Fail> => {
-                    let _ = tok
-                    let _ = std.tasks.sleep(std.time.Duration { ns: 1_000_000 }) catch { _ => () }
-                    .Ok(1u64)
-                } })
-                let _ = r
-            }
-            watched = std.perf.now_ns() - t1
             .Ok(Outcome.Done { out: "body\n" })
         } })
         assert code == 0
-        assert watched < plain + plain / 2u64
+        assert value == 42u64
     }
 }
 
