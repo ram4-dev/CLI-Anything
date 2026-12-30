@@ -29,10 +29,12 @@ authority ends at the first `/`, `?` or `#`: a `/`, `?`, `#` or a second `//` be
 characters are not userinfo and the URL is printed unchanged, in `export share` and `export render` alike (for
 example `http://alice:s3/cret@host`, `http:///alice:s3cret@host` or a second `//` in the path); a base without
 `//`, such as `mailto:me@x` or `foo@bar/x`, is also printed unchanged (parity cases `non-url bases are not
-redacted` and `credentials in every URL form`, commit 14ecf28). A renderer URL with
-userinfo is never dialed and no output or saved file of the port carries the user and password; an HTTP renderer
-URL with userinfo reports `<urlopen error [Errno -2] Name or service not known>` (case `credentials in URLs`,
-commit 7635cad). The URL-form case tries malformed schemes, missing or invalid schemes, uppercase, surrounding
+redacted` and `credentials in every URL form`, commit 14ecf28). A renderer URL with userinfo is never dialed and
+no output or saved file of the port carries the user and password; an HTTP renderer URL with userinfo reports
+`<urlopen error [Errno -2] Name or service not known>` (case `credentials in URLs`, commit 7635cad). The
+credentials URL-form parity check compares every character of stdout and stderr after removing userinfo from
+Python's text and decoding the pako tokens; the renderer forms whose error text differs are listed address by
+address with the exact text of both sides (commit 4bc9473). The URL-form case tries malformed schemes, missing or invalid schemes, uppercase, surrounding
 spaces and U+00A0, non-numeric ports, several `@`, `@` in the path or query, and `%40`, with both environment
 variables, `export share` and `export render`, with and without `--json`.
 
@@ -53,14 +55,22 @@ variables, `export share` and `export render`, with and without `--json`.
   not a url`).
 - An environment variable is used when present, even empty; the default is used only when it is absent. A value
   that is not valid UTF-8 fails before dialing instead of falling back to the default public server.
-- The scheme is accepted in any case and leading/trailing whitespace around the URL is accepted, as urllib's
-  Request does; the printed URL keeps the original base (parity case `renderer url with uppercase scheme or
-  spaces`, commit c24327b).
+- The scheme is accepted in any case and leading/trailing whitespace around the URL is trimmed as Python's
+  `str.strip()` does (ASCII whitespace, U+00A0, U+3000, U+0085 and `\x1c`), and trailing whitespace in the port is
+  dropped as `int()` drops it; the printed URL keeps the original base (parity case `renderer url with uppercase
+  scheme or spaces`, commit c24327b, extended with those Unicode spaces in commit 02007d3). Leading whitespace and
+  trailing U+00A0 or U+0085 draw in both; trailing U+3000 or `\x1c` draws in Blood while Python fails
+  (`UnicodeEncodeError` in the Host header for U+3000, `http.client.InvalidURL: nonnumeric port` for `\x1c`).
 - Python's urllib dials a renderer base starting with `URL:http://...` or a shorthand host such as
   `http://127.1:...`; Blood refuses both with exit 1 (`urllib.error.URLError: <urlopen error unknown url type:
   url>` and `urllib.error.URLError: invalid URL`). A malformed scheme (`1http://` or `h ttp://`) exits 1 in both:
   Python reports `urllib.error.URLError: <urlopen error unknown url type: ...>` and Blood `ValueError: unknown
-  url type: '...'` (with userinfo removed). A space, tab, newline or `\x01` in the path fails in Python with
+  url type: '...'` (with userinfo removed). An `ftp://` renderer base exits 1 in both: Python tries the FTP
+  connection (`urllib.error.URLError: <urlopen error [Errno 111] Connection refused>` against a closed local port)
+  and Blood reports `urllib.error.URLError: <urlopen error unknown url type: ftp>`. A non-numeric port behind
+  userinfo (`http://alice:s3cret@127.0.0.1:abc`) fails in Python with `http.client.InvalidURL: nonnumeric port:
+  'abc'` and in Blood with `<urlopen error [Errno -2] Name or service not known>`. The parity case `credentials in
+  every URL form` lists the exact text of both sides for these forms (commit 4bc9473). A space, tab, newline or `\x01` in the path fails in Python with
   `http.client.InvalidURL` before connecting; Blood percent-encodes the path (`%20`, `%09`, `%0A`, `%01`) and
   dials, so it leaves 0 when the server answers 2xx and 1 on an HTTP error.
 - A non-2xx response that is not a followed redirect raises `urllib.error.HTTPError` and no output file is
@@ -115,7 +125,8 @@ variables, `export share` and `export render`, with and without `--json`.
   `--overwrite` fails with `OSError: [Errno 28] No space left on device` without the path (commit b2abf29). The
   FIFO reader helper uses a daemon reader thread and a `signal.alarm` cap, and a parity case checks it ends when
   the binary fails before opening the FIFO (parity case `fifo reader script ends when the binary fails`, commit
-  7a311fb).
+  7a311fb). `project save /dev/full` fails with the same `OSError: [Errno 28] No space left on device` without
+  the path, like Python (parity case `project open and save`, commit d4b1eca).
 - A read-only output makes `export render --overwrite` fail with `PermissionError` and stay untouched; without
   `--overwrite` it fails with `FileExistsError` first. A read-only open project: `diagram set` prints its result and
   then fails with `PermissionError` during auto-save, exit 1, keeping its stdout (parity case `read-only files and
@@ -125,13 +136,17 @@ variables, `export share` and `export render`, with and without `--json`.
   7635cad); an existing directory still fails as a directory from saving. Saving to a looping link (`a -> b -> a`)
   fails with Python's `OSError: [Errno 40] Too many levels of symbolic links` and leaves the link as it was; saving
   through a looping folder (`a/x.json`) creates parent folders first as Python does, and reports
-  `FileExistsError: [Errno 17] File exists` naming the folder. Only ELOOP (40 on Linux, 62 on macOS) is treated as
-  a looping link (parity case `save refuses a symlink loop`, commit 04bd6bc).
+  `FileExistsError: [Errno 17] File exists` naming the folder. With a looping folder and more than one missing
+  level (`a/b/c/x.json`), Python reports `OSError: [Errno 40] Too many levels of symbolic links` naming `<dir>/a/b`
+  and Blood reports `FileExistsError: [Errno 17] File exists` naming `<dir>/a`; both exit 1 and create no folder
+  (kit's `make_dirs` ignores EEXIST only at the last level; parity covers one level). Only ELOOP (40 on Linux, 62
+  on macOS) is treated as a looping link (parity case `save refuses a symlink loop`, commit 04bd6bc).
 - Auto-save runs only after a successful command other than `project new`, and only when `--project` opened a
   project (parity case `autosave leaves another project alone`, commit 5f7ac94).
 
 The HTTP, Ctrl-C, URL redaction, permissions, looping-folder and full-device details added above were probed
-against a local stand-in server on commits `819f3bc` and `b2abf29`.
+against a local stand-in server on commits `819f3bc` and `b2abf29`, and the Unicode whitespace, full-text
+credentials and full-save details on commits `02007d3`, `4bc9473` and `d4b1eca`.
 
 ## Defects kept for compatibility
 
@@ -146,7 +161,12 @@ against a local stand-in server on commits `819f3bc` and `b2abf29`.
 
 - A lone surrogate (`"\ud83d"`) in a project is saved as U+FFFD.
 - A non-UTF-8 argument becomes U+FFFD: `-o $'\xff.json'` creates `�.json`.
-- Auto-save uses kit's atomic replace, so a hard link to the project stops sharing with the saved file.
+- `project save` and auto-save use kit's atomic replace, so saving over a hard link cuts the link: the other name
+  keeps the old inode and the saved path has a new one, where Python's in-place write keeps the inode shared.
+  `export render` opens the target in place and keeps the inode.
+- kit's `make_dirs` ignores EEXIST only for the final folder: through a looping folder at two or more missing
+  levels, Python reports `OSError: [Errno 40]` naming `<dir>/a/b` while Blood reports `FileExistsError: [Errno 17]`
+  naming `<dir>/a`; both exit 1 and create no folder.
 - A JSON project with 100000 levels of nesting crashes Blood with SIGSEGV (signal 11).
 
 ## Tried on the real thing
@@ -154,5 +174,5 @@ against a local stand-in server on commits `819f3bc` and `b2abf29`.
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
-with zlib and requiring the same decompressed state (36 cases, 471 commands with the full parity suite green on
+with zlib and requiring the same decompressed state (36 cases, 479 commands with the full parity suite green on
 the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.
