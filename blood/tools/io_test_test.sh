@@ -15,7 +15,7 @@ trap cleanup EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
 root="$box/blood"
 mkdir -p "$root/tools" "$root/parity/cases" "$root/dist"
-cp "$here/tools/io_test.py" "$here/tools/py_iso.py" "$here/tools/tmpdir.py" "$here/tools/py.sh" "$here/tools/requirements.txt" "$root/tools/"
+cp "$here/tools/io_test.py" "$here/tools/entry.py" "$here/tools/py_iso.py" "$here/tools/tmpdir.py" "$here/tools/py.sh" "$here/tools/requirements.txt" "$root/tools/"
 cp "$here/dist/cli-anything-blender" "$root/dist/cli-anything-zz"
 # write NAME TEXT: a case file with this IO declaration (evaluated as Python source text after IO =), and a binary
 # with that name (the blender one, which answers the generic commands).

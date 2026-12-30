@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 from py_iso import ensure
 _extra = HERE.parent / "adapters" / sys.argv[1] / "requirements.txt" if len(sys.argv) > 1 else None
 ensure(_extra if _extra and _extra.exists() else None)
-from entry import entry
+from entry import entry, program
 from tmpdir import mkdtemp
 COMMON = [(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?", "<TIME>")]
 # Known and accepted: the interactive mode is not ported, so the root help differs.
@@ -33,7 +33,7 @@ def load(name):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("name"); a.add_argument("-k", default=""); a.add_argument("-v", action="store_true"); a.add_argument("-j", type=int, default=1); a.add_argument("--time", action="store_true"); a = a.parse_args()
-    m = load(a.name); mod, start = entry(a.name)
+    m = load(a.name); mod, start = entry(a.name); prog = program(a.name)
     bad = [t for t, v in getattr(m, "ACCEPTED", {}).items() if not (isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str) and callable(v[1]))]
     if bad: sys.exit(f"ACCEPTED in parity/cases/{a.name}.py must be (reason, check) with a callable check, not just text: {', '.join(map(repr, bad))}")
     harness = REPO / a.name / "agent-harness"
@@ -44,7 +44,7 @@ def main():
     atexit.register(shutil.rmtree, install_root, True)
     boot = install_root / "boot"; boot.mkdir()
     bindir = install_root / "bin"; bindir.mkdir()
-    script = bindir / f"cli-anything-{a.name}"
+    script = bindir / prog
     script.write_text(f"#!{sys.executable}\nimport re, sys\nfrom {mod} import {start}\nif __name__ == '__main__':\n    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?$', '', sys.argv[0])\n    sys.exit({start}())\n")
     script.chmod(0o755)
     (boot / "sitecustomize.py").write_text(
@@ -54,7 +54,7 @@ def main():
         f"site.addsitedir({str(harness)!r})\n")
     impls = {
         "python": [sys.executable, str(script)],
-        "blood": [str(HERE.parent / "dist" / f"cli-anything-{a.name}")],
+        "blood": [str(HERE.parent / "dist" / prog)],
     }
     failed = steps = 0; spent = {"python": 0.0, "blood": 0.0}; covered = set()
     def one(case):

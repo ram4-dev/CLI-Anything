@@ -27,6 +27,11 @@ run_adapter() {
   if tools/spec.sh "$n" >> "$section" 2>&1; then
     if ! cmp -s "adapters/$n/spec.blood" "dist/$n.spec"; then echo "spec.blood was edited or is stale" >> "$section"; cp "dist/$n.spec" "adapters/$n/spec.blood"; f=1; fi
   else f=1; fi
+  prog="$(python3 tools/entry.py --prog "$n")"
+  if [ ! -x "dist/$prog" ]; then echo "build.sh did not build dist/$prog, the command name in ../$n/agent-harness/setup.py" >> "$section"; f=1; fi
+  if [ -d "../$n/agent-harness" ] && ! grep -qF "\"prog\":\"$prog\"" "adapters/$n/spec.blood"; then
+    echo "adapters/$n/spec.blood names its program differently from ../$n/agent-harness/setup.py ($prog)" >> "$section"; f=1
+  fi
   if [ ! -f "adapters/$n/NOTES.md" ]; then echo "missing adapters/$n/NOTES.md" >> "$section"; f=1; fi
   if ! parity/run.sh "$n" -j "$inner" > "dist/$n.log" 2>&1; then f=1; echo "parity FAILED: $n" >> "$section"; fi
   grep -vE '^✔' "dist/$n.log" >> "$section" || true
@@ -95,6 +100,7 @@ echo "== verify"; tools/verify_test.sh
 echo "== verify_runtime"; tools/verify_runtime_test.sh
 echo "== io_test"; tools/io_test_test.sh
 echo "== parity_test"; tools/parity_test.sh
+echo "== name"; tools/name_test.sh
 echo "== cache";  tools/db_gc_test.sh
 echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log

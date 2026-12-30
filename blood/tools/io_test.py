@@ -17,6 +17,7 @@ plus a usage error on stderr. "contains", "nonempty" and "output" (the whole tex
 import importlib.util, os, pathlib, shutil, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
+from entry import program
 from tmpdir import mkdtemp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -155,7 +156,7 @@ if not names:
 if not FULL.exists():
     print("/dev/full not available (macOS?): full-disk checks skipped, pipe checks only")
 for name in names:
-    binary = str(DIST / f"cli-anything-{name}")
+    binary = str(DIST / program(name))
     if not pathlib.Path(binary).is_file():
         problems.append(f"✖ {name}: no binary at {binary}"); continue
     io, err = load(name)

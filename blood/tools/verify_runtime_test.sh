@@ -34,7 +34,7 @@ launcher='import os, signal, sys; os.setpgrp(); signal.signal(signal.SIGINT, sig
 repo="$box/repo"; blood="$repo/blood"
 mkdir -p "$blood/tools" "$blood/parity" "$blood/adapters" "$blood/dist"
 cp "$here/verify.sh" "$blood/verify.sh"
-cp "$here/tools/tmpdir.py" "$blood/tools/tmpdir.py"
+cp "$here/tools/tmpdir.py" "$here/tools/entry.py" "$blood/tools/"
 printf "BLOOD='%s'\nBLOOD_DB_DIR='%s'\n" "$box/fakeblood" "$box/db" > "$blood/env.sh"
 cat > "$box/fakeblood" <<'EOF'
 #!/bin/sh
@@ -42,7 +42,7 @@ mkdir -p dist 2>/dev/null || true
 exit 0
 EOF
 chmod +x "$box/fakeblood"
-for f in py_test.sh verify_test.sh io_test_test.sh parity_test.sh verify_runtime_test.sh db_gc_test.sh; do
+for f in py_test.sh verify_test.sh io_test_test.sh parity_test.sh name_test.sh verify_runtime_test.sh db_gc_test.sh; do
   printf '#!/bin/sh\nexit 0\n' > "$blood/tools/$f"; chmod +x "$blood/tools/$f"
 done
 printf '#!/bin/sh\nexit 0\n' > "$blood/tools/spec.sh"; chmod +x "$blood/tools/spec.sh"

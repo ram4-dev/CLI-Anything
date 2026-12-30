@@ -3,12 +3,12 @@ with Click. Finds what tools/gen_spec.py or kit/click.blood don't support before
   tools/py.sh python tools/check_specs.py [NAME...]"""
 import json, os, pathlib, re, subprocess, sys
 from py_iso import ensure; ensure()
-from entry import entry
+from entry import entry, program
 root = pathlib.Path(__file__).resolve().parents[2]; bad = 0
 names = sys.argv[1:] or sorted(p.parent.name for p in root.glob("*/agent-harness") if not (root / "blood/adapters" / p.parent.name).exists())
 for n in names:
-    mod, _ = entry(n); env = {**os.environ, "PYTHONPATH": f"{root / n / 'agent-harness'}", "PYTHONDONTWRITEBYTECODE": "1"}
-    p = subprocess.run([sys.executable, str(root / "blood/tools/gen_spec.py"), mod, f"cli-anything-{n}", n.replace("-", "_")], capture_output=True, text=True, env=env)
+    mod, _ = entry(n); prog = program(n); env = {**os.environ, "PYTHONPATH": f"{root / n / 'agent-harness'}", "PYTHONDONTWRITEBYTECODE": "1"}
+    p = subprocess.run([sys.executable, str(root / "blood/tools/gen_spec.py"), mod, prog, n.replace("-", "_")], capture_output=True, text=True, env=env)
     if p.returncode: bad += 1; print("✖", n, p.stderr.strip().split("\n")[-1][:200]); continue
     spec = re.search(r'r####"(.*)"####', p.stdout, re.S)[1]; nodes = json.loads(spec)["nodes"]
     q = subprocess.run([str(root / "blood/dist/kitcheck")], input=(json.dumps({"op": "spec", "s": spec}) + "\n").encode(), capture_output=True)
