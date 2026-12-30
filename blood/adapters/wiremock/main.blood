@@ -1,0 +1,167 @@
+/// cli-anything-wiremock: stubs, requests, scenarios, recordings and settings over WireMock's admin API.
+namespace wiremock
+
+const ADMIN: str = "/__admin"
+
+struct Client { host: str, port: i64, scheme: str, auth: net.Auth }
+
+fn base(c: Client) -> str { "${c.scheme}://${c.host}:${c.port}${ADMIN}" }
+
+fn valid_utf8(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+/// An environment value that isn't UTF-8 is present, not absent: refuse it instead of falling back to defaults.
+fn env_invalid(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(b) { if !b.is_empty() { return !valid_utf8(b) } }
+    false
+}
+
+fn env_problem(inv: kit.Invocation) -> Option<str> needs { std.sys.Env } {
+    let names: Vec<(str, str)> = [
+        ("host", "WIREMOCK_HOST"), ("port", "WIREMOCK_PORT"), ("scheme", "WIREMOCK_SCHEME"),
+        ("user", "WIREMOCK_USER"), ("password", "WIREMOCK_PASSWORD"), ("json_mode", "WIREMOCK_JSON"),
+    ]
+    for p in names { if !inv.given.contains(p.0) && env_invalid(p.1) { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// The harness's `error()`: JSON on stdout with `--json`, a cross on stderr otherwise, exit 1.
+fn error_out(message: str, js: bool) -> kit.Outcome {
+    if js {
+        let v = kit.dict([("status", kit.text("error")), ("message", kit.text(message))])
+        kit.Outcome.Done { raw: "${kit.dumps(v, .{ indent: 2 })}\n", code: 1 }
+    } else {
+        kit.Outcome.Done { err: "✗ $message\n", code: 1 }
+    }
+}
+
+/// JSON of a reply (`r.json()`).
+fn parse_json(s: str) -> kit.Value fails { kit.Fail } {
+    kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+fn connect_message(c: Client, endpoint: str, detail: str) -> str {
+    let host = c.host
+    let port = c.port
+    let what = if detail.contains("refused") || detail.contains("Refused") {
+        "Failed to establish a new connection: [Errno 111] Connection refused"
+    } else { detail.clone() }
+    "HTTPConnectionPool(host='$host', port=$port): Max retries exceeded with url: $endpoint (Caused by NewConnectionError(\"HTTPConnection(host='$host', port=$port): $what\"))"
+}
+
+/// One admin request, with the Python client's 30 s timeout unless `timeout_ms` says otherwise.
+fn send(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let url = "${base(c)}$endpoint"
+    let reply = net.send(net.Request { method: method.clone(), url, params: params.clone(), json: body.clone(), auth: c.auth.clone(), timeout_ms }) catch {
+        net.Error.Connect { detail } => fail kit.runtime_error(connect_message(c, "${ADMIN}$endpoint", detail)),
+        net.Error.Timeout => fail kit.runtime_error("HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=${timeout_ms / 1000})"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+    reply.raise_for_status()?
+    reply
+}
+
+fn table(headers: Vec<str>, rows: Vec<Vec<str>>, title: str) -> str {
+    let out = "\n$title\n${std.text.join(headers, " | ")}\n${std.text.repeat("-", 40)}\n"
+    for row in rows { out.push(std.text.join(row, " | ")); out.push("\n") }
+    out
+}
+
+/// `s[:8] + "..."` with Python's errors when the value can't be sliced or added to a string.
+fn short_id(v: kit.Value) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => { let out = ""; let n: u64 = 0; for c in s.chars() { if n < 8 { std.text.push_scalar(mut out, c) }; n += 1 }; "$out..." },
+        .List(_) => fail kit.type_error("can only concatenate list (not \"str\") to list"),
+        .Dict(_) => fail kit.type_error("unhashable type: 'slice'"),
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+fn str_of(v: kit.Value) -> str { kit.show(v) }
+
+fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let params = kit.Value.Null
+    if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
+    if inv.opt_int("offset") is .Some(n) { params.set("offset", kit.int(n)) }
+    let data = parse_json(send(c, "GET", "/mappings", params, .Null, 30_000)?.text)?
+    if js { return kit.Outcome.Done { raw: "${kit.dumps(data, .{ indent: 2 })}\n" } }
+    let mappings = kit.get(data, "mappings", kit.list([]))?
+    let rows: Vec<Vec<str>> = []
+    for m in kit.each(mappings)? {
+        let id = kit.get(m, "id", kit.text(""))?
+        let req = kit.get(m, "request", kit.dict([]))?
+        let resp = kit.get(m, "response", kit.dict([]))?
+        rows.push([
+            short_id(id)?,
+            str_of(kit.get(m, "name", kit.text(""))?),
+            str_of(kit.get(req, "method", kit.text(""))?),
+            str_of(kit.get(req, "url", kit.text(""))?),
+            str_of(kit.get(resp, "status", kit.text(""))?),
+        ])
+    }
+    let title = "Stubs (${str_of(kit.get(data, "total", kit.int(0))?) } total)"
+    kit.Outcome.Done { raw: table(["ID", "Name", "Method", "URL", "Status"], rows, title.clone()) }
+}
+
+fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } {
+    // `is_alive()` catches every Exception: a refused or broken request just means stopped.
+    let up = try_status(c)
+    if js {
+        let v = kit.dict([("status", kit.text(if up { "running" } else { "stopped" })), ("host", kit.text(c.host)), ("port", kit.int(c.port))])
+        return kit.Outcome.Done { out: "${kit.dumps(v, .{ indent: 2 })}\n" }
+    }
+    let icon = if up { "✓" } else { "✗" }
+    let state = if up { "running" } else { "stopped" }
+    kit.Outcome.Done { out: "$icon WireMock at ${c.host}:${c.port} is $state\n" }
+}
+
+fn try_status(c: Client) -> bool needs { http.Client, std.sys.Clock } {
+    let r = net.send(net.Request { method: "GET".clone(), url: "${base(c)}/health", auth: c.auth.clone(), timeout_ms: 3_000 }) catch { _ => return false }
+    r.status == 200
+}
+
+fn run(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "status" => return status_cmd(c, js),
+        "stub list" => {
+            match (try stub_list(c, inv, js)) {
+                .Ok(o) => return o,
+                .Err(e) => return error_out(e.message, js),
+            }
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if env_problem(inv) is .Some(name) {
+        return .Ok(error_out("Environment variable $name is not valid UTF-8", js))
+    }
+    let host = inv.root.at("host").as_text()
+    let port = if inv.root.at("port").is_null() { 8080 } else { inv.root.at("port").as_i64() }
+    let scheme = inv.root.at("scheme").as_text()
+    let user = inv.root.at("user").as_text()
+    let password = inv.root.at("password").as_text()
+    let auth: net.Auth = if !user.is_empty() && !password.is_empty() { .Basic { username: user, password: password } } else { .None }
+    let c = Client {
+        host: if host.is_empty() && inv.given.contains("host") { "" } else if host.is_empty() { "localhost" } else { host },
+        port,
+        scheme: if scheme.is_empty() { "http" } else { scheme },
+        auth,
+    }
+    try {
+        .Ok(run(inv, js, c)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "json_mode", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
