@@ -4,23 +4,116 @@ namespace mermaid
 pub enum Fetch {
     Reply(net.Reply),
     Refused(net.Error),
+    Rejected(kit.Fail),
     Interrupted,
 }
 
-fn plain_get(url: str) -> Fetch needs { http.Client, std.sys.Clock } {
-    let request = net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }
-    match try net.send(request) {
-        .Ok(reply) => Fetch.Reply(reply),
-        .Err(err) => Fetch.Refused(err),
+fn redirect_reason(status: u16) -> str {
+    match status {
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other",
+        307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        _ => net.status_phrase(status),
     }
 }
 
+fn location_scheme(loc: str) -> str {
+    let url = std.text.trim(loc)
+    let colon: i64 = -1
+    let i: u64 = 0
+    for c in url.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        if c == ':' { if i > 0 { colon = i.to_i64() }; break }
+        if i == 0 { if !letter { break } } else if !(letter || digit || c == '+' || c == '-' || c == '.') { break }
+        i += 1
+    }
+    if colon <= 0 { return "" }
+    std.text.ascii_lower_str(url[0..colon.to_u64()].clone())
+}
+
+fn location_has_userinfo(loc: str) -> bool {
+    let url = std.text.trim(loc)
+    let probe = if url.starts_with("//") { "http:$url" } else { url.clone() }
+    let sep = probe.find("://") catch { std.NotFound { .. } => return false }
+    let start = sep + 3
+    let end = probe.len()
+    for i in start..probe.len() {
+        let b = probe.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    probe[start..end].contains("@")
+}
+
+fn redact_location(loc: str) -> str {
+    let sep = loc.find("://") catch { std.NotFound { .. } => return loc.clone() }
+    let start = sep + 3
+    let end = loc.len()
+    for i in start..loc.len() {
+        let b = loc.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = loc[start..end].clone()
+    let at = authority.rfind("@") catch { std.NotFound { .. } => return loc.clone() }
+    "${loc[0..start]}${authority[at + 1..authority.len()]}${loc[end..loc.len()]}"
+}
+
+/// One urllib request with its redirects: follows 301/302/303/307/308 up to 10 distinct locations and 4 repeats of
+/// one, as Python's HTTPRedirectHandler does, through net's single-hop mode.
+fn follow_get(first_url: str) -> Fetch needs { http.Client, std.sys.Clock } {
+    let url = first_url.clone()
+    let prev_frag = ""
+    let seen_urls: Vec<str> = []
+    let seen_counts: Vec<u64> = []
+    loop {
+        let request = net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000, allow_redirects: false }
+        let reply = match try net.send(request) {
+            .Ok(r) => r,
+            .Err(err) => return Fetch.Refused(err),
+        }
+        let status = reply.status
+        let redirect_status = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+        if !redirect_status { return Fetch.Reply(reply) }
+        let location = match net.Reply.header(reply, "Location") {
+            .Some(v) => v,
+            .None => return Fetch.Reply(reply),
+        }
+        let scheme = location_scheme(location.clone())
+        if !(scheme.is_empty() || scheme == "http" || scheme == "https" || scheme == "ftp") {
+            let message = "HTTP Error ${status}: ${redirect_reason(status)} - Redirection to url '${redact_location(location)}' is not allowed"
+            return Fetch.Rejected(kit.Fail { kind: "urllib.error.HTTPError", message: message })
+        }
+        let resolved = net.resolve_redirect(url.clone(), location.clone(), prev_frag.clone()) catch {
+            _ => return Fetch.Rejected(kit.Fail { kind: "urllib.error.URLError", message: "invalid redirect" }),
+        }
+        let (next_url, next_frag): (str, str) = resolved
+        let count: u64 = 0u64
+        let found: i64 = -1
+        for i in 0..seen_urls.len() {
+            if seen_urls[i] == next_url {
+                count = seen_counts[i]
+                found = i.to_i64()
+                break
+            }
+        }
+        if count >= 4u64 || seen_urls.len() >= 10u64 {
+            let message = "HTTP Error ${status}: The HTTP server returned a redirect error that would lead to an infinite loop.
+The last 30x error message was:
+${redirect_reason(status)}"
+            return Fetch.Rejected(kit.Fail { kind: "urllib.error.HTTPError", message: message })
+        }
+        if found >= 0 { seen_counts[found.to_u64()] = count + 1u64 } else { seen_urls.push(next_url.clone()); seen_counts.push(1u64) }
+        if location_has_userinfo(location.clone()) {
+            return Fetch.Rejected(kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error [Errno -2] Name or service not known>" })
+        }
+        url = next_url
+        prev_frag = next_frag
+    }
+}
+
+fn plain_get(url: str) -> Fetch needs { http.Client, std.sys.Clock } { follow_get(url) }
+
 fn fetch_async(url: str, ch: std.sync.Channel<Fetch>) needs { http.Client, std.sys.Clock } {
-    let request = net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }
-    let got = match try net.send(request) {
-        .Ok(reply) => Fetch.Reply(reply),
-        .Err(err) => Fetch.Refused(err),
-    };
+    let got = follow_get(url)
     match ch.send(move got) {
         .Ok(_) => (),
         .Err(e) => match move e { .Full { .. } | .Closed { .. } => () },

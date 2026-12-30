@@ -49,9 +49,18 @@ output or saved file of the port carries the user and password.
 - The scheme is accepted in any case and leading/trailing whitespace around the URL is accepted, as urllib's
   Request does; the printed URL keeps the original base (parity case `renderer url with uppercase scheme or
   spaces`, commit c24327b).
-- A non-2xx response raises `urllib.error.HTTPError` and no output file is written. Status 300, 304 and 399 use
-  Python's standard HTTPStatus phrases (`Multiple Choices`, `Not Modified`, empty for 399) (parity case `3xx
-  responses are HTTP errors`, commit c24327b).
+- A non-2xx response that is not a followed redirect raises `urllib.error.HTTPError` and no output file is
+  written. Like Python's urllib, 301, 302, 303, 307 and 308 with a `Location` header are followed (through net's
+  single-hop mode): at most 10 distinct redirect locations and 4 repeats of one, failing with Python's HTTPError
+  message for loops (`The HTTP server returned a redirect error that would lead to an infinite loop.`), and a
+  disallowed scheme such as `file:` fails with Python's `<status> - Redirection to url ... is not allowed`. A
+  redirect `Location` with userinfo is refused before dialing with the same Errno -2 error as an initial URL with
+  userinfo; no output carries it. Redirects without `Location` and statuses 300, 304 and 399 are not followed and
+  use Python's standard HTTPStatus phrases (`Multiple Choices`, `Not Modified`, empty for 399) (parity cases `3xx
+  responses are HTTP errors`, commit c24327b, and `redirects`). net asks for and decodes gzip, where Python's
+  urllib neither asks nor decodes: a response marked `Content-Encoding: gzip` is decoded and saved decompressed by
+  Blood while Python saves the compressed bytes, and a response that claims gzip but is not is a `URLError` in
+  Blood while Python saves its bytes (parity case `gzip content encoding`).
 - net does not expose the server's reason phrase, so a custom 4xx/5xx reason is printed as the standard phrase
   (for example `Not Found` for a server that said `Nope Nada`). HTTP replies that are incomplete or malformed in
   the ways Python names `IncompleteRead`, `BadStatusLine` or `RemoteDisconnected` surface as

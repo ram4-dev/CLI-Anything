@@ -372,6 +372,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
                     net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
                     net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: redact_url(detail) },
                 },
+                .Rejected(kit.Fail { kind, message }) => fail kit.Fail { kind, message },
                 .Interrupted => fail kit.Exit { code: 1, err: "\nAborted!\n" },
             }
             if reply.status < 200u16 || reply.status >= 300u16 {

@@ -224,6 +224,33 @@ CASES = [
         ["--json", "--project", "d.json", "export", "render", "o399.svg"],
         ["--project", "d.json", "export", "render", "old.svg", "--overwrite"],
     ]),
+    ("redirects", [
+        ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/chain/10"}),
+        ["--project", "d.json", "export", "render", "c10.svg"],
+        ["--json", "--project", "d.json", "export", "render", "c10j.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/chain/11"}),
+        ["--project", "d.json", "export", "render", "c11.svg"],
+        ["--json", "--project", "d.json", "export", "render", "c11j.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/loop"}),
+        ["--project", "d.json", "export", "render", "loop.svg"],
+        ["--json", "--project", "d.json", "export", "render", "loopj.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/userredir"}),
+        ["--project", "d.json", "export", "render", "user.svg"],
+        ["--json", "--project", "d.json", "export", "render", "userj.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/file-redir"}),
+        ["--project", "d.json", "export", "render", "file.svg"],
+        ["--json", "--project", "d.json", "export", "render", "filej.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/s302"}),
+        ["--project", "d.json", "export", "render", "noloc.svg"],
+    ]),
+    ("gzip content encoding", [
+        ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/gzipfake"}),
+        ["--project", "d.json", "export", "render", "gf.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/gzipreal"}),
+        ["--project", "d.json", "export", "render", "gr.svg"],
+    ]),
     ("renderer url with uppercase scheme or spaces", [
         ["project", "new", "-o", "d.json"],
         ("env", {"MERMAID_RENDERER_URL": f"HTTP://127.0.0.1:{PORT}"}),
@@ -369,6 +396,25 @@ def creds_variants_check(python, blood):
         elif x != y: return False
     return True
 
+def gzip_encoding_check(python, blood):
+    """net asks for gzip and decodes it; Python's urllib neither asks nor decodes."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    if pa != ba or pc != 0 or bc != 1 or pe != "" or bo != "": return False
+    if "file_size: 10" not in po or "urllib.error.URLError: response decoding failed" not in be: return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[1], bl[1]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
+    if re.sub(r"file_size: \d+", "file_size: N", po) != re.sub(r"file_size: \d+", "file_size: N", bo): return False
+    p_gf = _suffix(pf, "/gf.svg"); p_gr = _suffix(pf, "/gr.svg"); b_gr = _suffix(bf, "/gr.svg")
+    if p_gf is None or p_gr is None or b_gr is None: return False
+    if any(k.endswith("/gf.svg") for k in bf): return False
+    if pf[p_gf] != "plain-body" or bf[b_gr] != "<svg>gzip</svg>" or not pf[p_gr].startswith("<binary"): return False
+    for name in set(pf) | set(bf):
+        if name.endswith("/gf.svg") or name.endswith("/gr.svg"): continue
+        if pf.get(name) != bf.get(name): return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
@@ -381,6 +427,7 @@ ACCEPTED = {
     "renderer url is not a url": ("the reported bad URL carries a different zlib stream for the same state", pako_same_check),
     "ctrl-c aborts a render": ("the completed render's URL carries a different zlib stream for the same state", pako_same_check),
     "renderer url with uppercase scheme or spaces": ("the URLs carry a different zlib stream for the same state", pako_same_check),
+    "gzip content encoding": ("net asks for gzip and decodes it; Python's urllib neither asks nor decodes", gzip_encoding_check),
 }
 
 IO = {"plain": ["project", "samples"], "json": ["--json", "project", "samples"], "bad": ["nope"]}
