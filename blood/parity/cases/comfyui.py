@@ -645,8 +645,8 @@ def _clean_error(msg, raw_url):
                   lambda m: f"Failed to parse: '{authority}' is not a valid host or port", out)
 
 def userinfo_redacted(python, blood):
-    """Every character of stdout and stderr matches Python's with the userinfo between :// and the last @
-    removed (a host/port token from Python's parse error becomes the safe authority); no credential shows."""
+    """Every character of Blood's stdout and stderr matches the expected envelope with everything between ://
+    and the last @ masked (a parse-error host/port token becomes the safe authority); no credential shows."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != len(bl) or len(pl) != 2 * len(URL_FORMS): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
@@ -745,7 +745,7 @@ def _python_filenames(po, is_json):
 
 def escaping_filenames_refused(python, blood):
     """A server-supplied name with ".." or an absolute path is refused before requesting it, with the exact
-    refusal envelope built from the name Python printed; nothing is written outside the output folder."""
+    refusal envelope built from the offending name; nothing is written outside the output folder."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
@@ -766,9 +766,9 @@ def escaping_filenames_refused(python, blood):
     return any("escape" in k for k in extra) and all("escape" not in k for k in bf)
 
 def links_escaping_refused(python, blood):
-    """download-all refuses a destination folder that resolves outside the requested folder and a link in the
-    last part (broken or with --overwrite); every name and destination is checked before the first download,
-    and Blood writes nothing outside the requested folder."""
+    """download-all refuses a destination folder outside the requested folder and a link in the last part
+    (broken or with --overwrite); every name and destination is checked before the first download, and nothing is
+    written outside the requested folder."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
     expected = [
@@ -795,8 +795,8 @@ def links_escaping_refused(python, blood):
     return True
 
 def raw_client_id_refused(python, blood):
-    """Blood refuses a non-UTF-8 --client-id before sending, with the exact UnicodeEncodeError envelope;
-    Python sends it and only fails printing plain output."""
+    """Blood refuses a non-UTF-8 --client-id before sending a request, with the exact UnicodeEncodeError
+    envelope in plain and JSON modes."""
     (pl, pf), (bl, bf) = python, blood
     def load(files, name):
         for k, v in files.items():
@@ -819,7 +819,7 @@ ACCEPTED = {
         "models list-nodes", "models loras", "models node-info", "models vaes", "queue clear", "queue history",
         "queue interrupt", "queue prompt", "queue status", "system info", "system stats", "workflow list",
         "workflow load", "workflow validate"])),
-    "connection errors": ("credentials in --url are never shown in Blood's connection error", userinfo_redacted),
+    "connection errors": ("everything between :// and the last @ of --url is masked in Blood's output", userinfo_redacted),
     "api path data stays one segment": ("every value in a path is sent as one escaped segment", api_paths_stay_one_segment),
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),

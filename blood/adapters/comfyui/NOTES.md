@@ -3,16 +3,16 @@
 The harness speaks ComfyUI's REST API with the same requests as the Python CLI (click 8.3.1, requests 2.32.5):
 `GET /system_stats`, `GET /`, `GET /queue`, `POST /prompt` with `{"prompt": ..., "client_id": ...}` (keys in that
 order, Python's `json.dumps` spacing and escaping), `DELETE /queue` with `{"clear": true}`, `GET /history` with
-`max_items` when given, `GET /history/{prompt_id}`, `POST /interrupt` with no body, `GET /object_info`,
-`GET /object_info/{node_class}`, and `GET /view` with `filename`, `type` and (when non-empty) `subfolder` in
-that order. Responses: 4xx/5xx become `RuntimeError("ComfyUI API error {status} on METHOD endpoint: {text}")`, 204 or
-an empty body becomes `{"status": "ok"}`, anything else is parsed as JSON with Python's `JSONDecodeError` message.
-Connection failures become the harness's `Cannot connect to ComfyUI at {url}. Is ComfyUI running? Start it with:
-python main.py`; timeouts use `Request to ComfyUI timed out: METHOD endpoint` (30 s for the JSON calls, 60 s for image
-downloads). `--url` is used as given with trailing slashes stripped; its default `http://localhost:8188` is never
-contacted by the tests. A generated client id is a lowercase UUID4. No environment variables are read, `HOME` is not
-used, no programs are launched, and the binary links only Blood's standard library and the shared `kit`/`net`/`http`
-packages.
+`max_items` when given (exact, including integers larger than 64 bits), `GET /history/{prompt_id}`,
+`POST /interrupt` with no body, `GET /object_info`, `GET /object_info/{node_class}`, and `GET /view` with `filename`,
+`type` and (when truthy) `subfolder` in that order. Responses: 4xx/5xx become
+`RuntimeError("ComfyUI API error {status} on METHOD endpoint: {text}")`, 204 or an empty body becomes
+`{"status": "ok"}`, anything else is parsed as JSON with Python's `JSONDecodeError` message. Connection failures become
+the harness's `Cannot connect to ComfyUI at {url}. Is ComfyUI running? Start it with: python main.py`; timeouts use
+`Request to ComfyUI timed out: METHOD endpoint` (30 s for the JSON calls, 60 s for image downloads). `--url` is used as
+given with trailing slashes stripped; its default `http://localhost:8188` is never contacted by the tests. A
+generated client id is a lowercase UUID4. No environment variables are read, `HOME` is not used, no programs are
+launched, and the binary links only Blood's standard library and the shared `kit`/`net`/`http` packages.
 
 Plain output follows the harness's `output()`: the message, then indented `key: value` lines or `[i]` / `- item`
 listings with Python's scalars and reprs; `--json` prints `json.dumps(..., indent=2)`. `workflow validate` prints
@@ -20,7 +20,18 @@ its result, then `  Workflow is valid.` or `  N error(s) found.` on stderr (no e
 either way. `queue clear` asks `Clear the queue? [y/N]: ` like `click.confirm(..., abort=True, err=json)`: the prompt
 except its last character goes to stdout (stderr with `--json`), the last space always goes to stdout, invalid answers
 repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C becomes Click's `Abort`, reported by
-`handle_error` as `Error: ` (plain) or `{"error": "", "type": "Abort"}` (`--json`), exit 1.
+`handle_error` as `Error: ` (plain) or `{"error": "", "type": "Abort"}` (`--json`), exit 1. With `--json` and stderr on
+`/dev/full`, the failed prompt write reports `{"error": "[Errno 28] No space left on device", "type": "OSError"}`
+on stdout and exits 120.
+
+Non-UTF-8 arguments and paths are read as raw bytes with `std.os.args_bytes`; workflow files, directories and image
+output paths use the raw bytes. Output strings carry Python's surrogate escapes: plain `stderr` and JSON escape a
+byte as `\udcXX`, and plain `stdout` refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines
+already printed before it, as `workflow list` does). `queue prompt --client-id`, `images download --filename` and
+`--subfolder` refuse non-UTF-8 values with `UnicodeEncodeError` before sending a request; path values in URLs
+(`models node-info`, `images list`, `/history` ids and the base path) percent-encode the surrogate's UTF-8 bytes as
+Python's request path does. New image files are created with mode `0666` less the umask; created directories use
+`0777` less the umask.
 
 ## Different from Python on purpose
 
@@ -28,12 +39,27 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 |---|---|---|
 | no subcommand or `repl` | opens the interactive REPL | refused with `kit.no_repl` (root) or `No such command 'repl'`, exit 2 |
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
-| an error while `--url` has userinfo | — | prints the URL without userinfo in connection and URL errors |
+| an error while `--url` has userinfo | — | masks everything between `://` and the last `@` of the whole address, even with `/`, `?`, `#`, `%`, `\` or spaces in it, in plain and in `--json` |
 | `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
-| `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; names inside the folder (including subfolders) work as before |
+| `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; every name is checked before the first download |
+| `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
+| `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the resolved folder |
+| `queue prompt` with a non-UTF-8 `--client-id`, `images download` with non-UTF-8 `--filename` or `--subfolder` | — | refuses before any request with `UnicodeEncodeError` |
 | connection dropped before headers vs. body cut mid-response | `ConnectionError` wording vs. `ChunkedEncodingError` with its `IncompleteRead` counts | the shared `net` reports both as one body-read detail, so both take the `Cannot connect to ComfyUI at ...` wording (`RuntimeError`) |
 | a failed prompt write on stdout (`/dev/full`, closed pipe) | exits 120 with the first `Error: [Errno ...]` line plus the interpreter's `Exception ignored` lines | exits 120 with that `Error: [Errno ...]` line (plain); in `--json` the exit code is the same |
 | a transport error the shared `net` words itself (IPv6 literal, invalid header) | requests' own wording | `net`'s wording and class; connection failures instead use requests' host/port/url wording as above |
+
+## Shared kit and net limits kept by this port
+
+- About 10,000 nested JSON levels in a workflow or a response make the shared `kit` JSON parser stop Blood with
+  SIGSEGV; ordinary nesting is handled.
+- A GET whose connection is cut may be retried once by the shared `net`; POST and DELETE are not repeated.
+- A 26 MB workflow takes about 28 s to parse in Blood (shared `kit` JSON parser).
+- `images download --output a/../../x.png` when `a` does not exist fails with `File exists` (shared
+  `kit.make_dirs`); other output paths were tried.
+- Unreadable file or folder arguments surface as `PermissionError` with exit 1 instead of a path usage error (shared
+  path check).
+- `kit`'s own argv parser is lossy for non-UTF-8 options other than the fields this adapter reads as raw bytes.
 
 ### Error names
 
@@ -41,7 +67,8 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 - `kit.Naming` uses `keep_all: true`: plain errors are `Error: <message>` on stderr and JSON errors are
   `{"error": "<message>", "type": "<ClassName>"}` on stdout, with the Python class name (`RuntimeError`,
   `JSONDecodeError`, `ValueError`, `KeyError`, `IndexError`, `TypeError`, `AttributeError`, `OSError`,
-  `PermissionError`, `IsADirectoryError`, `MissingSchema`, `InvalidURL`, `InvalidSchema`, `Abort`...).
+  `PermissionError`, `IsADirectoryError`, `MissingSchema`, `InvalidURL`, `InvalidSchema`, `InvalidJSONError`,
+  `UnicodeEncodeError`, `UnicodeDecodeError`, `Abort`...).
 - A `ValueError` from a model list that is not a list keeps its own name and the exact
   `Expected list of checkpoint|LoRA|VAE|ControlNet names` text, as Python does; all other missing keys and bad shapes
   in model responses are wrapped as `Could not parse ... list from ComfyUI response: <Python message>`.
@@ -50,31 +77,44 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 ## Defects kept for compatibility
 
 - `workflow list` treats unreadable or invalid JSON files (and directories named `*.json`) as `node_count: 0,
-  valid: false` instead of failing.
-- `workflow load` only checks the `.json` suffix case-insensitively; a directory named `x.json` fails on opening
-  with Python's `IsADirectoryError`.
+  valid: false` instead of failing; its `.json` name filter is case-sensitive and accepts names with non-UTF-8
+  bytes.
+- `workflow load` checks the `.json` suffix case-insensitively; a directory named `x.json` fails on opening with
+  Python's `IsADirectoryError`.
 - `models` list sorting uses Python's comparison order; a list of mixed types fails with Python's `TypeError`
   wording.
 - `queue history` and `images list` keep Python's assumptions about response shapes: a non-dict history, a
   non-dict entry/status/output, non-list images, non-dict image entries, or a non-list `images` fail with the same
-  `AttributeError`/`TypeError`/`KeyError` words as Python instead of being skipped.
+  `AttributeError`/`TypeError`/`KeyError` words as Python instead of being skipped. In `download-all`, non-text
+  `subfolder` and `type` keep the request encoding (`None` omitted, numbers and booleans as text, lists repeated,
+  dict keys repeated), a non-text `filename` fails with Python's `TypeError`, and a missing `filename` (empty) still
+  meets the output directory as an existing path.
 - `queue prompt` reports a server `error` as `ComfyUI rejected the workflow: <message or str(error)>`, including
   Python's dict/list repr when there is no `message` key.
+- `workflow load`, `validate` and `queue prompt` with `NaN`, `Infinity`, `-Infinity` or `1e400` in the workflow fail
+  before sending with `InvalidJSONError: Out of range float values are not JSON compliant: <value>`.
 - `images download` refuses an existing output before any request unless `--overwrite`, writes through symlinks as
   `Path.write_bytes` does, follows `..` in the user's path, and accepts `/dev/null`, `/dev/stdout`, `/dev/full` and
-  FIFOs; `download-all` leaves the images already written before a later image fails.
+  FIFOs; new files follow the umask.
+- `download-all` leaves images already written before a later non-security failure (for example a later existing
+  file or server error); name, destination-folder and last-part checks all run before the first request.
 - `images download-all` does not check permissions on `--output-dir` before the history request, only before writing.
 
-## Signals
+## Signals and confirmation
 
 - Ctrl-C during a waiting request (slow `GET /history/{id}` plain and `--json`, slow `POST /prompt`, and a slow
   `/view` body) cancels the request at once, prints `\nAborted!\n` on stderr and exits 1, sent to the whole process
   group as a terminal does. When SIGINT was already ignored when the process started, the request runs to its answer
   and exits normally (plain and `--json`).
+- Ctrl-C while printing a blocked response (tested with a large `system stats` reply, plain and `--json`) stops
+  printing, writes `\nAborted!\n` on stderr and exits 1.
 - Ctrl-C at the `queue clear` confirmation prompt in a pty gives Click's `Abort` envelope (`Error: ` plain,
   `{"error": "", "type": "Abort"}` with `--json`), exit 1, like Python.
-- `--url` with userinfo, invalid URLs, empty `--url`, refused port and unresolvable host were compared on local or
-  reserved names; credentials never appear in Blood's output.
+- `queue clear` from stdin: non-UTF-8 bytes fail with `UnicodeDecodeError` and no `DELETE` is sent; a line over 1 MiB
+  is an invalid answer and repeats the prompt; EOF aborts.
+- `--url` forms with credentials (a password with `/`, `?`, `#`, `@`, `%`, `\` or spaces, invalid ports, no host and
+  another scheme) were compared on local or reserved names, plain and `--json`: no text between `://` and the last
+  `@` shows in Blood's output.
 
 ## Not tested
 
@@ -91,7 +131,6 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 
 Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a reserved name: every command and
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
-responses and path data compared with the Python harness; the code was last changed at commit
-`041e94bc5c171991bf85f323d0a61fb190e88498` (28/28 cases, 510 commands). `blood/verify.sh comfyui` with
-`heavy-turn --mem 2G` ended `ALL GREEN: comfyui` on commit `3314282efc6b57b921dc6ccc9f9d38fa66461a9e` (same code; later
-commits here only update these notes).
+responses, symlinked destinations, non-UTF-8 paths and arguments, and URL path data compared with the Python harness.
+The code was last changed at commit `b5e65e25167c1a71b2c6687b73029a9ce19594d0`; parity then compared 41/41 cases and
+618 commands. Later commits only update these notes and comments.
