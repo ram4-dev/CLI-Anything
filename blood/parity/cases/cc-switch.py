@@ -1308,6 +1308,29 @@ ACCEPTED["codex matrix 12 files x 7 providers"] = ("Codex merges match Python's 
 CASES.append(("codex matrix dotted keys", codex_matrix_steps(CODEX_MATRIX_DOTTED_FILES, CODEX_MATRIX_DOTTED_PROVS, "d")))
 ACCEPTED["codex matrix dotted keys"] = ("Dotted model_providers keys keep their values and compare through tomllib; Blood may format new tables differently and copies hand-edited files", codex_matrix_ok)
 
+CODEX_MULTILINE_FILES = {
+    "empty": "",
+    "inline": 'model_providers = {a = {base_url = "http://old"}}\nmodel = "old"\n',
+    "inline_multi": 'model_providers = {a = {base_url = "http://old", http_headers = {Authorization = "old"}}, b = {base_url = "http://b"}}\nmodel = "old"\n',
+    "provider_table": '[model_providers.a]\nbase_url = "http://old"\nname = "old"\n',
+    "other": 'approval_policy = "never"\n',
+}
+CODEX_MULTILINE_PROVS = {
+    "ml_basic": 'model = """m\nl"""\n',
+    "ml_literal": "model = '''m\nl'''\n",
+    "ml_cont": 'base_url = """\\\nhttp://x"""\nmodel_provider = "x"\n',
+    "ml_table": '[model_providers.a]\nname = """m\nl"""\nbase_url = "http://u"\n',
+    "ml_literal_table": "[model_providers.a]\nname = '''m\nl'''\nbase_url = \"http://u\"\n",
+    "dotted_inline": 'model_providers.a = {base_url = "http://u"}\n',
+    "dotted_inline_nested": 'model_providers.a = {base_url = "http://u", http_headers = {X = "1"}}\n',
+    "dotted_scalar": 'model_providers.a = 5\n',
+    "bracket_table": '[model_providers.a]\nbase_url = "http://u"\n',
+    "inline_ml_string": "model_providers = {a = {name = '''a\nb'''}}\n",
+    "inline_root_empty": 'model_providers = {}\n',
+}
+CASES.append(("codex multiline values and inline model_providers", codex_matrix_steps(CODEX_MULTILINE_FILES, CODEX_MULTILINE_PROVS, "m")))
+ACCEPTED["codex multiline values and inline model_providers"] = ("Multi-line strings and dotted providers merge to Python's tomllib data; Blood may format differently and copies hand-edited files", codex_matrix_ok)
+
 
 # ── minors: scientific float formatting, non-UTF-8 live files, protected folders ────────────────
 
