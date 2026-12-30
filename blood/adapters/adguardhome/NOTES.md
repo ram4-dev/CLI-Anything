@@ -20,7 +20,7 @@
 ## Signals
 
 One SIGINT watcher is opened at the start of the run, after checking the inherited disposition with `sigaction` without
-changing it, and stays open through every request and while stdout is written. Ctrl-C while a request waits for headers or
+changing it, and stays open through every request, while the config file is read or written (a FIFO with no writer or reader still aborts), and while stdout is written. Ctrl-C while a request waits for headers or
 a slow body cancels it at once; Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while
 printing aborts before any further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in
 Python (plain and `--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1

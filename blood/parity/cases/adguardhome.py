@@ -320,6 +320,58 @@ CASES.append(("ctrl-c with stdout blocked on a full pipe", [RESET, mode(respond=
     ("write", "fullpipe.py", fullpipe),
     ("sh", shlex.quote(sys.executable) + " fullpipe.py")]))
 
+FIFO_CTRL_SRC = r"""import json, os, signal, subprocess, sys, time
+from pathlib import Path
+RUN = __RUN__
+mode = sys.argv[1]
+work = Path.cwd()
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def finish(p, synced, fd=None, name=None):
+    if synced:
+        os.killpg(p.pid, signal.SIGINT)
+    timed = False
+    try:
+        out, err = p.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        timed = True
+    if fd is not None:
+        os.close(fd)
+    res = {"rc": p.returncode, "out": out.decode("utf8", "replace"), "err": err.decode("utf8", "replace"), "timed": timed, "synced": synced}
+    Path(name).write_text(json.dumps(res, indent=2, sort_keys=True))
+if mode == "read":
+    fifo = work / "cfg.fifo"
+    os.mkfifo(fifo)
+    p = subprocess.Popen([RUN, "--config", str(fifo), "config", "show"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+    fd = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError:
+            if p.poll() is not None:
+                break
+    finish(p, fd is not None, fd, "fifo-read.json")
+else:
+    fifo = work / "f.fifo"
+    os.mkfifo(fifo)
+    p = subprocess.Popen([RUN, "--config", "newdir/../f.fifo", "--host", "h", "config", "save"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+    newdir = work / "newdir"
+    deadline = time.time() + 10
+    while time.time() < deadline and not newdir.exists():
+        if p.poll() is not None:
+            break
+    finish(p, newdir.exists(), None, "fifo-write.json")
+"""
+CASES.append(("ctrl-c aborts while config waits on a FIFO", [
+    ("write", "fifo_ctrl.py", FIFO_CTRL_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " fifo_ctrl.py read"),
+    ("sh", shlex.quote(sys.executable) + " fifo_ctrl.py write"),
+]))
+
 BIG_CTRL_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 RUN = __RUN__

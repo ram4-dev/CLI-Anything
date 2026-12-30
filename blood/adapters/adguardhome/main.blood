@@ -7,7 +7,7 @@ namespace adguardhome
 /// The commands, the common startup and main of cli-anything-adguardhome.
 namespace adguardhome
 
-fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Client, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
     let js = st.as_json
     match inv.path {
         "config show" => {
@@ -17,7 +17,7 @@ fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Clien
             ]), js)
         },
         "config save" => {
-            let saved = save_config(st, st.config_path)?
+            let saved = save_config(st, st.config_path, ctrl)?
             if js {
                 let out = "{"
                 out.push_scalar(10)
@@ -229,8 +229,9 @@ fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome
         }
     }
     // The root callback runs before Click checks the subcommand's options.
-    let cfg = try { load_config(config_path)? } catch {
+    let cfg = try { load_config(config_path, ctrl)? } catch {
         kit.Fail { kind, message } => {
+            if kind == "__aborted" { return .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }) }
             if kind == "RuntimeError" || kind == "HTTPError" { return .Ok(reported(message, raw_json)) }
             return .Err(kit.Fail { kind, message })
         },
