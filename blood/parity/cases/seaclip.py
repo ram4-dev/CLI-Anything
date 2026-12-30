@@ -37,6 +37,9 @@ for path in sys.argv[1:]:
             (2, "pipeline_started", "P start", "2026-01-02 11:00:00"),
             (3, "issue_moved", "Moved 🗺️", "2026-01-03 12:00:00"),
         ])
+    elif path == "lock.db":
+        c.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT, role TEXT, status TEXT, current_issue_id TEXT, last_completed_at TEXT, last_error TEXT, created_at TEXT, updated_at TEXT)")
+        c.execute("INSERT INTO agents VALUES (1, 'triage', 'triage', 'idle', NULL, NULL, NULL, '2026-01-01', '2026-01-02 03:04:05')")
     elif path == "empty.db":
         c.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT, role TEXT, status TEXT, current_issue_id TEXT, last_completed_at TEXT, last_error TEXT, created_at TEXT, updated_at TEXT)")
         c.execute("CREATE TABLE schedule_configs (id INTEGER PRIMARY KEY, repo TEXT, enabled INTEGER, interval_minutes INTEGER, target_column TEXT, auto_pipeline INTEGER, pipeline_mode TEXT, ai_mode TEXT, last_synced_at TEXT, issues_synced INTEGER)")
@@ -121,6 +124,61 @@ except subprocess.TimeoutExpired:
     out, err = proc.communicate()
     dt = None
 Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + f"aborted_fast={dt is not None and dt < 0.7}\n" + "saw_slow=True\n")
+"""
+
+LOCK_DB_SRC = r"""import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+c.execute("BEGIN EXCLUSIVE")
+print("locked", flush=True)
+time.sleep(60)
+"""
+
+# Sends SIGINT once the CLI has the database open and waits for the exclusive lock.
+CTRL_DB_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+out_file, db, url = sys.argv[1], sys.argv[2], sys.argv[3]
+holder = subprocess.Popen([sys.executable, "lock_db.py", db], stdout=subprocess.PIPE, text=True)
+try:
+    if holder.stdout.readline().strip() != "locked":
+        raise SystemExit("the lock holder did not take the lock")
+    env = dict(os.environ, SEACLIP_DB=db)
+    proc = subprocess.Popen(["./run-cli.sh", "--url", url, "agent", "list"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, env=env, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    has_proc = os.path.isdir("/proc")
+    def waiting(pid):
+        # The CLI is inside sqlite's busy wait (nanosleep / clock_nanosleep), not still starting up.
+        try:
+            return open(f"/proc/{pid}/syscall").read().split()[0] in ("35", "115", "230")
+        except OSError:
+            return False
+    deadline = time.time() + 15
+    hits = 0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        if has_proc:
+            hits = hits + 1 if waiting(proc.pid) else 0
+            if hits >= 3:
+                break
+            time.sleep(0.01)
+        else:
+            time.sleep(1.0)
+            break
+    if proc.poll() is not None or (has_proc and hits < 3):
+        proc.kill()
+        out, err = proc.communicate()
+        Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n")
+        raise SystemExit("the CLI never reached the database wait")
+    os.kill(proc.pid, signal.SIGINT)
+    try:
+        out, err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n")
+finally:
+    holder.kill()
+    holder.wait()
 """
 
 GROUPS = [
@@ -281,6 +339,14 @@ GROUPS = [
         ("sh", f'"{sys.executable}" ctrl.py json.txt default "{P}/slow" --json server health'),
         ("sh", f'"{sys.executable}" ctrl.py ignored.txt ignore "{P}/slow" server health'),
         ("sh", f'"{sys.executable}" ctrl.py ignored-json.txt ignore "{P}/slow" --json server health'),
+    ]),
+    ("ctrl-c during a locked database", [
+        ("write", "make_db.py", MAKE_DB),
+        ("write", "run-cli.sh", RUN_CLI),
+        ("sh", "chmod +x run-cli.sh"),
+        ("write", "lock_db.py", LOCK_DB_SRC),
+        ("write", "ctrl_db.py", CTRL_DB_SRC),
+        ("sh", f'"{sys.executable}" ctrl_db.py locked.txt lock.db "{P}"'),
     ]),
     ("query strings and request bodies", [
         *both(*M("echo"), "issue", "list", "--status", "backlog", "--priority", "ñ 🗺️", "--search", "a b&c=d/e", "--limit", "2"),

@@ -360,7 +360,7 @@ fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) ->
 
 // ── SQLite reads ─────────────────────────────────────────────────────────────
 
-fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+fn query_db_locked(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
     let path = match db_path() {
         .Path(p) => p,
         .Missing => fail kit.runtime_error(DB_MISSING),
@@ -384,15 +384,30 @@ fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, s
     kit.list(move items)
 }
 
-fn list_agents() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+/// A Ctrl-C while SQLite waits on another process's lock aborts like Click: the wait runs under a
+/// watcher, and the signal is reported once the query returns.
+fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
+    if sigint_ignored() { return query_db_locked(sql, params)? }
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+    let outcome: Result<kit.Value, kit.Fail> = try query_db_locked(sql, params)
+    let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+    close_watch(move watch)
+    if got is .Some(_) { fail kit.Fail { kind: "Aborted", message: "" } }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn list_agents() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
     query_db("SELECT name, role, status, current_issue_id, last_completed_at, last_error, updated_at FROM agents ORDER BY created_at", [])?
 }
 
-fn list_schedules() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+fn list_schedules() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
     query_db("SELECT id, repo, enabled, interval_minutes, target_column, auto_pipeline, pipeline_mode, ai_mode, last_synced_at, issues_synced FROM schedule_configs ORDER BY id", [])?
 }
 
-fn list_activity(limit: i64) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+fn list_activity(limit: i64) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
     let lim: i64 = if limit == 0 { 20 } else { limit }
     query_db("SELECT event_type, summary, created_at FROM activity_log ORDER BY created_at DESC LIMIT ?", [kit.int(lim)])?
 }
