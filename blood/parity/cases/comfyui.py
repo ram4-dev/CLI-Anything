@@ -251,6 +251,10 @@ URL_FORMS = [
     "http://user:hunter2@127.0.0.1:1/extra",
     "http://@127.0.0.1:1",
     "ftp://user:hunter2@127.0.0.1:1/queue",
+    "http:/u:C@h",
+    "//u:C@h",
+    "http:u:C@h",
+    "u:C@h",
 ]
 
 HOSTILE = r'''import json, os, shutil, subprocess, sys, threading
@@ -742,15 +746,14 @@ def interactive_comfyui(python, blood):
     return True
 
 def _safe_url(raw):
+    if "@" not in raw:
+        return raw
     if "://" in raw:
         pre, rest = raw.split("://", 1)
         if "@" in rest:
             return pre + "://" + rest.rsplit("@", 1)[1]
         return raw
-    head, sep, tail = raw.partition("/")
-    if "@" in head:
-        return head.rsplit("@", 1)[1] + sep + tail
-    return raw
+    return raw.rsplit("@", 1)[1]
 
 def _safe_authority(safe):
     if "://" not in safe:
@@ -765,15 +768,24 @@ def _clean_error(msg, raw_url):
                   lambda m: f"Failed to parse: '{authority}' is not a valid host or port", out)
 
 def userinfo_redacted(python, blood):
-    """Every character of Blood's stdout and stderr matches the expected envelope with everything between ://
-    and the last @ masked (a parse-error host/port token becomes the safe authority); no credential shows."""
+    """Every character of Blood's stdout and stderr matches the expected envelope with everything up to the last
+    @ masked (a parse-error host/port token becomes the safe authority); no credential shows."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != len(bl) or len(pl) != 2 * len(URL_FORMS): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba: return False
         if "--url" not in pa: return False
         raw = pa[pa.index("--url") + 1]
-        if "--json" in pa:
+        if raw in ("http:/u:C@h", "//u:C@h", "http:u:C@h"):
+            url = _safe_url(raw) + "/system_stats"
+            msg = f"Invalid URL '{url}': No scheme supplied. Perhaps you meant https://{url}?"
+            want_type = "MissingSchema"
+            if "--json" in pa:
+                want = json.dumps({"error": msg, "type": want_type}) + "\n"
+                if (bc, bo, be) != (pc, want, ""): return False
+            else:
+                if (bc, bo, be) != (pc, "", f"Error: {msg}\n"): return False
+        elif "--json" in pa:
             pj = json.loads(po)
             want = json.dumps({"error": _clean_error(pj["error"], raw), "type": pj["type"]}) + "\n"
             if (bc, bo, be) != (pc, want, ""): return False
@@ -939,7 +951,7 @@ ACCEPTED = {
         "models list-nodes", "models loras", "models node-info", "models vaes", "queue clear", "queue history",
         "queue interrupt", "queue prompt", "queue status", "system info", "system stats", "workflow list",
         "workflow load", "workflow validate"])),
-    "connection errors": ("everything between :// and the last @ of --url is masked in Blood's output", userinfo_redacted),
+    "connection errors": ("everything up to the last @ of --url is masked in Blood's output", userinfo_redacted),
     "api path data stays one segment": ("every value in a path is sent as one escaped segment", api_paths_stay_one_segment),
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),

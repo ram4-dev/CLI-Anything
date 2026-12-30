@@ -52,27 +52,21 @@ fn path_segment(s: str) -> str {
     out
 }
 
-/// Everything between "://" and the last "@" of the whole address is masked, even with "/", "?" or "#" in it.
+/// Everything up to the last "@" of the whole address is masked, even with "/", "?" or "#" in it, and
+/// whether or not there is a "://": with one the scheme stays, without one only what follows the last @ stays.
 fn redact_userinfo(s: str) -> str {
-    let at = s.find("://") catch { std.NotFound { .. } => return s.clone() }
+    let ua = s.rfind("@") catch { std.NotFound { .. } => return s.clone() }
+    let at = s.find("://") catch { std.NotFound { .. } => return s[ua + 1u64..s.len].clone() }
     let start = at + 3u64
-    let rest = s[start..s.len].clone()
-    let ua = rest.rfind("@") catch { std.NotFound { .. } => return s.clone() }
-    "${s[0..start].clone()}${rest[ua + 1u64..rest.len].clone()}"
+    if ua < start { return s.clone() }
+    "${s[0..start].clone()}${s[ua + 1u64..s.len].clone()}"
 }
 
 /// The base URL without userinfo, so credentials in it never reach an error message.
 fn safe_base(base: str) -> str { redact_userinfo(base) }
 
 /// A URL without userinfo or password, for any message.
-fn safe_url(url: str) -> str {
-    let u = redact_userinfo(url)
-    if u.contains("://") { return u }
-    let slash = u.find("/") catch { std.NotFound { .. } => u.len }
-    let head = u[0..slash].clone()
-    let at = head.rfind("@") catch { std.NotFound { .. } => return u.clone() }
-    "${head[at + 1u64..head.len].clone()}${u[slash..u.len].clone()}"
-}
+fn safe_url(url: str) -> str { redact_userinfo(url) }
 
 /// The host and port part of a safe URL: after "://" up to "/", "?" or "#".
 fn url_authority(url: str) -> str {

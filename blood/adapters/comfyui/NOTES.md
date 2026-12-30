@@ -41,7 +41,7 @@ Python's request path does. New image files are created with mode `0666` less th
 |---|---|---|
 | no subcommand or `repl` | opens the interactive REPL | refused with `kit.no_repl` (root) or `No such command 'repl'`, exit 2 |
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
-| an error while `--url` has userinfo | — | masks everything between `://` and the last `@` of the whole address, even with `/`, `?`, `#`, `%`, `\` or spaces in it, in plain and in `--json` |
+| an error while `--url` has userinfo | — | masks everything up to the last `@` of the whole address, even with `/`, `?`, `#`, `%`, `\` or spaces in it and whether or not there is `://`, in plain and in `--json` |
 | `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
 | `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; every name is checked before the first download |
 | `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
@@ -115,9 +115,9 @@ Python's request path does. New image files are created with mode `0666` less th
   `{"error": "", "type": "Abort"}` with `--json`), exit 1, like Python.
 - `queue clear` from stdin: non-UTF-8 bytes fail with `UnicodeDecodeError` and no `DELETE` is sent; a line over 1 MiB
   is an invalid answer and repeats the prompt; EOF aborts.
-- `--url` forms with credentials (a password with `/`, `?`, `#`, `@`, `%`, `\` or spaces, invalid ports, no host and
-  another scheme) were compared on local or reserved names, plain and `--json`: no text between `://` and the last
-  `@` shows in Blood's output.
+- `--url` forms with credentials (a password with `/`, `?`, `#`, `@`, `%`, `\` or spaces, invalid ports, no host,
+  another scheme and forms without `://` such as `http:/u:C@h`, `//u:C@h`, `http:u:C@h` and `u:C@h`) were compared on
+  local or reserved names, plain and `--json`: no text up to the last `@` shows in Blood's output.
 
 ## Not tested
 
