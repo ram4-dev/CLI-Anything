@@ -81,6 +81,8 @@ n = sys.argv[1]
 args = [["compress", "in.mov", "--json"], ["compress", "in.mov"], ["probe", "in.mov", "--json"]][int(n) - 1]
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
 proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 5
 while not Path("started").exists() and time.time() < deadline:
@@ -425,6 +427,8 @@ CTRL_GROUP_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
 outname = sys.argv[1]
 proc = subprocess.Popen([__RUN__, "compress", "in.mov", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 5
@@ -462,6 +466,8 @@ TERM_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
 sig = int(sys.argv[1]); marker = sys.argv[2]; outname = sys.argv[3]; args = sys.argv[4:]
 proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 5
@@ -1254,6 +1260,8 @@ IGNORE_SIG_SRC = r"""import os, pathlib, signal, subprocess, sys, time
 RUN = __RUN__
 sig = int(sys.argv[1]); marker = sys.argv[2]; result = sys.argv[3]; args = sys.argv[4:]
 def ignore():
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_DFL)
     signal.signal(sig, signal.SIG_IGN)
 proc = subprocess.Popen([RUN, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(os.environ), preexec_fn=ignore, start_new_session=True)
 deadline = time.time() + 5
