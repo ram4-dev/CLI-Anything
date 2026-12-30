@@ -49,6 +49,13 @@ output or saved file of the port carries the user and password.
 - The scheme is accepted in any case and leading/trailing whitespace around the URL is accepted, as urllib's
   Request does; the printed URL keeps the original base (parity case `renderer url with uppercase scheme or
   spaces`, commit c24327b).
+- Python's urllib dials a renderer base starting with `URL:http://...` or a shorthand host such as
+  `http://127.1:...`; Blood refuses both with exit 1 (`urllib.error.URLError: <urlopen error unknown url type:
+  url>` and `urllib.error.URLError: invalid URL`). A malformed scheme (`1http://` or `h ttp://`) exits 1 in both:
+  Python reports `urllib.error.URLError: <urlopen error unknown url type: ...>` and Blood `ValueError: unknown
+  url type: '<redacted URL>'`. A space, tab or newline in the path fails in Python with
+  `http.client.InvalidURL` before connecting; Blood percent-encodes the path and dials, reporting the renderer's
+  HTTP response, also with exit 1.
 - A non-2xx response that is not a followed redirect raises `urllib.error.HTTPError` and no output file is
   written. Like Python's urllib, 301, 302, 303, 307 and 308 with a `Location` header are followed (through net's
   single-hop mode): at most 10 distinct redirect locations and 4 repeats of one, failing with Python's HTTPError
@@ -76,7 +83,9 @@ output or saved file of the port carries the user and password.
   program is launched, so there are no PATH or child-environment cases.
 - `export render` writes like Python's `open(output, "wb")`: through links, with the umask. An existing output is
   refused without `--overwrite`; with `--overwrite` it is replaced, including when it is the open project file by
-  another path or a symlink (parity case `render`).
+  another path or a symlink (parity case `render`). An existing target is opened write-only and truncated, so a
+  FIFO blocks at open as Python does instead of losing the bytes and reporting success (parity case `render to a
+  fifo blocks like Python`).
 - A read-only output makes `export render --overwrite` fail with `PermissionError` and stay untouched; without
   `--overwrite` it fails with `FileExistsError` first. A read-only open project: `diagram set` prints its result and
   then fails with `PermissionError` during auto-save, exit 1, keeping its stdout (parity case `read-only files and
@@ -108,5 +117,5 @@ output or saved file of the port carries the user and password.
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
-with zlib and requiring the same decompressed state (26 cases, 334 commands with the full parity suite green at
-c24327b). A local Mermaid renderer was not installed or run, so no real render was made.
+with zlib and requiring the same decompressed state (30 cases, 376 commands with the full parity suite green on
+the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.

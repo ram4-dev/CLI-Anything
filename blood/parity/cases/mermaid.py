@@ -53,6 +53,21 @@ while time.time() < fin:
     time.sleep(0.05)
 Path(outname).write_text(f"busy={busy}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """
+FIFO_SRC = r"""import os, subprocess, sys
+run = sys.argv[1]
+fifo = "fifo.svg"
+try: os.unlink(fifo)
+except FileNotFoundError: pass
+os.mkfifo(fifo)
+try:
+    p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", fifo, "--overwrite"], capture_output=True, timeout=2)
+    result = "rc=%d\n" % p.returncode
+except subprocess.TimeoutExpired:
+    result = "timed out\n"
+with open("fifo-result.txt", "w") as fh: fh.write(result)
+os.unlink(fifo)
+"""
+
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(URL))
 
 both = lambda *a: [list(a), ["--json", *a]]
@@ -243,6 +258,11 @@ CASES = [
         ["--json", "--project", "d.json", "export", "render", "filej.svg"],
         ("env", {"MERMAID_RENDERER_URL": f"{URL}/s302"}),
         ["--project", "d.json", "export", "render", "noloc.svg"],
+    ]),
+    ("render to a fifo blocks like Python", [
+        ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
+        ("write", "fifo.py", FIFO_SRC),
+        ("sh", f'"{sys.executable}" fifo.py "{RUN}"'),
     ]),
     ("gzip content encoding", [
         ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),

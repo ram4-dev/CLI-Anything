@@ -382,8 +382,15 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let parent = kit.parent(target)
             if !parent.is_empty() { kit.make_dirs(parent) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) } }
             let data = reply.body.clone()
-            // Python's `open(output_path, "wb")`: creates with umask, follows links, truncates.
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(output), .ReadWriteCreateTrunc, 0o666) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, output)) }
+            // Python's `open(output_path, "wb")`: creates with umask, follows links, truncates. Opening an existing
+            // target write-only makes a FIFO block like Python instead of discarding the bytes we claim to write.
+            let fd = if kit.exists(output) {
+                let opened = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(output), .WriteOnly, 0o666) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, output)) }
+                std.sys.Fs.truncate(opened, 0u64) catch { std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move opened); fail kit.os_fail(std.sys.io(kind, output)) } }
+                opened
+            } else {
+                std.sys.Fs.open_mode_os(std.path.OsPath.from_str(output), .ReadWriteCreateTrunc, 0o666) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, output)) }
+            }
             std.sys.Fs.write_all(fd, data) catch { std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.io(kind, output)) } }
             std.sys.Fs.close_quiet(move fd)
             let result = kit.dict([
