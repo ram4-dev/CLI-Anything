@@ -122,8 +122,8 @@ pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
 
 fn write_echo_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
     if text.is_empty() { return .Ok }
-    let shown = if std.sys.Stdio.is_tty(fd) { text.clone() } else { strip_ansi(text.clone()) }
-    write_watched(fd, shown, ctrl_fd)
+    if std.sys.Stdio.is_tty(fd) || !text.contains("\x1b[") { return write_watched(fd, text, ctrl_fd) }
+    write_watched(fd, strip_ansi(text), ctrl_fd)
 }
 
 fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {

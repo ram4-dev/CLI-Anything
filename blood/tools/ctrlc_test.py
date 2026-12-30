@@ -129,6 +129,83 @@ def abort_run(cmd, marker, *, stdout=None, stderr=None, stdin=None, env=None, pr
         return False, f"exit {rc}, wanted 1 (out={out[:60]!r} err={err[:60]!r})"
     return True, (rc, out, err)
 
+def wait_pty_blocked(master, proc, timeout=15):
+    """Wait until the pty already has bytes and the probe sleeps in the kernel (blocked writing to it)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        n = bytes_ready(master)
+        if n > 0:
+            try:
+                state = ""
+                for line in open(f"/proc/{proc.pid}/status"):
+                    if line.startswith("State:"):
+                        state = line.split()[1]
+                        break
+                wchan = open(f"/proc/{proc.pid}/wchan").read().strip()
+                if state in ("S", "D") and wchan not in ("", "0"):
+                    return True
+            except OSError:
+                if n >= 1024:
+                    return True
+        time.sleep(0.002)
+    return False
+
+def pty_same_stream_check(ignored, slow):
+    master, slave = pty.openpty()
+    marker = new_path("pty-both.marker")
+    p = subprocess.Popen(argv_for(ignored, "big"), env=env_for(CTRLC_MARKER=marker, CTRLC_SIZE="20000000"), stdout=slave, stderr=slave)
+    os.close(slave)
+    offset = 0
+    try:
+        if not wait_file(marker, p):
+            finish(p); return False, "never reached marker"
+        if not wait_pty_blocked(master, p):
+            finish(p); return False, "terminal never filled"
+        if slow:
+            offset = len(os.read(master, 1024))
+            if not wait_pty_blocked(master, p):
+                finish(p); return False, "terminal never refilled"
+        before = bytes_ready(master)
+        send_int(p)
+        ok, rc, _, _ = finish(p, 4)
+        data = drain(master)
+    finally:
+        try: os.close(master)
+        except OSError: pass
+    if not ok:
+        return False, "did not abort (timeout)"
+    crlf_aborted = ABORTED.replace(b"\n", b"\r\n")
+    if data.endswith(crlf_aborted):
+        body = data[:-len(crlf_aborted)]
+    elif data.endswith(ABORTED):
+        body = data[:-len(ABORTED)]
+    else:
+        body = data
+    want = PATTERN[offset:offset + len(body)]
+    good = rc == 1 and len(data) <= 100000 and offset + len(body) <= len(PATTERN) and body == want
+    return good, f"rc={rc} before={before} after={len(data)} offset={offset} err_tail={data[-20:]!r}"
+
+def check_abort_pty_same(ignored):
+    return pty_same_stream_check(ignored, False)
+
+def check_abort_pty_same_slow(ignored):
+    return pty_same_stream_check(ignored, True)
+
+def check_aborted_once(ignored):
+    marker = new_path("repeat.marker"); hit = new_path("repeat.hit")
+    p = subprocess.Popen(argv_for(ignored, "check"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=hit), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if not wait_file(marker, p):
+        finish(p); return False, "never reached marker"
+    for _ in range(3):
+        send_int(p)
+    ok, rc, out, err = finish(p, 4)
+    if not ok:
+        return False, "did not abort (timeout)"
+    good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(hit)
+    return good, f"rc={rc} out={out!r} err={err!r}"
+
 # ---- the checks: each returns (ok, detail); aborting ones must fail on the ignored probe ----
 
 def check_normal(ignored):
@@ -384,6 +461,9 @@ CHECKS = [
     ("ctrl-c cuts a FIFO read", True, check_abort_fifo),
     ("ctrl-c on a full stdout pipe", True, check_abort_stdout_pipe),
     ("ctrl-c on an unread terminal", True, check_abort_unread_pty),
+    ("ctrl-c with stdout and stderr on an unread pty", True, check_abort_pty_same),
+    ("ctrl-c with stdout and stderr on a slow pty", True, check_abort_pty_same_slow),
+    ("repeated ctrl-c prints Aborted once", True, check_aborted_once),
     ("ctrl-c while writing --help", True, check_abort_help),
     ("ctrl-c while writing --version", True, check_abort_version),
     ("ctrl-c while writing a usage error", True, check_abort_usage),
