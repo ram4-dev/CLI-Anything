@@ -272,6 +272,27 @@ CASES.append(("raw arguments reach the program", [
     ["download", "report", "out-\udce9.md", "--notebook", "nb-\udce9"],
     ["--notebook", "root-ok", "source", "list", "--notebook", "sub-\udce9"],
 ]))
+CASES.append(("raw root --notebook reaches the program and session file", [
+    fake(),
+    ["--notebook", "nb-�", "source", "list"],
+    ["--json", "--notebook", "nb-�", "source", "list"],
+    ["--notebook", "ñ�🗺️", "source", "list"],
+    ["--notebook", "nb-�", "source", "list", "--notebook", "sub-�"],
+    ["--notebook", "sub-�", "chat", "ask", "Q"],
+    ["--notebook", "mio", "auth", "status"],
+]))
+CASES.append(("session active notebook with raw-byte surrogates", [
+    jfake(),
+    session_step('{"active_notebook": "nb-\\udce9"}'), ["source", "list"],
+    ["--json", "source", "list"],
+    session_step('{"active_notebook": "a\\udc80b"}'), ["source", "list"],
+    ["--notebook", "nuevo", "auth", "status"],
+]))
+CASES.append(("session other keys keep lone surrogates when saving", [
+    session_step('{"active_notebook": "viejo", "x": "b\\udce9b", "\\udcff": "c\\ud800d", "ok": "ñ 🗺️"}'),
+    ["--notebook", "nuevo", "auth", "status"],
+    ["--json", "auth", "status"],
+]))
 CASES.append(("dashes, interspersed options and command-like values", [
     jfake(),
     # -- in the root

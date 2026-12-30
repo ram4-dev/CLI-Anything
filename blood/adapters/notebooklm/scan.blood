@@ -150,7 +150,7 @@ fn scan_level(raw: Vec<std.bytes.Bytes>, spec: kit.Spec, node: kit.Node, move to
     Scanned { loose: loose, rest: rest, notebook: notebook }
 }
 
-struct Picks { notebook: Option<Sel>, arg: Option<Sel> }
+struct Picks { root_notebook: Option<Sel>, notebook: Option<Sel>, arg: Option<Sel> }
 
 /// Walks the raw arguments as `kit.parse` walks the text ones: root options, command words, groups, `--` and
 /// options in any place. Returns where the subcommand's `--notebook` value and its positional argument came from.
@@ -159,28 +159,37 @@ fn pick_raw(raw: Vec<std.bytes.Bytes>, spec: kit.Spec) -> Picks {
     for i in 0..raw.len() { tokens.push(Tok { at: i, from: 0 }) }
     let top = spec.nodes[0]
     let root = scan_level(raw, spec, top, move tokens)
-    if !top.group { return Picks { notebook: root.notebook, arg: .None } }
+    let root_nb = root.notebook
+    if !top.group { return Picks { root_notebook: root_nb, notebook: root.notebook, arg: .None } }
     let cur = root.rest
-    if cur.is_empty() { return Picks { notebook: root.notebook, arg: .None } }
+    if cur.is_empty() { return Picks { root_notebook: root_nb, notebook: root.notebook, arg: .None } }
     let at = ""
     let owner: u64 = 0
     while true {
         let name = cur[0].text(raw)
         let path = if at.is_empty() { name.clone() } else { "$at $name" }
-        let .Some(i) = child(spec, at, name) else { return Picks { notebook: .None, arg: .None } }
+        let .Some(i) = child(spec, at, name) else { return Picks { root_notebook: root_nb, notebook: .None, arg: .None } }
         let lv = scan_level(raw, spec, spec.nodes[i], cur.slice(1, cur.len()))
         if !spec.nodes[i].group {
             let a: Option<Sel> = .None
             if !lv.loose.is_empty() { a = .Some(Sel { at: lv.loose[0].at, from: lv.loose[0].from }) }
             else if !lv.rest.is_empty() { a = .Some(Sel { at: lv.rest[0].at, from: lv.rest[0].from }) }
-            return Picks { notebook: lv.notebook, arg: a }
+            return Picks { root_notebook: root_nb, notebook: lv.notebook, arg: a }
         }
-        if lv.rest.is_empty() { return Picks { notebook: lv.notebook, arg: .None } }
+        if lv.rest.is_empty() { return Picks { root_notebook: root_nb, notebook: lv.notebook, arg: .None } }
         at = path.clone()
         owner = i
         cur = lv.rest
     }
-    Picks { notebook: .None, arg: .None }
+    Picks { root_notebook: root_nb, notebook: .None, arg: .None }
+}
+
+/// The original bytes of the root `--notebook` value, checked against what `kit` read.
+fn root_raw(raw: Vec<std.bytes.Bytes>, expected: Option<str>) -> Option<std.bytes.Bytes> fails { kit.Fail } {
+    let spec = std.json.decode<kit.Spec>(SPEC) catch { std.json.Bad { at, .. } => fail kit.runtime_error("bad spec at $at") }
+    let picks = pick_raw(raw, spec)
+    if !same_text(sel_text(raw, picks.root_notebook), expected) { fail kit.runtime_error("argument bytes do not match the parsed command line") }
+    copy_sel(raw, picks.root_notebook)
 }
 
 /// The original bytes of the subcommand's `--notebook` value and its positional argument. When every argument is
