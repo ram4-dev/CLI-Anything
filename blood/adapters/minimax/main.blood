@@ -93,9 +93,13 @@ fn response_content(result: kit.Value) -> kit.Value fails { kit.Fail } {
     kit.get(message, "content", kit.text(""))?
 }
 
-fn completions(api_key: str, body: kit.Value, path: str) -> kit.Value needs { http.Client, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+fn completions(api_key: str, body: kit.Value, path: str) -> kit.Value needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let base = api_base()?
-    let reply = post_json("$base$path", api_key, body, 60000) catch { _ => fail kit.runtime_error("MiniMax API error: ") }
+    let reply = match post_json("$base$path", api_key, body, 60000) {
+        HttpResult.Aborted => fail abort_fail(),
+        HttpResult.Failed { .. } => fail kit.runtime_error("MiniMax API error: "),
+        HttpResult.Reply { reply } => reply,
+    }
     if reply.status >= 400u16 { fail kit.runtime_error("MiniMax API error: ${first_chars(reply.text, 500)}") }
     kit.loads(reply.text) catch { kit.BadJson { .. } => fail kit.runtime_error("MiniMax API error: ${first_chars(reply.text, 500)}") }
 }
@@ -134,7 +138,7 @@ fn mask_config_value(v: kit.Value) -> kit.Value fails { kit.Fail } {
     v.clone()
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
+fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, kit.Exit, std.sys.IoError } {
     inv.ready() catch { e => fail e }
     match inv.path {
         "" => fail kit.no_repl(inv.prog),
@@ -171,7 +175,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             let full = ""
             let write_kind: Option<std.sys.IoKind> = .None
             let cb_fail: Option<kit.Fail> = .None
-            let reply = stream_post("$base/chat/completions", key, body, 120000, { line =>
+            let reply = match stream_post("$base/chat/completions", key, body, 120000, { line =>
                 if cb_fail is .Some(_) || write_kind is .Some(_) { return false }
                 if line.is_empty() { return true }
                 if !line.starts_with("data: ") { return true }
@@ -191,7 +195,11 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
                     }
                 }
                 true
-            }) catch { e => fail kit.runtime_error("MiniMax streaming error: ${request_detail(e)}") }
+            }) {
+                HttpResult.Aborted => fail abort_fail(),
+                HttpResult.Failed { error } => fail kit.runtime_error("MiniMax streaming error: ${request_detail(error)}"),
+                HttpResult.Reply { reply } => reply,
+            }
             if reply.status >= 400u16 { fail kit.runtime_error("MiniMax streaming error: ${http_error_text(reply)}") }
             if write_kind is .Some(kind) { fail std.sys.io(kind, "<stdout>") }
             if cb_fail is .Some(f) { fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() } }
@@ -345,18 +353,26 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    // The config commands of the Python harness have no @handle_error: their exceptions are uncaught tracebacks,
+    // also with --json.
+    let config_cmd = inv.path.starts_with("config ")
     try {
         .Ok(kit.Outcome.Done { out: run(inv, js)? })
     } catch {
-        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Fail { kind, message } => if kind == "__aborted" {
+            .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 })
+        } else if config_cmd {
+            let (_, err) = kit.crash_lines(kit.Fail { kind: kind.clone(), message: message.clone() })
+            .Ok(kit.Outcome.Done { err: err, code: 1 })
+        } else { .Err(kit.Fail { kind, message }) },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
         std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

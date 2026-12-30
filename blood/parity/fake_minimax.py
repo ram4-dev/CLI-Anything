@@ -87,6 +87,12 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.chat_stream(body, prompt)
         if self.marker(prompt):
             time.sleep(30)
+        if prompt.startswith("marker-delay:"):
+            try:
+                open(prompt.split(":", 1)[1], "w").write("started")
+            except OSError:
+                pass
+            time.sleep(0.5)
         if prompt.startswith("redirect:"):
             port = prompt.split(":", 1)[1]
             self.send_response(302)
@@ -150,6 +156,32 @@ class H(http.server.BaseHTTPRequestHandler):
             marker = prompt.split(":", 1)[1]
         if prompt in ("status-500", "status-404"):
             return self.send(500 if prompt == "status-500" else 404, "stream boom ñ")
+        if marker is not None:
+            self.protocol_version = "HTTP/1.1"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            def chunk(text):
+                data = text.encode("utf-8")
+                try:
+                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            chunk("data: " + json.dumps({"choices": [{"delta": {"content": "Ho"}}]}) + "\n\n")
+            try:
+                open(marker, "w").write("started")
+            except OSError:
+                pass
+            time.sleep(30)
+            chunk("data: [DONE]\n\n")
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         self.sse_start()
         def line(obj):
             self.sse("data: " + json.dumps(obj) + "\n\n")

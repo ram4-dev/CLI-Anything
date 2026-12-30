@@ -4,6 +4,12 @@ from tmpdir import mkdtemp
 from _server import start
 from _checks import interactive_not_ported, answers_describe
 
+import shlex
+def whome(rel, data):
+    raw = data if isinstance(data, bytes) else data.encode()
+    code = 'import os, sys, pathlib; p = pathlib.Path(os.environ["HOME"]) / sys.argv[1]; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(bytes.fromhex(sys.argv[2]))'
+    return ("sh", f'"{sys.executable}" -c {shlex.quote(code)} {shlex.quote(rel)} {raw.hex()}')
+
 PORT = start("fake_minimax.py")
 PORT2 = start("fake_minimax.py")
 BASE = f"http://127.0.0.1:{PORT}"
@@ -17,6 +23,59 @@ both = lambda *a: [list(a), ["--json", *a]]
 def tts2(text, name, *extra):
     return [["tts", "-t", text, "-o", name + "-p.mp3", *extra], ["--json", "tts", "-t", text, "-o", name + "-j.mp3", *extra]]
 ALL_ARGS = []
+
+def tts_existing_output(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    return pa == ba == ["tts", "-t", "hola", "-o", "out.mp3"] and pc == 0 and bc == 1 \
+        and po.startswith("\u2713 Audio saved to out.mp3 (12 bytes)\noutput_file: out.mp3\n") and pe == "" \
+        and bo == "" and be == "Error: Output file already exists: out.mp3\n" \
+        and pf.get("<WORK>/out.mp3") == audio_head and bf.get("<WORK>/out.mp3") == "old"
+
+def tts_existing_output_json(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    return pa == ba == ["--json", "tts", "-t", "hola", "-o", "out.mp3"] and pc == 0 and bc == 1 \
+        and pe == "" and be == "" and bo == '{"error": "Output file already exists: out.mp3", "type": "RuntimeError"}\n' \
+        and json.loads(po).get("size_bytes") == 12 and pf.get("<WORK>/out.mp3") == audio_head and bf.get("<WORK>/out.mp3") == "old"
+
+def tts_symlink_output(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    return pa == ba == ["tts", "-t", "hola", "-o", "link.mp3"] and pc == 0 and bc == 1 \
+        and pe == "" and be == "Error: Output file already exists: link.mp3\n" and bo == "" \
+        and pf.get("<WORK>/victim.txt") == audio_head and bf.get("<WORK>/victim.txt") == "victim" \
+        and pf.get("<WORK>/link.mp3") == bf.get("<WORK>/link.mp3") == "-> victim.txt"
+
+def tts_dangling_symlink(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    return pa == ba == ["tts", "-t", "hola", "-o", "dangling.mp3"] and pc == 0 and bc == 1 \
+        and pe == "" and be == "Error: Output file already exists: dangling.mp3\n" and bo == "" \
+        and pf.get("<WORK>/missing.mp3") == audio_head and "<WORK>/missing.mp3" not in bf \
+        and pf.get("<WORK>/dangling.mp3") == bf.get("<WORK>/dangling.mp3") == "-> missing.mp3"
+
+def tts_readonly_output(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    return pa == ba == ["tts", "-t", "hola", "-o", "ro.mp3"] and pc == 1 and bc == 1 \
+        and po == bo == "" and pe == "CRASH PermissionError: [Errno 13] Permission denied: 'ro.mp3'\n" \
+        and be == "Error: Output file already exists: ro.mp3\n" \
+        and pf.get("<WORK>/ro.mp3") == bf.get("<WORK>/ro.mp3") == "ro"
 
 def only_request_detail(python, blood):
     """The connection error detail from requests and from Blood differ; the prefix, exit code and absence of the key match."""
@@ -102,13 +161,13 @@ CASES = [
         *tts2("audio-num", "h5"), *tts2("bad-event", "h6"),
         *tts2("status-500", "h7"), *tts2("status-404", "h8")]),
     ("session broken files", [setenv(),
-        ("write", ".cli-anything-minimax/session.json", "{"), *both("session", "status"), *both("session", "history"),
+        whome(".cli-anything-minimax/session.json", "{"), *both("session", "status"), *both("session", "history"),
         ["chat", "-p", "hola"], *both("session", "status"),
-        ("write", ".cli-anything-minimax/session.json", '{"messages": 5}'), *both("session", "status"), ["session", "clear"],
-        ("write", ".cli-anything-minimax/session.json", '{"messages": "abc", "history": "xyz"}'), *both("session", "status"),
+        whome(".cli-anything-minimax/session.json", '{"messages": 5}'), *both("session", "status"), ["session", "clear"],
+        whome(".cli-anything-minimax/session.json", '{"messages": "abc", "history": "xyz"}'), *both("session", "status"),
         *both("session", "history", "--limit", "2"), ["chat", "-p", "hola"],
-        ("write", ".cli-anything-minimax/session.json", "[1, 2]"), *both("session", "status"), ["chat", "-p", "hola"],
-        ("write", ".cli-anything-minimax/session.json", b"\xff\xfe"), *both("session", "status"), *both("session", "history")]),
+        whome(".cli-anything-minimax/session.json", "[1, 2]"), *both("session", "status"), ["chat", "-p", "hola"],
+        whome(".cli-anything-minimax/session.json", b"\xff\xfe"), *both("session", "status"), *both("session", "history")]),
     ("config", [setenv(),
         *both("config", "path"), *both("config", "get"), *both("config", "get", "api_key"), *both("config", "get", ""),
         *both("config", "set", "default_model", "MiniMax-M2.7"), *both("config", "get"), *both("config", "get", "default_model"),
@@ -118,11 +177,11 @@ CASES = [
         *both("config", "get"), *both("config", "get", "api_key"),
         *both("config", "delete", "default_model"), *both("config", "delete", "default_model"),
         *both("config", "delete", "api_key"), *both("config", "get"), *both("config", "delete", "api_key"),
-        ("write", ".config/cli-anything-minimax/config.json", "{"), *both("config", "get"), *both("config", "set", "default_model", "x"),
-        ("write", ".config/cli-anything-minimax/config.json", b"\xff"), *both("config", "get"), *both("config", "set", "default_model", "x")]),
+        whome(".config/cli-anything-minimax/config.json", "{"), *both("config", "get"), *both("config", "set", "default_model", "x"),
+        whome(".config/cli-anything-minimax/config.json", b"\xff"), *both("config", "get"), *both("config", "set", "default_model", "x")]),
     ("api key and base", [setenv(MINIMAX_API_KEY=""),
         ["chat", "-p", "echo"], ["--json", "chat", "-p", "echo"],
-        ("write", ".config/cli-anything-minimax/config.json", '{"api_key": "sk-de-config"}'),
+        whome(".config/cli-anything-minimax/config.json", '{"api_key": "sk-de-config"}'),
         ["chat", "-p", "echo"], ["--json", "chat", "-p", "echo"],
         *both("--api-key", "sk-cli", "chat", "-p", "echo"),
         *both("config", "set", "api_key", "sk-nueva-clave-larga"),
@@ -159,11 +218,85 @@ CASES = [
         ["models"], ["voices"], ["config", "get", "api_key"]]),
     ("stdin is ignored", [setenv(), ("stdin", "texto de entrada\n"), ["chat", "-p", "echo"],
         ("stdin", None), ["chat", "-p", "hola"], ("stdin", ""), ["tts", "-t", "hola", "-o", "stdin.mp3"]]),
+    ("tts output missing parent and directory", [setenv(),
+        ["tts", "-t", "hola", "-o", "nodir/out.mp3"], ["--json", "tts", "-t", "hola", "-o", "nodir/out2.mp3"],
+        ("sh", "mkdir outdir"), ["tts", "-t", "hola", "-o", "outdir"],
+        ["tts", "-t", "hola", "-o", ""], ["tts", "-t", "hola", "-o", "/dev/null"],
+        ("sh", "mkdir rodir && chmod 555 rodir"), ["tts", "-t", "hola", "-o", "rodir/out.mp3"]]),
+    ("tts output exists", [setenv(), ("write", "out.mp3", "old"), ["tts", "-t", "hola", "-o", "out.mp3"]]),
+    ("tts output exists json", [setenv(), ("write", "out.mp3", "old"), ["--json", "tts", "-t", "hola", "-o", "out.mp3"]]),
+    ("tts output symlink", [setenv(), ("write", "victim.txt", "victim"),
+        ("sh", "ln -s victim.txt link.mp3"), ["tts", "-t", "hola", "-o", "link.mp3"]]),
+    ("tts output dangling symlink", [setenv(),
+        ("sh", "ln -s missing.mp3 dangling.mp3"), ["tts", "-t", "hola", "-o", "dangling.mp3"]]),
+    ("tts output read-only", [setenv(), ("write", "ro.mp3", "ro"),
+        ("sh", "chmod 444 ro.mp3"), ["tts", "-t", "hola", "-o", "ro.mp3"]]),
+    ("read-only config and session", [setenv(),
+        whome(".config/cli-anything-minimax/config.json", '{"default_model": "x"}'),
+        ("sh", 'chmod 444 "$HOME/.config/cli-anything-minimax/config.json"'),
+        *both("config", "set", "default_model", "y"), *both("config", "get"),
+        whome(".cli-anything-minimax/session.json", '{"messages": [], "history": []}'),
+        ("sh", 'chmod 444 "$HOME/.cli-anything-minimax/session.json"'),
+        *both("session", "clear"), ["chat", "-p", "hola"], *both("session", "status")]),
+    ("config file mode is 600", [setenv(), ["config", "set", "api_key", "sk-secreta-larga"],
+        ("sh", f'"{sys.executable}" -c \'import os, pathlib; p = pathlib.Path(os.environ["HOME"]) / ".config/cli-anything-minimax/config.json"; pathlib.Path("mode.txt").write_text(oct(p.stat().st_mode & 0o777))\'')]),
     ("interactive", [[], ["repl"]]),
     ("--describe", [["--describe"]]),
 ]
 
+CTRL_SRC = r'''import os, signal, subprocess, sys, time
+from pathlib import Path
+mode, outname = sys.argv[1], sys.argv[2]
+BLOOD = __BLOOD__
+if os.environ.get("PYTHONPATH"):
+    cmd = [sys.executable, "-c", "import sys; sys.argv[0]='cli-anything-minimax'; from cli_anything.minimax.minimax_cli import main; sys.exit(main())"]
+else:
+    cmd = [BLOOD]
+cwd = Path.cwd()
+if mode == "chat":
+    args = ["chat", "-p", f"marker:{cwd}/started-chat"]
+elif mode == "stream":
+    args = ["stream", "-p", f"stream-marker:{cwd}/started-stream"]
+elif mode == "ignored":
+    args = ["chat", "-p", f"marker-delay:{cwd}/started-ignored"]
+else:
+    args = ["tts", "-t", f"tts-marker:{cwd}/started-tts", "-o", "slow.mp3"]
+marker = cwd / f"started-{mode}"
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "ignored" else signal.SIG_DFL)
+proc = subprocess.Popen(cmd + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+deadline = time.time() + 10
+while not marker.exists() and time.time() < deadline:
+    time.sleep(0.02)
+seen = marker.exists()
+time.sleep(0.2)
+if seen:
+    os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+try:
+    marker.unlink()
+except FileNotFoundError:
+    pass
+Path(outname).write_text(f"seen={seen}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+'''
+CTRL = CTRL_SRC.replace("__BLOOD__", repr(str(pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-minimax")))
+CASES.append(("ctrl-c mid request", [setenv(), ("write", "ctrl.py", CTRL),
+    ("sh", f'"{sys.executable}" ctrl.py chat chat.txt'),
+    ("sh", f'"{sys.executable}" ctrl.py stream stream.txt'),
+    ("sh", f'"{sys.executable}" ctrl.py tts tts.txt'),
+    ("sh", f'"{sys.executable}" ctrl.py ignored ignored.txt')]))
+
 ACCEPTED = {
+    "tts output exists": ("Python overwrites an existing audio file; Blood refuses it", tts_existing_output),
+    "tts output exists json": ("Python overwrites an existing audio file; Blood refuses it", tts_existing_output_json),
+    "tts output symlink": ("Python follows the link and overwrites its target; Blood refuses it", tts_symlink_output),
+    "tts output dangling symlink": ("Python creates the link's target; Blood refuses the link", tts_dangling_symlink),
+    "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),
     "IntRange float message": ("Click 8.3 says 'integer range' for a float given to an IntRange; kit's Click says 'integer'", int_range_message),

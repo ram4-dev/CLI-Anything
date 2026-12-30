@@ -102,30 +102,6 @@ fn env_api_key() -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
     }
 }
 
-fn post_json(url: str, key: str, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock } fails { net.Error } {
-    net.send(net.Request {
-        method: "POST".clone(),
-        url: url.clone(),
-        headers: [("Content-Type", "application/json")],
-        json: body.clone(),
-        timeout_ms: timeout_ms,
-        auth: net.Auth.Bearer { token: key.clone() },
-        own_headers: ["Authorization"],
-    })?
-}
-
-fn stream_post(url: str, key: str, body: kit.Value, timeout_ms: u64, on_line: str -> bool from { on_line }) -> net.Reply needs { http.Client, std.sys.Clock } fails { net.Error } {
-    net.stream_lines(net.Request {
-        method: "POST".clone(),
-        url: url.clone(),
-        headers: [("Content-Type", "application/json")],
-        json: body.clone(),
-        timeout_ms: timeout_ms,
-        auth: net.Auth.Bearer { token: key.clone() },
-        own_headers: ["Authorization"],
-    }, on_line)?
-}
-
 fn request_detail(e: net.Error) -> str {
     match e {
         .Connect { detail } => detail.clone(),
@@ -209,7 +185,16 @@ fn write_audio_output(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env 
         if info.kind is .Dir { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
         if info.kind is .File { fail kit.runtime_error("Output file already exists: $path") }
     }
-    std.sys.Fs.write(path, data) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) }
+    if st is .Some(_) {
+        // A device or FIFO: write it as open(path, "wb") would, without replacing a file.
+        let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) } }
+        std.sys.Fs.close_quiet(move fd)
+    } else {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) } }
+        std.sys.Fs.close_quiet(move fd)
+    }
 }
 
 struct TtsOptions {
@@ -226,7 +211,7 @@ struct TtsOptions {
     channel: i64,
 }
 
-fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let body = kit.dict([
         ("model", kit.text(o.model)),
         ("text", kit.text(o.text)),
@@ -243,7 +228,7 @@ fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, s
     let audio: Vec<u8> = []
     let api_error: Option<str> = .None
     let cb_fail: Option<kit.Fail> = .None
-    let reply = stream_post("$base$tts_path", api_key, body, 120000, { line =>
+    let reply = match stream_post("$base$tts_path", api_key, body, 120000, { line =>
         if api_error is .Some(_) || cb_fail is .Some(_) { return false }
         if !line.starts_with("data:") { return true }
         let json_str = kit.strip(line[5..line.len()].clone())
@@ -255,10 +240,111 @@ fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, s
             TtsPiece.ApiError { message } => { api_error = .Some(message.clone()); return false },
         }
         true
-    }) catch { e => fail kit.runtime_error("MiniMax TTS error: ${request_detail(e)}") }
+    }) {
+        HttpResult.Aborted => fail abort_fail(),
+        HttpResult.Failed { error } => fail kit.runtime_error("MiniMax TTS error: ${request_detail(error)}"),
+        HttpResult.Reply { reply } => reply,
+    }
     if reply.status >= 400u16 { fail kit.runtime_error("MiniMax TTS error: ${http_error_text(reply)}") }
     if cb_fail is .Some(f) { fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() } }
     if api_error is .Some(message) { fail kit.runtime_error("MiniMax TTS API error: $message") }
     if !o.output_path.is_empty() { write_audio_output(o.output_path, audio.clone())? }
     audio
+}
+
+/// True when SIGINT was ignored before this process started (Python keeps it ignored; Click never aborts).
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(2, old) }
+    old == std.sys.SIG_IGN
+}
+
+/// The outcome of a request that Ctrl-C can abort (Click turns KeyboardInterrupt into "Aborted!" and exit 1).
+enum HttpResult { Reply { reply: net.Reply }, Failed { error: net.Error }, Aborted }
+
+fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
+
+/// Runs one request in a task scope with a watcher for SIGINT; cancelling the scope cancels the HTTP call.
+fn post_json(url: str, key: str, body: kit.Value, timeout_ms: u64) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let out: HttpResult = HttpResult.Aborted
+    // Opening a watcher here blocks SIGINT on this thread before the worker task is made, so every thread of the
+    // process has it blocked while the request runs; the worker's own watcher reads it.
+    let ignored = sigint_ignored()
+    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+            match opened {
+                .Some(w) => {
+                    loop {
+                        if tok.is_cancelled() { break }
+                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
+                        if got is .Some(.Int) { tok.cancel(); break }
+                    }
+                    let _ = try std.sys.Signals.close(w)
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(net.send(net.Request {
+                method: "POST".clone(), url: url.clone(),
+                headers: [("Content-Type", "application/json")], json: body.clone(),
+                timeout_ms: timeout_ms, auth: net.Auth.Bearer { token: key.clone() },
+                own_headers: ["Authorization"],
+            })?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() { out = HttpResult.Aborted } else if reply is .Some(r) { out = HttpResult.Reply { reply: r.clone() } } else if failure is .Some(e) { out = HttpResult.Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    match guard {
+        .Some(w) => { let _ = try std.sys.Signals.close(w) },
+        .None => {},
+    }
+    out
+}
+
+fn stream_post(url: str, key: str, body: kit.Value, timeout_ms: u64, on_line: str -> bool from { on_line }) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let out: HttpResult = HttpResult.Aborted
+    // Opening a watcher here blocks SIGINT on this thread before the worker task is made, so every thread of the
+    // process has it blocked while the request runs; the worker's own watcher reads it.
+    let ignored = sigint_ignored()
+    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+            match opened {
+                .Some(w) => {
+                    loop {
+                        if tok.is_cancelled() { break }
+                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
+                        if got is .Some(.Int) { tok.cancel(); break }
+                    }
+                    let _ = try std.sys.Signals.close(w)
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(net.stream_lines(net.Request {
+                method: "POST".clone(), url: url.clone(),
+                headers: [("Content-Type", "application/json")], json: body.clone(),
+                timeout_ms: timeout_ms, auth: net.Auth.Bearer { token: key.clone() },
+                own_headers: ["Authorization"],
+            }, on_line)?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() { out = HttpResult.Aborted } else if reply is .Some(r) { out = HttpResult.Reply { reply: r.clone() } } else if failure is .Some(e) { out = HttpResult.Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    match guard {
+        .Some(w) => { let _ = try std.sys.Signals.close(w) },
+        .None => {},
+    }
+    out
 }
