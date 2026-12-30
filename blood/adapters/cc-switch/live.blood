@@ -149,10 +149,11 @@ fn gemini_settings_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bo
 
 fn text_key_old_safe(old_text: str, key: str, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
+    let old_body = text_config_body(old_text.clone())
     for pair in configs {
         if pair.1 is .Dict(d) && d.has(key.clone()) {
             let v = pair.1.at(key.clone())
-            if old_text == text_config_body(shown(v)) { return true }
+            if old_body == text_config_body(shown(v)) { return true }
         }
     }
     false

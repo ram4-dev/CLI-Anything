@@ -833,6 +833,36 @@ for _app, _a, _b, _rels, _tag in AB_APPS:
             _ab_steps.append(sh_in(f'mkdir -p snap && cp "$HOME/{_rel}" "snap/{_name}"'))
 CASES.append(("set-current A B A six apps", _ab_steps))
 
+def ab_switch_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for a, b in zip(pl, bl):
+        if a != b: return False
+    allowed = {
+        "<BOX>/home/.claude/settings.json",
+        "<BOX>/home/.gemini/.env",
+        "<WORK>/snap/claude-2-.claude_settings.json",
+        "<WORK>/snap/claude-3-.claude_settings.json",
+        "<WORK>/snap/gemini-3-.gemini_.env",
+    }
+    for k in set(pf) | set(bf):
+        if k in allowed: continue
+        if pf.get(k) != bf.get(k): return False
+    try:
+        c2 = json.loads(bf.get("<WORK>/snap/claude-2-.claude_settings.json") or "{}").get("env", {})
+        c3 = json.loads(bf.get("<WORK>/snap/claude-3-.claude_settings.json") or "{}").get("env", {})
+        cf = json.loads(bf.get("<BOX>/home/.claude/settings.json") or "{}").get("env", {})
+    except ValueError:
+        return False
+    if c2 != {"API_KEY": "short"}: return False
+    if set(c3) != {"ANTHROPIC_TOKEN", "MODEL", "SHORT_TOKEN"}: return False
+    if cf != c3: return False
+    if bf.get("<BOX>/home/.gemini/.env") != "GEMINI_API_KEY=sk-gemini-1234567890abcdef\n": return False
+    if bf.get("<WORK>/snap/gemini-3-.gemini_.env") != "GEMINI_API_KEY=sk-gemini-1234567890abcdef\n": return False
+    return True
+
+ACCEPTED["set-current A B A six apps"] = ("Blood removes departing Claude env keys and Gemini .env keys that the new provider does not define while switching A -> B -> A", ab_switch_ok)
+
 def backup_naming_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 1 or len(bl) != 1: return False
@@ -1584,7 +1614,7 @@ ACCEPTED["codex comments above replaced table"] = ("Comments directly above a mo
 def _toml_merge_safety_net():
     import os, pathlib, shutil, sqlite3, subprocess, tempfile, json as _json
     if os.environ.get("PYTHONPATH", ""):
-        return
+        raise AssertionError("PYTHONPATH must be unset for this check")
     src = pathlib.Path(__file__).resolve().parents[2]
     box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-sabotage-"))
     try:
@@ -1755,7 +1785,7 @@ ACCEPTED["files: read-only folder hand-edited merge"] = ("With a protected folde
 def _blood_settings_list_scaling():
     import os, pathlib, shutil, sqlite3, subprocess, tempfile, time
     if os.environ.get("PYTHONPATH", ""):
-        return
+        raise AssertionError("PYTHONPATH must be unset for this check")
     binary = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-cc-switch"
     assert binary.exists(), f"missing {binary}"
     box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-scale-"))
@@ -1789,7 +1819,7 @@ CASES.append(("settings list scales linearly", [["--help"], ("call", _blood_sett
 def _blood_concurrency_and_kill():
     import os, pathlib, stat, sqlite3, subprocess, tempfile, shutil, signal, time, json as _json
     if os.environ.get("PYTHONPATH", ""):
-        return
+        raise AssertionError("PYTHONPATH must be unset for this check")
     binary = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-cc-switch"
     assert binary.exists(), f"missing {binary}"
     box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-conc-"))
@@ -1977,3 +2007,52 @@ def switch_codex_ok(python, blood):
     return True
 
 ACCEPTED["switch clears codex auth"] = ("set-current deletes codex auth.json when it is exactly the departing provider's auth and the new provider has none, and keeps a hand-modified auth.json", switch_codex_ok)
+
+
+# ── minors: .env ':' lines and backticks, hermes final newline, checks refuse PYTHONPATH ────────
+
+MINOR_ENV_SEED = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='gemini'")
+def prov(i, name, key, cur):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (i, "gemini", name, None, cur, 40, json.dumps({"env": {"GEMINI_API_KEY": key}})))
+prov("me_a", "Gemini A", "VIEJA", 1)
+prov("me_b", "Gemini B", "NUEVA", 0)
+db.commit(); db.close()
+'''
+CASES.append(("env colon and backtick lines", [
+    ("write", "seed.py", SEED), ("write", "minor_env.py", MINOR_ENV_SEED),
+    sh_in(SEED_IN + ' && python3 minor_env.py "$HOME/.cc-switch/cc-switch.db"'),
+    *put_in("env_colon.env", "GEMINI_API_KEY=VIEJA\nGEMINI_API_KEY: VIEJA\n", ".gemini/.env"),
+    ["providers", "set-current", "me_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" colon_out.env'),
+    *put_in("env_bt.env", "GEMINI_API_KEY=`NUEVA`\n", ".gemini/.env"),
+    ["providers", "set-current", "me_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" backtick_out.env && if [ -e "$HOME/.gemini/.env.bak" ]; then echo bak > backtick_bak.txt; else echo none > backtick_bak.txt; fi'),
+]))
+
+CASES.append(("hermes missing final newline no copy", [
+    ("write", "seed.py", SEED), sh_in(SEED_IN),
+    *put_in("hermes.yaml", "model: hermes", ".hermes/config.yaml"),
+    ["providers", "set-current", "h1", "-a", "hermes"],
+    sh_in('cp "$HOME/.hermes/config.yaml" hermes_out.yaml && if [ -e "$HOME/.hermes/config.yaml.bak" ]; then echo bak > hermes_bak.txt; else echo none > hermes_bak.txt; fi'),
+]))
+
+def _checks_refuse_pythonpath():
+    import os
+    old = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = "x"
+    try:
+        for fn in (_toml_merge_safety_net, _blood_settings_list_scaling, _blood_concurrency_and_kill):
+            try:
+                fn()
+            except AssertionError:
+                continue
+            raise AssertionError(fn.__name__ + " skipped with PYTHONPATH")
+    finally:
+        if old is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = old
+
+CASES.append(("checks refuse PYTHONPATH", [["--help"], ("call", _checks_refuse_pythonpath)]))
