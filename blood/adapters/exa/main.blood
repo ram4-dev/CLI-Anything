@@ -594,6 +594,13 @@ fn connect_message(base: str, endpoint: str, detail: str) -> str {
     "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
 }
 
+/// requests' read timeout error for the 600 s client timeout.
+fn timeout_message(base: str, endpoint: str) -> str {
+    let (scheme, host, port, _target) = message_url("$base$endpoint")
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    "${kind}ConnectionPool(host='$host', port=$port): Read timed out. (read timeout=600.0)"
+}
+
 /// exa-py's ExaWarning lines for a /search response body's `warnings`, in the source's order and without repeats.
 fn body_warnings(data: kit.Value, file: str, line: u64, source: str) -> str {
     if !(data is .Dict(_)) { return "" }
@@ -650,7 +657,7 @@ fn send_once(base: str, key: str, endpoint: str, payload: str) -> Result<net.Rep
         })?)
     } catch {
         net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),
-        net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: "timed out" }),
+        net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: timeout_message(base, endpoint) }),
         net.Error.Other { detail } => .Err(kit.Fail { kind: "RequestException", message: detail }),
     }
 }
