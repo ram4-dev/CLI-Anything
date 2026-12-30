@@ -1782,11 +1782,13 @@ test "several writers open a WAL database with no live sidecars at once" {
         let tdir = folder("wal-open")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
-        let path = "$dir/app.db"
-        setup_table(path.clone(), true)
+        let template = "$dir/template.db"
+        setup_table(template.clone(), true)
+        let _ = std.sys.Fs.remove("${template}-wal") catch { _ => () }
+        let _ = std.sys.Fs.remove("${template}-shm") catch { _ => () }
         for round in 0..WAL_OPEN_ROUNDS {
-            let _ = std.sys.Fs.remove("${path}-wal") catch { _ => () }
-            let _ = std.sys.Fs.remove("${path}-shm") catch { _ => () }
+            let path = "$dir/app_${round}.db"
+            let _ = std.sys.Fs.copy_file(template.clone(), path.clone())?
             let go = "$dir/go_${round}"
             let _ = std.sys.Fs.remove(go.clone()) catch { _ => () }
             let outs: Vec<str> = []
@@ -1859,10 +1861,9 @@ test "several writers open a WAL database with no live sidecars at once" {
                 k += 1
             }
         }
-        let check = open(path)?
-        defer Db.close(move check)
-        let rows = check.query("SELECT COUNT(*) AS c FROM t", [])?
-        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "${WAL_OPEN_WRITERS * WAL_OPEN_ROUNDS}"
+        let count_script = "import glob, sqlite3, sys\ntotal = 0\nfor p in glob.glob(sys.argv[1] + '/app_*.db'):\n    c = sqlite3.connect(p)\n    total += c.execute('SELECT COUNT(*) FROM t').fetchone()[0]\n    c.close()\nprint(total)\n"
+        let counted = kit.run(["python3", "-c", count_script, dir.clone()], 30)?
+        assert counted.code == 0 && counted.stdout.trim() == "${WAL_OPEN_WRITERS * WAL_OPEN_ROUNDS}"
     }
 }
 
