@@ -22,14 +22,15 @@ decompressing both sides and comparing the JSON state (commit 694829d). A projec
 counts as no open project, as in Python, in every command and with or without `--json` (parity case `null
 project is not open`).
 
-URL redaction applies only to http/https (and protocol-relative) URLs: a base such as `mailto:me@x` or
-`foo@bar/x` is printed unchanged, as in Python (parity case `non-url bases are not redacted`).
-A renderer URL with userinfo is never dialed and its userinfo is not printed: Blood reports
-`<urlopen error [Errno -2] Name or service not known>` with or without a port. Without a port the Python client
-reports `http.client.InvalidURL: nonnumeric port: 's3cret@host'`, so the earlier claim that both give Errno -2
-there was wrong; parity covers the case with a port (case `credentials in URLs`, commit 7635cad) and the URL forms
-with uppercase scheme, spaces and `//` userinfo (case `credentials in every URL form`, commit c24327b). No
-output or saved file of the port carries the user and password.
+URL redaction: after trimming leading and trailing whitespace (including U+00A0), the port removes userinfo
+(everything through the last `@` of the authority) after any `//`, whatever the scheme or even when the scheme is
+missing or malformed; a base without `//`, such as `mailto:me@x` or `foo@bar/x`, is printed unchanged (parity
+cases `non-url bases are not redacted` and `credentials in every URL form`, commit 14ecf28). A renderer URL with
+userinfo is never dialed and no output or saved file of the port carries the user and password; an HTTP renderer
+URL with userinfo reports `<urlopen error [Errno -2] Name or service not known>` (case `credentials in URLs`,
+commit 7635cad). The URL-form case tries malformed schemes, missing or invalid schemes, uppercase, surrounding
+spaces and U+00A0, non-numeric ports, several `@`, `@` in the path or query, and `%40`, with both environment
+variables, `export share` and `export render`, with and without `--json`.
 
 ### Error names
 
@@ -55,7 +56,7 @@ output or saved file of the port carries the user and password.
   `http://127.1:...`; Blood refuses both with exit 1 (`urllib.error.URLError: <urlopen error unknown url type:
   url>` and `urllib.error.URLError: invalid URL`). A malformed scheme (`1http://` or `h ttp://`) exits 1 in both:
   Python reports `urllib.error.URLError: <urlopen error unknown url type: ...>` and Blood `ValueError: unknown
-  url type: '<redacted URL>'`. A space, tab, newline or `\x01` in the path fails in Python with
+  url type: '...'` (with userinfo removed). A space, tab, newline or `\x01` in the path fails in Python with
   `http.client.InvalidURL` before connecting; Blood percent-encodes the path (`%20`, `%09`, `%0A`, `%01`) and
   dials, so it leaves 0 when the server answers 2xx and 1 on an HTTP error.
 - A non-2xx response that is not a followed redirect raises `urllib.error.HTTPError` and no output file is
@@ -99,12 +100,18 @@ output or saved file of the port carries the user and password.
   output or while waiting to open the output file, such as a FIFO with no reader — a SIGINT kills Blood by the
   signal itself (no stderr, subprocess return code -2), while Python prints a blank line and `Aborted!` and exits 1.
   This is left for the common Ctrl-C fix across ports.
-- `export render` writes like Python's `open(output, "wb")`: through links, with the umask. An existing output is
+- `export render` writes like Python's `open(output, "wb")`: through links, with the umask. New files are created
+  with mode 0666 minus the umask, checked with umask 000, 002, 022 and 077 and through a broken symlink; an existing
+  file keeps its mode (parity case `render output mode follows umask`, commit a3d9b03). An existing output is
   refused without `--overwrite`; with `--overwrite` it is replaced, including when it is the open project file by
   another path or a symlink (parity case `render`). Output is opened once with truncation, as Python does: a longer
   regular file loses its old tail, `/dev/null` and `/dev/stdout` toward a pipe receive the bytes, and a FIFO delivers
   the bytes when it has a reader and blocks at open when it has none, as Python does (parity cases `render
-  overwrites non-regular targets` and `render to a fifo blocks like Python`).
+  overwrites non-regular targets` and `render to a fifo blocks like Python`). Writing to `/dev/full` with
+  `--overwrite` fails with `OSError: [Errno 28] No space left on device` without the path (commit b2abf29). The
+  FIFO reader helper uses a daemon reader thread and a `signal.alarm` cap, and a parity case checks it ends when
+  the binary fails before opening the FIFO (parity case `fifo reader script ends when the binary fails`, commit
+  7a311fb).
 - A read-only output makes `export render --overwrite` fail with `PermissionError` and stay untouched; without
   `--overwrite` it fails with `FileExistsError` first. A read-only open project: `diagram set` prints its result and
   then fails with `PermissionError` during auto-save, exit 1, keeping its stdout (parity case `read-only files and
@@ -112,13 +119,15 @@ output or saved file of the port carries the user and password.
   error.
 - `project new -o` refuses an existing file or symlink (parity case `project new does not overwrite`, commit
   7635cad); an existing directory still fails as a directory from saving. Saving to a looping link (`a -> b -> a`)
-  fails with Python's `OSError: [Errno 40] Too many levels of symbolic links` and leaves the link as it was (parity
-  case `save refuses a symlink loop`).
+  fails with Python's `OSError: [Errno 40] Too many levels of symbolic links` and leaves the link as it was; saving
+  through a looping folder (`a/x.json`) creates parent folders first as Python does, and reports
+  `FileExistsError: [Errno 17] File exists` naming the folder. Only ELOOP (40 on Linux, 62 on macOS) is treated as
+  a looping link (parity case `save refuses a symlink loop`, commit 04bd6bc).
 - Auto-save runs only after a successful command other than `project new`, and only when `--project` opened a
   project (parity case `autosave leaves another project alone`, commit 5f7ac94).
 
-The HTTP, Ctrl-C and symlink-loop details added above were probed against a local stand-in server on commit
-`819f3bc`.
+The HTTP, Ctrl-C, URL redaction, permissions, looping-folder and full-device details added above were probed
+against a local stand-in server on commits `819f3bc` and `b2abf29`.
 
 ## Defects kept for compatibility
 
@@ -141,5 +150,5 @@ The HTTP, Ctrl-C and symlink-loop details added above were probed against a loca
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
-with zlib and requiring the same decompressed state (34 cases, 394 commands with the full parity suite green on
+with zlib and requiring the same decompressed state (36 cases, 471 commands with the full parity suite green on
 the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.
