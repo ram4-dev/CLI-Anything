@@ -1,0 +1,105 @@
+/// cli-anything-novita: chat, stream, session and config over Novita's OpenAI-compatible API.
+namespace novita
+
+/// The command inside the common startup: what to print, or the failure the harness reports.
+fn serve_command(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
+    let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, js, gate)? })
+    } catch {
+        kit.Fail { kind, message } => {
+            if uncaught {
+                .Ok(kit.Outcome.Done { err: "Traceback (most recent call last):\n${kit.python_class(kind)}: $message\n", code: 1 })
+            } else { .Err(kit.Fail { kind, message }) }
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
+    }
+}
+
+/// Whether SIGINT was already ignored when this process started (an agent or a script started it in the
+/// background): Click leaves it ignored and does not abort. Asking `signal()` for the old handler and
+/// putting it back works on Linux and macOS.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if prev == std.u64.MAX { return false }
+    if prev == std.sys.SIG_IGN { return true }
+    let _ = std.sys.ProcSys.signal(2, prev)
+    false
+}
+
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }
+}
+
+/// The outcome to print: a command's own, or the error envelope `kit.report` would print.
+fn printed_outcome(move result: Result<kit.Outcome, kit.Fail>, js: bool) -> kit.Outcome {
+    match move result {
+        .Ok(o) => o,
+        .Err(e) => {
+            let (out, err) = kit.error_lines(naming(), e, js)
+            kit.Outcome.Done { out: out, err: err, code: 1 }
+        },
+    }
+}
+
+/// Watches SIGINT for every command: Click prints "Aborted!" and exits 1, as Python does. Printing happens
+/// inside the watcher too, so Ctrl-C while writing a large answer still aborts cleanly.
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let gate = std.sync.Mutex.new(0u8)
+    if sigint_ignored() {
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
+        let _ = std.sync.Mutex.into_inner(move gate)
+        return .Ok(kit.Outcome.Done { code: code })
+    }
+    let stop = std.sync.Atomic.new(false)
+    let ready = std.sync.Atomic.new(false)
+    let watch = std.sys.Signals.open([.Int]) catch { _ => {
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
+        let _ = std.sync.Mutex.into_inner(move gate)
+        return .Ok(kit.Outcome.Done { code: code })
+    } }
+    let raw: i32 = match std.sys.Signals.poll_fd(watch) { .Some(f) => f.raw_fd(), .None => -1i32 }
+    let result = scope {
+        let watcher = fork {
+            if raw >= 0 {
+                try {
+                    let poll = std.sys.Poll.open()?
+                    let token = std.sys.Token { raw: 1u64 }
+                    std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+                    ready.store(true, std.sync.Ordering.Release)
+                    let events: Vec<std.sys.PollEvent> = []
+                    while !stop.load(std.sync.Ordering.Acquire) {
+                        let n = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000))?
+                        if n > 0u64 {
+                            let _ = try kit.echo_err("\nAborted!\n")
+                            // Wait for a save in progress to finish and remove its temporary file.
+                            gate.with { _ => std.sys.Process.exit(1) }
+                        }
+                    }
+                    let _ = try std.sys.Poll.deregister(mut poll, raw)
+                    let _ = try std.sys.Poll.close(mut poll)
+                } catch { _ => ready.store(true, std.sync.Ordering.Release) }
+            } else {
+                ready.store(true, std.sync.Ordering.Release)
+                while !stop.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+            }
+        }
+        while !ready.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+        let code = kit.write_done(printed_outcome(serve_command(inv, js, gate), js))
+        stop.store(true, std.sync.Ordering.Release)
+        watcher.join_ok()
+        code
+    }
+    let _ = std.sync.Mutex.into_inner(move gate)
+    let _ = try std.sys.Signals.close(move watch)
+    .Ok(kit.Outcome.Done { code: result })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
