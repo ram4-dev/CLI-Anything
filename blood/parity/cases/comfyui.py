@@ -83,7 +83,7 @@ p = subprocess.run([run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
 srv.shutdown()
 open(result, "w", encoding="utf-8").write(json.dumps({
     "code": p.returncode, "out": p.stdout.decode("utf8", "replace"),
-    "err": p.stderr.decode("utf8", "replace"), "hits": len(hits),
+    "err": p.stderr.decode("utf8", "replace"), "hits": hits,
 }, ensure_ascii=True, indent=1))
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
@@ -474,19 +474,13 @@ URL_FORMS = [
     "u:C@h",
 ]
 
+HOSTILE_NAMES = ['\x002e\x002e\x002f/ESCAPED.png', '../escape.png', 'a/../../escape2.png', '..', '.', '/abs.png', 'a//b.png', '.././x.png', 'foo/../../bar.png', 'a/b/../../../c.png', '../..', '...', '.. /x.png', '..\\x.png', '\\..\\x.png', '..∕x.png', '／abs.png', '⁄abs.png', '․․/x.png', '．．/x.png', '....', 'a\x00/b.png', '../\x00.png', '\udcff/../x.png', '\udcff.png', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png', 'a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/b.png', '\x002e\x002e/x.png', './/../x.png', '../x\n.png']
+
 HOSTILE = r'''import json, os, shutil, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 run, result = sys.argv[1], sys.argv[2]
-NAMES = [
-    "\x002e\x002e\x002f/ESCAPED.png",
-    "../escape.png", "a/../../escape2.png", "..", ".", "/abs.png", "a//b.png",
-    ".././x.png", "foo/../../bar.png", "a/b/../../../c.png", "../..", "...", ".. /x.png",
-    "..\\x.png", "\\..\\x.png", "..\u2215x.png", "\uFF0Fabs.png", "\u2044abs.png",
-    "\u2024\u2024/x.png", "\uFF0E\uFF0E/x.png", "....", "a\x00/b.png", "../\x00.png",
-    "\udcff/../x.png", "\udcff.png", "a" * 5000 + ".png", "a/" * 100 + "b.png",
-    "\x002e\x002e/x.png", ".//../x.png", "../x\n.png",
-]
+NAMES = json.loads(open("hostile_names.json", encoding="utf-8").read())
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -530,6 +524,19 @@ def snap():
             try: d[rel] = p.read_bytes().decode("utf-8", "surrogateescape")
             except OSError: d[rel] = "?"
     return d
+def out_snap(work):
+    d = {}
+    top = work / "out"
+    if not top.exists() and not top.is_symlink(): return d
+    entries = [top] + sorted(top.rglob("*"))
+    for p in entries:
+        rel = p.relative_to(work).as_posix()
+        if p.is_symlink(): d[rel] = "->" + os.readlink(p)
+        elif p.is_dir(): d[rel] = "D"
+        else:
+            try: d[rel] = p.read_bytes().decode("utf-8", "surrogateescape")
+            except OSError: d[rel] = "?"
+    return d
 for mode in ("plain", "json", "overwrite"):
     for idx, name in enumerate(NAMES):
         work = root / "_hostile"
@@ -544,33 +551,105 @@ for mode in ("plain", "json", "overwrite"):
         args += ["images", "download-all", "--prompt-id", str(idx), "--output-dir", str(outdir)]
         if mode == "overwrite": args.append("--overwrite")
         runs = 3 if mode == "overwrite" else 1
+        results = []
         for _ in range(runs):
             try:
-                subprocess.run(args, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                p = subprocess.run(args, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                results.append({"code": p.returncode, "out": p.stdout.decode("utf-8", "surrogateescape"), "err": p.stderr.decode("utf-8", "surrogateescape")})
             except subprocess.TimeoutExpired:
-                pass
+                results.append({"code": "timeout", "out": "", "err": ""})
         after = snap()
         diff = [k for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)]
-        out.append({"mode": mode, "idx": idx, "diff": diff})
+        out.append({"mode": mode, "idx": idx, "runs": results, "diff": diff, "out": out_snap(work)})
 shutil.rmtree(root / "_hostile", ignore_errors=True)
 srv.shutdown()
 Path(result).write_text(json.dumps(out, ensure_ascii=True, indent=1))
 '''
 
+
 def hostile_names_contained(python, blood):
-    """Every hostile server image name in the table leaves files outside the output folder unchanged, plain, JSON
-    and with --overwrite repeated; Python writes outside for some names and Blood refuses or contains them."""
+    """Every hostile server image name is compared exactly: exit code, whole text or JSON, files inside out
+    and outside it. Legitimate names download or fail exactly as Python does; the listed escapes, NULs and
+    non-UTF-8 names have their exact Python and Blood results."""
     (pl, pf), (bl, bf) = python, blood
     def load(files):
         for k, v in files.items():
-            if k.endswith("/hostile.json"):
-                return json.loads(v)
+            if k.endswith("/hostile.json"): return json.loads(v)
         return None
     pr, br = load(pf), load(bf)
-    if pr is None or br is None: return False
-    if len(br) != len(pr) or len(br) < 60: return False
-    if any(row["diff"] for row in br): return False
-    return any(row["diff"] for row in pr)
+    if pr is None or br is None or len(pr) != 90 or len(br) != 90: return False
+    legit = {4, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 25, 26}
+    hostile = {0, 1, 2, 3, 5, 7, 8, 9, 10, 21, 22, 23, 24, 27, 28, 29}
+    def runs(mode, row): return [row] * (3 if mode == "overwrite" else 1)
+    def env(mode, code, msg, kind):
+        if mode == "json":
+            return {"code": code, "out": json.dumps({"error": msg, "type": kind}) + "\n", "err": ""}
+        return {"code": code, "out": "", "err": f"Error: {msg}\n"}
+    def dl(mode, path, filename):
+        if mode == "json":
+            return {"code": 0, "out": json.dumps([{"status": "downloaded", "path": path, "filename": filename, "size_bytes": 3}], indent=2) + "\n", "err": ""}
+        return {"code": 0, "out": f"Downloaded 1 image(s) to <WORK>/_hostile/out\n[0]\n  status: downloaded\n  path: {path}\n  filename: {filename}\n  size_bytes: 3\n", "err": ""}
+    def refuse(mode, msg):
+        return env(mode, 1, msg, "RuntimeError")
+    escape_out = {
+        1: ("escape.png", "_hostile/escape.png", {"out": "D"}),
+        2: ("escape2.png", "_hostile/escape2.png", {"out": "D", "out/a": "D"}),
+        7: ("x.png", "_hostile/x.png", {"out": "D"}),
+        8: ("bar.png", "_hostile/bar.png", {"out": "D", "out/foo": "D"}),
+        9: ("c.png", "_hostile/c.png", {"out": "D", "out/a": "D", "out/a/b": "D"}),
+        28: ("x.png", "_hostile/x.png", {"out": "D"}),
+        29: ("x\n.png", "_hostile/x\n.png", {"out": "D"}),
+    }
+    for prow, brow in zip(pr, br):
+        if set(prow) != {"mode", "idx", "runs", "diff", "out"} or set(brow) != {"mode", "idx", "runs", "diff", "out"}: return False
+        if prow["mode"] != brow["mode"] or prow["idx"] != brow["idx"]: return False
+        mode, idx = prow["mode"], prow["idx"]
+        name = HOSTILE_NAMES[idx]
+        if idx in legit:
+            if prow != brow or brow["diff"] != []: return False
+            continue
+        if idx not in hostile: return False
+        if idx in (0, 21, 27):
+            py_run = env(mode, 1, "mkdir: embedded null character in path", "ValueError")
+            bl_run = env(mode, 1, "embedded null byte", "ValueError")
+            py_out, bl_out = {"out": "D"}, {}
+        elif idx == 22:
+            py_run = bl_run = env(mode, 1, "embedded null byte", "ValueError")
+            py_out, bl_out = {"out": "D"}, {}
+        elif idx in escape_out:
+            base, diffkey, py_out = escape_out[idx]
+            py_run = dl(mode, f"<WORK>/_hostile/{base}", name)
+            bl_run = refuse(mode, f"Refusing image filename outside the output directory: {name}")
+            bl_out = {}
+            if prow["diff"] != [diffkey] or brow["diff"] != []: return False
+        elif idx in (3, 10):
+            if mode == "overwrite":
+                py_run = env(mode, 1, f"[Errno 21] Is a directory: '<WORK>/_hostile/out/{name}'", "IsADirectoryError")
+            else:
+                py_run = env(mode, 1, f"Output file already exists: <WORK>/_hostile/out/{name}. Use overwrite=True to replace it.", "RuntimeError")
+            bl_run = refuse(mode, f"Refusing image filename outside the output directory: {name}")
+            py_out, bl_out = {"out": "D"}, {}
+        elif idx == 5:
+            py_run = env(mode, 1, "[Errno 13] Permission denied: '/abs.png'", "PermissionError")
+            bl_run = refuse(mode, "Refusing image filename outside the output directory: /abs.png")
+            py_out, bl_out = {"out": "D"}, {}
+        elif idx in (23, 24):
+            msg = "'utf-8' codec can't encode character '\\udcff' in position 0: surrogates not allowed"
+            py_run = env(mode, 1, msg, "UnicodeEncodeError")
+            bname = name.replace("\udcff", "\ufffd")
+            py_out = {"out": "D"}
+            if idx == 23:
+                bl_run = refuse(mode, f"Refusing image filename outside the output directory: {bname}")
+                bl_out = {}
+            else:
+                bl_run = dl(mode, f"<WORK>/_hostile/out/{bname}", bname)
+                bl_out = {"out": "D", f"out/{bname}": "IMG"}
+        else:
+            return False
+        if prow["runs"] != runs(mode, py_run) or prow["out"] != py_out: return False
+        if brow["runs"] != runs(mode, bl_run) or brow["out"] != bl_out: return False
+        if brow["diff"] != []: return False
+    return True
 
 ODD_URLS = ['http://127.0.0.1:0', 'http://127.0.0.1:65536', 'http://[::1', 'http://[fe80::1%25lo]:1', 'http://127.0.0.1:1 ', 'http://127.0.0.1:1\n', 'http:/h', 'http:h', '//h']
 ODD_URL_EXPECT = json.loads('[{"url": "http://127.0.0.1:0", "json": false, "python": [1, "", "Error: Cannot connect to ComfyUI at http://127.0.0.1:0. Is ComfyUI running? Start it with: python main.py\\n"], "blood": [1, "", "Error: Invalid URL \'http://127.0.0.1:0/system_stats\': No scheme supplied. Perhaps you meant https://http://127.0.0.1:0/system_stats?\\n"]}, {"url": "http://127.0.0.1:0", "json": true, "python": [1, "{\\"error\\": \\"Cannot connect to ComfyUI at http://127.0.0.1:0. Is ComfyUI running? Start it with: python main.py\\", \\"type\\": \\"RuntimeError\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://127.0.0.1:0/system_stats\': No scheme supplied. Perhaps you meant https://http://127.0.0.1:0/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://127.0.0.1:65536", "json": false, "python": [1, "", "Error: Failed to parse: http://127.0.0.1:65536/system_stats\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:65536\' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:65536", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: http://127.0.0.1:65536/system_stats\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:65536\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http://[::1", "json": false, "python": [1, "", "Error: Failed to parse: \'[::1\' is not a valid host or port\\n"], "blood": [1, "", "Error: Invalid URL \'http://[::1/system_stats\': No scheme supplied. Perhaps you meant https://http://[::1/system_stats?\\n"]}, {"url": "http://[::1", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: \'[::1\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://[::1/system_stats\': No scheme supplied. Perhaps you meant https://http://[::1/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://[fe80::1%25lo]:1", "json": false, "python": [1, "", "Error: Cannot connect to ComfyUI at http://[fe80::1%25lo]:1. Is ComfyUI running? Start it with: python main.py\\n"], "blood": [1, "", "Error: Invalid URL \'http://[fe80::1%25lo]:1/system_stats\': No scheme supplied. Perhaps you meant https://http://[fe80::1%25lo]:1/system_stats?\\n"]}, {"url": "http://[fe80::1%25lo]:1", "json": true, "python": [1, "{\\"error\\": \\"Cannot connect to ComfyUI at http://[fe80::1%25lo]:1. Is ComfyUI running? Start it with: python main.py\\", \\"type\\": \\"RuntimeError\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://[fe80::1%25lo]:1/system_stats\': No scheme supplied. Perhaps you meant https://http://[fe80::1%25lo]:1/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://127.0.0.1:1 ", "json": false, "python": [1, "", "Error: Failed to parse: Host \'127.0.0.1:1 \' contains invalid character \' \'\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:1 \' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:1 ", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: Host \'127.0.0.1:1 \' contains invalid character \' \'\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:1 \' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http://127.0.0.1:1\\n", "json": false, "python": [1, "", "Error: Failed to parse: Host \'127.0.0.1:1\\\\n\' contains invalid character \'\\\\n\'\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:1\\n\' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:1\\n", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: Host \'127.0.0.1:1\\\\\\\\n\' contains invalid character \'\\\\\\\\n\'\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:1\\\\n\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http:/h", "json": false, "python": [1, "", "Error: Invalid URL \'http:/h/system_stats\': No host supplied\\n"], "blood": [1, "", "Error: Invalid URL \'http:/h/system_stats\': No scheme supplied. Perhaps you meant https://http:/h/system_stats?\\n"]}, {"url": "http:/h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'http:/h/system_stats\': No host supplied\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http:/h/system_stats\': No scheme supplied. Perhaps you meant https://http:/h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http:h", "json": false, "python": [1, "", "Error: Invalid URL \'http:h/system_stats\': No host supplied\\n"], "blood": [1, "", "Error: Invalid URL \'http:h/system_stats\': No scheme supplied. Perhaps you meant https://http:h/system_stats?\\n"]}, {"url": "http:h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'http:h/system_stats\': No host supplied\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http:h/system_stats\': No scheme supplied. Perhaps you meant https://http:h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "//h", "json": false, "python": [1, "", "Error: Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\n"], "blood": [1, "", "Error: Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\n"]}, {"url": "//h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}]')
@@ -877,6 +956,7 @@ CASES = [
     ]),
     ("download-all hostile names stay contained", [
         ("write", "hostile.py", HOSTILE),
+        ("write", "hostile_names.json", json.dumps(HOSTILE_NAMES)),
         ("sh", f'"{sys.executable}" hostile.py "{RUN}" hostile.json'),
     ]),
     ("person file permissions with --overwrite", [
@@ -1341,22 +1421,41 @@ def appearing_file_kept(python, blood):
     return pf == want_python and bf == want_blood
 
 def raw_client_id_refused(python, blood):
-    """Blood refuses a non-UTF-8 --client-id before sending a request, with the exact UnicodeEncodeError
-    envelope in plain and JSON modes."""
+    """Blood refuses a non-UTF-8 --client-id before sending a request with the exact UnicodeEncodeError
+    envelope; Python sends it. Both sides' exit code, whole output, request list and every file are compared
+    with the exact expected result."""
     (pl, pf), (bl, bf) = python, blood
     def load(files, name):
         for k, v in files.items():
             if k.endswith("/" + name): return json.loads(v)
         return None
-    plain = load(bf, "r-plain.json")
-    js = load(bf, "r-json.json")
-    pp = load(pf, "r-plain.json")
-    pj = load(pf, "r-json.json")
+    plain, js = load(bf, "r-plain.json"), load(bf, "r-json.json")
+    pp, pj = load(pf, "r-plain.json"), load(pf, "r-json.json")
     if plain is None or js is None or pp is None or pj is None: return False
     msg = "'utf-8' codec can't encode character '\\udcff' in position 4: surrogates not allowed"
-    want_plain = {"code": 1, "out": "", "err": f"Error: {msg}\n", "hits": 0}
-    want_json = {"code": 1, "out": json.dumps({"error": msg, "type": "UnicodeEncodeError"}) + "\n", "err": "", "hits": 0}
-    return plain == want_plain and js == want_json and pp["hits"] >= 1 and pj["hits"] >= 1
+    want_blood_plain = {"code": 1, "out": "", "err": f"Error: {msg}\n", "hits": []}
+    want_blood_json = {"code": 1, "out": json.dumps({"error": msg, "type": "UnicodeEncodeError"}) + "\n", "err": "", "hits": []}
+    want_python_plain = {
+        "code": 1,
+        "out": "Queued prompt: pid\nprompt_id: pid\nnumber: 1\nnode_errors:\n",
+        "err": "Error: 'utf-8' codec can't encode character '\\udcff' in position 15: surrogates not allowed\n",
+        "hits": ["/prompt"],
+    }
+    want_python_json = {
+        "code": 0,
+        "out": json.dumps({"prompt_id": "pid", "number": 1, "node_errors": {}, "client_id": "cid-\udcff"}, indent=2) + "\n",
+        "err": "",
+        "hits": ["/prompt"],
+    }
+    if plain != want_blood_plain or js != want_blood_json: return False
+    if pp != want_python_plain or pj != want_python_json: return False
+    def other_files(files):
+        return {k.rsplit("/", 1)[-1]: v for k, v in files.items()
+                if not k.endswith("/r-plain.json") and not k.endswith("/r-json.json")}
+    ok = other_files(pf)
+    bk = other_files(bf)
+    if set(ok) != {"wf.json", "rawclient.py"} or ok != bk: return False
+    return ok.get("wf.json") == WF
 
 ACCEPTED = {
     "interactive mode": ("Python's REPL runs click.prompt and aborts on EOF; Blood refuses the interactive mode with kit.no_repl (exit 2)", interactive_comfyui),
@@ -1370,7 +1469,7 @@ ACCEPTED = {
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
     "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
-    "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request instead of changing the bytes", raw_client_id_refused),
+    "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request; Python sends it and plain output stops at the client id", raw_client_id_refused),
     "download-all hostile names stay contained": ("Blood refuses or contains every hostile server image name; Python writes outside for some", hostile_names_contained),
     "download-all refuses links changed during /view": ("Blood refuses a link swapped while /view answers; Python follows it outside", links_changed_refused),
     "download-all ancestor swapped during /view": ("Blood opens the output folder once and keeps writing there; Python may follow the swapped ancestor outside", ancestor_swap_pinned),
