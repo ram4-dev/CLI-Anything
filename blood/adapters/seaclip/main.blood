@@ -18,12 +18,17 @@ const GREEN: str = "\x1b[38;5;78m"
 const RED: str = "\x1b[38;5;196m"
 const BLUE: str = "\x1b[38;5;75m"
 
+fn env_raw(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => if b.is_empty() { .None } else { .Some(b) },
+        .None => .None,
+    }
+}
+
 fn color_on() -> bool needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) { return false }
-    let no_color = std.sys.Env.var("NO_COLOR") ?? ""
-    if !no_color.is_empty() { return false }
-    let no_color2 = std.sys.Env.var("CLI_ANYTHING_NO_COLOR") ?? ""
-    if !no_color2.is_empty() { return false }
+    if env_raw("NO_COLOR") is .Some(_) { return false }
+    if env_raw("CLI_ANYTHING_NO_COLOR") is .Some(_) { return false }
     true
 }
 
@@ -153,7 +158,10 @@ fn rstrip_slash(s: str) -> str {
 }
 
 fn base_url_of(inv: kit.Invocation) -> str needs { std.sys.Env } {
-    let env = std.sys.Env.var("SEACLIP_URL") ?? ""
+    let env = match env_raw("SEACLIP_URL") {
+        .Some(b) => b.into_str_lossy(),
+        .None => "",
+    }
     let fallback = if env.is_empty() { DEFAULT_URL } else { env }
     let root_url = inv.root.at("url")
     let chosen = match root_url {
@@ -163,9 +171,19 @@ fn base_url_of(inv: kit.Invocation) -> str needs { std.sys.Env } {
     rstrip_slash(chosen)
 }
 
-fn db_path() -> Option<str> needs { std.sys.Env } {
-    let p = std.sys.Env.var("SEACLIP_DB") ?? ""
-    if p.is_empty() { .None } else { .Some(p) }
+enum DbPath { Missing, BadUtf8, Path(str) }
+
+fn db_path() -> DbPath needs { std.sys.Env } {
+    match env_raw("SEACLIP_DB") {
+        .None => .Missing,
+        .Some(b) => {
+            let valid: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            match valid {
+                .Some(p) => .Path(p),
+                .None => .BadUtf8,
+            }
+        },
+    }
 }
 
 // ── requests-style error text for a failed connection ────────────────────────
@@ -344,8 +362,9 @@ fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) ->
 
 fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
     let path = match db_path() {
-        .Some(p) => p,
-        .None => fail kit.runtime_error(DB_MISSING),
+        .Path(p) => p,
+        .Missing => fail kit.runtime_error(DB_MISSING),
+        .BadUtf8 => fail kit.Fail { kind: "OperationalError", message: "unable to open database file" },
     }
     if kit.is_dir(path) { fail kit.Fail { kind: "OperationalError", message: "disk I/O error" } }
     let db = match (try store.sqlite.open(path)) {
