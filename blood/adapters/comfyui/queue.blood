@@ -6,8 +6,26 @@ fn new_client_id() -> str needs { std.sys.Random } fails { kit.Fail } {
     "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
 }
 
+fn first_nonfinite(v: kit.Value) -> Option<str> {
+    match v {
+        .Float(x) => if std.f64.is_nan(x) { .Some("nan".clone()) } else if std.f64.is_infinite(x) { .Some(if x > 0.0 { "inf".clone() } else { "-inf".clone() }) } else { .None },
+        .List(items) => {
+            for item in items { if first_nonfinite(item.clone()) is .Some(s) { return .Some(s) } }
+            .None
+        },
+        .Dict(d) => {
+            for i in 0..d.len() { if first_nonfinite(d.values[i].clone()) is .Some(s) { return .Some(s) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 fn queue_prompt(base: str, workflow: kit.Value, client_id: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { kit.Fail } {
     if !workflow.truthy() { fail kit.runtime_error("Cannot queue an empty workflow.") }
+    if first_nonfinite(workflow.clone()) is .Some(which) {
+        fail kit.Fail { kind: "InvalidJSONError", message: "Out of range float values are not JSON compliant: $which" }
+    }
     let cid: str = match client_id {
         .Some(given) => given.clone(),
         .None => new_client_id()?,

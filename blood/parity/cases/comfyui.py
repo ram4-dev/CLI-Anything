@@ -226,6 +226,16 @@ CASES = [
         *both("queue", "prompt", "-w", "missing.json"),
         *both("queue", "prompt", "-w", "wf.json", "--client-id", ""),
     ]),
+    ("queue prompt refuses non-finite numbers", [
+        ("write", "nan.json", '{"1": {"class_type": "X", "inputs": {"v": NaN}}}'),
+        ("write", "inf.json", '{"1": {"class_type": "X", "inputs": {"v": Infinity}}}'),
+        ("write", "neginf.json", '{"1": {"class_type": "X", "inputs": {"v": -Infinity}}}'),
+        ("write", "big.json", '{"1": {"class_type": "X", "inputs": {"v": 1e400}}}'),
+        *[step for name in ["nan.json", "inf.json", "neginf.json", "big.json"] for step in (
+            ["--url", BASE, "queue", "prompt", "-w", name, "--client-id", "x"],
+            ["--url", BASE, "--json", "queue", "prompt", "-w", name, "--client-id", "x"],
+        )],
+    ]),
     ("queue prompt rejections", [
         ("write", "wf.json", WF),
         *both("queue", "prompt", "-w", "wf.json", "--client-id", "reject"),
