@@ -25,31 +25,41 @@ Python harnesses need it.
 
 ## Failure phases
 
-`Failure` says where a request failed, so an adapter can tell a connection that never opened from
-an answer that was cut after the request may have reached the server:
+`Failure` says whether the request may have reached a server and where it failed:
 
 ```blood
 match net.try_send(req) {
     .Ok(reply) => reply,
-    .Err(f) => match f.phase {
-        .Resolve => fail kit.runtime_error("cannot resolve the host: ${f.detail}"),
-        .Connect => fail kit.runtime_error("cannot connect: ${f.detail}"),
-        .Tls => fail kit.runtime_error("tls handshake failed: ${f.detail}"),
-        .Send => fail kit.runtime_error("the request may have arrived and sending ended: ${f.detail}"),
-        .Response => fail kit.runtime_error("no answer from ${f.url}: ${f.detail}"),
-        .Body => fail kit.runtime_error("body ended after ${f.bytes_read} of ${f.expected_bytes} bytes: ${f.detail}"),
-        .Prepare => fail kit.runtime_error(f.detail),
+    .Err(f) => if f.maybe_sent {
+        fail kit.runtime_error("the request may have reached the server: ${f.detail}")
+    } else {
+        fail kit.runtime_error("the request could not be sent: ${f.detail}")
     },
 }
 ```
 
-- `phase`: `Prepare` (before a server is spoken to: URL, header, redirect or local file),
-  `Resolve` (host name), `Connect` (TCP), `Tls` (handshake), `Send` (writing the request),
-  `Response` (waiting for the status line and headers), `Body` (reading or decoding the body).
+`maybe_sent` is false only when no byte of the request could have reached any server on any hop;
+it is true for anything after the first hop, for a TLS error after the handshake, for a
+cancellation, for a download that could not create its local file, and for a redirect loop. An
+adapter chooses its message or retries from `maybe_sent` alone. `phase` says where in that hop the
+request failed (`Prepare` while building a hop or planning its redirect, `Resolve` host name,
+`Connect` TCP, `Tls` handshake, `Send` writing the request, `Response` waiting for the status line
+and headers, `Body` reading or decoding the body, `Cancelled` when the scope was cancelled); it
+does not promise whether the request arrived. A TLS error after the handshake (`at: Phase.Connected`)
+is `Response` or `Body`, and cancellation is `Cancelled`, never `Prepare`.
+
+- `hop`: the number of redirects followed before the request this failure is about; `0` is the
+  first request, `1` the second hop. A redirect loop that exceeds 30 redirects fails on hop `30`.
 - `timed_out`: true when a timeout ended that phase (`timeout_ms`); `detail` says the phase and
-  what timed out. For a body cut by `Content-Length`, `bytes_read` and `expected_bytes` are set
-  and `detail` has Python's `IncompleteRead(...)` counts. `url` is the server of the hop that
-  failed (after redirects it is the redirect target, never the first URL), without credentials.
+  what timed out.
+- `bytes_read` and `expected_bytes`: for a body cut by `Content-Length`, the bytes read and the
+  declared length, and `detail` has Python's `IncompleteRead(...)` counts. They are filled only
+  with `http.Client.Reactor`; `ClientFetch` buffers the whole body inside `Client.open`, so a cut
+  body arrives as `Phase.Response` with no counts (and so does a TLS failure after the headers).
+  `maybe_sent` is still true in both.
+- `url`: the server of the hop that failed (after redirects it is the redirect target, never the
+  first URL), without credentials. For a failure before the first hop it is the requested URL,
+  also without credentials.
 - `Failure.as_error()` maps back to the old `Error` (`Connect` for resolve/connect/TLS, `Timeout`
   when timed out, `Other` otherwise), keeping its exact old details. The old `send`,
   `stream_lines`, `download` and `Session` methods keep their signatures and output.
@@ -101,10 +111,20 @@ From `pkg/http`:
 - `pkg/http` v0.0.24 does not expose the reason phrase the server sent, so `Reply.reason` and
   `raise_for_status()` use Python's `HTTPStatus` table: a server's custom phrase (or a non-standard
   code such as 599) reads differently from `requests`. It also reports a malformed response head
-  only as a byte offset (`bad reply at byte N`) and an in-flight reset without saying whether the
-  request body was still being sent, so `Failure.detail` names the offset (no raw status line) and
-  `Failure.phase` treats a transport reset on a body of 16 KiB or more as `Send`, otherwise
-  `Response`.
+  only as a byte offset (`bad reply at byte N`) and an in-flight reset or timeout without saying
+  whether the request body was still being sent, so `Failure.detail` names the offset (no raw
+  status line) and `Failure.phase` treats a transport reset on a body of 16 KiB or more as `Send`,
+  otherwise `Response`; a timeout on an upload the server never reads may arrive as `Response`, and
+  pkg/http reports a TCP connect timeout and a TLS handshake timeout alike, so both are `Connect`.
+  A transport drop during the TLS handshake is `Tls` when pkg/http labels it
+  (`socket error during TLS handshake`); `ClientFetch` can report such a drop as `Response`.
+- `IncompleteRead` counts differ from `requests` in two cases: a cut chunked body reports
+  `net`'s total decoded bytes read (where `http.client` reports the bytes of the unfinished chunk
+  and how many more it expected, for example `3 bytes read, 13 more expected`), and a cut gzip
+  body with `Content-Length` reports the decompressed bytes read (`requests` reports the compressed
+  wire bytes against the declared length). `pkg/http`'s body handle hides chunk framing and wire
+  bytes, so `net` reports total decoded bytes and leaves `expected_bytes` at 0 for a
+  content-encoded body.
 
 From this wrapper:
 
@@ -120,11 +140,8 @@ From this wrapper:
   is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1; that guess is also what
   happens with no JSON/text type (for example `application/vnd.api+json`, octet-stream). None of
   the harnesses still to port receives those Asian codecs:
-  the adapters that use `net` (already ported: exa, mermaid, minimax, novita, obsidian, ollama,
-  seaclip, wiremock; waiting in open pull requests: adguardhome #107, slay_the_spire_ii #114;
-  still to port: anygen, chromadb, comfyui, firefly-iii, jumpserver, mailchimp, n8n, openrefine,
-  rms, siyuan, zoom) talk JSON APIs in UTF-8, including the Chinese ones (minimax, novita, siyuan,
-  jumpserver); the other Chinese harness, mubu, calls its service with urllib rather than `net`.
+  the adapters that use `net` (adguardhome, exa, mermaid, minimax, novita, obsidian, ollama,
+  seaclip, wiremock) talk JSON APIs in UTF-8, including the Chinese ones (minimax, novita).
 - Cookies follow RFC 6265 rather than Python's `cookielib`: a cookie without `=`, a `Max-Age` that
   is not a number, and `Domain=localhost` are kept or dropped differently (`requests` keeps `c` and
   drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`
