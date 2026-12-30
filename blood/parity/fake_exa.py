@@ -52,6 +52,45 @@ MULTI = {
     ],
 }
 
+# Response bodies that must fail the same way on search, contents and server status.
+BAD = {
+    "emptyobj": {},
+    "results5": {"results": 5},
+    "results1": {"results": [1]},
+    "cost7": {"results": [], "costDollars": 7},
+    "ent_noid": {"results": [{"url": "u", "entities": [{"type": "company", "version": 1, "properties": {}}]}]},
+    "ent_props_null": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": None}]}]},
+    "ent_workforce5": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": {"workforce": 5}}]}]},
+    "ent_headquarters5": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": {"headquarters": 5}}]}]},
+    "ent_financials5": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": {"financials": 5}}]}]},
+    "ent_funding5": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": {"financials": {"fundingLatestRound": 5}}}]}]},
+    "ent_webtraffic5": {"results": [{"url": "u", "entities": [{"id": "c", "type": "company", "version": 1, "properties": {"webTraffic": 5}}]}]},
+    "person_props_null": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": None}]}]},
+    "person_workhist1": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"workHistory": [1]}}]}]},
+    "person_workhist5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"workHistory": 5}}]}]},
+    "person_wh_dates5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"workHistory": [{"dates": 5}]}}]}]},
+    "person_wh_company5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"workHistory": [{"company": 5}]}}]}]},
+    "person_edu1": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"educationHistory": [1]}}]}]},
+    "person_edu_dates5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"educationHistory": [{"dates": 5}]}}]}]},
+    "person_edu_inst5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"educationHistory": [{"institution": 5}]}}]}]},
+    "person_research5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"research": 5}}]}]},
+    "person_notable5": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"research": {"notableWorks": 5}}}]}]},
+    "person_notable1": {"results": [{"url": "u", "entities": [{"id": "p", "type": "person", "version": 1, "properties": {"research": {"notableWorks": [1]}}}]}]},
+    "valid_full": {"results": [{"url": "u", "entities": [
+        {"id": "c1", "type": "company", "version": 1, "properties": {"name": "Acme", "foundedYear": 1999,
+            "description": "d", "workforce": {"total": 10},
+            "headquarters": {"address": "a", "city": "c", "postalCode": "p", "country": "US"},
+            "financials": {"revenueAnnual": 1, "fundingTotal": 2, "fundingLatestRound": {"name": "r", "date": "d", "amount": 3}},
+            "webTraffic": {"visitsMonthly": 4}}},
+        {"id": "p1", "type": "person", "version": 2, "properties": {"name": "Ana", "location": "L",
+            "workHistory": [{"title": "t", "location": "l", "dates": {"from": "2020", "to": "2021"}, "company": {"id": "c1", "name": "Acme"}}],
+            "firstName": "Ana", "lastName": "P",
+            "educationHistory": [{"degree": "BSc", "dates": {"from": "2010", "to": "2014"}, "institution": {"id": "i1", "name": "Uni"}}],
+            "research": {"worksCount": 5, "citationCount": 6, "hIndex": 7, "firstPublicationYear": 2000, "latestPublicationYear": 2020,
+                "areas": ["AI"], "notableWorks": [{"title": "w", "year": 2019, "venue": "v", "citationCount": 8, "doi": "10.1/x", "id": "w1", "type": "article"}]}}},
+        {"id": "u1", "type": "publication", "version": 3, "properties": {"name": "Paper", "extra": 1}}]}]},
+}
+
 def key_echo(method, headers, raw):
     """A compact answer that shows whether the request carried the key, the integration header and a body."""
     return {"results": [{"title": "key=" + str(headers.get("x-api-key")), "url": "https://example.com/echo", "id": "echo-1",
@@ -89,6 +128,11 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"results": [], "warnings": [{"code": "IGNORED_FIELD", "path": "/category", "message": "Category is ignored."}]})
         if headers.get("x-api-key") == "topkey":
             return self.reply(200, [])
+        if self.path.startswith("/bad/"):
+            name = self.path[len("/bad/"):].split("/", 1)[0]
+            if name in BAD:
+                return self.reply(200, BAD[name])
+            return self.reply(404, {"error": "nope"})
         special = body.get("query") if self.path == "/search" else (body.get("urls") or [""])[0] if self.path == "/contents" else ""
         if self.path == "/requirekey":
             if headers.get("x-api-key") == "testkey": return self.reply(200, key_echo(method, headers, raw))

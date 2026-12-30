@@ -68,13 +68,151 @@ fn parse_cost(data: kit.Value) -> Option<str> fails { kit.Fail } {
     .Some("CostDollars(total=${kit.repr(total)}, search=${kit.repr(search)}, contents=${kit.repr(contents)})")
 }
 
+/// exa-py's `parse_funding_round`.
+fn parse_funding_round(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "name")?
+    let _ = kit.get(v, "date")?
+    let _ = kit.get(v, "amount")?
+}
+
+/// exa-py's `parse_financials`.
+fn parse_financials(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "revenueAnnual")?
+    let _ = kit.get(v, "fundingTotal")?
+    let latest = kit.get(v, "fundingLatestRound")?
+    parse_funding_round(latest)?
+}
+
+/// exa-py's `parse_web_traffic`.
+fn parse_web_traffic(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "visitsMonthly")?
+}
+
+/// exa-py's `parse_company_properties`, in its evaluation order.
+fn parse_company_properties(data: kit.Value) fails { kit.Fail } {
+    let workforce_data = kit.get(data, "workforce")?
+    let headquarters_data = kit.get(data, "headquarters")?
+    let _ = kit.get(data, "name")?
+    let _ = kit.get(data, "foundedYear")?
+    let _ = kit.get(data, "description")?
+    if workforce_data.truthy() { let _ = kit.get(workforce_data, "total")? }
+    if headquarters_data.truthy() {
+        let _ = kit.get(headquarters_data, "address")?
+        let _ = kit.get(headquarters_data, "city")?
+        let _ = kit.get(headquarters_data, "postalCode")?
+        let _ = kit.get(headquarters_data, "country")?
+    }
+    let financials = kit.get(data, "financials")?
+    parse_financials(financials)?
+    let web_traffic = kit.get(data, "webTraffic")?
+    parse_web_traffic(web_traffic)?
+}
+
+/// exa-py's `parse_date_range`.
+fn parse_date_range(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "from")?
+    let _ = kit.get(v, "to")?
+}
+
+/// exa-py's `parse_company_ref`.
+fn parse_company_ref(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "name")?
+}
+
+/// exa-py's `parse_work_history_entry`.
+fn parse_work_history_entry(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "title")?
+    let _ = kit.get(v, "location")?
+    let dates = kit.get(v, "dates")?
+    parse_date_range(dates)?
+    let company = kit.get(v, "company")?
+    parse_company_ref(company)?
+}
+
+/// exa-py's `parse_institution_ref`.
+fn parse_institution_ref(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "name")?
+}
+
+/// exa-py's `parse_education_history_entry`.
+fn parse_education_history_entry(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "degree")?
+    let dates = kit.get(v, "dates")?
+    parse_date_range(dates)?
+    let institution = kit.get(v, "institution")?
+    parse_institution_ref(institution)?
+}
+
+/// exa-py's `parse_notable_work`.
+fn parse_notable_work(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "title")?
+    let _ = kit.get(v, "year")?
+    let _ = kit.get(v, "venue")?
+    let _ = kit.get(v, "citationCount")?
+    let _ = kit.get(v, "doi")?
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "type")?
+}
+
+/// exa-py's `parse_research`.
+fn parse_research(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let notable = kit.get(v, "notableWorks")?
+    let _ = kit.get(v, "worksCount")?
+    let _ = kit.get(v, "citationCount")?
+    let _ = kit.get(v, "hIndex")?
+    let _ = kit.get(v, "firstPublicationYear")?
+    let _ = kit.get(v, "latestPublicationYear")?
+    let _ = kit.get(v, "areas")?
+    if !(notable is .Null) {
+        for work in kit.each(notable)? { parse_notable_work(work)? }
+    }
+}
+
+/// exa-py's `parse_person_properties`, in its evaluation order.
+fn parse_person_properties(data: kit.Value) fails { kit.Fail } {
+    let work_history = kit.get(data, "workHistory")?
+    let education_history = kit.get(data, "educationHistory")?
+    let _ = kit.get(data, "name")?
+    let _ = kit.get(data, "location")?
+    if !(work_history is .Null) {
+        for entry in kit.each(work_history)? { parse_work_history_entry(entry)? }
+    }
+    let _ = kit.get(data, "firstName")?
+    let _ = kit.get(data, "lastName")?
+    if !(education_history is .Null) {
+        for entry in kit.each(education_history)? { parse_education_history_entry(entry)? }
+    }
+    let research = kit.get(data, "research")?
+    parse_research(research)?
+}
+
+/// exa-py's `_parse_entities` for each item of a result's `entities`.
 fn check_entities(v: kit.Value) fails { kit.Fail } {
     if !v.truthy() { return }
+    let empty = kit.Value.Dict { dict: kit.Dict.new() }
     for item in kit.each(v)? {
         let kind = kit.get(item, "type")?
         let _ = kit.member(item, "id")?
-        if !(kind is .Str(s) && (s == "company" || s == "person")) { let _ = kit.member(item, "type")? }
-        let _ = kit.member(item, "version")?
+        let is_company = kind is .Str(s) && s == "company"
+        let is_person = kind is .Str(s) && s == "person"
+        if is_company || is_person {
+            let _ = kit.member(item, "version")?
+            let properties = kit.get(item, "properties", empty.clone())?
+            if is_company { parse_company_properties(properties)? } else { parse_person_properties(properties)? }
+        } else {
+            let _ = kit.member(item, "type")?
+            let _ = kit.member(item, "version")?
+            let _ = kit.get(item, "properties", empty.clone())?
+        }
     }
 }
 
@@ -614,6 +752,7 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
         try {
             let raw = api(base, trimmed, "/search", body)?
             warnings = body_warnings(raw, "cli_anything/exa/utils/exa_backend.py", 51u64, "client.search(\"test\", num_results=1)")
+            let _ = response_to_dict(raw, false)?
             ok = true
             message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
         } catch {

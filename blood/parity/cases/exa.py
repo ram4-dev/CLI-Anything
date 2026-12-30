@@ -67,6 +67,16 @@ MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\
 both = lambda *a: [list(a), ["--json", *a]]
 def env_both(extra, *a):
     return [("env", extra), *both(*a)]
+BAD_BODIES = ["emptyobj", "results5", "results1", "cost7", "ent_noid", "ent_props_null", "ent_workforce5",
+    "ent_headquarters5", "ent_financials5", "ent_funding5", "ent_webtraffic5", "person_props_null",
+    "person_workhist1", "person_workhist5", "person_wh_dates5", "person_wh_company5", "person_edu1",
+    "person_edu_dates5", "person_edu_inst5", "person_research5", "person_notable5", "person_notable1", "valid_full"]
+def damaged(names):
+    steps = []
+    for name in names:
+        steps += [("env", {"EXA_BASE_URL": f"{BASE}/bad/{name}"}), *both("search", "q"),
+            *both("contents", "https://x"), *both("server", "status")]
+    return steps
 
 CASES = [
     ("help everywhere", [["--help"], ["search", "--help"], ["contents", "--help"], ["server", "--help"], ["server", "status", "--help"]]),
@@ -113,6 +123,7 @@ CASES = [
         + [step for u in ("toplist", "topstr", "statuses_str", "statuses_int", "statuses_item", "statuses_none", "statuses_ok",
         "ents_str", "ents_item") for step in both("contents", u)]),
     ("server status top-level list", [("env", {"EXA_API_KEY": "topkey"}), *both("server", "status")]),
+    *((f"damaged responses table {i + 1}", damaged(BAD_BODIES[i * 6:(i + 1) * 6])) for i in range(4)),
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
