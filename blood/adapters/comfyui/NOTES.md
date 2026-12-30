@@ -26,17 +26,22 @@ on stdout and exits 120.
 
 Non-UTF-8 arguments and paths are read as raw bytes with `std.os.args_bytes`; each option value is taken from its
 own position in argv, and if two values cannot be told apart after lossy decoding it fails before sending or
-writing. Workflow files, directories and image
-output paths stay raw bytes in `std.path.OsPath` from the argument to the filesystem call. Output text from the
-server or a workflow is always plain text (a NUL byte in it is printed as-is). Output strings built from raw
-arguments carry Python's surrogate escapes: plain `stderr` and JSON escape a byte as `\udcXX`, and plain `stdout`
-refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines already printed before it, as
-`workflow list` does). `queue prompt --client-id`, `images download --filename` and
-`--subfolder` refuse non-UTF-8 values with `UnicodeEncodeError` before sending a request; path values in URLs
-(`models node-info`, `images list`, `/history` ids and the base path) percent-encode the surrogate's UTF-8 bytes as
-Python's request path does. New image files are created with mode `0666` less the umask; created directories use
-`0777` less the umask. Files and folders opened for writing are opened write-only, so with `--overwrite` a `0200`
-existing file and a `0300` subfolder work as in Python.
+writing. Raw argument text stays as bytes (`Text` and `RawFail`) from the argument to where it is opened, sent or
+printed, with no marker inside a string: valid UTF-8, including a literal U+10FFFD followed by hex digits, is always
+plain text and is never scanned, and text from the server or a workflow is likewise plain text (a NUL byte in it is
+printed as-is). Plain `stderr` and JSON put an invalid byte as Python's `\udcXX` surrogate escape, and plain
+`stdout` refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines already printed before it,
+as `workflow list` does). `queue prompt --client-id`, `images download --filename` and `--subfolder` refuse
+non-UTF-8 values with `UnicodeEncodeError` before sending a request; path values in URLs (`models node-info`,
+`images list`, `/history` ids and the base path) percent-encode the invalid byte's UTF-8 bytes as Python's request
+path does. Workflow files, directories and image output paths stay raw bytes in `std.path.OsPath` from the argument
+to the filesystem call. For `images download-all`, the output folder is created as Python does, then opened once
+with the path the person wrote (the kernel resolves `..` and links there) and kept as a descriptor; every later
+step is relative to it with `openat`/`mkdirat`, walking components without following links through the kernel and
+resolving a link target component by component inside that folder. A non-UTF-8 output folder that is a link is
+opened through it too. New image files are created with mode `0666` less the umask; created directories use `0777`
+less the umask. Files and folders opened for writing are opened write-only, so with `--overwrite` a `0200` existing
+file and a `0300` subfolder work as in Python.
 
 ## Different from Python on purpose
 
@@ -47,9 +52,9 @@ existing file and a `0300` subfolder work as in Python.
 | an error while `--url` has userinfo | — | masks everything up to the last `@` of the whole address, even with `/`, `?`, `#`, `%`, `\` or spaces in it and whether or not there is `://`, in plain and in `--json` |
 | `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
 | `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; every name is checked before the first download |
-| `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if a link inside or the requested folder itself is swapped while it answers: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
+| `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if a link inside is swapped while it answers: `Refusing image filename outside the output directory: <name>`. The requested folder itself is opened once, so it may be a link, a link inside that resolves to a folder inside works, and a folder above the requested one or the requested folder itself swapped during `/view` still writes in the folder opened before the request |
 | `images download-all` with a server image name containing NUL | creates the output folder, then raises `ValueError: embedded null byte` before `/view` | raises the same `ValueError` before creating the folder or requesting `/view` |
-| `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if the last part becomes a link while it answers: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the resolved folder |
+| `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if the last part becomes a link while it answers: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the opened output folder |
 | a file that appears at the destination during `/view` without `--overwrite` | overwrites it with the downloaded bytes | `images download` (for a non-link path) and `download-all` open with `O_EXCL` and fail with `FileExistsError`, keeping the file |
 | `queue prompt` with a non-UTF-8 `--client-id`, `images download` with non-UTF-8 `--filename` or `--subfolder` | — | refuses before any request with `UnicodeEncodeError` |
 | connection dropped before headers vs. body cut mid-response | `ConnectionError` wording vs. `ChunkedEncodingError` with its `IncompleteRead` counts | the shared `net` reports both as one body-read detail, so both take the `Cannot connect to ComfyUI at ...` wording (`RuntimeError`) |
@@ -121,7 +126,9 @@ existing file and a `0300` subfolder work as in Python.
 - Ctrl-C while printing a blocked response (tested with a large `system stats` reply, plain and `--json`) stops
   printing, writes `\nAborted!\n` on stderr and exits 1.
 - Ctrl-C at the `queue clear` confirmation prompt in a pty gives Click's `Abort` envelope (`Error: ` plain,
-  `{"error": "", "type": "Abort"}` with `--json`), exit 1, like Python.
+  `{"error": "", "type": "Abort"}` with `--json`), exit 1, like Python. The pty test sends it only while the
+  process is waiting in a read (`/proc/PID/syscall` on Linux), repeating it until the process leaves when that
+  cannot be read.
 - `queue clear` from stdin: non-UTF-8 bytes fail with `UnicodeDecodeError` and no `DELETE` is sent; a line over 1 MiB
   is an invalid answer and repeats the prompt; EOF aborts.
 - `--url` forms with credentials (a password with `/`, `?`, `#`, `@`, `%`, `\` or spaces, invalid ports, no host,
@@ -134,9 +141,10 @@ existing file and a `0300` subfolder work as in Python.
 - The real ComfyUI application: it was not installed or run here (it needs PyTorch and a GPU); everything was compared
   against `parity/fake_comfyui.py`, local closed ports and reserved names. The fake covers every command and option,
   malformed model/queue/history shapes, 4xx/5xx, empty/204 replies, non-JSON, gzip, Latin-1 charset, BOM, invalid
-  UTF-8, NUL + hex text, a body cut mid-character, redirects with and without `Location`, slow headers, a slow body,
-  a dropped connection, a connection cut mid-body, links swapped while `/view` answers and a file appearing at the
-  destination during `/view`.
+  UTF-8, NUL + hex and U+10FFFD + hex text through arguments, `--url`, replies, errors and names, a body cut
+  mid-character, redirects with and without `Location`, slow headers, a slow body, a dropped connection, a
+  connection cut mid-body, links swapped while `/view` answers, a folder above the output folder swapped
+  repeatedly while it answers and a file appearing at the destination during `/view`.
 - The 30 s and 60 s timeouts themselves: only their wording and exit code were reviewed, not waited out.
 - TLS: Blood's TLS is 1.3 only and unaudited; no HTTPS server was tried.
 - The default `http://localhost:8188` address was never contacted.
@@ -145,6 +153,7 @@ existing file and a `0300` subfolder work as in Python.
 
 Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a reserved name: every command and
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
-responses, symlinked destinations, non-UTF-8 paths and arguments, and URL path data compared with the Python harness.
-The code was last changed at commit `b8b0b2bcf0d7d60f28257af9891c172ba449eb33`; parity then compared 49/49 cases and
-666 commands. Later commits only update these notes and comments.
+responses, symlinked destinations and folders above them, non-UTF-8 paths and arguments, U+10FFFD + hex and
+NUL + digits texts, and URL path data compared with the Python harness.
+The code was last changed at commit `8bcc1410d21b3450cabae30ac2cfd01b060f8f1c`; parity then compared 54/54 cases and
+675 commands. Later commits only update these notes and comments.
