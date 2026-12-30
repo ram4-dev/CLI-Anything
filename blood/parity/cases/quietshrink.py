@@ -1097,6 +1097,12 @@ CASES.append(("compress input that is a fifo does not block", [
     ("sh", f'"{sys.executable}" fifo.py'),
 ]))
 
+CASES.append(("compress refuses an output that resolves to the backup", [
+    ("write", "in.mov", "orig\n"),
+    ("write", "mk.py", "import os\nos.symlink('in.mov.quietshrink_backup', 'out.mov')\n"),
+    ("sh", f'"{sys.executable}" mk.py'),
+    ["compress", "in.mov", "out.mov", "--replace", "--overwrite"],
+]))
 CASES.append(("compress refuses a broken link as output", [
     ("write", "in.mov", "in\n"),
     ("write", "mk.py", "import os, pathlib\npathlib.Path('sub').mkdir()\nos.symlink('t.mov', 'sub/o.mov')\n"),
@@ -1470,6 +1476,16 @@ def leading_dash_output_ok(python, blood):
     return py[0] == fake_plain(QS_ARGS + ["-screen"]) and bb[0] == existing_output("_compressed./-screen.mov") \
         and bf.get("<WORK>/-screen") == "orig\n" and bf.get("<WORK>/_compressed./-screen.mov") == "PRECIOUS\n"
 
+def backup_output_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf or pl[0][0] != bl[0][0]:
+        return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    same_backup = (1, "", "Error: Output file is the same as the backup file: <WORK>/out.mov. Choose a different output path.\n")
+    return py[0] == usage_overwrite() and bb[0] == same_backup \
+        and bf.get("<WORK>/in.mov") == "orig\n" and bf.get("<WORK>/out.mov") == "-> in.mov.quietshrink_backup" \
+        and "<WORK>/in.mov.quietshrink_backup" not in bf
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -1506,6 +1522,7 @@ ACCEPTED = {
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "two compress runs: tilde is a folder, not home": ("Blood does not expand ~ when keying locks", two_runs_tilde),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
+    "compress refuses an output that resolves to the backup": ("Blood refuses an output that resolves to <input>.quietshrink_backup", backup_output_ok),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
     "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),

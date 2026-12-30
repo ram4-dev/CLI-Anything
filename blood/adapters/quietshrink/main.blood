@@ -298,6 +298,24 @@ fn entry_exists(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+/// Resolves `path` like the kernel, following a final symlink even when its target does not exist yet (a broken
+/// link), without expanding a leading `~`. Stops after 40 links.
+fn resolve_target(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let current = resolve_plain(path.clone())
+    let at: u64 = 0
+    while at < 40 {
+        let st = std.sys.Fs.lstat(current.clone()) catch { _ => return current }
+        if !(st.kind is .Symlink) { return current }
+        let target = std.sys.Fs.read_link(current.clone()) catch { _ => return current }
+        current = if target.starts_with("/") { resolve_plain(target.clone()) } else {
+            let dir = kit.parent(current.clone())
+            resolve_plain(if dir == "/" { "/$target" } else { "$dir/$target" })
+        }
+        at += 1
+    }
+    current
+}
+
 /// Files the bash script writes, moves or removes, checked before it runs: the output it writes
 /// (`ffmpeg ... "$OUTPUT" -y`, the given path, or its default name, or `<input>.quietshrink.mov` with `--replace`),
 /// the input it moves onto `<input>.quietshrink_backup` and then removes with `--replace`, and the input itself,
@@ -315,6 +333,9 @@ fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs {
         let backup = "${input}.quietshrink_backup"
         if entry_exists(backup.clone()) {
             fail kit.Fail { kind: "FileExistsError", message: "Backup file already exists: ${kit.abspath(backup)}. It may be the only copy of the original; remove it first or compress without --replace." }
+        }
+        if resolve_target(output.clone()) == resolve_target(backup.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the backup file: ${kit.abspath(output)}. Choose a different output path." }
         }
     }
 }
