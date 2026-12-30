@@ -130,10 +130,12 @@ variables, so the other Python behaviors are copied and listed below.
 - With stdout closed (`>&-`), Blood's runtime redirects stdout to `/dev/null` and exits 0 for `raw-state`;
   Python exits 1. This is runtime behavior, not the adapter.
 - Ctrl-C while printing a large response prints `\nAborted!\n` and exits 1, as Click does in Python, to a
-  full pipe and to a regular file (which does not become writable in poll, so it is written in blocks too);
-  parity cases `ctrl-c while printing to a pipe` and `ctrl-c while printing to a file` read one byte of output
-  before sending SIGINT. One SIGINT watcher stays open from the request through the output, so a signal between
-  the response and printing is not lost either.
+  full pipe, a regular file and a terminal nobody reads. The write runs in another task, so a blocked write to an
+  unread terminal still leaves the main task watching the one SIGINT watcher, which prints `Aborted!` and exits
+  without waiting for it. Parity cases `ctrl-c while printing to a pipe` and `ctrl-c while printing to a file`
+  read one byte of output before sending SIGINT; `ctrl-c while printing to an unread pty` waits until the write
+  is blocked on the pty and repeats 20 times. The same watcher stays open from the request through the output,
+  so a signal between the response and printing is not lost either.
 
 ## Tried on the real thing
 

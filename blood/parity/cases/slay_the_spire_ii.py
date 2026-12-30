@@ -109,6 +109,41 @@ else:
 Path("print.txt").write_text(f"code={proc.returncode}\nprinted={printed}\nstderr={err.decode('utf-8', 'replace')!r}\n")
 '''.replace("__RUN__", repr(str(RUN))).replace("__BASE__", BASE)
 
+PTY = r'''import os, pty, select, signal, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+BASE = "__BASE__"
+WRITE_NR = {'x86_64': 1, 'aarch64': 64, 'armv7l': 4, 'i686': 4, 'ppc64le': 4, 's390x': 4}.get(os.uname().machine, 1)
+def blocked_on_stdout(proc, master):
+    tasks = f'/proc/{proc.pid}/task'
+    if os.path.isdir(tasks):
+        while proc.poll() is None:
+            for name in os.listdir(tasks):
+                try: parts = open(os.path.join(tasks, name, 'syscall')).read().split()
+                except OSError: continue
+                if len(parts) >= 2 and parts[0] == str(WRITE_NR) and int(parts[1], 0) == 1: return True
+            os.sched_yield()
+        return False
+    poll = select.poll(); poll.register(master, select.POLLIN)
+    while proc.poll() is None:
+        if poll.poll(0): return True
+        os.sched_yield()
+    return False
+codes = set(); errs = set(); hung = 0
+for _ in range(20):
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([RUN, '--base-url', BASE + '/big', 'raw-state'], stdout=slave, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    os.close(slave)
+    if blocked_on_stdout(proc, master): os.kill(proc.pid, signal.SIGINT)
+    try:
+        _, err = proc.communicate(timeout=5)
+        codes.add(proc.returncode); errs.add(err.decode('utf-8', 'replace'))
+    except subprocess.TimeoutExpired:
+        proc.kill(); proc.communicate(); hung += 1
+    os.close(master)
+Path('pty.txt').write_text(f'hung={hung}\ncodes={sorted(codes)}\nerrs={sorted(errs)}\n')
+'''.replace("__RUN__", repr(str(RUN))).replace("__BASE__", BASE)
+
 PHASE = r'''import json, os, signal, socket, struct, subprocess, sys, threading, time
 from pathlib import Path
 RUN = __RUN__
@@ -457,6 +492,9 @@ CASES = [
     ]),
     ("ctrl-c while printing to a file", [
         ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py file'),
+    ]),
+    ("ctrl-c while printing to an unread pty", [
+        ("write", "unread_pty.py", PTY), ("sh", f'"{sys.executable}" unread_pty.py'),
     ]),
     ("empty url makes no request", [
         ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],

@@ -1,0 +1,101 @@
+/// Writing stdout and stderr while one SIGINT watcher stays open. The write runs in another task, so a
+/// terminal nobody reads cannot block the signal: Ctrl-C prints Aborted! and leaves without waiting for it.
+namespace slay_the_spire_ii
+
+enum Emit { Ok, Aborted, Failed { code: u8 } }
+
+fn pending_signal(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+}
+
+fn write_aborted() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("
+Aborted!
+")?
+    } catch { _ => () }
+    1
+}
+
+fn abort_now() needs { std.sys.Stdio, std.sys.Process } {
+    let _ = write_aborted()
+    std.sys.Process.exit(1)
+}
+
+fn emit_direct(fd: i32, text: str) -> Emit needs { std.sys.Stdio } {
+    if text.is_empty() { return .Ok }
+    try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(text)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+        .Ok
+    } catch { std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind, fd != 1) } }
+}
+
+/// 1 on success, otherwise 2 plus the exit code of the failed write.
+fn write_blocking(fd: i32, text: str) -> u64 needs { std.sys.Stdio } {
+    try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(text)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+        1u64
+    } catch { std.sys.IoError { kind, .. } => 2u64 + kit.write_code(kind, fd != 1).to_u64() }
+}
+
+/// Writes one stream in another task while this task watches Ctrl-C. If writing blocks (a terminal nobody
+/// reads), Ctrl-C still prints Aborted! and exits 1 without joining the blocked writer.
+fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    if text.is_empty() { return .Ok }
+    if pending_signal(w) { return .Aborted }
+    let state = std.sync.Atomic.new(0u64)
+    let outcome: Emit = .Ok
+    scope {
+        let body = text.clone()
+        let task = fork { state.store(write_blocking(fd, body), std.sync.Ordering.Release) }
+        while state.load(std.sync.Ordering.Acquire) == 0u64 {
+            if pending_signal(w) { abort_now() }
+            let waited = std.sys.Signals.wait(w, .Some(1_000_000u64)) catch { _ => .None }
+            if waited is .Some(_) { abort_now() }
+        }
+        let done = state.load(std.sync.Ordering.Acquire)
+        outcome = if done == 1u64 { .Ok } else { .Failed { code: (done - 2u64).to_u8() } }
+        let _ = std.tasks.Task.join_ok<()>(move task)
+    }
+    if pending_signal(w) { return .Aborted }
+    outcome
+}
+
+fn emit_with_watch(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    match emit_watched(1, out, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(1, raw, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(2, err, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    if pending_signal(w) { return write_aborted() }
+    code
+}
+
+fn emit_direct_all(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    match emit_direct(1, out) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(1, raw) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(2, err) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    code
+}
