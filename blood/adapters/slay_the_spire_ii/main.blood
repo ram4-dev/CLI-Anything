@@ -90,13 +90,13 @@ fn int_arg(inv: kit.Invocation, name: str, option: bool) -> kit.Value needs { st
     v
 }
 
-fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, base: str, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
     let path = inv.path
     if path.is_empty() { fail kit.no_repl(inv.prog) }
     match path {
-        "raw-state" => get_state(base, timeout)?,
+        "raw-state" => get_state(base, timeout, watch)?,
         "state" => {
-            let raw = get_state(base, timeout)?
+            let raw = get_state(base, timeout, watch)?
             normalize_state(raw)?
         },
         "action" => {
@@ -106,46 +106,46 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
                 fail kit.Fail { kind: "TypeError", message: "Sts2RawClient.post_action() got multiple values for argument '$name'" }
             }
             payload.set("action", kit.text(name))
-            post_action(base, timeout, payload)?
+            post_action(base, timeout, payload, watch)?
         },
         "play-card" => {
             let pairs: Vec<(str, kit.Value)> = [("card_index", int_arg(inv, "card_index", false)?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
-            post_action(base, timeout, body_with_action(move pairs, "play_card"))?
+            post_action(base, timeout, body_with_action(move pairs, "play_card"), watch)?
         },
         "use-potion" => {
             let pairs: Vec<(str, kit.Value)> = [("slot", int_arg(inv, "slot", false)?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
-            post_action(base, timeout, body_with_action(move pairs, "use_potion"))?
+            post_action(base, timeout, body_with_action(move pairs, "use_potion"), watch)?
         },
-        "end-turn" => post_action(base, timeout, body_with_action([], "end_turn"))?,
-        "continue-game" => post_action(base, timeout, body_with_action([], "continue_game"))?,
-        "abandon-game" => post_action(base, timeout, body_with_action([], "abandon_game"))?,
-        "return-to-main-menu" => post_action(base, timeout, body_with_action([], "return_to_main_menu"))?,
+        "end-turn" => post_action(base, timeout, body_with_action([], "end_turn"), watch)?,
+        "continue-game" => post_action(base, timeout, body_with_action([], "continue_game"), watch)?,
+        "abandon-game" => post_action(base, timeout, body_with_action([], "abandon_game"), watch)?,
+        "return-to-main-menu" => post_action(base, timeout, body_with_action([], "return_to_main_menu"), watch)?,
         "start-game" => {
             let pairs: Vec<(str, kit.Value)> = [
                 ("character", kit.text(inv.text("character"))),
                 ("ascension", int_arg(inv, "ascension", true)?),
             ]
-            post_action(base, timeout, body_with_action(move pairs, "start_new_game"))?
+            post_action(base, timeout, body_with_action(move pairs, "start_new_game"), watch)?
         },
-        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_map_node"))?,
-        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_reward"))?,
-        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index", false)?)], "select_card_reward"))?,
-        "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"))?,
-        "proceed" => post_action(base, timeout, body_with_action([], "proceed"))?,
-        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_event_option"))?,
-        "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"))?,
-        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_rest_option"))?,
-        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "shop_purchase"))?,
-        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_card"))?,
-        "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"))?,
-        "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"))?,
-        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index", false)?)], "combat_select_card"))?,
-        "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"))?,
-        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_relic"))?,
-        "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"))?,
-        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_treasure_relic"))?,
+        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_map_node"), watch)?,
+        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_reward"), watch)?,
+        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index", false)?)], "select_card_reward"), watch)?,
+        "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"), watch)?,
+        "proceed" => post_action(base, timeout, body_with_action([], "proceed"), watch)?,
+        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_event_option"), watch)?,
+        "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"), watch)?,
+        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_rest_option"), watch)?,
+        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "shop_purchase"), watch)?,
+        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_card"), watch)?,
+        "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"), watch)?,
+        "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"), watch)?,
+        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index", false)?)], "combat_select_card"), watch)?,
+        "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"), watch)?,
+        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_relic"), watch)?,
+        "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"), watch)?,
+        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_treasure_relic"), watch)?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
@@ -154,9 +154,26 @@ enum Emit { Ok, Aborted, Failed { code: u8 } }
 
 fn write_aborted() -> u8 needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_err_bytes_no_sigpipe("\nAborted!\n")?
+        std.sys.Stdio.write_err_bytes_no_sigpipe("
+Aborted!
+")?
     } catch { _ => () }
     1
+}
+
+fn pending_signal(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+fn close_opt_watch(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watch {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) },
+        .None => {},
+    }
 }
 
 fn emit_direct(fd: i32, text: str) -> Emit needs { std.sys.Stdio } {
@@ -167,13 +184,39 @@ fn emit_direct(fd: i32, text: str) -> Emit needs { std.sys.Stdio } {
     } catch { std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind, fd != 1) } }
 }
 
+fn write_chunk(fd: i32, bytes: [u8]) -> Emit needs { std.sys.Stdio } {
+    try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bytes)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+        .Ok
+    } catch { std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind, fd != 1) } }
+}
+
+/// Writes directly in blocks (a regular file never becomes writable in poll), checking Ctrl-C around each block.
+fn emit_blocks(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { std.sys.Stdio, std.sys.Signals } {
+    let bs: [u8] = text
+    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
+    let at: u64 = 0u64
+    let outcome: Emit = .Ok
+    while at < bs.len {
+        if pending_signal(w) { outcome = .Aborted; break }
+        let end = if at + step < bs.len { at + step } else { bs.len }
+        match write_chunk(fd, bs[at..end]) {
+            .Ok => { at = end },
+            .Aborted => { outcome = .Aborted; break },
+            .Failed { code } => { outcome = .Failed { code }; break },
+        }
+    }
+    if outcome is .Ok && pending_signal(w) { outcome = .Aborted }
+    outcome
+}
+
 /// Writes one stream in chunks when poll says it is writable, watching Ctrl-C so a full pipe still aborts.
 fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
     if text.is_empty() { return .Ok }
-    if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+    if pending_signal(w) { return .Aborted }
     let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
     let p = match p_opt {
-        .None => return emit_direct(fd, text),
+        .None => return emit_blocks(fd, text, w),
         .Some(v) => v,
     }
     let reg = try {
@@ -182,7 +225,7 @@ fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { st
     } catch { _ => false }
     if !reg {
         let _ = try std.sys.Poll.close(mut p)
-        return emit_direct(fd, text)
+        return emit_blocks(fd, text, w)
     }
     let bs: [u8] = text
     let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
@@ -190,7 +233,7 @@ fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { st
     let outcome: Emit = .Ok
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     while at < bs.len {
-        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { outcome = .Aborted; break }
+        if pending_signal(w) { outcome = .Aborted; break }
         let writable = false
         let _ = (std.sys.Poll.wait(mut p, mut events, .Some(5_000_000)) catch { _ => 0 })
         for i in 0..events.len() {
@@ -198,18 +241,17 @@ fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { st
             if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
         }
         if writable {
+            if pending_signal(w) { outcome = .Aborted; break }
             let end = if at + step < bs.len { at + step } else { bs.len }
-            let wr: Option<std.sys.IoError> = try {
-                if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bs[at..end])? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bs[at..end])? }
-                Option.None
-            } catch { e => Option.Some(e) }
-            match wr {
-                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind, fd != 1) }; break },
-                .None => { at = end },
+            match write_chunk(fd, bs[at..end]) {
+                .Ok => { at = end },
+                .Aborted => { outcome = .Aborted; break },
+                .Failed { code } => { outcome = .Failed { code }; break },
             }
         }
     }
     let _ = try std.sys.Poll.close(mut p)
+    if outcome is .Ok && pending_signal(w) { outcome = .Aborted }
     outcome
 }
 
@@ -229,7 +271,21 @@ fn emit_with_watch(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatc
         .Aborted => return write_aborted(),
         .Failed { code } => return code,
     }
+    if pending_signal(w) { return write_aborted() }
     code
+}
+
+fn emit_outcome_text(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
+    let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
+    emit_with_watch(out_text, raw, err_text, code, w)
+}
+
+fn emit_watched_outcome(o: kit.Outcome, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    match o {
+        .Done { out, raw, err, code } => emit_outcome_text(out, raw, err, code, w),
+        .Leave { exit } => emit_outcome_text(exit.out, "", exit.err, exit.code, w),
+    }
 }
 
 /// Prints an Outcome the way kit.write_done does, but watching Ctrl-C while writing.
@@ -237,10 +293,17 @@ fn emit_outcome(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.St
     let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
     let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
     if sigint_ignored() { return emit_direct_all(out_text, raw, err_text, code) }
-    let w = std.sys.Signals.open([.Int]) catch { _ => return emit_direct_all(out_text, raw, err_text, code) }
-    let result = emit_with_watch(out_text, raw, err_text, code, w)
-    let _ = try std.sys.Signals.close(move w)
-    result
+    let wo: Option<std.sys.SignalWatcher> = try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None }
+    match wo {
+        .None => emit_direct_all(out_text, raw, err_text, code),
+        .Some(w) => {
+            let result = emit_with_watch(out_text, raw, err_text, code, w)
+            let extra = pending_signal(w)
+            let final_code = if extra { write_aborted() } else { result }
+            close_watch(move w)
+            final_code
+        },
+    }
 }
 
 fn emit_direct_all(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio } {
@@ -262,29 +325,60 @@ fn emit_direct_all(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys
     code
 }
 
-fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+fn render_code(o: kit.Outcome) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
     match o {
-        .Done { out, raw, err, code } => kit.Outcome.Done { code: emit_outcome(out, raw, err, code) },
-        .Leave { exit } => kit.Outcome.Done { code: emit_outcome(exit.out, "", exit.err, exit.code) },
+        .Done { out, raw, err, code } => emit_outcome(out, raw, err, code),
+        .Leave { exit } => emit_outcome(exit.out, "", exit.err, exit.code),
     }
+}
+
+fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    kit.Outcome.Done { code: render_code(o) }
+}
+
+fn resolve(inv: kit.Invocation, base: str, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } {
+    let o: Result<kit.Outcome, kit.Fail> = try {
+        let value = run(inv, base, timeout, watch)?
+        .Ok(kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}
+" })
+    } catch {
+        kit.Fail { kind, message } => if kind == "__aborted" {
+            .Ok(kit.Outcome.Done { err: "
+Aborted!
+", code: 1 })
+        } else {
+            .Err(kit.Fail { kind, message })
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+    o
 }
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.sys.Env, std.tasks.Tasks } {
     let base = inv.root.at("base_url").as_text()
     let timeout = inv.root.at("timeout").as_f64()
     inv.ready() catch { e => return .Ok(render_outcome(kit.Outcome.Leave { exit: e })) }
-    let o: kit.Outcome = try {
-        let value = run(inv, base, timeout)?
-        kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}\n" }
-    } catch {
-        kit.Fail { kind, message } => if kind == "__aborted" {
-            kit.Outcome.Done { err: "\nAborted!\n", code: 1 }
-        } else {
-            return .Err(kit.Fail { kind, message })
-        },
-        kit.Exit { code, out, err } => kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } },
+    let watch: Option<std.sys.SignalWatcher> = if sigint_ignored() { Option.None } else {
+        try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None }
     }
-    .Ok(render_outcome(o))
+    let res = resolve(inv, base, timeout, watch)
+    match res {
+        .Err(e) => {
+            let pending = if watch is .Some(w) { pending_signal(w) } else { false }
+            close_opt_watch(move watch)
+            if pending { return .Ok(kit.Outcome.Done { err: "
+Aborted!
+", code: 1 }) }
+            .Err(e)
+        },
+        .Ok(o) => {
+            let code = if watch is .Some(w) { emit_watched_outcome(o, w) } else { render_code(o) }
+            let pending = if watch is .Some(w) { pending_signal(w) } else { false }
+            close_opt_watch(move watch)
+            let final_code = if pending { write_aborted() } else { code }
+            .Ok(kit.Outcome.Done { code: final_code })
+        },
+    }
 }
 
 pub fn main() -> u8 {

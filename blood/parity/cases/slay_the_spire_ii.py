@@ -76,16 +76,37 @@ else:
 
 PRINT = r'''import os, signal, subprocess, sys, time
 from pathlib import Path
-proc = subprocess.Popen([__RUN__, "--base-url", "__BASE__/big", "raw-state"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
-time.sleep(0.4)
-if proc.poll() is None:
-    os.kill(proc.pid, signal.SIGINT)
-try:
-    out, err = proc.communicate(timeout=5)
-except subprocess.TimeoutExpired:
-    os.kill(proc.pid, signal.SIGKILL)
-    out, err = proc.communicate()
-Path("print.txt").write_text(f"code={proc.returncode}\nprinted={len(out) > 0}\nstderr={err.decode('utf-8', 'replace')!r}\n")
+mode = sys.argv[1]
+BIN = Path("out.bin")
+try: BIN.unlink()
+except FileNotFoundError: pass
+if mode == "pipe":
+    proc = subprocess.Popen([__RUN__, "--base-url", "__BASE__/big", "raw-state"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+    first = os.read(proc.stdout.fileno(), 1)
+    if proc.poll() is None:
+        os.kill(proc.pid, signal.SIGINT)
+    try:
+        out, err = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    printed = len(first) + len(out) > 0
+else:
+    with open(BIN, "wb") as f:
+        proc = subprocess.Popen([__RUN__, "--base-url", "__BASE__/big/134217728", "raw-state"], stdout=f, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + 30
+        while proc.poll() is None and BIN.stat().st_size == 0 and time.time() < deadline:
+            pass
+        if proc.poll() is None:
+            os.kill(proc.pid, signal.SIGINT)
+        try:
+            _, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, err = proc.communicate()
+    printed = BIN.stat().st_size > 0
+    BIN.unlink()
+Path("print.txt").write_text(f"code={proc.returncode}\nprinted={printed}\nstderr={err.decode('utf-8', 'replace')!r}\n")
 '''.replace("__RUN__", repr(str(RUN))).replace("__BASE__", BASE)
 
 HITS = r'''import urllib.request
@@ -252,8 +273,11 @@ CASES = [
         at("/cut/info", "raw-state"), at("/cut/info", "end-turn"),
         ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
     ]),
-    ("ctrl-c while printing", [
-        ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py'),
+    ("ctrl-c while printing to a pipe", [
+        ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py pipe'),
+    ]),
+    ("ctrl-c while printing to a file", [
+        ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py file'),
     ]),
     ("empty url makes no request", [
         ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],

@@ -190,6 +190,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if prefix == "/big":
             return self.out(200, json.dumps({"state_type": "unknown", "message": "x" * 200000}).encode("utf-8"))
+        if prefix.startswith("/big/"):
+            try: total = int(prefix[len("/big/"):])
+            except ValueError: total = 0
+            return self.many(total)
         if prefix.startswith("/bytes/"):
             name = prefix[len("/bytes/"):]
             body = BODIES.get(name, b"{}")
@@ -217,6 +221,26 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.command == "GET":
             return self.out(200, state_bytes("combat"))
         return self.echo(raw, path, query)
+    def many(self, total):
+        prefix = b'{"state_type":"unknown","message":"'
+        suffix = b'"}'
+        n = max(0, total - len(prefix) - len(suffix))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(prefix) + n + len(suffix)))
+        self.end_headers()
+        try:
+            self.wfile.write(prefix)
+            chunk = b"x" * 65536
+            left = n
+            while left > 0:
+                k = min(left, len(chunk))
+                self.wfile.write(chunk[:k])
+                left -= k
+            self.wfile.write(suffix)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
     def echo(self, raw, path, query):
         text = raw.decode("utf-8", "replace")
         parsed = None

@@ -155,39 +155,46 @@ enum Sent { Reply { reply: net.Reply }, Failed { error: net.Error }, Aborted }
 fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
 
 /// One request that Ctrl-C aborts (Click turns KeyboardInterrupt into a leading newline, Aborted! and exit 1).
-fn send_interruptible(req: net.Request) -> Sent needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
-    let out: Sent = Sent.Aborted
-    let ignored = sigint_ignored()
-    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
-    scope {
-        let tok = std.tasks.scope_token()
-        let canceler = fork {
-            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
-            match opened {
-                .Some(w) => {
-                    loop {
-                        if tok.is_cancelled() { break }
-                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
-                        if got is .Some(.Int) { tok.cancel(); break }
-                    }
-                    let _ = try std.sys.Signals.close(w)
-                },
-                .None => {},
+/// The watcher stays open after this returns, so a signal between the response and the output is not lost.
+fn send_interruptible(req: net.Request, watch: Option<std.sys.SignalWatcher>) -> Sent needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    if watch is .Some(w) {
+        let out: Sent = Sent.Aborted
+        scope {
+            let tok = std.tasks.scope_token()
+            let done = std.sync.WaitFlag.new()
+            let task = fork {
+                let reply: Result<net.Reply, net.Error> = try {
+                    .Ok(net.send(req.clone())?)
+                } catch { e => .Err(e) }
+                done.notify_all()
+                reply
+            }
+            let aborted = false
+            while !done.is_set() {
+                if pending_signal(w) { aborted = true; break }
+                let waited = std.sys.Signals.wait(w, .Some(5_000_000u64)) catch { _ => .None }
+                if waited is .Some(_) { aborted = true; break }
+            }
+            if !aborted && pending_signal(w) { aborted = true }
+            if aborted { tok.cancel() }
+            let joined: Result<Result<net.Reply, net.Error>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, net.Error>, std.tasks.NoError>(move task)
+            done.close()
+            if aborted {
+                out = Sent.Aborted
+            } else {
+                match joined {
+                    .Ok(r) => match r {
+                        .Ok(reply) => out = Sent.Reply { reply: reply },
+                        .Err(e) => out = Sent.Failed { error: e },
+                    },
+                    .Err(_) => out = Sent.Aborted,
+                }
             }
         }
-        let failure: Option<net.Error> = .None
-        let reply: Option<net.Reply> = try {
-            .Some(net.send(req.clone())?)
-        } catch { e => { failure = .Some(e); .None } }
-        if tok.is_cancelled() { out = Sent.Aborted } else if reply is .Some(r) { out = Sent.Reply { reply: r.clone() } } else if failure is .Some(e) { out = Sent.Failed { error: e.clone() } }
-        tok.cancel()
-        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        return out
     }
-    match guard {
-        .Some(w) => { let _ = try std.sys.Signals.close(w) },
-        .None => {},
-    }
-    out
+    let sent = net.send(req) catch { e => return Sent.Failed { error: e } }
+    Sent.Reply { reply: sent }
 }
 
 /// resp.read().decode("utf-8") with CPython's UnicodeDecodeError message (no line-ending conversion).
@@ -304,12 +311,12 @@ fn send_error(e: net.Error) -> kit.Fail {
     }
 }
 
-fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     check_timeout(timeout)?
     let headers: Vec<(str, str)> = if method == "POST" { [("Content-Type", "application/json")] } else { [] }
     let sent: Option<str> = match body { .Some(v) => .Some(kit.dumps(v)), .None => .None }
     let req = net.Request { method: method.clone(), url: target.request_url.clone(), headers: headers, body: sent, timeout_ms: timeout_ms_of(timeout), allow_redirects: false }
-    let sent_reply = send_interruptible(req)
+    let sent_reply = send_interruptible(req, watch)
     match sent_reply {
         .Aborted => fail abort_fail(),
         .Failed { error } => fail send_error(error),
@@ -317,7 +324,7 @@ fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64) 
     }
 }
 
-fn do_request(method_in: str, url: str, body: Option<kit.Value>, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn do_request(method_in: str, url: str, body: Option<kit.Value>, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let method = method_in.clone()
     let current = url.clone()
     let payload = body.clone()
@@ -325,7 +332,7 @@ fn do_request(method_in: str, url: str, body: Option<kit.Value>, timeout: f64) -
     while true {
         let target = parse_target(current.clone())?
         check_selector(method.clone(), target.selector.clone())?
-        let reply = send_hop(method.clone(), target, payload.clone(), timeout)?
+        let reply = send_hop(method.clone(), target, payload.clone(), timeout, watch)?
         let status = reply.status
         let is_redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
         if is_redirect {
@@ -360,10 +367,10 @@ fn do_request(method_in: str, url: str, body: Option<kit.Value>, timeout: f64) -
 
 fn api_url(base: str) -> str { "${rstrip_slashes(base)}/api/v1/singleplayer" }
 
-fn get_state(base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    do_request("GET".clone(), "${api_url(base)}?format=json", .None, timeout)?
+fn get_state(base: str, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    do_request("GET".clone(), "${api_url(base)}?format=json", .None, timeout, watch)?
 }
 
-fn post_action(base: str, timeout: f64, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    do_request("POST".clone(), api_url(base), .Some(body.clone()), timeout)?
+fn post_action(base: str, timeout: f64, body: kit.Value, watch: Option<std.sys.SignalWatcher>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    do_request("POST".clone(), api_url(base), .Some(body.clone()), timeout, watch)?
 }
