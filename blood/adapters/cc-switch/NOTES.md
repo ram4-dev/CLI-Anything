@@ -84,8 +84,9 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 
 ## Tests
 
-`parity/cases/cc-switch.py` has 31 cases and 291 commands at `dd0b245` (help, usage errors, empty/odd/old
-databases, masking, numbers and the 4300-digit limit, database paths including `#?%`, symlinks, `:memory:`,
-`/dev/null`, environment variants non-UTF-8 included, merged Codex TOML variants, live config files, damaged
-JSON/TOML/UTF-8, read-only files/folders, links, overwrite refusals and empty HOME). `tools/io_test.py cc-switch`
-passed 10 checks at `dd0b245`; `verify.sh cc-switch` is run at the HEAD reported in the PR.
+Tested at commit `6a10453`: `blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites, store fuzz,
+`parity/cases/cc-switch.py` with 31 cases and 291 commands, and `io_test.py cc-switch` with 10 checks). The
+parity cases cover help, usage errors, empty/odd/old databases, masking, numbers and the 4300-digit limit,
+database paths including `#?%`, symlinks, `:memory:`, `/dev/null`, environment variants non-UTF-8 included,
+merged Codex TOML variants, live config files, damaged JSON/TOML/UTF-8, read-only files/folders, links,
+overwrite refusals and empty HOME. The commit after `6a10453` only updates these notes.
