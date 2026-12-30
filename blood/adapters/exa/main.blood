@@ -1,0 +1,994 @@
+/// cli-anything-exa: web search and page contents over Exa's REST API, speaking the same requests as exa-py 2.31.0.
+namespace exa
+
+const DEFAULT_BASE: str = "https://api.exa.ai"
+const MISSING_KEY: str = "EXA_API_KEY environment variable is not set.\nGet a free key at https://dashboard.exa.ai/api-keys"
+
+fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Python `" ".join(s.split())`.
+fn collapse_ws(s: str) -> str {
+    let out = ""
+    let started = false
+    let pending = false
+    for c in s.chars() {
+        if is_space(c) { if started { pending = true }; continue }
+        if pending { out.push(" "); pending = false }
+        std.text.push_scalar(mut out, c)
+        started = true
+    }
+    out
+}
+
+fn is_upper(c: std.text.Char) -> bool { c >= 65 && c <= 90 }
+fn is_lower(c: std.text.Char) -> bool { c >= 97 && c <= 122 }
+fn is_digit(c: std.text.Char) -> bool { c >= 48 && c <= 57 }
+
+/// exa-py's `camel_to_snake`: `re.sub("(.)([A-Z][a-z]+)", ...)` then `re.sub("([a-z0-9])([A-Z])", ...)`.
+fn camel_to_snake(s: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() { chars.push(c) }
+    let out = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if is_upper(c) && i > 0 {
+            let prev = chars[i - 1]
+            let next_lower = i + 1 < chars.len() && is_lower(chars[i + 1])
+            if is_lower(prev) || is_digit(prev) || next_lower { out.push("_") }
+        }
+        std.text.push_scalar(mut out, std.text.lower_char(c))
+    }
+    out
+}
+
+/// exa-py's `to_snake_case`: recurses into dict values only.
+fn to_snake(move v: kit.Value) -> kit.Value {
+    if v is .Dict(d) {
+        let out = kit.Dict.new()
+        for i in 0..d.len() {
+            let name = camel_to_snake(d.keys[i])
+            let item = d.values[i].clone()
+            if item is .Dict(_) { out.set(name, to_snake(item.clone())) } else { out.set(name, item.clone()) }
+        }
+        return kit.Value.Dict { dict: out }
+    }
+    v
+}
+
+fn parse_cost(data: kit.Value) -> Option<str> fails { kit.Fail } {
+    let raw = data.at("costDollars")
+    if !raw.truthy() { return .None }
+    if !(raw is .Dict(_)) { fail kit.no_attribute(raw, "get") }
+    if !raw.has("total") || raw.at("total") is .Null { return .None }
+    let total = raw.at("total")
+    let search = raw.at("search")
+    let contents = raw.at("contents")
+    .Some("CostDollars(total=${kit.repr(total)}, search=${kit.repr(search)}, contents=${kit.repr(contents)})")
+}
+
+/// exa-py's `parse_funding_round`.
+fn parse_funding_round(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "name")?
+    let _ = kit.get(v, "date")?
+    let _ = kit.get(v, "amount")?
+}
+
+/// exa-py's `parse_financials`.
+fn parse_financials(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "revenueAnnual")?
+    let _ = kit.get(v, "fundingTotal")?
+    let latest = kit.get(v, "fundingLatestRound")?
+    parse_funding_round(latest)?
+}
+
+/// exa-py's `parse_web_traffic`.
+fn parse_web_traffic(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "visitsMonthly")?
+}
+
+/// exa-py's `parse_company_properties`, in its evaluation order.
+fn parse_company_properties(data: kit.Value) fails { kit.Fail } {
+    let workforce_data = kit.get(data, "workforce")?
+    let headquarters_data = kit.get(data, "headquarters")?
+    let _ = kit.get(data, "name")?
+    let _ = kit.get(data, "foundedYear")?
+    let _ = kit.get(data, "description")?
+    if workforce_data.truthy() { let _ = kit.get(workforce_data, "total")? }
+    if headquarters_data.truthy() {
+        let _ = kit.get(headquarters_data, "address")?
+        let _ = kit.get(headquarters_data, "city")?
+        let _ = kit.get(headquarters_data, "postalCode")?
+        let _ = kit.get(headquarters_data, "country")?
+    }
+    let financials = kit.get(data, "financials")?
+    parse_financials(financials)?
+    let web_traffic = kit.get(data, "webTraffic")?
+    parse_web_traffic(web_traffic)?
+}
+
+/// exa-py's `parse_date_range`.
+fn parse_date_range(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "from")?
+    let _ = kit.get(v, "to")?
+}
+
+/// exa-py's `parse_company_ref`.
+fn parse_company_ref(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "name")?
+}
+
+/// exa-py's `parse_work_history_entry`.
+fn parse_work_history_entry(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "title")?
+    let _ = kit.get(v, "location")?
+    let dates = kit.get(v, "dates")?
+    parse_date_range(dates)?
+    let company = kit.get(v, "company")?
+    parse_company_ref(company)?
+}
+
+/// exa-py's `parse_institution_ref`.
+fn parse_institution_ref(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "name")?
+}
+
+/// exa-py's `parse_education_history_entry`.
+fn parse_education_history_entry(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "degree")?
+    let dates = kit.get(v, "dates")?
+    parse_date_range(dates)?
+    let institution = kit.get(v, "institution")?
+    parse_institution_ref(institution)?
+}
+
+/// exa-py's `parse_notable_work`.
+fn parse_notable_work(v: kit.Value) fails { kit.Fail } {
+    let _ = kit.get(v, "title")?
+    let _ = kit.get(v, "year")?
+    let _ = kit.get(v, "venue")?
+    let _ = kit.get(v, "citationCount")?
+    let _ = kit.get(v, "doi")?
+    let _ = kit.get(v, "id")?
+    let _ = kit.get(v, "type")?
+}
+
+/// exa-py's `parse_research`.
+fn parse_research(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let notable = kit.get(v, "notableWorks")?
+    let _ = kit.get(v, "worksCount")?
+    let _ = kit.get(v, "citationCount")?
+    let _ = kit.get(v, "hIndex")?
+    let _ = kit.get(v, "firstPublicationYear")?
+    let _ = kit.get(v, "latestPublicationYear")?
+    let _ = kit.get(v, "areas")?
+    if !(notable is .Null) {
+        for work in kit.each(notable)? { parse_notable_work(work)? }
+    }
+}
+
+/// exa-py's `parse_person_properties`, in its evaluation order.
+fn parse_person_properties(data: kit.Value) fails { kit.Fail } {
+    let work_history = kit.get(data, "workHistory")?
+    let education_history = kit.get(data, "educationHistory")?
+    let _ = kit.get(data, "name")?
+    let _ = kit.get(data, "location")?
+    if !(work_history is .Null) {
+        for entry in kit.each(work_history)? { parse_work_history_entry(entry)? }
+    }
+    let _ = kit.get(data, "firstName")?
+    let _ = kit.get(data, "lastName")?
+    if !(education_history is .Null) {
+        for entry in kit.each(education_history)? { parse_education_history_entry(entry)? }
+    }
+    let research = kit.get(data, "research")?
+    parse_research(research)?
+}
+
+/// exa-py's `_parse_entities` for each item of a result's `entities`.
+fn check_entities(v: kit.Value) fails { kit.Fail } {
+    if !v.truthy() { return }
+    let empty = kit.Value.Dict { dict: kit.Dict.new() }
+    for item in kit.each(v)? {
+        let kind = kit.get(item, "type")?
+        let _ = kit.member(item, "id")?
+        let is_company = kind is .Str(s) && s == "company"
+        let is_person = kind is .Str(s) && s == "person"
+        if is_company || is_person {
+            let _ = kit.member(item, "version")?
+            let properties = kit.get(item, "properties", empty.clone())?
+            if is_company { parse_company_properties(properties)? } else { parse_person_properties(properties)? }
+        } else {
+            let _ = kit.member(item, "type")?
+            let _ = kit.member(item, "version")?
+            let _ = kit.get(item, "properties", empty.clone())?
+        }
+    }
+}
+
+fn check_statuses(data: kit.Value) fails { kit.Fail } {
+    let raw = if data.has("statuses") { data.at("statuses") } else { kit.list([]) }
+    for item in kit.each(raw)? {
+        let _ = kit.get(item, "id")?
+        let _ = kit.get(item, "status")?
+        let _ = kit.get(item, "source")?
+        let err = kit.get(item, "error")?
+        if err is .Dict(_) {
+            let _ = kit.get(err, "tag")?
+            let _ = kit.get(err, "httpStatusCode")?
+        }
+    }
+}
+
+/// exa-py's SearchResponse parsing plus the harness's `_response_to_dict`.
+fn response_to_dict(data: kit.Value, contents: bool) -> kit.Value fails { kit.Fail } {
+    let raw_results = kit.member(data, "results")?
+    let all = kit.each(raw_results)?
+    let results: Vec<kit.Value> = []
+    for raw in all {
+        if !(raw is .Dict(_)) { fail kit.no_attribute(raw, "items") }
+        let snake = to_snake(raw.clone())
+        let item = kit.Dict.new()
+        let fields: Vec<str> = ["title", "url", "id", "published_date", "author", "text", "highlights", "highlight_scores", "summary"]
+        for name in fields {
+            let val = if snake.has(name) { snake.at(name) } else { kit.Value.Null }
+            if !(val is .Null) { item.set(name, val) }
+        }
+        check_entities(raw.at("entities"))?
+        results.push(kit.Value.Dict { dict: item })
+    }
+    let out = kit.Dict.new()
+    out.set("results", kit.list(results))
+    let cost = parse_cost(data)?
+    match cost {
+        .Some(c) => out.set("cost_dollars", kit.text(c)),
+        .None => {}
+    }
+    if contents { check_statuses(data)? }
+    kit.Value.Dict { dict: out }
+}
+
+fn first_chars(s: str, n: u64) -> str { kit.first_chars(s, n) }
+
+/// Python `for x in v`: a list's items, a dict's keys or a string's characters; empty for anything else.
+fn py_iter(v: kit.Value) -> Vec<kit.Value> {
+    match v {
+        .List(items) => items.clone(),
+        .Dict(d) => d.keys.map({ k => kit.text(k) }),
+        .Str(s) => { let out: Vec<kit.Value> = []; for c in s.chars() { out.push(kit.text(std.text.from_scalar(c))) }; out },
+        _ => [],
+    }
+}
+
+/// Python `v[:n]` for the value types JSON can hold.
+fn py_head(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.text(first_chars(s, n)),
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            let lim = if items.len() < n { items.len() } else { n }
+            for i in 0..lim { out.push(items[i].clone()) }
+            kit.list(out)
+        },
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(None, $n, None)" },
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+/// Python `v.strip()` on a response field.
+fn py_strip_value(v: kit.Value) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.strip(s),
+        _ => fail kit.no_attribute(v, "strip"),
+    }
+}
+
+/// Python `v.replace(a, b)` on a sliced response field.
+fn py_replace_value(v: kit.Value, from: str, to: str) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => s.replace(from, to),
+        _ => fail kit.no_attribute(v, "replace"),
+    }
+}
+
+/// Python `sep.join(items)` with the error it gives for a non-str item.
+fn py_join(items: Vec<kit.Value>, sep: str) -> str fails { kit.Fail } {
+    let out = ""
+    for i in 0..items.len() {
+        match items[i] {
+            .Str(s) => { if i > 0 { out.push(sep.clone()) }; out.push(s) },
+            _ => fail kit.type_error("sequence item $i: expected str instance, ${kit.type_name(items[i])} found"),
+        }
+    }
+    out
+}
+
+/// `_print_results` of the Python harness; on a failure it returns the lines Python already printed.
+fn print_results(data: kit.Value) -> (str, Option<kit.Fail>) {
+    let results = data.at("results").items()
+    if results.is_empty() { return ("No results returned.\n".clone(), .None) }
+    let out = "${std.text.repeat("─", 72)}\n"
+    let n: i64 = 0
+    try {
+        for r in results {
+            n += 1
+            let num = "$n"
+            let title_val = r.at("title")
+            let title = if title_val.truthy() { kit.show(title_val) } else { "(no title)" }
+            let url = if r.has("url") { kit.show(r.at("url")) } else { "" }
+            let date_val = if r.has("published_date") { r.at("published_date") } else { kit.Value.Null }
+            let author_val = if r.has("author") { r.at("author") } else { kit.Value.Null }
+            out.push(if num.len() < 2 { " $num" } else { num })
+            out.push(". $title\n")
+            out.push("    $url\n")
+            let meta: Vec<kit.Value> = []
+            if date_val.truthy() { meta.push(py_head(date_val, 10u64)?) }
+            if author_val.truthy() { meta.push(kit.text("by ${kit.show(author_val)}")) }
+            if !meta.is_empty() { out.push("    ${py_join(meta, " · ")?}\n") }
+            let highlights = r.at("highlights")
+            if highlights.truthy() {
+                for h in kit.each(highlights)? {
+                    let stripped = py_strip_value(h)?
+                    out.push("    › $stripped\n")
+                }
+            } else if r.at("summary").truthy() {
+                let summary = py_strip_value(r.at("summary"))?
+                out.push("    $summary\n")
+            } else if r.at("text").truthy() {
+                let sliced = py_head(r.at("text"), 300u64)?
+                let replaced = py_replace_value(sliced, "\n", " ")?
+                let snippet = kit.strip(replaced)
+                out.push("    $snippet…\n")
+            }
+            out.push("\n")
+        }
+        let cost = data.at("cost_dollars")
+        if cost.truthy() {
+            out.push("Cost: $")
+            out.push(kit.show(cost))
+            out.push("\n")
+        }
+        out.push("${std.text.repeat("─", 72)}\n")
+    } catch {
+        e => return (out.clone(), .Some(e))
+    }
+    (out, .None)
+}
+
+fn pretty(data: kit.Value) -> str fails { kit.Fail } {
+    match data {
+        .Dict(_) => {
+            if data.has("results") {
+                let (text, failure) = print_results(data)
+                match failure {
+                    .Some(e) => fail e,
+                    .None => return text,
+                }
+            }
+            if data.has("ok") {
+                let ok = data.at("ok").truthy()
+                let status = if ok { "OK" } else { "ERROR" }
+                let message = if data.has("message") { kit.show(data.at("message")) } else { "" }
+                return "[$status] $message\n"
+            }
+            let out = ""
+            if data is .Dict(d) {
+                for i in 0..d.len() { out.push("${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+            }
+            out
+        },
+        .List(_) => {
+            let out = ""
+            for item in data.items() { out.push(pretty(item)?) }
+            out
+        },
+        _ => "${kit.show(data)}\n",
+    }
+}
+
+fn hex_digits(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..width {
+        let d = ((n >> ((width - 1u64 - i) * 4u64).to_u32()) & 15u32).to_u64()
+        out.push(digits[d..d + 1u64])
+    }
+    out
+}
+
+fn unicode_escape(c: u32) -> str {
+    if c < 0x10000u32 { "\\u${hex_digits(c, 4u64)}" } else { "\\U${hex_digits(c, 8u64)}" }
+}
+
+/// Decodes UTF-8 with Python's surrogateescape: an invalid byte is one surrogate character.
+fn surrogate_cps(bytes: [u8]) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = []
+    let invalid = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let need: u64 = if b < 0x80u8 { 1u64 } else if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 } else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 } else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 } else { 0u64 }
+        if need > 0u64 && i + need <= bytes.len {
+            let decoded: Option<str> = try std.text.from_utf8_slice(bytes[i..i + need])
+            if decoded is .Some(s) && s.char_count() == 1u64 {
+                for c in s.chars() { let n: u32 = c; out.push(n) }
+                i += need
+                continue
+            }
+        }
+        out.push(0xDC00u32 + b.to_u32())
+        invalid = true
+        i += 1u64
+    }
+    (out, invalid)
+}
+
+fn hex2_upper(b: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u32).to_u64()
+    let lo = (b & 15u32).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+/// Python's `os.environ` decodes bytes with surrogateescape; requests then UTF-8-encodes a surrogate
+/// (surrogatepass) and percent-encodes it, so invalid byte 0xFF goes as %ED%B3%BF.
+fn base_url_from(raw: [u8]) -> str {
+    let (cps, _) = surrogate_cps(raw)
+    let from: u64 = 0u64
+    let to: u64 = cps.len()
+    while from < to && is_space(cps[from]) { from += 1u64 }
+    while to > from && is_space(cps[to - 1u64]) { to -= 1u64 }
+    if from >= to { return DEFAULT_BASE.clone() }
+    let out = ""
+    for i in from..to {
+        let c = cps[i]
+        if c >= 0xDC80u32 && c <= 0xDCFFu32 {
+            let b1 = 0xE0u32 | (c >> 12u32)
+            let b2 = 0x80u32 | ((c >> 6u32) & 0x3Fu32)
+            let b3 = 0x80u32 | (c & 0x3Fu32)
+            out.push("%${hex2_upper(b1)}%${hex2_upper(b2)}%${hex2_upper(b3)}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '/' { end -= 1 }
+    out[0..end].clone()
+}
+
+/// The base URL in bytes: the default is used only when unset or blank; invalid UTF-8 is kept.
+fn base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_bytes("EXA_BASE_URL") {
+        .Some(b) => base_url_from(b.view_of()),
+        .None => DEFAULT_BASE.clone(),
+    }
+}
+
+fn latin1_key_error(raw: std.bytes.Bytes) -> kit.Fail {
+    let (cps, _) = surrogate_cps(raw.view_of())
+    let from: u64 = 0u64
+    let to: u64 = cps.len()
+    while from < to && is_space(cps[from]) { from += 1u64 }
+    while to > from && is_space(cps[to - 1u64]) { to -= 1u64 }
+    let start: u64 = from
+    while start < to && cps[start] <= 255u32 { start += 1u64 }
+    let end: u64 = start
+    while end < to && cps[end] > 255u32 { end += 1u64 }
+    let pos: u64 = start - from
+    let message: str = if end - start == 1u64 {
+        "'latin-1' codec can't encode character '${unicode_escape(cps[start])}' in position $pos: ordinal not in range(256)"
+    } else if end > start {
+        "'latin-1' codec can't encode characters in position $pos-${end - start - 1u64 + pos}: ordinal not in range(256)"
+    } else {
+        "EXA_API_KEY is not valid UTF-8".clone()
+    }
+    kit.Fail { kind: "UnicodeEncodeError", message }
+}
+
+/// The stripped key, or none when unset or blank; invalid UTF-8 gives Python's Latin-1 encode error.
+fn key_value() -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
+    let raw = match std.sys.Env.var_bytes("EXA_API_KEY") {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let decoded: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+    match decoded {
+        .Some(text) => {
+            let key = kit.strip(text)
+            if key.is_empty() { .None } else { .Some(key) }
+        },
+        .None => fail latin1_key_error(raw),
+    }
+}
+
+fn api_key() -> str needs { std.sys.Env } fails { kit.Fail } {
+    match key_value()? {
+        .Some(key) => key,
+        .None => fail kit.Fail { kind: "RuntimeError", message: MISSING_KEY.clone() },
+    }
+}
+
+fn json_body_error(reply: net.Reply) -> str {
+    let body = collapse_ws(reply.text)
+    if body.is_empty() {
+        return "Expected a JSON response but received an empty body (status ${reply.status})."
+    }
+    let shown = if body.char_count() > 500 { "${first_chars(body, 500)}…" } else { body }
+    "Expected a JSON response but received a non-JSON body (status ${reply.status}): $shown"
+}
+
+/// The pieces requests shows in a connection error, from the assembled URL without its userinfo.
+fn message_url(full: str) -> (str, str, str, str) {
+    let url = net.requote_uri(full)
+    let sep = url.find("://") ?? 0u64
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let rest = if sep + 3u64 <= url.len() { url[sep + 3u64..url.len()].clone() } else { "" }
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rb.len].clone()
+    let hostport = match (try authority.rsplit_once("@")) {
+        .Ok(p) => p.after.clone(),
+        .Err(_) => authority.clone(),
+    }
+    let host_raw: str = ""
+    let port_raw: str = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len - 1u64
+        host_raw = hostport[1u64..close].clone()
+        let after = hostport[close + 1u64..hostport.len].clone()
+        if after.starts_with(":") { port_raw = after[1u64..after.len].clone() }
+    } else {
+        match (try hostport.split_once(":")) {
+            .Ok(p) => { host_raw = p.before.clone(); port_raw = p.after.clone() }
+            .Err(_) => host_raw = hostport.clone(),
+        }
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let port = if port_raw.is_empty() { default_port.clone() } else {
+        let digits: [u8] = port_raw
+        let trimmed: u64 = 0u64
+        while trimmed + 1u64 < digits.len && digits[trimmed] == '0' { trimmed += 1u64 }
+        port_raw[trimmed..port_raw.len].clone()
+    }
+    let before_frag = match (try tail.split_once("#")) {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => tail.clone(),
+    }
+    let (path_part, query_part): (str, str) = match (try before_frag.split_once("?")) {
+        .Ok(p) => (p.before.clone(), p.after.clone()),
+        .Err(_) => (before_frag.clone(), "".clone()),
+    }
+    let path = if path_part.is_empty() { "/".clone() } else { path_part.clone() }
+    let target = if query_part.is_empty() { path } else { "$path?$query_part" }
+    (scheme, host, port, target)
+}
+
+fn connect_message(base: str, endpoint: str, detail: str) -> str {
+    let (scheme, host, port, target) = message_url("$base$endpoint")
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    let cause: str = if detail.contains("refused") || detail.contains("Refused") {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: [Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused\")"
+    } else if detail.contains("cannot resolve") {
+        let reason = if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }
+        "NameResolutionError(\"${kind}Connection(host='$host', port=$port): Failed to resolve '$host' ($reason)\")"
+    } else {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $detail\")"
+    }
+    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
+}
+
+/// requests' read timeout error for the 600 s client timeout.
+fn timeout_message(base: str, endpoint: str) -> str {
+    let (scheme, host, port, _target) = message_url("$base$endpoint")
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    "${kind}ConnectionPool(host='$host', port=$port): Read timed out. (read timeout=600.0)"
+}
+
+/// exa-py's ExaWarning lines for a /search response body's `warnings`, in the source's order and without repeats.
+fn body_warnings(data: kit.Value, file: str, line: u64, source: str) -> str {
+    if !(data is .Dict(_)) { return "" }
+    let raw = data.at("warnings")
+    if !(raw is .List(_)) { return "" }
+    let out = ""
+    let seen: Vec<str> = []
+    for item in raw.items() {
+        if !(item is .Dict(_)) { continue }
+        let code = item.at("code")
+        let path = item.at("path")
+        let message = item.at("message")
+        if !(code is .Str(_)) || !(path is .Str(_)) || !(message is .Str(_)) { continue }
+        let text = "[exa] POST /search ${kit.show(code)} at ${kit.show(path)}: ${kit.show(message)}"
+        if seen.contains(text) { continue }
+        seen.push(text.clone())
+        out.push("$file:$line: ExaWarning: $text\n")
+        out.push("  $source\n")
+    }
+    out
+}
+
+/// Writes warnings to stderr as Python's warnings module does, raw (terminal codes kept, no SIGPIPE death).
+/// Returns 0 when written, or the write failure's exit code.
+fn emit_warnings(s: str) -> u8 needs { std.sys.Stdio } {
+    if s.is_empty() { return 0 }
+    let code: u8 = 0
+    try { std.sys.Stdio.write_err_bytes_no_sigpipe(s)? } catch {
+        std.sys.IoError { kind, .. } => { code = kit.write_code(kind, true) },
+    }
+    code
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// The request itself: Exa's headers, the body, and the key named in `own_headers` so it goes only to the
+/// requested server.
+fn send_once(base: str, key: str, endpoint: str, payload: str) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
+    try {
+        .Ok(net.send(net.Request {
+            method: "POST".clone(),
+            url: "$base$endpoint",
+            headers: [
+                ("x-api-key", key.clone()),
+                ("User-Agent", "cli-anything".clone()),
+                ("Content-Type", "application/json".clone()),
+                ("x-exa-integration", "cli-anything".clone()),
+            ],
+            body: .Some(payload.clone()),
+            timeout_ms: 600_000,
+            own_headers: ["x-api-key".clone()],
+        })?)
+    } catch {
+        net.Error.Connect { detail } => .Err(kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) }),
+        net.Error.Timeout => .Err(kit.Fail { kind: "Timeout", message: timeout_message(base, endpoint) }),
+        net.Error.Other { detail } => .Err(kit.Fail { kind: "RequestException", message: detail }),
+    }
+}
+
+/// Whether SIGINT was already ignored when this process started (an agent or a script started it in the
+/// background): Click leaves it ignored and does not abort. Asking `signal()` for the old handler and
+/// putting it back works on Linux and macOS.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if prev == std.u64.MAX { return false }
+    if prev == std.sys.SIG_IGN { return true }
+    let _ = std.sys.ProcSys.signal(2, prev)
+    false
+}
+
+enum Emit { Ok, Aborted, Failed { code: u8 } }
+
+fn direct_write(text: str) -> Emit needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind) },
+    }
+}
+
+/// Writes stdout in chunks only when poll says it is writable, watching SIGINT so a full pipe still aborts.
+fn emit_stdout(s: str) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let text = if std.sys.Stdio.is_tty(1) { s.clone() } else { kit.strip_ansi(s) }
+    if text.is_empty() { return .Ok }
+    if sigint_ignored() { return direct_write(text) }
+    let watch = std.sys.Signals.open([.Int]) catch { _ => return direct_write(text) }
+    let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let q = match poll {
+        .None => { close_watch(move watch); return direct_write(text) },
+        .Some(p) => p,
+    }
+    let reg: bool = try {
+        std.sys.Poll.register(mut q, 1, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        std.sys.Poll.close(mut q) ?? ()
+        close_watch(move watch)
+        return direct_write(text)
+    }
+    let bs: [u8] = text
+    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
+    let at: u64 = 0u64
+    let outcome: Emit = .Ok
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while at < bs.len {
+        if (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) {
+            outcome = .Aborted
+            break
+        }
+        let writable = false
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut q, mut ready, .Some(5_000_000))?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
+            }
+            .None
+        } catch { e => .Some(e) }
+        if writable {
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            let wr: Option<std.sys.IoError> = try {
+                std.sys.Stdio.write_out_no_sigpipe(bs[at..end])?
+                .None
+            } catch { e => .Some(e) }
+            match wr {
+                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind) }; break },
+                .None => { at = end },
+            }
+        }
+    }
+    std.sys.Poll.close(mut q) ?? ()
+    close_watch(move watch)
+    outcome
+}
+
+fn finish_stdout(text: str, code: u8) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    match emit_stdout(text) {
+        .Ok => kit.Outcome.Done { code },
+        .Aborted => kit.Outcome.Done { err: "\nAborted!\n", code: 1 },
+        .Failed { code } => kit.Outcome.Done { code },
+    }
+}
+
+/// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving "Aborted!".
+/// When SIGINT was already ignored at start it is not watched, so the request runs to its answer.
+fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let payload = kit.dumps(body)
+    if sigint_ignored() { return send_once(base, key, endpoint, payload) }
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let out: Result<net.Reply, kit.Fail> = scope {
+        let done = std.sync.WaitFlag.new()
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let task = fork {
+            let reply: Result<net.Reply, kit.Fail> = send_once(base.clone(), key.clone(), endpoint.clone(), payload.clone())
+            done.notify_all()
+            reply
+        }
+        let aborted = false
+        while !done.is_set() {
+            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+            if got is .Some(_) { aborted = true; break }
+            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
+            if waited is .Some(_) { aborted = true; break }
+        }
+        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
+        if aborted { tok.cancel() }
+        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
+        done.close()
+        if aborted {
+            .Err(kit.Fail { kind: "Aborted", message: "" })
+        } else {
+            match joined {
+                .Ok(r) => r,
+                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
+            }
+        }
+    }
+    close_watch(move watch)
+    out
+}
+
+fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let reply = match send_interruptible(base, key, endpoint, body) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    if reply.status >= 400 {
+        fail kit.Fail { kind: "ValueError", message: "Request failed with status code ${reply.status}: ${reply.text}" }
+    }
+    let data = kit.loads(reply.text) catch { kit.BadJson { .. } => fail kit.Fail { kind: "ValueError", message: json_body_error(reply) } }
+    if !(data is .Dict(_)) { fail kit.Fail { kind: "AssertionError", message: "" } }
+    data
+}
+
+fn contents_map(content_mode: str, freshness: str) -> Option<kit.Value> {
+    if content_mode == "none" { return .None }
+    let d = kit.Dict.new()
+    if content_mode == "text" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    else if content_mode == "highlights" { d.set("highlights", kit.dict([("maxCharacters", kit.int(4_000))])) }
+    else if content_mode == "summary" { d.set("summary", kit.boolean(true)) }
+    if freshness == "always" { d.set("maxAgeHours", kit.int(0)) }
+    else if freshness == "never" { d.set("maxAgeHours", kit.int(-1)) }
+    .Some(kit.Value.Dict { dict: d })
+}
+
+fn api_category(slug: str) -> str {
+    match slug {
+        "research-paper" => "research paper".clone(),
+        "personal-site" => "personal site".clone(),
+        "financial-report" => "financial report".clone(),
+        _ => slug.clone(),
+    }
+}
+
+fn search_body(inv: kit.Invocation) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("query", kit.text(inv.text("query")))
+    let explicit = contents_map(inv.text("content_mode"), inv.text("freshness"))
+    match explicit {
+        .Some(c) => d.set("contents", c.clone()),
+        .None => {}
+    }
+    d.set("numResults", kit.int(inv.int("num_results")))
+    let include = inv.texts("include_domains")
+    if !include.is_empty() { d.set("includeDomains", kit.texts(include)) }
+    let exclude = inv.texts("exclude_domains")
+    if !exclude.is_empty() { d.set("excludeDomains", kit.texts(exclude)) }
+    let start = inv.text("start_date")
+    if !start.is_empty() { d.set("startPublishedDate", kit.text(start)) }
+    let end = inv.text("end_date")
+    if !end.is_empty() { d.set("endPublishedDate", kit.text(end)) }
+    d.set("type", kit.text(inv.text("search_type")))
+    let category = inv.text("category")
+    if !category.is_empty() { d.set("category", kit.text(api_category(category))) }
+    let location = inv.text("location")
+    if !location.is_empty() { d.set("userLocation", kit.text(location)) }
+    // When no contents were asked for (content none), exa-py fills in its text default at the end.
+    if explicit is .None { d.set("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])) }
+    kit.Value.Dict { dict: d }
+}
+
+fn contents_body(inv: kit.Invocation) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("urls", kit.texts(inv.texts("urls")))
+    let mode = inv.text("content_mode")
+    let freshness = inv.text("freshness")
+    if mode == "text" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    else if mode == "highlights" { d.set("highlights", kit.dict([("maxCharacters", kit.int(4_000))])) }
+    else if mode == "summary" { d.set("summary", kit.boolean(true)) }
+    if freshness == "always" { d.set("maxAgeHours", kit.int(0)) }
+    else if freshness == "never" { d.set("maxAgeHours", kit.int(-1)) }
+    // exa-py's get_contents adds the default text option when neither text nor summary was asked for.
+    if mode == "highlights" { d.set("text", kit.dict([("maxCharacters", kit.int(10_000))])) }
+    kit.Value.Dict { dict: d }
+}
+
+fn out_value(v: kit.Value, js: bool) -> str fails { kit.Fail } {
+    if js { kit.render(v, "", true) } else { pretty(v)? }
+}
+
+/// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let ok = false
+    let message = ""
+    let warnings = ""
+    let aborted = false
+    let maybe_key: Option<str> = try {
+        key_value()?
+    } catch {
+        kit.Fail { kind, message: detail } => {
+            if kind == "Aborted" { aborted = true } else { message = "Exa API error: $detail" }
+            .None
+        },
+    }
+    if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+    let trimmed = match maybe_key {
+        .Some(key) => key.clone(),
+        .None => "",
+    }
+    if !message.is_empty() {
+        // A bad key already set the message, as Python's check_connectivity reports it.
+    } else if trimmed.is_empty() {
+        message = MISSING_KEY.clone()
+    } else {
+        let base = base_url()
+        let body = kit.dict([
+            ("query", kit.text("test")),
+            ("numResults", kit.int(1)),
+            ("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])),
+        ])
+        try {
+            let raw = api(base, trimmed, "/search", body)?
+            warnings = body_warnings(raw, "cli_anything/exa/utils/exa_backend.py", 51u64, "client.search(\"test\", num_results=1)")
+            let wcode = emit_warnings(warnings.clone())
+            if wcode != 0 { return kit.Outcome.Done { code: wcode } }
+            let _ = response_to_dict(raw, false)?
+            ok = true
+            message = "API key valid — Exa reachable (note: uses 1 search credit)".clone()
+        } catch {
+            kit.Fail { kind, message: detail } => {
+                if kind == "Aborted" { aborted = true } else {
+                    message = if kind == "RuntimeError" { detail } else { "Exa API error: $detail" }
+                }
+            },
+        }
+    }
+    if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+    let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
+    finish_stdout(out_value(result, js)?, if ok { 0 } else { 1 })
+}
+
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    match inv.path {
+        "server status" => status(inv, js)?,
+        "search" => {
+            let key = api_key()?
+            let base = base_url()
+            let raw = api(base, key, "/search", search_body(inv))?
+            let warnings = body_warnings(raw, "cli_anything/exa/core/search.py", 58u64, "response = client.search(query, **kwargs)")
+            let wcode = emit_warnings(warnings)
+            if wcode != 0 { return kit.Outcome.Done { code: wcode } }
+            let data = response_to_dict(raw, false)?
+            if js { finish_stdout(out_value(data, true)?, 0) } else { plain_outcome(data) }
+        },
+        "contents" => {
+            let key = api_key()?
+            let base = base_url()
+            let raw = api(base, key, "/contents", contents_body(inv))?
+            let data = response_to_dict(raw, true)?
+            if js { finish_stdout(out_value(data, true)?, 0) } else { plain_outcome(data) }
+        },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+/// `_handle_errors` of the Python harness: RuntimeError prints its message directly, anything else says
+/// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json. A failed write there is
+/// uncaught in Python: a closed pipe leaves 1 and a full disk 120, the same code as writing to stdout.
+fn plain_error_line(e: kit.Fail) -> str {
+    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
+    "Error: $msg\n"
+}
+
+/// Plain results; a non-text field fails after the lines Python already printed.
+fn plain_outcome(data: kit.Value) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let (text, failure) = print_results(data)
+    match failure {
+        .Some(e) => {
+            match emit_stdout(text) {
+                .Aborted => kit.Outcome.Done { err: "\nAborted!\n", code: 1 },
+                .Failed { code } => kit.Outcome.Done { code },
+                .Ok => kit.Outcome.Done { err: plain_error_line(e), code: 1 },
+            }
+        },
+        .None => finish_stdout(text, 0),
+    }
+}
+
+fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if e.kind == "Aborted" { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
+    if js {
+        let line = "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n"
+        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
+        return kit.Outcome.Done { code: 1 }
+    }
+    let line = plain_error_line(e)
+    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
+    kit.Outcome.Done { code: 1 }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let result = try { run(inv, js)? } catch {
+        e => error_outcome(e, js),
+    }
+    .Ok(result)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        }
+    }
+}
