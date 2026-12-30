@@ -116,19 +116,31 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 
 ## Tests
 
-Tested at commit `4aaa46b` (code and cases; the commit after it only updates these notes):
-`heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites, `parity/cases/cc-switch.py`
-with 51 cases and 453 commands, and `io_test.py cc-switch` with 10 checks). The parity cases cover help, usage
-errors, empty/odd/old databases, masking (one character per Unicode 15 block), numbers and the 4300-digit limit,
+Tested at commit `cb88216` (code and cases; the commit after it only updates these notes):
+`heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
+`parity/cases/cc-switch.py` with 57 cases and 560 commands, and `io_test.py cc-switch` with 10 checks). The parity
+cases cover help, usage errors, empty/odd/old databases, masking of fields (one character per Unicode 15 block),
+masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, by fields when parseable and
+by lines when damaged, keeping the rest of the text and its line breaks), numbers and the 4300-digit limit,
 scientific float sums, database paths including `#?%`, symlinks, `:memory:`, `/dev/null`, environment variants
-non-UTF-8 included, Codex TOML merging (a 12 x 7 matrix comparing `tomllib` data and comment lines, plus dotted
-keys), live config files, damaged JSON/TOML/UTF-8, non-UTF-8 whole live files replaced with raw-byte `.bak`
-copies, read-only files/folders including protected folders whose merge needs a copy, links, empty HOME,
-`set-current` A -> B -> A for all six apps, one backup-rule case per app with and without hand edits (including
-untouched values), hand-written replacements keeping `.bak` copies (first free name, 0600, no overwrite or
-following of links, stderr warning, unchanged `--json`, no secrets in stderr), backup failure leaving the file
-and database untouched, unreadable live configs, two-file read-only failures leaving both gemini and codex files
-and the database unchanged, two concurrent `set-current` processes plus SIGKILL during a temp write (whole target
-and 0600 temporary files), and a scaling check for `settings list --json` (16,000 rows in about 0.07 s here,
-4,000/16,000 ratio under the threshold). Every case builds its environment from zero, with no inherited `HOME` or
-`CCSWITCH_HOME`.
+non-UTF-8 included, Codex TOML merging (a 12 x 7 matrix comparing `tomllib` data and comment lines, dotted keys,
+multi-line strings and arrays, dotted inline `model_providers` entries, and comments above replaced or deleted
+tables), a deliberately broken merge to prove the TOML verification net fires, live config files, damaged
+JSON/TOML/UTF-8, non-UTF-8 whole live files replaced with raw-byte `.bak` copies, read-only files/folders
+including protected folders whose merge needs a copy, links, empty HOME, `set-current` A -> B -> A for all six
+apps, `.env` key overrides replacing every line of the key (with `export`, quotes, spaces around `=` and trailing
+comments) and deciding the copy from all old values (read back with Python's `_parse_env_file` and a dotenv
+reader), opencode alternating saved `config` text and `settingsConfig` providers without extra copies, one
+backup-rule case per app with and without hand edits (including untouched values), hand-written replacements
+keeping `.bak` copies (first free name, 0600, no overwrite or following of links, stderr warning, unchanged
+`--json`, no secrets in stderr), backup failure leaving the file and database untouched, unreadable live configs,
+two-file read-only failures leaving both gemini and codex files and the database unchanged, two concurrent
+`set-current` processes plus SIGKILL during a temp write (whole target and 0600 temporary files), and a scaling
+check for `settings list --json` (16,000 rows in about 0.07 s here, 4,000/16,000 ratio under the threshold).
+Every case builds its environment from zero, with no inherited `HOME` or `CCSWITCH_HOME`.
+
+An out-of-parity matrix of 884 fixed pairs (26 existing shapes x 34 provider shapes, including multi-line and
+dotted/inline forms) and 1,000 random combinations compared `tomllib` data of the merged config: 820 of the 884
+fixed pairs and 637 of the 1,000 random pairs ran in Python, and every one produced equal data in Blood with no
+Blood failure; every other pair failed in both. The documented dotted-root `model_providers` combination is not
+in the matrix, as noted above.
