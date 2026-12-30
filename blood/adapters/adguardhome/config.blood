@@ -473,6 +473,48 @@ fn follow_stat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     st
 }
 
+/// Rewrites a regular file in place without ever truncating its old bytes first: with an exclusive lock, grows it to
+/// the new length with spaces, writes the new body padded with spaces in one call from the start, then truncates to
+/// the new length. Any cut before the write leaves the old JSON plus trailing spaces, and any cut after it leaves the
+/// new JSON plus trailing spaces until the truncate.
+fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let fd = std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let old_len = std.sys.Fs.size(fd) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let body_bytes = bytes_from_str(body)
+    let new_len = body_bytes.view_of().len
+    if new_len > old_len {
+        let grow = new_len - old_len
+        let pad = std.bytes.Bytes.with_capacity(grow)
+        let i: u64 = 0
+        while i < grow { pad.push_byte(32u8); i += 1 }
+        let wrote = true
+        let fail_kind: std.sys.IoKind = .Other { code: 28 }
+        try {
+            let n = std.sys.Fs.write_at(fd, old_len, pad.view_of())?
+            if n != grow { wrote = false }
+        } catch { e => { wrote = false; fail_kind = e.kind } }
+        if !wrote {
+            let _ = try std.sys.Fs.truncate(fd, old_len)
+            fail kit.os_fail(std.sys.io(fail_kind, shown))
+        }
+    }
+    let total = if new_len > old_len { new_len } else { old_len }
+    let padded = std.bytes.Bytes.with_capacity(total)
+    padded.push_bytes(body_bytes.view_of())
+    while padded.len() < total { padded.push_byte(32u8) }
+    std.os.Fd.lseek(fd, 0, 0) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let data = padded.view_of()
+    let n = std.os.Libc.write(raw_fd, data) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+    if n < 0 || n.to_u64() != data.len { fail kit.os_fail(std.sys.io(.Other { code: 5 }, shown)) }
+    if new_len < total {
+        std.sys.Fs.truncate(fd, new_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    }
+}
+
 fn write_in_place(raw: [u8], shown: str, body: str, truncate: bool) needs { std.sys.Fs } fails { kit.Fail } {
     let os = std.path.OsPath.from_bytes(raw)
     let fd = if truncate {
@@ -627,11 +669,11 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
                 if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
                 return
             }
-            write_in_place(raw, shown, body, true)?
+            rewrite_in_place(raw, shown, body)?
             if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
             return
         }
-        write_in_place(raw, shown, body, true)?
+        rewrite_in_place(raw, shown, body)?
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return
     }
@@ -640,7 +682,7 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         let probe = std.path.OsPath.from_bytes(raw)
         let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
-        write_in_place(raw, shown, body, true)?
+        rewrite_in_place(raw, shown, body)?
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return
     }

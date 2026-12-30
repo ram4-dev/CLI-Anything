@@ -1053,6 +1053,345 @@ if sys.platform.startswith("linux"):
         ("sh", shlex.quote(sys.executable) + " trace-save.py"),
     ]))
 
+REWRITE_DISK_SRC = r"""import json, os, resource, signal, subprocess
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+OLD = {"old": True}
+def save(args, pre=None):
+    return subprocess.run([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, timeout=20)
+def limit():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+def meta(path):
+    st = os.stat(path)
+    return {"uid": st.st_uid, "gid": st.st_gid, "mode": format(st.st_mode & 0o7777, "o"), "nlink": st.st_nlink, "content": Path(path).read_text()}
+def no_temps(d):
+    return sorted(x.name for x in Path(d).iterdir() if "blood-tmp" in x.name)
+res = {}
+d = WORK / "hardfull"; d.mkdir()
+a = d / "a.json"; b = d / "b.json"
+a.write_text(json.dumps(OLD)); os.link(a, b); os.chmod(a, 0o664)
+p = save(["--config", str(a), "--host", "new", "config", "save"], pre=limit)
+res["hard_disk"] = {"rc": p.returncode, "before": meta(a), "after": meta(a), "b": meta(b), "temps": no_temps(d)}
+d2 = WORK / "procfull"; d2.mkdir()
+a2 = d2 / "cfg.json"
+a2.write_text(json.dumps(OLD)); os.chmod(a2, 0o640)
+before2 = meta(a2)
+os.chmod(d2, 0o555)
+try:
+    p2 = save(["--config", str(a2), "--host", "new", "config", "save"], pre=limit)
+    res["folder_disk"] = {"rc": p2.returncode, "before": before2, "after": meta(a2), "temps": no_temps(d2)}
+finally:
+    os.chmod(d2, 0o755)
+Path("rewrite-disk.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save in place keeps the original when the disk is full", [
+    ("write", "rewrite-disk.py", REWRITE_DISK_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " rewrite-disk.py"),
+]))
+def rewrite_disk_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/rewrite-disk.json"])
+        br = json.loads(bf["<WORK>/rewrite-disk.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    old = json.dumps({"old": True})
+    for key in ("hard_disk", "folder_disk"):
+        b = br.get(key)
+        if not b: return False
+        before, after = b["before"], b["after"]
+        if b["rc"] == 0 or after["content"] != old: return False
+        if (after["uid"], after["gid"], after["mode"], after["nlink"]) != (before["uid"], before["gid"], before["mode"], before["nlink"]): return False
+        if b["temps"]: return False
+        if key == "hard_disk" and b["b"] != b["after"]: return False
+        p = pr.get(key)
+        if not p or p["rc"] == 0: return False
+        if p["after"]["content"] == old: return False
+    return True
+RACE_SAVE_SRC = r"""import json, os, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+OLD = {"old": True}
+def body(host, pw):
+    return {"host": host, "port": 3000, "username": "", "password": pw, "https": False}
+A = body("hostA", "A" * 60000)
+B = body("hostB", "B" * 1000)
+iters = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+bad = []
+d = WORK / "race"; d.mkdir()
+a = d / "a.json"; b = d / "b.json"
+for i in range(iters):
+    for x in (a, b):
+        if x.exists() or x.is_symlink(): x.unlink()
+    a.write_text(json.dumps(OLD)); os.link(a, b); os.chmod(a, 0o660)
+    st0 = os.stat(a)
+    args = [["--config", str(a), "--host", "hostA", "--password", A["password"], "config", "save"],
+            ["--config", str(a), "--host", "hostB", "--password", B["password"], "config", "save"]]
+    ps = [subprocess.Popen([RUN, *ar], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for ar in args]
+    out = [p.communicate(timeout=20) for p in ps]
+    rcs = [p.returncode for p in ps]
+    ca, cb = a.read_text(), b.read_text()
+    why = []
+    if rcs != [0, 0]: why.append("rc=" + repr(rcs))
+    if ca != cb: why.append("links differ")
+    try:
+        val = json.loads(ca)
+        if val not in (A, B): why.append("mixed config")
+    except ValueError:
+        why.append("invalid json")
+    st = os.stat(a)
+    if (st.st_uid, st.st_gid, st.st_mode & 0o7777, st.st_nlink) != (st0.st_uid, st0.st_gid, 0o660, 2): why.append("meta")
+    extra = sorted(x.name for x in d.iterdir() if x.name not in ("a.json", "b.json"))
+    if extra: why.append("extra=" + ",".join(extra))
+    if why: bad.append({"i": i, "why": why})
+res = {"iters": iters, "bad": len(bad), "first": bad[:3], "uid": st0.st_uid, "gid": st0.st_gid}
+Path("race.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save from two processes on a hard link leaves one whole config", [
+    ("write", "race-save.py", RACE_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " race-save.py 60"),
+]))
+def race_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/race.json"])
+        br = json.loads(bf["<WORK>/race.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if br.get("iters") != 60 or br.get("bad") != 0: return False
+    if pr.get("iters") != 60: return False
+    if pr.get("bad", 0) > 60: return False
+    return True
+LOCK_SAVE_SRC = r"""import fcntl, json, os, subprocess, sys, time
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+OLD = {"old": True}
+d = WORK / "lock"; d.mkdir()
+a = d / "a.json"; b = d / "b.json"
+a.write_text(json.dumps(OLD)); os.link(a, b); os.chmod(a, 0o664)
+st0 = os.stat(a)
+holder = open(a, "r+")
+fcntl.flock(holder, fcntl.LOCK_EX)
+p = subprocess.Popen([RUN, "--config", str(a), "--host", "new", "config", "save"], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+time.sleep(0.5)
+alive = p.poll() is None
+mid = a.read_text()
+fcntl.flock(holder, fcntl.LOCK_UN)
+holder.close()
+out, err = p.communicate(timeout=10)
+st = os.stat(a)
+res = {"alive_while_locked": alive, "mid": mid, "rc": p.returncode, "out": out.decode(), "err": err.decode(),
+       "after": a.read_text(), "b": b.read_text(), "uid": st.st_uid, "gid": st.st_gid,
+       "mode": format(st.st_mode & 0o7777, "o"), "nlink": st.st_nlink,
+       "before_meta": [st0.st_uid, st0.st_gid, format(st0.st_mode & 0o7777, "o"), st0.st_nlink],
+       "temps": sorted(x.name for x in d.iterdir() if x.name not in ("a.json", "b.json"))}
+Path("lock.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save waits for the flock on a hard link", [
+    ("write", "lock-save.py", LOCK_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " lock-save.py"),
+]))
+def lock_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/lock.json"])
+        br = json.loads(bf["<WORK>/lock.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if not br.get("alive_while_locked"): return False
+    if br.get("mid") != json.dumps({"old": True}): return False
+    if br.get("rc") != 0 or br.get("after") != br.get("b"): return False
+    if not br.get("after") or br.get("after") == json.dumps({"old": True}): return False
+    if [br["uid"], br["gid"], br["mode"], br["nlink"]] != br.get("before_meta"): return False
+    if br.get("temps"): return False
+    if not pr or not pr.get("after") or pr.get("after") == json.dumps({"old": True}): return False
+    return True
+
+KILL_SWEEP_SRC = r"""import ctypes, json, os, signal, subprocess, sys, time
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+ARCH = os.uname().machine
+if ARCH == "x86_64":
+    NR = {"write": 1, "pwrite": 18, "writev": 20, "ftruncate": 77, "flock": 73, "fsync": 74, "fchmod": 91, "fchown": 93, "rename": 82, "renameat": 264, "renameat2": 316, "openat": 257}
+elif ARCH in ("aarch64", "arm64"):
+    NR = {"write": 64, "pwrite": 68, "writev": 66, "ftruncate": 46, "flock": 32, "fsync": 82, "fchmod": 52, "fchown": 55, "renameat": 38, "renameat2": 276, "openat": 56}
+else:
+    NR = {}
+NAMES = {v: k for k, v in NR.items()}
+class SyscallInfo(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_uint8), ("pad", ctypes.c_uint8 * 3), ("arch", ctypes.c_uint32),
+                ("ip", ctypes.c_uint64), ("sp", ctypes.c_uint64), ("nr", ctypes.c_uint64),
+                ("args", ctypes.c_uint64 * 6), ("ret", ctypes.c_int64)]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+TRACEME, CONT, SYSCALL, SETOPTIONS, GETINFO = 0, 7, 24, 0x4200, 0x420e
+def read_cstr(pid, addr, n=512):
+    try:
+        fd = os.open("/proc/%d/mem" % pid, os.O_RDONLY)
+        try: data = os.pread(fd, n, addr)
+        finally: os.close(fd)
+        return data.split(bytes([0]), 1)[0].decode("utf8", "replace")
+    except OSError:
+        return ""
+def rel(p):
+    if not os.path.isabs(p): p = os.path.join(str(WORK), p)
+    try: return str(Path(p).resolve().relative_to(WORK.resolve()))
+    except Exception: return p
+def relevant_path(p):
+    r = rel(p)
+    return not r.startswith("/") and ("blood-tmp" in r or r.endswith((".json", ".fifo")))
+def event_of(pid, info):
+    name = NAMES.get(int(info.nr))
+    if not name: return None
+    a = info.args
+    if name in ("write", "pwrite", "writev", "ftruncate", "flock", "fsync", "fchmod", "fchown"):
+        try: path = os.readlink("/proc/%d/fd/%d" % (pid, int(a[0])))
+        except OSError: return None
+        if not relevant_path(path): return None
+        return {"name": name, "path": rel(path)}
+    if name == "openat":
+        path = read_cstr(pid, int(a[1]))
+        if not path or not relevant_path(path): return None
+        return {"name": name, "path": rel(path), "flags": int(a[2]), "mode": int(a[3]) & 0o7777}
+    if name in ("rename", "renameat", "renameat2"):
+        if name == "rename": x, y = read_cstr(pid, int(a[0])), read_cstr(pid, int(a[1]))
+        else: x, y = read_cstr(pid, int(a[1])), read_cstr(pid, int(a[3]))
+        if not (x or y) or not (relevant_path(x) or relevant_path(y)): return None
+        return {"name": name, "path": rel(x) + " -> " + rel(y)}
+    return None
+def run_trace(args, kill_at=None):
+    def pre():
+        if libc.ptrace(TRACEME, 0, None, None) != 0: os._exit(126)
+    p = subprocess.Popen([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, start_new_session=True)
+    os.waitpid(p.pid, 0)
+    libc.ptrace(SETOPTIONS, p.pid, None, ctypes.c_void_p(1))
+    events = []
+    killed = False
+    rel_n = 0
+    prev_rel = -1
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if libc.ptrace(SYSCALL, p.pid, None, None) != 0: break
+        wpid, st = os.waitpid(p.pid, 0)
+        if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
+        if os.WIFSTOPPED(st):
+            info = SyscallInfo()
+            n = libc.ptrace(GETINFO, p.pid, ctypes.c_void_p(ctypes.sizeof(info)), ctypes.byref(info))
+            if n < 0: continue
+            if info.op == 1:
+                ev = event_of(p.pid, info)
+                if ev is not None:
+                    if kill_at is None: events.append(ev)
+                    prev_rel = rel_n
+                    rel_n += 1
+                else:
+                    prev_rel = -1
+            elif info.op == 2:
+                if kill_at is not None and prev_rel == kill_at:
+                    os.kill(p.pid, signal.SIGKILL)
+                    libc.ptrace(CONT, p.pid, None, None)
+                    try: os.waitpid(p.pid, 0)
+                    except ChildProcessError: pass
+                    killed = True
+                    break
+                prev_rel = -1
+    if not killed:
+        try: os.kill(p.pid, signal.SIGKILL)
+        except OSError: pass
+        try: libc.ptrace(CONT, p.pid, None, None)
+        except Exception: pass
+        try: os.waitpid(p.pid, 0)
+        except (ChildProcessError, OSError): pass
+    try: p.stdout.read(); p.stderr.read()
+    except Exception: pass
+    p.stdout.close(); p.stderr.close()
+    return killed, events
+def meta(path):
+    st = os.stat(path)
+    return (st.st_uid, st.st_gid, format(st.st_mode & 0o7777, "o"), st.st_nlink)
+def sweep(label, target, links, old_obj, d):
+    res = []
+    old_text = json.dumps(old_obj)
+    expected = {"host": "new", "port": 3000, "username": "", "password": "", "https": False}
+    target.write_text(old_text)
+    for x in links: os.chmod(x, 0o664)
+    for x in list(d.iterdir()):
+        if x.name not in [y.name for y in links] + [target.name]: x.unlink()
+    killed, events = run_trace(["--config", str(target), "--host", "new", "config", "save"])
+    target.write_text(old_text); os.chmod(target, 0o664)
+    for x in list(d.iterdir()):
+        if "blood-tmp" in x.name: x.unlink()
+    before = meta(target)
+    link_names = [y.name for y in links]
+    for idx in range(len(events)):
+        target.write_text(old_text); os.chmod(target, 0o664)
+        for x in list(d.iterdir()):
+            if "blood-tmp" in x.name: x.unlink()
+        k, _ = run_trace(["--config", str(target), "--host", "new", "config", "save"], kill_at=idx)
+        content = target.read_text()
+        why = []
+        if not k: why.append("not killed")
+        try:
+            val = json.loads(content)
+            if val not in (old_obj, expected): why.append("wrong json")
+        except ValueError:
+            why.append("invalid json")
+        if meta(target) != before: why.append("meta")
+        for l in links:
+            if l.read_text() != content: why.append("link differs")
+        extra = sorted(x.name for x in d.iterdir() if x.name not in link_names)
+        if extra: why.append("extra=" + ",".join(extra))
+        res.append({"i": idx, "name": events[idx]["name"], "path": events[idx]["path"], "why": ",".join(why)})
+    return res
+out = {}
+d = WORK / "hsmall"; d.mkdir()
+a = d / "hard1.json"; b = d / "hard2.json"
+a.write_text(json.dumps({"old": True})); os.link(a, b)
+out["hard_grow"] = sweep("hard_grow", a, [a, b], {"old": True}, d)
+d = WORK / "hbig"; d.mkdir()
+a = d / "hard1.json"; b = d / "hard2.json"
+big = {"old": "x" * 500}
+a.write_text(json.dumps(big)); os.link(a, b)
+out["hard_shrink"] = sweep("hard_shrink", a, [a, b], big, d)
+for tag, old_obj in (("folder_grow", {"old": True}), ("folder_shrink", {"old": "y" * 500})):
+    d = WORK / tag; d.mkdir()
+    a = d / "cfg.json"
+    a.write_text(json.dumps(old_obj)); os.chmod(a, 0o640)
+    os.chmod(d, 0o555)
+    try:
+        out[tag] = sweep(tag, a, [a], old_obj, d)
+    finally:
+        os.chmod(d, 0o755)
+Path("kill-sweep.json").write_text(json.dumps(out, indent=2, sort_keys=True))
+"""
+if sys.platform.startswith("linux"):
+    CASES.append(("config save in place never leaves half a config when killed at any step", [
+        ("write", "kill-sweep.py", KILL_SWEEP_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " kill-sweep.py"),
+    ]))
+def kill_sweep_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/kill-sweep.json"])
+        br = json.loads(bf["<WORK>/kill-sweep.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    for key in ("hard_grow", "hard_shrink", "folder_grow", "folder_shrink"):
+        rows = br.get(key)
+        if not rows or len(rows) < 3: return False
+        if any(r.get("why") for r in rows): return False
+        names = {r.get("name") for r in rows}
+        if "write" not in names: return False
+        if key.endswith("shrink") and "ftruncate" not in names: return False
+        if not pr.get(key): return False
+    return True
+
 ATOMIC_SAVE_SRC = r"""import ctypes, json, os, resource, signal, subprocess, sys
 from pathlib import Path
 RUN = __RUN__
@@ -1377,6 +1716,11 @@ ACCEPTED = {
     "credentials in --host stay out of outputs and errors": ("Credentials embedded in --host are left out of the port's output and errors", credentials_hidden),
     "http request timeout waiting for headers": ("The port reports an http header timeout inside the Cannot connect message with the HTTPConnectionPool detail", http_headers_timeout),
     "config save creates the temporary 0600 and sets its owner before mode": ("The port replaces the config atomically and restores the owner and group before the mode on the temporary file", trace_save_check),
+    "config save in place keeps the original when the disk is full": ("The port rewrites a hard link or a protected folder in place without truncating, so a failed write keeps the original; Python truncates first and loses it", rewrite_disk_check),
+    "config save from two processes on a hard link leaves one whole config": ("The port serializes in-place saves with a lock and writes whole; Python can interleave writes on the shared inode", race_save_check),
+    "config save waits for the flock on a hard link": ("The port locks an in-place save with flock; Python writes without waiting for another holder of the lock", lock_save_check),
+
+    "config save in place never leaves half a config when killed at any step": ("The port grows with spaces, writes once and truncates last under a lock, so a kill at any syscall leaves the old or new JSON; Python truncates first", kill_sweep_check),
 }
 
 IO = {
