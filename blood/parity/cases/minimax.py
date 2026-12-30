@@ -393,6 +393,66 @@ def int_range_message(python, blood):
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     return pa == ba == ["tts", "-t", "x", "--pitch", "1.5"] and pc == bc == 2 and po == bo == "" and pe.endswith("'1.5' is not a valid integer range.\n") and be == pe.replace("integer range.", "integer.")
 
+HOME_MSG = "HOME is not set, empty or not valid UTF-8; cannot locate the MiniMax config and session files"
+
+def _home_fail_log(args):
+    if "config" in args:
+        return ("", f"CRASH RuntimeError: {HOME_MSG}\n", 1)
+    if "--json" in args:
+        return (json.dumps({"error": HOME_MSG, "type": "RuntimeError"}) + "\n", "", 1)
+    return ("", f"Error: {HOME_MSG}\n", 1)
+
+def _home_case_empty(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    stream_err = f"Error: MiniMax streaming error: 500 Server Error: Internal Server Error for url: {BASE}/chat/completions\n"
+    want_py = [
+        (["config", "path"], 0, "Config file: /.config/cli-anything-minimax/config.json\npath: /.config/cli-anything-minimax/config.json\n", ""),
+        (["--json", "config", "path"], 0, '{\n  "path": "/.config/cli-anything-minimax/config.json"\n}\n', ""),
+        (["session", "status"], 0, "Session status\nmessage_count: 0\nhistory_count: 0\nmodified: False\nsession_file: /.cli-anything-minimax/session.json\n", ""),
+        (["--json", "session", "status"], 0, '{\n  "message_count": 0,\n  "history_count": 0,\n  "modified": false,\n  "session_file": "/.cli-anything-minimax/session.json"\n}\n', ""),
+        (["chat", "-p", "notify-error:<WORK>/chat-sent"], 1, "", "Error: MiniMax API error: falla\n"),
+        (["stream", "-p", "notify-error:<WORK>/stream-sent"], 1, "", stream_err),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = _home_fail_log(exp[0])
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    return pf == {"<WORK>/chat-sent": "request", "<WORK>/stream-sent": "request"} and bf == {}
+
+def _home_case_not_utf8(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    stream_err = f"Error: MiniMax streaming error: 500 Server Error: Internal Server Error for url: {BASE}/chat/completions\n"
+    want_py = [
+        (["config", "path"], 1, "", "CRASH UnicodeEncodeError: 'utf-8' codec can't encode character '\\udce9' in position 16: surrogates not allowed\n"),
+        (["--json", "config", "path"], 0, '{\n  "path": "caf\\udce9/.config/cli-anything-minimax/config.json"\n}\n', ""),
+        (["session", "status"], 1, "Session status\nmessage_count: 0\nhistory_count: 0\nmodified: False\n",
+         "Error: 'utf-8' codec can't encode character '\\udce9' in position 17: surrogates not allowed\n"),
+        (["--json", "session", "status"], 0, '{\n  "message_count": 0,\n  "history_count": 0,\n  "modified": false,\n  "session_file": "caf\\udce9/.cli-anything-minimax/session.json"\n}\n', ""),
+        (["chat", "-p", "notify-error:<WORK>/chat-sent"], 1, "", "Error: MiniMax API error: falla\n"),
+        (["stream", "-p", "notify-error:<WORK>/stream-sent"], 1, "", stream_err),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = _home_fail_log(exp[0])
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    return pf == {"<WORK>/chat-sent": "request", "<WORK>/stream-sent": "request"} and bf == {}
+
+def home_empty(python, blood):
+    return _home_case_empty(python, blood)
+
+def home_not_utf8(python, blood):
+    return _home_case_not_utf8(python, blood)
+
 def interactive_exact(python, blood):
     """The not-ported REPL difference, with each side's exact output pinned."""
     if not interactive_not_ported("cli-anything-minimax")(python, blood):
@@ -476,6 +536,9 @@ CASES = [
     ("session work", [setenv(), ["chat", "-p", "uno"], ["chat", "-p", "dos"], *both("session", "status"),
         *both("session", "history"), *both("session", "history", "--limit", "1"), *both("session", "history", "--limit", "0"),
         *both("session", "history", "-n", "-1"), *both("session", "history", "--limit", "99"),
+        *both("session", "history", "--limit", "-9223372036854775808"),
+        *both("session", "history", "--limit", "-99999999999999999999"),
+        *both("session", "history", "--limit", "9223372036854775807"),
         *both("session", "clear"), *both("session", "status"), *both("session", "history"), ["chat", "-p", "tres"]]),
     ("stream", [setenv(), ["stream", "-p", "hola"], ["--json", "stream", "-p", "hola"],
         ["stream", "-p", "hola", "--model", "M2", "--temperature", "0.5", "--max-tokens", "4"],
@@ -607,6 +670,16 @@ CASES = [
         ("sh", f'"{sys.executable}" -c \'import os, pathlib; p = pathlib.Path(os.environ["HOME"]) / ".config/cli-anything-minimax/config.json"; pathlib.Path("mode.txt").write_text(oct(p.stat().st_mode & 0o777))\'')]),
     ("invalid utf-8 from server", [setenv(), *both("chat", "-p", "bad-utf8-body"), *both("chat", "-p", "bad-utf8-text"),
         *both("stream", "-p", "bad-utf8")]),
+    ("home empty", [setenv(), ("env", {"HOME": ""}),
+        ["config", "path"], ["--json", "config", "path"],
+        ["session", "status"], ["--json", "session", "status"],
+        ["chat", "-p", "notify-error:{WORK}/chat-sent"],
+        ["stream", "-p", "notify-error:{WORK}/stream-sent"]]),
+    ("home not utf-8", [setenv(), ("env", {"HOME": "caf\udce9"}),
+        ["config", "path"], ["--json", "config", "path"],
+        ["session", "status"], ["--json", "session", "status"],
+        ["chat", "-p", "notify-error:{WORK}/chat-sent"],
+        ["stream", "-p", "notify-error:{WORK}/stream-sent"]]),
     ("interactive", [[], ["repl"]]),
     ("--describe", [["--describe"]]),
 ]
@@ -674,6 +747,8 @@ ACCEPTED = {
     "session write-only file": ("Blood refuses a write-only session before sending a request and leaves it untouched", session_writeonly_file),
     "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
+    "home empty": ("Blood refuses an empty HOME before any request instead of using /", home_empty),
+    "home not utf-8": ("Blood refuses a non-UTF-8 HOME before any request instead of using /", home_not_utf8),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_exact),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),
     "IntRange float message": ("Click 8.3 says 'integer range' for a float given to an IntRange; kit's Click says 'integer'", int_range_message),

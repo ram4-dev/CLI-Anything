@@ -1,16 +1,29 @@
 /// Session and config files, with Python's error handling and paths.
 namespace minimax
 
-fn home_dir() -> str needs { std.sys.Env } {
-    let h = std.sys.Env.var("HOME") ?? ""
+/// The account folder: HOME must be set, non-empty and valid UTF-8; std offers no account lookup without FFI, so a
+/// bad HOME is refused before any path, request or file is made instead of falling back to "/".
+fn home_dir() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let raw: Vec<u8> = match std.sys.Env.var_bytes("HOME") {
+        .Some(b) => b.into_vec(),
+        .None => fail kit.runtime_error("HOME is not set, empty or not valid UTF-8; cannot locate the MiniMax config and session files"),
+    }
+    if raw.is_empty() {
+        fail kit.runtime_error("HOME is not set, empty or not valid UTF-8; cannot locate the MiniMax config and session files")
+    }
+    let valid: Option<str> = try std.text.from_utf8_slice(raw)
+    let h = match valid {
+        .Some(v) => v,
+        .None => fail kit.runtime_error("HOME is not set, empty or not valid UTF-8; cannot locate the MiniMax config and session files"),
+    }
     let end = h.len()
     while end > 1 && h.byte(end - 1) == '/' { end -= 1 }
     h[0..end].clone()
 }
 
-fn config_dir() -> str needs { std.sys.Env } { "${home_dir()}/.config/cli-anything-minimax" }
-fn config_path() -> str needs { std.sys.Env } { "${config_dir()}/config.json" }
-fn session_path() -> str needs { std.sys.Env } { "${home_dir()}/.cli-anything-minimax/session.json" }
+fn config_dir() -> str needs { std.sys.Env } fails { kit.Fail } { let h = home_dir()?; "${h}/.config/cli-anything-minimax" }
+fn config_path() -> str needs { std.sys.Env } fails { kit.Fail } { let d = config_dir()?; "${d}/config.json" }
+fn session_path() -> str needs { std.sys.Env } fails { kit.Fail } { let h = home_dir()?; "${h}/.cli-anything-minimax/session.json" }
 
 fn empty_session() -> kit.Value {
     kit.dict([("messages", kit.list([])), ("history", kit.list([]))])
@@ -19,7 +32,7 @@ fn empty_session() -> kit.Value {
 /// ChatSession.__init__: a missing session file is an empty one, but an existing file that can't be read or parsed
 /// is refused with an error naming it so it is never overwritten. Invalid UTF-8 keeps the harness's own error.
 fn load_session() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = session_path()
+    let path = session_path()?
     if !kit.exists(path) { return empty_session() }
     let text = kit.read_text(path) catch { f => {
         if f.kind == "UnicodeDecodeError" { fail f }
@@ -35,7 +48,8 @@ fn load_session() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fai
 fn save_session(messages: kit.Value, history: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let data = kit.dict([("messages", messages.clone()), ("history", history.clone())])
     let body = kit.dumps(data, .{ indent: 2 })
-    kit.save_project(session_path(), body) catch { e => fail kit.os_fail(e) }
+    let path = session_path()?
+    kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
 }
 
 /// `self.messages.append(item)`: fails with Python's AttributeError on a value that has no append.
@@ -47,7 +61,7 @@ fn session_append(mut messages: kit.Value, move item: kit.Value) fails { kit.Fai
 /// load_config: a missing file is `{}`; an existing file that can't be read or parsed is refused with an error naming
 /// it, so it is never overwritten. Invalid UTF-8 keeps the harness's own error.
 fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = config_path()
+    let path = config_path()?
     if !kit.exists(path) { return kit.dict([]) }
     let text = kit.read_text(path) catch { f => {
         if f.kind == "UnicodeDecodeError" { fail f }
@@ -58,10 +72,11 @@ fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail
 
 /// save_config: makes the folder, writes `indent=2` JSON and restricts the file to the owner (`0600`).
 fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    kit.make_dirs(config_dir()) catch { e => fail kit.os_fail(e) }
+    let dir = config_dir()?
+    kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
+    let path = config_path()?
     let body = kit.dumps(cfg, .{ indent: 2 })
-    kit.save_project(config_path(), body) catch { e => fail kit.os_fail(e) }
-    let path = config_path()
+    kit.save_project(path.clone(), body) catch { e => fail kit.os_fail(e) }
     let fd = std.sys.Fs.open(path, .ReadWrite) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) }
     std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) } }
     std.sys.Fs.close_quiet(move fd)

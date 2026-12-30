@@ -112,7 +112,7 @@ fn session_status_data(session: kit.Value) -> kit.Value needs { std.sys.Fs, std.
         ("message_count", kit.int(mc.to_i64())),
         ("history_count", kit.int(hc.to_i64())),
         ("modified", kit.boolean(false)),
-        ("session_file", kit.text(session_path())),
+        ("session_file", kit.text(session_path()?)),
     ])
 }
 
@@ -140,6 +140,17 @@ fn mask_config_value(v: kit.Value) -> kit.Value fails { kit.Fail } {
         fail kit.type_error("can only concatenate str (not \"${kit.type_name(v)}\" to str)")
     }
     v.clone()
+}
+
+/// Python's start index of `items[-limit:]` without negating the most negative i64.
+fn slice_start(limit: i64, len: i64) -> u64 {
+    if limit > 0 {
+        if limit >= len { return 0u64 }
+        return (len - limit).to_u64()
+    }
+    if limit == 0 { return 0u64 }
+    if limit <= -len { return len.to_u64() }
+    (-limit).to_u64()
 }
 
 fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, kit.Exit, std.sys.IoError } {
@@ -278,18 +289,16 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             let limit = inv.int("limit")
             let sliced: kit.Value = if history is .List(items) {
                 let len = items.len().to_i64()
-                let start = -limit
-                let s = if start < 0 { if start + len < 0 { 0 } else { start + len } } else if start > len { len } else { start }
+                let s = slice_start(limit, len)
                 let kept: Vec<kit.Value> = []
-                for i in s.to_u64()..items.len() { kept.push(items[i].clone()) }
+                for i in s..items.len() { kept.push(items[i].clone()) }
                 kit.list(move kept)
             } else if history is .Str(text) {
-                let start = -limit
                 let total = text.char_count().to_i64()
-                let s = if start < 0 { if start + total < 0 { 0 } else { start + total } } else if start > total { total } else { start }
+                let s = slice_start(limit, total)
                 let all = kit.each(history)?
                 let kept: Vec<str> = []
-                for i in s.to_u64()..all.len() { kept.push(all[i].as_text()) }
+                for i in s..all.len() { kept.push(all[i].as_text()) }
                 kit.text(std.text.join(kept, ""))
             } else {
                 fail kit.type_error("'${kit.type_name(history)}' object is not subscriptable")
@@ -350,7 +359,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             }
         },
         "config path" => {
-            let path = config_path()
+            let path = config_path()?
             kit.render(kit.dict([("path", kit.text(path))]), "Config file: $path", js)
         },
         _ => fail kit.no_repl(inv.prog),

@@ -1,0 +1,27 @@
+namespace minimax
+
+test "history slice start handles extreme limits without overflow" {
+    assert slice_start(std.i64.MIN, 0) == 0u64
+    assert slice_start(std.i64.MIN, 3) == 3u64
+    assert slice_start(std.i64.MAX, 3) == 0u64
+    assert slice_start(-5, 3) == 3u64
+    assert slice_start(-3, 3) == 3u64
+    assert slice_start(-2, 3) == 2u64
+    assert slice_start(0, 3) == 0u64
+    assert slice_start(2, 3) == 1u64
+    assert slice_start(3, 3) == 0u64
+    assert slice_start(4, 3) == 0u64
+}
+
+test "home_dir refuses a missing, empty or non-UTF-8 HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HOME")
+        assert try { let _ = home_dir()?; false } catch { _ => true }
+        std.sys.Env.Test.set("HOME", "")
+        assert try { let _ = home_dir()?; false } catch { _ => true }
+        std.sys.Env.Test.set_bytes("HOME", [0xffu8]) catch { _ => assert false }
+        assert try { let _ = home_dir()?; false } catch { _ => true }
+        std.sys.Env.Test.set("HOME", "/tmp/x/")
+        assert home_dir()? == "/tmp/x"
+    }
+}

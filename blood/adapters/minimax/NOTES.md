@@ -4,6 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
+| `HOME` unset, empty or not UTF-8 | uses the account folder when `HOME` is unset, and `/` when it is empty or not UTF-8 | refuses before any request or path with a clear error (std offers no account folder lookup without FFI); never uses `/` |
 | an existing `config.json` or `session.json` that can't be read or parsed | — | refuses with a clear error naming the file, before any request or save, and leaves it untouched |
 | `tts --output` pointing to an existing regular file or symlink (also a dangling link) | — | refuses with `Output file already exists: <path>` (exit 1, also `--json`) and leaves the file, link and target untouched |
 | `tts --output` pointing to an existing read-only file | uncaught `PermissionError` traceback | the same refusal as an existing file, with no traceback |
