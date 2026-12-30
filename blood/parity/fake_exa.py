@@ -145,6 +145,9 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.redirect(302 if special.startswith("hop302:") else 307, special[7:])
         if special in ("same302", "same307"):
             return self.redirect(302 if special == "same302" else 307, "/keyecho")
+        if isinstance(special, str) and special.startswith("big:"):
+            open(special[4:], "w").write("1")
+            return self.reply(200, {"results": [{"title": "Big", "url": "https://big", "text": "x" * 200000}]})
         if isinstance(special, str) and special.startswith("delay:"):
             open(special[6:], "w").write("1")
             time.sleep(1.0)

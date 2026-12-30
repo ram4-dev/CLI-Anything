@@ -74,6 +74,27 @@ for name, args, extra in cases:
     text += f"---{name} rc={p.returncode}\n" + p.stdout.decode("utf8", "replace")
 open("order.txt", "w").write(text)
 '''.replace("__RUN__", repr(str(RUN)))
+FULLPIPE = r'''import os, signal, subprocess, sys, time
+from pathlib import Path
+marker = Path("arrived").resolve()
+try: marker.unlink()
+except FileNotFoundError: pass
+proc = subprocess.Popen([__RUN__, "--json", "search", "big:" + str(marker)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+deadline = time.time() + 15
+while not marker.exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(1.0)
+t0 = time.time()
+os.kill(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+    dt = time.time() - t0
+except subprocess.TimeoutExpired:
+    proc.kill()
+    out, err = proc.communicate()
+    dt = None
+Path("fullpipe.txt").write_text(f"rc={proc.returncode}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\nnonempty={bool(out)}\n")
+'''.replace("__RUN__", repr(str(RUN)))
 ENV = {"EXA_API_KEY": "testkey", "EXA_BASE_URL": BASE}
 MASKS = [(r"(?m)^.*?(?=cli_anything/exa/(?:core/search\.py:58|utils/exa_backend\.py:51): ExaWarning: )", "")]
 both = lambda *a: [list(a), ["--json", *a]]
@@ -170,6 +191,10 @@ CASES = [
     ("ctrl-c already ignored at start does not abort", [
         ("write", "ctrl.py", CTRL),
         ("sh", f'"{sys.executable}" ctrl.py ignored.txt ignored'),
+    ]),
+    ("ctrl-c with stdout blocked on a full pipe", [
+        ("write", "fullpipe.py", FULLPIPE),
+        ("sh", f'"{sys.executable}" fullpipe.py'),
     ]),
     ("connection errors with credentials and base paths", [
         ("env", {"EXA_BASE_URL": "http://user:hunter2@127.0.0.1:1"}), *both("search", "q"), *both("server", "status"),
