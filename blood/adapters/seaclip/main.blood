@@ -1,0 +1,683 @@
+/// cli-anything-seaclip: issues, agents, pipelines and schedules over SeaClip-Lite's HTTP API and SQLite file.
+namespace seaclip
+
+const VERSION: str = "1.0.0"
+const DEFAULT_URL: str = "http://127.0.0.1:5200"
+const DB_MISSING: str = "SEACLIP_DB environment variable is required for direct database queries. Set it to the path of your SeaClip-Lite seaclip.db file."
+
+// ReplSkin colors, used only when stdout is a terminal and NO_COLOR is unset, as in Python.
+const RESET: str = "\x1b[0m"
+const BOLD: str = "\x1b[1m"
+const CYAN: str = "\x1b[38;5;80m"
+const ACCENT: str = "\x1b[38;5;75m"
+const WHITE: str = "\x1b[97m"
+const GRAY: str = "\x1b[38;5;245m"
+const DARK_GRAY: str = "\x1b[38;5;240m"
+const LIGHT_GRAY: str = "\x1b[38;5;250m"
+const GREEN: str = "\x1b[38;5;78m"
+const RED: str = "\x1b[38;5;196m"
+const BLUE: str = "\x1b[38;5;75m"
+
+fn env_raw(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => if b.is_empty() { .None } else { .Some(b) },
+        .None => .None,
+    }
+}
+
+fn color_on() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return false }
+    if env_raw("NO_COLOR") is .Some(_) { return false }
+    if env_raw("CLI_ANYTHING_NO_COLOR") is .Some(_) { return false }
+    true
+}
+
+fn c(code: str, text: str, colored: bool) -> str {
+    if colored { "$code$text$RESET" } else { text.clone() }
+}
+
+fn skin_success(message: str, colored: bool) -> str {
+    let icon = c("$GREEN$BOLD", "✓", colored)
+    let body = c(GREEN, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_error(message: str, colored: bool) -> str {
+    let icon = c("$RED$BOLD", "✗", colored)
+    let body = c(RED, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_info(message: str, colored: bool) -> str {
+    let icon = c(BLUE, "●", colored)
+    let body = c(LIGHT_GRAY, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_status(label: str, value: str, colored: bool) -> str {
+    let lbl = c(GRAY, "  $label:", colored)
+    let val = c(WHITE, " $value", colored)
+    "$lbl$val\n"
+}
+
+fn skin_section(title: str, colored: bool) -> str {
+    let out = "\n"
+    out.push("  ${c("$ACCENT$BOLD", title, colored)}\n")
+    let rule = std.text.repeat("─", title.char_count())
+    out.push("  ${c(DARK_GRAY, rule, colored)}\n")
+    out
+}
+
+fn skin_status_block(pairs: Vec<(str, str)>, title: str, colored: bool) -> str {
+    let out = if title.is_empty() { "" } else { skin_section(title, colored) }
+    let max_key: u64 = 0
+    for p in pairs { let n = p.0.char_count(); if n > max_key { max_key = n } }
+    for p in pairs {
+        let padn = max_key - p.0.char_count()
+        let lbl = c(GRAY, "  ${p.0}${std.text.repeat(" ", padn)}", colored)
+        let val = c(WHITE, "  ${p.1}", colored)
+        out.push("$lbl$val\n")
+    }
+    out
+}
+
+fn pad_cell(text: str, width: u64) -> str {
+    let t = kit.first_chars(text, width)
+    let n = t.char_count()
+    if n >= width { t } else { "$t${std.text.repeat(" ", width - n)}" }
+}
+
+fn skin_table(headers: Vec<str>, rows: Vec<Vec<str>>, colored: bool) -> str {
+    if headers.is_empty() { return "" }
+    let widths: Vec<u64> = []
+    for h in headers {
+        let n = h.char_count()
+        widths.push(if n > 40u64 { 40u64 } else { n })
+    }
+    for row in rows {
+        for i in 0..row.len() {
+            if i < widths.len() {
+                let n = row[i].char_count()
+                let capped = if n > 40u64 { 40u64 } else { n }
+                if capped > widths[i] { widths[i] = capped }
+            }
+        }
+    }
+    let header_cells: Vec<str> = []
+    for i in 0..headers.len() {
+        header_cells.push(c("$CYAN$BOLD", pad_cell(headers[i], widths[i]), colored))
+    }
+    let sep = c(DARK_GRAY, " │ ", colored)
+    let out = "  ${std.text.join(header_cells, sep)}\n"
+    let dashes: Vec<str> = []
+    for w in widths { dashes.push(std.text.repeat("─", w)) }
+    let scope = std.text.join(dashes, "───")
+    out.push("${c(DARK_GRAY, "  $scope", colored)}\n")
+    for row in rows {
+        let cells: Vec<str> = []
+        for i in 0..row.len() {
+            if i < widths.len() {
+                cells.push(c(LIGHT_GRAY, pad_cell(row[i], widths[i]), colored))
+            }
+        }
+        out.push("  ${std.text.join(cells, sep)}\n")
+    }
+    out
+}
+
+fn json_out(v: kit.Value) -> kit.Outcome { kit.Outcome.Done { out: kit.render(v, "", true) } }
+
+/// ReplSkin prints human text with `print()`, which keeps the terminal codes the server sent, even when
+/// stdout is not a terminal; `raw` writes to stdout as it is (`kit.echo` would strip them).
+fn human(out: str) -> kit.Outcome { kit.Outcome.Done { raw: out.clone() } }
+
+/// The same on stderr for `skin.error` (`print(..., file=sys.stderr)`).
+fn human_err(text: str) -> kit.Outcome needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, true) } }
+    kit.Outcome.Done { code: 1 }
+}
+
+/// Click catches KeyboardInterrupt before any command's `except Exception`, so a Ctrl-C while a request
+/// waits prints `\nAborted!\n` on stderr and leaves 1, with or without --json.
+fn aborted() -> kit.Outcome { kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+
+fn err_out(e: kit.Fail, as_json: bool, what: str, colored: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if e.kind == "Aborted" { return aborted() }
+    if as_json {
+        let d = kit.dict([("error", kit.text(e.message))])
+        kit.Outcome.Done { out: "${kit.dumps(d)}\n", code: 1 }
+    } else {
+        human_err(skin_error("$what: ${e.message}", colored))
+    }
+}
+
+fn rstrip_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") && !out.is_empty() { out = out[0..out.len() - 1u64].clone() }
+    out
+}
+
+fn base_url_of(inv: kit.Invocation) -> str needs { std.sys.Env } {
+    let env = match env_raw("SEACLIP_URL") {
+        .Some(b) => b.into_str_lossy(),
+        .None => "",
+    }
+    let fallback = if env.is_empty() { DEFAULT_URL } else { env }
+    let root_url = inv.root.at("url")
+    let chosen = match root_url {
+        .Str(u) => if u.is_empty() { fallback } else { u.clone() },
+        _ => fallback,
+    }
+    rstrip_slash(chosen)
+}
+
+enum DbPath { Missing, BadUtf8, Path(str) }
+
+fn db_path() -> DbPath needs { std.sys.Env } {
+    match env_raw("SEACLIP_DB") {
+        .None => .Missing,
+        .Some(b) => {
+            let valid: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            match valid {
+                .Some(p) => .Path(p),
+                .None => .BadUtf8,
+            }
+        },
+    }
+}
+
+// ── requests-style error text for a failed connection ────────────────────────
+
+fn quote_plus(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b == '~' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+fn query_string(params: kit.Value) -> str {
+    match params {
+        .Dict(d) => {
+            let parts: Vec<str> = []
+            for i in 0..d.keys.len() {
+                let v = d.values[i].clone()
+                let rendered = match v {
+                    .Str(s) => s,
+                    other => kit.show(other),
+                }
+                parts.push("${quote_plus(d.keys[i])}=${quote_plus(rendered)}")
+            }
+            std.text.join(parts, "&")
+        },
+        _ => "",
+    }
+}
+
+fn split_base(base: str) -> (str, str, str, str) {
+    let scheme = "http"
+    let rest = base.clone()
+    if (try base.split_once("://")) is .Ok(p) {
+        scheme = p.before.clone()
+        rest = p.after.clone()
+    }
+    let end = rest.len()
+    for sep in ["/", "?", "#"] {
+        if (try rest.find(sep)) is .Ok(at) { if at < end { end = at } }
+    }
+    let authority = rest[0..end].clone()
+    let prefix = rest[end..rest.len()].clone()
+    let hostport = authority.clone()
+    if (try authority.rsplit_once("@")) is .Ok(p) { hostport = p.after.clone() }
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let host = hostport.clone()
+    let port = default_port.clone()
+    if hostport.starts_with("[") {
+        if (try hostport.find("]")) is .Ok(close) {
+            host = hostport[1u64..close].clone()
+            if close + 1u64 < hostport.len() && hostport.byte(close + 1u64) == ':' {
+                port = hostport[close + 2u64..hostport.len()].clone()
+            }
+        }
+    } else if (try hostport.rsplit_once(":")) is .Ok(p) {
+        host = p.before.clone()
+        port = p.after.clone()
+    }
+    (scheme, host, port, prefix)
+}
+
+/// The request target requests would send: its path and query after preparation, without fragment
+/// or userinfo, and with the query parameters joined by `&` when the URL already has a query.
+fn request_uri(base: str, path: str, params: kit.Value) -> str {
+    let q = query_string(params)
+    let fallback = if q.is_empty() { path.clone() } else { "$path?$q" }
+    match (try net.parse_normalized("$base$path")) {
+        .Ok(first) => {
+            let parts = first.0
+            let with_query = if q.is_empty() { parts } else { net.combine_query(parts, q) }
+            let full = net.requote_parts(with_query)
+            match (try net.parse_normalized(full)) {
+                .Ok(second) => {
+                    let p = second.0
+                    let out = if p.path.is_empty() { "/".clone() } else { p.path.clone() }
+                    match p.query {
+                        .Some(query) => "$out?$query",
+                        .None => out,
+                    }
+                },
+                .Err(_) => fallback,
+            }
+        },
+        .Err(_) => fallback,
+    }
+}
+
+fn transport_fail(e: net.Error, base: str, path: str, params: kit.Value) -> kit.Fail {
+    let (scheme, host, port, _prefix) = split_base(base)
+    let fullpath = request_uri(base, path, params)
+    let pool = if scheme == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    let conn = if scheme == "https" { "HTTPSConnection" } else { "HTTPConnection" }
+    match e {
+        net.Error.Connect { detail } => {
+            if detail.contains("Connection refused") {
+                let errno: i64 = if std.os.target() is .MacOs { 61i64 } else { 111i64 }
+                return kit.Fail {
+                    kind: "ConnectionError",
+                    message: "$pool(host='$host', port=$port): Max retries exceeded with url: $fullpath (Caused by NewConnectionError(\"$conn(host='$host', port=$port): Failed to establish a new connection: [Errno $errno] Connection refused\"))",
+                }
+            }
+            kit.Fail {
+                kind: "ConnectionError",
+                message: "$pool(host='$host', port=$port): Max retries exceeded with url: $fullpath (Caused by NewConnectionError(\"$conn(host='$host', port=$port): Failed to establish a new connection: $detail\"))",
+            }
+        },
+        net.Error.Timeout => kit.Fail {
+            kind: "ReadTimeout",
+            message: "$pool(host='$host', port=$port): Read timed out. (read timeout=30)",
+        },
+        net.Error.Other { detail } => kit.Fail { kind: "RequestException", message: detail.clone() },
+    }
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// Whether the parent left SIGINT ignored: then Python installs no handler and runs to the end.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(std.os.SIGINT, std.sys.SIG_IGN)
+    std.sys.ProcSys.signal(std.os.SIGINT, old)
+    old == std.sys.SIG_IGN
+}
+
+/// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving `Aborted`.
+fn send_interruptible(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } {
+    if sigint_ignored() {
+        let req = net.Request {
+            method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
+        }
+        return try { .Ok(net.send(req)?) } catch { e => .Err(transport_fail(e, base, path, params)) }
+    }
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let out: Result<net.Reply, kit.Fail> = scope {
+        let done = std.sync.WaitFlag.new()
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let req = net.Request {
+            method: method.clone(), url: "$base$path", params: params.clone(), json: body.clone(), timeout_ms: 30000,
+        }
+        let task = fork {
+            let reply: Result<net.Reply, kit.Fail> = try {
+                .Ok(net.send(req)?)
+            } catch {
+                e => .Err(transport_fail(e, base, path, params)),
+            }
+            done.notify_all()
+            reply
+        }
+        let aborted = false
+        while !done.is_set() {
+            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+            if got is .Some(_) { aborted = true; break }
+            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
+            if waited is .Some(_) { aborted = true; break }
+        }
+        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
+        if aborted { tok.cancel() }
+        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
+        done.close()
+        if aborted {
+            .Err(kit.Fail { kind: "Aborted", message: "" })
+        } else {
+            match joined {
+                .Ok(r) => r,
+                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
+            }
+        }
+    }
+    close_watch(move watch)
+    out
+}
+
+fn api(base: str, method: str, path: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } fails { kit.Fail } {
+    let reply = match send_interruptible(base, method, path, params, body) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    match (try reply.raise_for_status()) {
+        .Ok(_) => (),
+        .Err(f) => fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() },
+    }
+    match (try reply.json()) {
+        .Ok(v) => v,
+        .Err(f) => fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() },
+    }
+}
+
+// ── SQLite reads ─────────────────────────────────────────────────────────────
+
+fn query_db_locked(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    let path = match db_path() {
+        .Path(p) => p,
+        .Missing => fail kit.runtime_error(DB_MISSING),
+        .BadUtf8 => fail kit.Fail { kind: "OperationalError", message: "unable to open database file" },
+    }
+    if kit.is_dir(path) { fail kit.Fail { kind: "OperationalError", message: "disk I/O error" } }
+    let db = match (try store.sqlite.open(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+    let rows = match (try db.query(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            store.sqlite.Db.close(move db)
+            fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() }
+        },
+    }
+    store.sqlite.Db.close(move db)
+    let items: Vec<kit.Value> = []
+    for row in rows { items.push(kit.Value.Dict { dict: row.clone() }) }
+    kit.list(move items)
+}
+
+/// A Ctrl-C while SQLite waits on another process's lock aborts like Click: the wait runs under a
+/// watcher, and the signal is reported once the query returns.
+fn query_db(sql: str, params: Vec<kit.Value>) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
+    if sigint_ignored() { return query_db_locked(sql, params)? }
+    let watch = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+    let outcome: Result<kit.Value, kit.Fail> = try query_db_locked(sql, params)
+    let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+    close_watch(move watch)
+    if got is .Some(_) { fail kit.Fail { kind: "Aborted", message: "" } }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn list_agents() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
+    query_db("SELECT name, role, status, current_issue_id, last_completed_at, last_error, updated_at FROM agents ORDER BY created_at", [])?
+}
+
+fn list_schedules() -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
+    query_db("SELECT id, repo, enabled, interval_minutes, target_column, auto_pipeline, pipeline_mode, ai_mode, last_synced_at, issues_synced FROM schedule_configs ORDER BY id", [])?
+}
+
+fn list_activity(limit: i64) -> kit.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail } {
+    let lim: i64 = if limit == 0 { 20 } else { limit }
+    query_db("SELECT event_type, summary, created_at FROM activity_log ORDER BY created_at DESC LIMIT ?", [kit.int(lim)])?
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+fn text_at(v: kit.Value, key: str, fallback: str) -> str fails { kit.Fail } {
+    kit.show(kit.get(v, key, kit.text(fallback))?)
+}
+
+fn run(inv: kit.Invocation, as_json: bool, colored: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } fails { kit.Fail } {
+    let base = base_url_of(inv)
+    match inv.path {
+        "server health" => {
+            let result = match (try api(base, "GET", "/health", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Health check failed", colored),
+            }
+            if as_json { return json_out(result) }
+            let out = skin_success("SeaClip-Lite backend is healthy", colored)
+            if result is .Dict(d) {
+                for i in 0..d.keys.len() {
+                    out.push(skin_status(d.keys[i], kit.show(d.values[i]), colored))
+                }
+            }
+            human(out)
+        },
+        "issue list" => {
+            let d = kit.Dict.new()
+            let status = inv.text("status")
+            if !status.is_empty() { d.set("status", kit.text(status)) }
+            let priority = inv.text("priority")
+            if !priority.is_empty() { d.set("priority", kit.text(priority)) }
+            let search = inv.text("search")
+            if !search.is_empty() { d.set("search", kit.text(search)) }
+            // An integer outside i64 goes on the wire as its digits, as Python's requests encodes it.
+            match inv.args.at("limit") {
+                .Big { digits } => d.set("limit", kit.Value.Big { digits: digits.clone() }),
+                .Int { value } => if value != 0 { d.set("limit", kit.int(value)) },
+                _ => (),
+            }
+            let params = if d.is_empty() { kit.Value.Null } else { kit.Value.Dict { dict: d } }
+            let issues = match (try api(base, "GET", "/api/issues", params, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to list issues", colored),
+            }
+            if as_json { return json_out(issues) }
+            if !issues.truthy() { return human(skin_info("No issues found.", colored)) }
+            let rows: Vec<Vec<str>> = []
+            for item in kit.each(issues)? {
+                rows.push([
+                    kit.first_chars(text_at(item, "id", "")?, 8),
+                    kit.first_chars(text_at(item, "title", "")?, 40),
+                    text_at(item, "status", "")?,
+                    text_at(item, "priority", "")?,
+                ])
+            }
+            human(skin_table(["ID", "Title", "Status", "Priority"], rows, colored))
+        },
+        "issue create" => {
+            let title = inv.text("title")
+            let description = inv.text("description")
+            let priority = inv.text("priority")
+            let body = kit.dict([("title", kit.text(title.clone())), ("description", kit.text(description)), ("priority", kit.text(priority))])
+            let result = match (try api(base, "POST", "/api/issues", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to create issue", colored),
+            }
+            if as_json { return json_out(result) }
+            let id = kit.show(kit.get(result, "id", kit.text("unknown"))?)
+            human(skin_success("Issue created: $id", colored))
+        },
+        "issue move" => {
+            let issue_id = inv.text("issue_id")
+            let column = inv.text("column")
+            let body = kit.dict([("column", kit.text(column.clone()))])
+            let result = match (try api(base, "POST", "/api/issues/$issue_id/move", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to move issue", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} moved to $column", colored))
+        },
+        "issue status" => {
+            let issue_id = inv.text("issue_id")
+            let new_status = inv.text("new_status")
+            let body = kit.dict([("status", kit.text(new_status.clone()))])
+            let result = match (try api(base, "POST", "/api/issues/$issue_id/status", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to update status", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} status set to $new_status", colored))
+        },
+        "issue delete" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "DELETE", "/api/issues/$issue_id", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to delete issue", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Issue ${kit.first_chars(issue_id, 8)} deleted", colored))
+        },
+        "agent list" => {
+            let agents = match (try list_agents()) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to list agents", colored),
+            }
+            if as_json { return json_out(agents) }
+            if !agents.truthy() { return human(skin_info("No agents found.", colored)) }
+            let rows: Vec<Vec<str>> = []
+            for a in kit.each(agents)? {
+                rows.push([text_at(a, "name", "")?, text_at(a, "label", "")?, text_at(a, "status", "")?])
+            }
+            human(skin_table(["Name", "Label", "Status"], rows, colored))
+        },
+        "pipeline start" => {
+            let issue_id = inv.text("issue_id")
+            let mode = inv.text("mode")
+            let body = kit.dict([("mode", kit.text(mode.clone()))])
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/start", .Null, body)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to start pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Pipeline started for ${kit.first_chars(issue_id, 8)} (mode: $mode)", colored))
+        },
+        "pipeline status" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "GET", "/api/pipeline/$issue_id/status", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to get pipeline status", colored),
+            }
+            if as_json { return json_out(result) }
+            let iid = kit.first_chars(kit.show(kit.get(result, "issue_id", kit.text(issue_id.clone()))?), 8)
+            let stage = kit.show(kit.get(result, "current_stage", kit.text("unknown"))?)
+            let status = kit.show(kit.get(result, "status", kit.text("unknown"))?)
+            let mode = kit.show(kit.get(result, "mode", kit.text("unknown"))?)
+            let pairs: Vec<(str, str)> = [("Issue", iid), ("Stage", stage), ("Status", status), ("Mode", mode)]
+            human(skin_status_block(pairs, "Pipeline Status", colored))
+        },
+        "pipeline resume" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/resume", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to resume pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Pipeline resumed for ${kit.first_chars(issue_id, 8)}", colored))
+        },
+        "pipeline stop" => {
+            let issue_id = inv.text("issue_id")
+            let result = match (try api(base, "POST", "/api/pipeline/$issue_id/stop", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to stop pipeline", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Pipeline stopped for ${kit.first_chars(issue_id, 8)}", colored))
+        },
+        "scheduler list" => {
+            let schedules = match (try list_schedules()) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to list schedules", colored),
+            }
+            if as_json { return json_out(schedules) }
+            if !schedules.truthy() { return human(skin_info("No schedules configured.", colored)) }
+            let rows: Vec<Vec<str>> = []
+            for s in kit.each(schedules)? {
+                rows.push([
+                    kit.first_chars(text_at(s, "id", "")?, 8),
+                    text_at(s, "name", "")?,
+                    text_at(s, "cron", "")?,
+                    text_at(s, "enabled", "")?,
+                ])
+            }
+            human(skin_table(["ID", "Name", "Cron", "Enabled"], rows, colored))
+        },
+        "scheduler add" => {
+            let name = inv.text("name")
+            let cron = inv.text("cron")
+            let d = kit.Dict.new()
+            d.set("name", kit.text(name.clone()))
+            d.set("cron", kit.text(cron))
+            match inv.opt_text("repo") {
+                .Some(r) => if !r.is_empty() { d.set("repo", kit.text(r)) },
+                .None => (),
+            }
+            let result = match (try api(base, "POST", "/api/scheduler/add", .Null, kit.Value.Dict { dict: d })) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to add schedule", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Schedule '$name' added", colored))
+        },
+        "scheduler sync" => {
+            let schedule_id = inv.text("schedule_id")
+            let result = match (try api(base, "POST", "/api/scheduler/$schedule_id/sync", .Null, .Null)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to sync schedule", colored),
+            }
+            if as_json { return json_out(result) }
+            human(skin_success("Schedule ${kit.first_chars(schedule_id, 8)} sync triggered", colored))
+        },
+        "activity list" => {
+            // SQLite takes no integer outside i64; CPython's sqlite3 raises OverflowError before running it.
+            if inv.args.at("limit") is .Big(_) {
+                return err_out(kit.Fail { kind: "OverflowError", message: "Python int too large to convert to SQLite INTEGER" }, as_json, "Failed to list activity", colored)
+            }
+            let limit = match inv.opt_int("limit") { .Some(n) => n, .None => 20 }
+            let activities = match (try list_activity(limit)) {
+                .Ok(v) => v,
+                .Err(e) => return err_out(e, as_json, "Failed to list activity", colored),
+            }
+            if as_json { return json_out(activities) }
+            if !activities.truthy() { return human(skin_info("No activity found.", colored)) }
+            let rows: Vec<Vec<str>> = []
+            for a in kit.each(activities)? {
+                let ts = kit.first_chars(text_at(a, "timestamp", "")?, 19)
+                let kind = text_at(a, "type", "")?
+                let msg = kit.get(a, "message", kit.text(""))?
+                let detail = kit.first_chars(kit.show(kit.get(a, "detail", msg)?), 50)
+                rows.push([ts, kind, detail])
+            }
+            human(skin_table(["Time", "Type", "Detail"], rows, colored))
+        },
+        "" => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+fn serve(inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.tasks.Tasks, std.sys.ProcSys } {
+    if inv.root.at("version").truthy() {
+        return .Ok(kit.Outcome.Done { out: "cli-anything-seaclip, version $VERSION\n" })
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let colored = color_on()
+    try {
+        .Ok(run(inv, as_json, colored)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, as_json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, as_json) })
+    }
+}
