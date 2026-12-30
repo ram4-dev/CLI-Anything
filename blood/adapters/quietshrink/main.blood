@@ -279,6 +279,11 @@ fn script_output(input: str, given: Option<str>, replace: bool) -> str {
     if out.ends_with(".mov") || out.ends_with(".mp4") { out } else { "$out.mov" }
 }
 
+/// A positional path that would look like an option to the bash script is passed as `./name` instead.
+fn script_path(p: str) -> str {
+    if p.starts_with("-") { "./$p" } else { p.clone() }
+}
+
 fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
     let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
@@ -511,8 +516,8 @@ fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, 
     output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
     let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
     if replace { args.push("--replace") }
-    args.push(input)
-    if given_out is .Some(p) { args.push(p.clone()) }
+    args.push(script_path(input))
+    if given_out is .Some(p) { args.push(script_path(p)) }
     let ran = run_program(bash_cli.clone(), bash_cli, args)?
     let stdout = decode(ran.out)?
     let stderr = decode(ran.err)?

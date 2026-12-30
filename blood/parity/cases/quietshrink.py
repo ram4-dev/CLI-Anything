@@ -152,11 +152,17 @@ CASES = [
         ["compress", "./in.mov", "--json"], ["compress", "a//b.mov", "--json"], ["compress", "á//in.mov", "--json"],
         ["compress", "./ñ 🗺.mov", "out//x.mov", "--json"], ["compress", "dir/../in.mov", "--json"],
         ["compress", "in.mov", "-q", "TINY"], ["compress", "in.mov", "--json=true"],
-        ["compress", "--replace", "in.mov", "--json"], ["compress", "--", "-in.mov"],
+        ["compress", "--replace", "in.mov", "--json"],
         ["compress", "in.mov", "dir"], ["compress", "in.mov", ""],
         ["compress", "in.mov", "--gop", "99999999999999999999", "--json"],
         ["compress", "in.mov", "--audio", "--json"],
         ["compress", "in.mov", "--audio", "-a", "--json"],
+    ]),
+    ("compress passes leading-dash paths as paths", [
+        ("write", "in.mov", "i\n"), ("write", "-in.mov", "n\n"),
+        ["compress", "--", "-in.mov"],
+        ["compress", "--", "in.mov", "--replace"],
+        ["compress", "--", "-in.mov", "--replace"],
     ]),
     ("compress answers from the bash CLI", [
         ("write", "in.mov", "x\n"),
@@ -1277,6 +1283,15 @@ def symlink_key_ok(python, blood):
     err = s.get("err", "")
     return s.get("rc") == 1 and s.get("out") == "" and err == "Error: Another compress is running on the output file: <WORK>/sub/o.mov. Wait for it to finish and try again.\n"
 
+def leading_dash_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 3 or len(bl) != 3 or pf != bf:
+        return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    return py[0] == fake_plain(QS_ARGS + ["-in.mov"]) and bb[0] == fake_plain(QS_ARGS + ["./-in.mov"]) \
+        and py[1] == fake_plain(QS_ARGS + ["in.mov", "--replace"]) and bb[1] == fake_plain(QS_ARGS + ["in.mov", "./--replace"]) \
+        and py[2] == fake_plain(QS_ARGS + ["-in.mov", "--replace"]) and bb[2] == fake_plain(QS_ARGS + ["./-in.mov", "./--replace"])
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -1312,6 +1327,7 @@ ACCEPTED = {
     "two compress runs: output of one is input of the other": ("Blood locks the shared path and refuses the second run", two_runs_chain),
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
+    "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "child group signals and lock lifetime": ("Blood kills the child group on signals, its locks live with the child and a killed wrapper keeps them", signal_lock_ok),
     "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
