@@ -267,12 +267,6 @@ fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     sa.dev == sb.dev && sa.inode == sb.inode
 }
 
-fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    let _ = st
-    true
-}
-
 /// Any entry at `path`, a link or folder included: `lstat`, so even a link with no target counts.
 fn entry_exists(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.lstat(path.clone()) catch { _ => return false }
@@ -290,7 +284,7 @@ fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs {
     if same_file(input, output.clone()) {
         fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the input file: $shown. Choose a different output path." }
     }
-    if !overwrite && exists_follow(output.clone()) {
+    if !overwrite && entry_exists(output.clone()) {
         fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $shown. Use --overwrite to replace." }
     }
     if replace {

@@ -669,6 +669,29 @@ CASES.append(("two compress runs: same input through a link", [
     ("sh", f'"{sys.executable}" two_runs.py symlink'),
 ]))
 
+FIFO_SRC = r"""import os, pathlib, subprocess, sys
+RUN = __RUN__
+os.mkfifo("pipe.mov")
+try:
+    p = subprocess.run([RUN, "compress", "pipe.mov", "out.mov"], capture_output=True, text=True, timeout=5, env=dict(os.environ))
+    res = f"rc={p.returncode}\nout={p.stdout!r}\nerr={p.stderr!r}\n"
+except subprocess.TimeoutExpired:
+    res = "timeout\n"
+pathlib.Path("result.txt").write_text(res)
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("compress input that is a fifo does not block", [
+    ("write", "fifo.py", FIFO_SRC),
+    ("sh", f'"{sys.executable}" fifo.py'),
+]))
+
+CASES.append(("compress refuses a broken link as output", [
+    ("write", "in.mov", "in\n"),
+    ("write", "mk.py", "import os, pathlib\npathlib.Path('sub').mkdir()\nos.symlink('t.mov', 'sub/o.mov')\n"),
+    ("sh", f'"{sys.executable}" mk.py'),
+    ["compress", "in.mov", "sub/o.mov", "--replace"],
+    ["compress", "in.mov", "sub/o.mov"],
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []
@@ -818,6 +841,15 @@ def two_runs_chain(python, blood):
 def two_runs_symlink(python, blood):
     return second_refused("input", {"<WORK>/in.mov": "origIn\n", "<WORK>/out1.mov": "compressed:origIn\n", "<WORK>/out2.mov": None})(python, blood)
 
+def refuses_broken_link(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
+        return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    return py[0] == fake_plain(QS_ARGS + ["--replace", "in.mov", "sub/o.mov"]) and bb[0] == existing_output("sub/o.mov") \
+        and py[1] == fake_plain(QS_ARGS + ["in.mov", "sub/o.mov"]) and bb[1] == existing_output("sub/o.mov") \
+        and pf == bf and bf.get("<WORK>/in.mov") == "in\n" and bf.get("<WORK>/sub/o.mov") == "-> t.mov"
+
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python has no such option", answers_describe),
     "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite is given, also with --replace", refuses_existing),
@@ -829,6 +861,7 @@ ACCEPTED = {
     "two compress runs: default replace": ("Blood locks the default output path and refuses the second run", two_runs_default_replace),
     "two compress runs: output of one is input of the other": ("Blood locks the shared path and refuses the second run", two_runs_chain),
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
+    "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
 }
 
 IO = {
