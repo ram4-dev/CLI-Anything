@@ -38,8 +38,9 @@ def tts_existing_output(python, blood):
         return False
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    want_po = "\u2713 Audio saved to out.mp3 (12 bytes)\noutput_file: out.mp3\nsize_bytes: 12\nmodel: speech-2.8-hd\nvoice: English_Graceful_Lady\n"
     return pa == ba == ["tts", "-t", "hola", "-o", "out.mp3"] and pc == 0 and bc == 1 \
-        and po.startswith("\u2713 Audio saved to out.mp3 (12 bytes)\noutput_file: out.mp3\n") and pe == "" \
+        and po == want_po and pe == "" \
         and bo == "" and be == "Error: Output file already exists: out.mp3\n" \
         and pf.get("<WORK>/out.mp3") == audio_head and bf.get("<WORK>/out.mp3") == "old"
 
@@ -49,9 +50,10 @@ def tts_existing_output_json(python, blood):
         return False
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    want_po = '{\n  "output_file": "out.mp3",\n  "size_bytes": 12,\n  "model": "speech-2.8-hd",\n  "voice": "English_Graceful_Lady"\n}\n'
     return pa == ba == ["--json", "tts", "-t", "hola", "-o", "out.mp3"] and pc == 0 and bc == 1 \
-        and pe == "" and be == "" and bo == '{"error": "Output file already exists: out.mp3", "type": "RuntimeError"}\n' \
-        and json.loads(po).get("size_bytes") == 12 and pf.get("<WORK>/out.mp3") == audio_head and bf.get("<WORK>/out.mp3") == "old"
+        and po == want_po and pe == "" and be == "" and bo == '{"error": "Output file already exists: out.mp3", "type": "RuntimeError"}\n' \
+        and pf.get("<WORK>/out.mp3") == audio_head and bf.get("<WORK>/out.mp3") == "old"
 
 def tts_symlink_output(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -59,8 +61,9 @@ def tts_symlink_output(python, blood):
         return False
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    want_po = "\u2713 Audio saved to link.mp3 (12 bytes)\noutput_file: link.mp3\nsize_bytes: 12\nmodel: speech-2.8-hd\nvoice: English_Graceful_Lady\n"
     return pa == ba == ["tts", "-t", "hola", "-o", "link.mp3"] and pc == 0 and bc == 1 \
-        and pe == "" and be == "Error: Output file already exists: link.mp3\n" and bo == "" \
+        and po == want_po and pe == "" and be == "Error: Output file already exists: link.mp3\n" and bo == "" \
         and pf.get("<WORK>/victim.txt") == audio_head and bf.get("<WORK>/victim.txt") == "victim" \
         and pf.get("<WORK>/link.mp3") == bf.get("<WORK>/link.mp3") == "-> victim.txt"
 
@@ -70,8 +73,9 @@ def tts_dangling_symlink(python, blood):
         return False
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+    want_po = "\u2713 Audio saved to dangling.mp3 (12 bytes)\noutput_file: dangling.mp3\nsize_bytes: 12\nmodel: speech-2.8-hd\nvoice: English_Graceful_Lady\n"
     return pa == ba == ["tts", "-t", "hola", "-o", "dangling.mp3"] and pc == 0 and bc == 1 \
-        and pe == "" and be == "Error: Output file already exists: dangling.mp3\n" and bo == "" \
+        and po == want_po and pe == "" and be == "Error: Output file already exists: dangling.mp3\n" and bo == "" \
         and pf.get("<WORK>/missing.mp3") == audio_head and "<WORK>/missing.mp3" not in bf \
         and pf.get("<WORK>/dangling.mp3") == bf.get("<WORK>/dangling.mp3") == "-> missing.mp3"
 
@@ -102,7 +106,10 @@ def api_key_not_utf8(python, blood):
                 pj, bj = json.loads(po), json.loads(bo)
             except ValueError:
                 return False
-            if pj.get("type") != "UnicodeEncodeError" or bj != {"error": "MINIMAX_API_KEY is not valid UTF-8", "type": "RuntimeError"}:
+            err = "'latin-1' codec can't encode character '\\udcff' in position 10: ordinal not in range(256)"
+            if pj != {"error": err, "type": "UnicodeEncodeError"} or bj != {"error": "MINIMAX_API_KEY is not valid UTF-8", "type": "RuntimeError"}:
+                return False
+            if po != json.dumps(pj) + "\n" or bo != json.dumps(bj) + "\n":
                 return False
         else:
             if po != "" or bo != "" or pe != want_py or be != want_bl:
@@ -110,24 +117,22 @@ def api_key_not_utf8(python, blood):
     return True
 
 def config_api_key_masked(python, blood):
-    """Blood shows an API key only as *** in config output; every other part of the output matches."""
+    """Blood shows exactly what Python prints with the visible part of the API key replaced by ***."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or pf != bf:
         return False
-    secrets_in_python = ("sk-corta", "sk-una-cla", "sk-una-clave-muy-larga-123456")
+    displays = ("sk-una-cla...", "sk-corta")
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba or pc != bc or pc != 0:
             return False
         for ch in ("sk-corta", "sk-una-cla", "sk-una-clave"):
             if ch in bo or ch in be:
                 return False
-        if po == bo and pe == be:
-            continue
-        # Only the api_key display differs: Blood shows ***.
-        if "***" not in bo and "***" not in be:
-            return False
-        joined = po + pe
-        if not any(x in joined for x in secrets_in_python):
+        want_out, want_err = po, pe
+        for disp in displays:
+            want_out = want_out.replace(disp, "***")
+            want_err = want_err.replace(disp, "***")
+        if bo != want_out or be != want_err:
             return False
     return True
 
@@ -245,21 +250,49 @@ def session_damaged_file(python, blood):
 def session_damaged_request(python, blood):
     (pl, pf), (bl, bf) = python, blood
     msg = file_json_error("session", SESSION_FILE, 1, 71, 70)
-    if len(pl) != len(bl) or len(pl) != 2:
+    py_chat = "\u2713 Response from MiniMax-M3\ncontent: Hola \u00f1 \U0001f5fa\ufe0f\nusage:\n  prompt_tokens: 3\n  completion_tokens: 4\n  total_tokens: 7\n"
+    py_stream = '{\n  "content": "Hola \\u00f1 \\u001b[31mrojo\\u001b[0m\\ud83d\\uddfa\\ufe0f fin"\n}\n'
+    want_py = [
+        (["chat", "-p", "notify:<WORK>/chat-sent"], 0, py_chat, ""),
+        (["--json", "stream", "-p", "notify:<WORK>/stream-sent"], 0, py_stream, ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
         return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != 0 or pe != "":
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
             return False
-        if bf.get("<WORK>/chat-sent" if "chat" in pa else "<WORK>/stream-sent") is not None:
-            return False
-        out, err, code = session_fail_log(pa, msg)
-        if (bc, bo, be) != (code, out, err):
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = session_fail_log(exp[0], msg)
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
             return False
     if pf.get("<WORK>/chat-sent") != "request" or pf.get("<WORK>/stream-sent") != "request":
         return False
+    if "<WORK>/chat-sent" in bf or "<WORK>/stream-sent" in bf:
+        return False
     if bf.get("<BOX>/home/" + SESSION_REL) != SESSION_BAD:
         return False
-    return True
+    want_session = ('{\n'
+        '  "messages": [\n'
+        '    {\n'
+        '      "role": "user",\n'
+        '      "content": "notify:<WORK>/chat-sent"\n'
+        '    },\n'
+        '    {\n'
+        '      "role": "assistant",\n'
+        '      "content": "Hola \\u00f1 \\ud83d\\uddfa\\ufe0f"\n'
+        '    },\n'
+        '    {\n'
+        '      "role": "user",\n'
+        '      "content": "notify:<WORK>/stream-sent"\n'
+        '    },\n'
+        '    {\n'
+        '      "role": "assistant",\n'
+        '      "content": "Hola \\u00f1 \\u001b[31mrojo\\u001b[0m\\ud83d\\uddfa\\ufe0f fin"\n'
+        '    }\n'
+        '  ],\n'
+        '  "history": []\n'
+        '}')
+    return pf.get("<BOX>/home/" + SESSION_REL) == want_session
 
 def session_protected_file(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -327,35 +360,29 @@ def stream_invalid_utf8(python, blood):
     extra = [{"role": "user", "content": "bad-utf8"}, {"role": "assistant", "content": "caf\ufffd"}] * 2
     return bm[:len(pm)] == pm and bm[len(pm):] == extra
 
+def _json_error(msg):
+    return json.dumps({"error": msg, "type": "RuntimeError"}) + "\n"
+
 def only_request_detail(python, blood):
-    """The connection error detail from requests and from Blood differ; the prefix, exit code and absence of the key match."""
+    """The connection error detail from requests and from Blood differ; each side's whole output is pinned."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or pf != bf:
         return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or pc != 1:
+        if pa != ba or pc != bc or pc != 1 or "sk-secreto" in po + pe + bo + be:
             return False
-        if "sk-secreto" in po + pe + bo + be:
-            return False
-        if po == bo and pe == be:
-            continue
         is_stream = "stream" in pa
         prefix = "MiniMax streaming error: " if is_stream else "MiniMax TTS error: "
+        path = "/chat/completions" if is_stream else "/v1/t2a_v2"
+        py_detail = ("HTTPConnectionPool(host='127.0.0.1', port=1): Max retries exceeded with url: "
+                     + path + " (Caused by NewConnectionError(\"HTTPConnection(host='127.0.0.1', port=1): "
+                     "Failed to establish a new connection: [Errno 111] Connection refused\"))")
+        py_msg, bl_msg = prefix + py_detail, prefix + "Connection refused"
         if "--json" in pa:
-            if pe != "" or be != "":
-                return False
-            try:
-                pj, bj = json.loads(po), json.loads(bo)
-            except ValueError:
-                return False
-            if pj.get("type") != "RuntimeError" or bj.get("type") != "RuntimeError":
-                return False
-            if not pj.get("error", "").startswith(prefix) or not bj.get("error", "").startswith(prefix):
+            if (po, pe, bo, be) != (_json_error(py_msg), "", _json_error(bl_msg), ""):
                 return False
         else:
-            if po != "" or bo != "":
-                return False
-            if not pe.startswith("Error: " + prefix) or not be.startswith("Error: " + prefix):
+            if (po, pe, bo, be) != ("", "Error: " + py_msg + "\n", "", "Error: " + bl_msg + "\n"):
                 return False
     return True
 
@@ -365,6 +392,63 @@ def int_range_message(python, blood):
         return False
     (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
     return pa == ba == ["tts", "-t", "x", "--pitch", "1.5"] and pc == bc == 2 and po == bo == "" and pe.endswith("'1.5' is not a valid integer range.\n") and be == pe.replace("integer range.", "integer.")
+
+def interactive_exact(python, blood):
+    """The not-ported REPL difference, with each side's exact output pinned."""
+    if not interactive_not_ported("cli-anything-minimax")(python, blood):
+        return False
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != len(bl) or len(pl) != 2:
+        return False
+    banner = ("\u256d" + "\u2500" * 54 + "\u256e\n"
+        "\u2502 \u25c6  cli-anything \u00b7 Minimax                            \u2502\n"
+        "\u2502    v1.0.0                                            \u2502\n"
+        "\u2502                                                      \u2502\n"
+        "\u2502    Type help for commands, quit to exit              \u2502\n"
+        "\u2570" + "\u2500" * 54 + "\u256f\n\n")
+    linux_out = banner + "  \x1b[38;5;80m\u25b8\x1b[0m Goodbye!\n\n"
+    linux_err = "Warning: Input is not a terminal (fd=0).\n"
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa == []:
+            if bc != 2 or bo != "" or be != "Error: interactive mode is not available in this build. Run 'cli-anything-minimax --help' for the commands.\n":
+                return False
+            if pc == 0:
+                if (po, pe) != (linux_out, linux_err):
+                    return False
+            elif pc == 1:
+                if pe != "CRASH OSError: [Errno 22] Invalid argument\n" or not po.startswith(banner) or "Goodbye!" in po:
+                    return False
+            else:
+                return False
+        elif pa == ["repl"]:
+            if (pc, po, pe) != (0, linux_out, linux_err):
+                return False
+            if (bc, bo, be) != (2, "", "Usage: cli-anything-minimax [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-minimax --help' for help.\n\nError: No such command 'repl'.\n"):
+                return False
+        else:
+            return False
+    return True
+
+DESCRIBE_SHA = "c259466a2169072afbbd6d7ce07ac82e90438ce8bea6c9329f65514651a15cc0"
+
+def describe_exact(python, blood):
+    """--describe: Python's exact refusal and Blood's exact deterministic description."""
+    commands = [
+        "chat", "config delete", "config get", "config path", "config set", "models",
+        "session clear", "session history", "session status", "stream", "test", "tts", "voices",
+    ]
+    if not answers_describe("cli-anything-minimax", commands)(python, blood):
+        return False
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 1 or len(bl) != 1:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    if pa != ba or pa != ["--describe"]:
+        return False
+    if (pc, po, pe) != (2, "", "Usage: cli-anything-minimax [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-minimax --help' for help.\n\nError: No such option: --describe\n"):
+        return False
+    import hashlib
+    return bc == 0 and be == "" and hashlib.sha256(bo.encode()).hexdigest() == DESCRIBE_SHA
 
 CASES = [
     ("help everywhere", [["--help"], ["chat", "--help"], ["stream", "--help"], ["tts", "--help"],
@@ -590,13 +674,10 @@ ACCEPTED = {
     "session write-only file": ("Blood refuses a write-only session before sending a request and leaves it untouched", session_writeonly_file),
     "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
-    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),
+    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_exact),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),
     "IntRange float message": ("Click 8.3 says 'integer range' for a float given to an IntRange; kit's Click says 'integer'", int_range_message),
-    "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-minimax", [
-        "chat", "config delete", "config get", "config path", "config set", "models",
-        "session clear", "session history", "session status", "stream", "test", "tts", "voices",
-    ])),
+    "--describe": ("Blood answers its own description; Python has no such option", describe_exact),
 }
 
 DEV_ENV = {"MINIMAX_BASE_URL": BASE, "MINIMAX_API_KEY": KEY, "PATH": "/usr/bin:/bin"}
