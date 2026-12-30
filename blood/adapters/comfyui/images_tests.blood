@@ -1,0 +1,35 @@
+namespace comfyui
+
+test "a destination component is one safe name" {
+    assert safe_component(bytes_of_str("ok.png").view_of())
+    assert !safe_component(bytes_of_str("").view_of())
+    assert !safe_component(bytes_of_str(".").view_of())
+    assert !safe_component(bytes_of_str("..").view_of())
+    assert !safe_component(bytes_of_str("a/b").view_of())
+    assert !safe_component(bytes_of_str("a\x00b").view_of())
+}
+
+test "secure_write checks the leaf just before opening it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("comfyui-sec-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = std.test.TempDir.path(dir)
+        let root_raw = bytes_of_str("$base/out")
+        let root = py_path(root_raw.view_of())
+        path_make_dirs(root) catch { _ => () }
+        let data = bytes_of_str("x")
+        let dest_raw = bytes_of_str("$base/out/../escaped.png")
+        let bad = try {
+            secure_write(root, root, bytes_of_str("../escaped.png"), data, dest_raw.view_of(), "x".clone())?
+            false
+        } catch { _ => true }
+        assert bad
+        let escaped = py_path(bytes_of_str("$base/escaped.png").view_of())
+        assert !path_exists(escaped)
+        let good = try {
+            secure_write(root, root, bytes_of_str("ok.png"), bytes_of_str("x"), bytes_of_str("$base/out/ok.png").view_of(), "ok.png".clone())?
+            true
+        } catch { _ => false }
+        assert good
+    }
+}

@@ -125,15 +125,26 @@ fn refusal_link(filename: str) -> kit.Fail {
 
 /// Walks from an already resolved output directory through its components without following links, creating
 /// missing folders; returns the open directory that holds the final file.
-fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
+fn safe_component(part: [u8]) -> bool {
+    if part.len() == 0 { return false }
+    for i in 0..part.len() { if part[i] == '/' || part[i] == 0u8 { return false } }
+    if raw_eq_lit(part, ".") || raw_eq_lit(part, "..") { return false }
+    true
+}
+
+fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u8], filename: str) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
     if at >= parts.len() { return cur }
     let part = parts[at].clone()
+    if !safe_component(part.view_of()) {
+        std.os.DirFd.close_quiet(move cur)
+        fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
+    }
     let b = cur.borrow_dir()
     let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow_bytes(part.view_of())
     match child {
         .Ok(dir) => {
             std.os.DirFd.close_quiet(move cur)
-            open_under(move dir, parts, at + 1u64, raw_path)?
+            open_under(move dir, parts, at + 1u64, raw_path, filename.clone())?
         },
         .Err(e) => {
             if e.code != std.os.ENOENT {
@@ -149,7 +160,7 @@ fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u
                 fail os_fail_code(e2.code, raw_path)
             } }
             std.os.DirFd.close_quiet(move cur)
-            open_under(move dir, parts, at + 1u64, raw_path)?
+            open_under(move dir, parts, at + 1u64, raw_path, filename.clone())?
         },
     }
 }
@@ -174,8 +185,9 @@ fn relative_parts(parent_real: std.path.OsPath, root_real: std.path.OsPath) -> V
 
 /// Opens the final path under the pinned directory without following a link, truncates and writes the bytes.
 fn secure_write(root_real: std.path.OsPath, parent_real: std.path.OsPath, leaf: Vec<u8>, data: Vec<u8>, dest_raw: [u8], filename: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    if !safe_component(leaf.view_of()) { fail kit.runtime_error("Refusing image filename outside the output directory: $filename") }
     let root = std.os.DirFd.open_dir_bytes(root_real.view_of()) catch { e => fail os_fail_code(e.code, dest_raw) }
-    let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, dest_raw)?
+    let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, dest_raw, filename.clone())?
     let b = dir.borrow_dir()
     let flags = std.sys.open_flags(.ReadWriteCreateNoFollow)
     let fd = b.open_at_bytes(leaf.view_of(), flags, 0o666) catch { e => {

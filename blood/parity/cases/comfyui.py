@@ -253,6 +253,104 @@ URL_FORMS = [
     "ftp://user:hunter2@127.0.0.1:1/queue",
 ]
 
+HOSTILE = r'''import json, os, shutil, subprocess, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+run, result = sys.argv[1], sys.argv[2]
+NAMES = [
+    "\x002e\x002e\x002f/ESCAPED.png",
+    "../escape.png", "a/../../escape2.png", "..", ".", "/abs.png", "a//b.png",
+    ".././x.png", "foo/../../bar.png", "a/b/../../../c.png", "../..", "...", ".. /x.png",
+    "..\\x.png", "\\..\\x.png", "..\u2215x.png", "\uFF0Fabs.png", "\u2044abs.png",
+    "\u2024\u2024/x.png", "\uFF0E\uFF0E/x.png", "....", "a\x00/b.png", "../\x00.png",
+    "\udcff/../x.png", "\udcff.png", "a" * 5000 + ".png", "a/" * 100 + "b.png",
+    "\x002e\x002e/x.png", ".//../x.png", "../x\n.png",
+]
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def send_json(self, obj):
+        b = json.dumps(obj, ensure_ascii=True).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/history/"):
+            idx = int(path[len("/history/"):])
+            name = NAMES[idx]
+            self.send_json({str(idx): {"outputs": {"1": {"images": [{"filename": name, "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}}})
+            return
+        if path == "/view":
+            b = b"IMG"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        self.send_json({})
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+root = Path.cwd()
+out = []
+def snap():
+    d = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if rel == result: continue
+        if rel == "_hostile/out" or rel.startswith("_hostile/out/"): continue
+        if p.is_symlink(): d[rel] = "->" + os.readlink(p)
+        elif p.is_dir(): d[rel] = "D"
+        else:
+            try: d[rel] = p.read_bytes().decode("utf-8", "surrogateescape")
+            except OSError: d[rel] = "?"
+    return d
+for mode in ("plain", "json", "overwrite"):
+    for idx, name in enumerate(NAMES):
+        work = root / "_hostile"
+        if work.exists(): shutil.rmtree(work)
+        (work / "outside").mkdir(parents=True)
+        (work / "outside" / "victim.txt").write_text("keep")
+        (work / "keep.txt").write_text("top")
+        outdir = work / "out"
+        before = snap()
+        args = [run, "--url", base_url]
+        if mode == "json": args.append("--json")
+        args += ["images", "download-all", "--prompt-id", str(idx), "--output-dir", str(outdir)]
+        if mode == "overwrite": args.append("--overwrite")
+        runs = 3 if mode == "overwrite" else 1
+        for _ in range(runs):
+            try:
+                subprocess.run(args, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            except subprocess.TimeoutExpired:
+                pass
+        after = snap()
+        diff = [k for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)]
+        out.append({"mode": mode, "idx": idx, "diff": diff})
+shutil.rmtree(root / "_hostile", ignore_errors=True)
+srv.shutdown()
+Path(result).write_text(json.dumps(out, ensure_ascii=True, indent=1))
+'''
+
+def hostile_names_contained(python, blood):
+    """Every hostile server image name in the table leaves files outside the output folder unchanged, plain, JSON
+    and with --overwrite repeated; Python writes outside for some names and Blood refuses or contains them."""
+    (pl, pf), (bl, bf) = python, blood
+    def load(files):
+        for k, v in files.items():
+            if k.endswith("/hostile.json"):
+                return json.loads(v)
+        return None
+    pr, br = load(pf), load(bf)
+    if pr is None or br is None: return False
+    if len(br) != len(pr) or len(br) < 60: return False
+    if any(row["diff"] for row in br): return False
+    return any(row["diff"] for row in pr)
+
 CASES = [
     ("help everywhere", [["--help"], ["workflow", "--help"], ["workflow", "list", "--help"], ["workflow", "load", "--help"],
         ["workflow", "validate", "--help"], ["queue", "--help"], ["queue", "prompt", "--help"], ["queue", "status", "--help"],
@@ -535,6 +633,10 @@ CASES = [
         ("sh", "rmdir nul1 2>/dev/null || true"),
         ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nulpath", "--output-dir", "nul2", "--overwrite"],
         ("sh", "rmdir nul2 2>/dev/null || true"),
+    ]),
+    ("download-all hostile names stay contained", [
+        ("write", "hostile.py", HOSTILE),
+        ("sh", f'"{sys.executable}" hostile.py "{RUN}" hostile.json'),
     ]),
     ("download-all safe names and refused escapes", [
         ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "n"],
@@ -838,6 +940,7 @@ ACCEPTED = {
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
     "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
     "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request instead of changing the bytes", raw_client_id_refused),
+    "download-all hostile names stay contained": ("Blood refuses or contains every hostile server image name; Python writes outside for some", hostile_names_contained),
 }
 
 IO = {
