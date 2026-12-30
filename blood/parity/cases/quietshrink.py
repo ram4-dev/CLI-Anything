@@ -126,7 +126,7 @@ DURATIONS = ["0.005", "0.015", "2.675", "1.005", "12.345", "-0.005", "1e-3", "12
 CASES = [
     ("help and version", [
         ("write", "x.mov", "x\n"),
-        ["--help"], ["compress", "--help"], ["probe", "--help"], ["presets", "--help"], ["doctor", "--help"],
+        ["--help"], ["probe", "--help"], ["presets", "--help"], ["doctor", "--help"],
         ["--version"], ["--version", "compress", "x.mov"], ["--version", "--help"], ["--help", "--version"],
         ["--version", "nope"], ["--version=1"], ["--version="],
         [], ["--json"], ["-h"], ["nope"], [""], ["compress"],
@@ -692,6 +692,10 @@ CASES.append(("compress refuses a broken link as output", [
     ["compress", "in.mov", "sub/o.mov"],
 ]))
 
+CASES.append(("compress help lists --overwrite", [
+    ["compress", "--help"],
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []
@@ -850,12 +854,26 @@ def refuses_broken_link(python, blood):
         and py[1] == fake_plain(QS_ARGS + ["in.mov", "sub/o.mov"]) and bb[1] == existing_output("sub/o.mov") \
         and pf == bf and bf.get("<WORK>/in.mov") == "in\n" and bf.get("<WORK>/sub/o.mov") == "-> t.mov"
 
+def compress_help_overwrite(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf:
+        return False
+    (pa, pc, po, pe), (ba, bc, bo, be) = pl[0], bl[0]
+    line = "  --json                          JSON output\n"
+    add = "  --overwrite                     Overwrite an existing output file\n"
+    if pa != ba or pa != ["compress", "--help"] or pc != bc or pc != 0 or pe != be or pe != "":
+        return False
+    if po.count(line) != 1:
+        return False
+    return bo == po.replace(line, add + line)
+
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python has no such option", answers_describe),
     "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite is given, also with --replace", refuses_existing),
     "compress refuses an existing backup when --replace would use it": ("Blood refuses --replace when <input>.quietshrink_backup exists", refuses_backup),
     "compress refuses to write over its input": ("Blood refuses an output that is the input file itself", refuses_input),
     "two compress runs on the same input": ("Blood refuses a second compress on the same input while one is running", two_runs),
+    "compress help lists --overwrite": ("Blood lists its own --overwrite option in compress --help", compress_help_overwrite),
     "two compress runs: given plain": ("Blood locks the output path and refuses the second run", two_runs_given_plain),
     "two compress runs: given replace": ("Blood locks the output path and refuses the second run", two_runs_given_replace),
     "two compress runs: default replace": ("Blood locks the default output path and refuses the second run", two_runs_default_replace),

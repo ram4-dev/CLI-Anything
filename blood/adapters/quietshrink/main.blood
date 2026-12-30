@@ -614,9 +614,13 @@ fn eager(args: Vec<str>) -> u8 {
 /// The generated spec plus the Blood-only `--overwrite` option on `compress` (the script has no such option;
 /// it is handled here and never passed on, and `--help` keeps Python's text).
 const REPLACE_PARAM: str = r#""flag":"--replace","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Replace input file with compressed version","hint":"'--replace'","missing":"Missing option '--replace'."},"#
+const REPLACE_HELP_BLOCK: str = "  --replace                       Replace input file with compressed version\\n  --json                          JSON output\\n"
+const REPLACE_HELP_OVERWRITE: str = "  --replace                       Replace input file with compressed version\\n  --overwrite                     Overwrite an existing output file\\n  --json                          JSON output\\n"
 const OVERWRITE_PARAM: str = r#"{"name":"overwrite","kind":"option","opts":["--overwrite"],"off":[],"flag":"--overwrite","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Overwrite an existing output file","hint":"'--overwrite'","missing":"Missing option '--overwrite'."},"#
 
-fn spec_with_overwrite() -> str { SPEC.replace(REPLACE_PARAM.clone(), "${REPLACE_PARAM}${OVERWRITE_PARAM}") }
+fn spec_with_overwrite() -> str {
+    SPEC.replace(REPLACE_HELP_BLOCK.clone(), REPLACE_HELP_OVERWRITE.clone()).replace(REPLACE_PARAM.clone(), "${REPLACE_PARAM}${OVERWRITE_PARAM}")
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys } {
