@@ -20,14 +20,14 @@ test "secure_write checks the leaf just before opening it" {
         let data = bytes_of_str("x")
         let dest_raw = bytes_of_str("$base/out/../escaped.png")
         let bad = try {
-            secure_write(root, root, bytes_of_str("../escaped.png"), data, dest_raw.view_of(), "x".clone())?
+            secure_write(root, root, bytes_of_str("../escaped.png"), data, dest_raw.view_of(), "x".clone(), true)?
             false
         } catch { _ => true }
         assert bad
         let escaped = py_path(bytes_of_str("$base/escaped.png").view_of())
         assert !path_exists(escaped)
         let good = try {
-            secure_write(root, root, bytes_of_str("ok.png"), bytes_of_str("x"), bytes_of_str("$base/out/ok.png").view_of(), "ok.png".clone())?
+            secure_write(root, root, bytes_of_str("ok.png"), bytes_of_str("x"), bytes_of_str("$base/out/ok.png").view_of(), "ok.png".clone(), true)?
             true
         } catch { _ => false }
         assert good

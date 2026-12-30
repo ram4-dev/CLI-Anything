@@ -4,7 +4,7 @@ The first path segment can name a scenario (e500, badjson, empty, n204, ...) tha
 Special values triggered by the request (client_id, filename, prompt_id, node_class) make the stand-in echo
 what it received, sleep until a signal, touch a marker file, or answer with a damaged shape.
 """
-import gzip, hashlib, http.server, json, sys, time, urllib.parse
+import gzip, hashlib, http.server, json, os, sys, time, urllib.parse
 
 PORT = 0
 
@@ -214,6 +214,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 touch(pid[len("slowbody:"):]); time.sleep(3); return
             if pid == "flat": return self.reply(200, HISTORY["done"])
             if pid.startswith("ok"): return self.reply(200, {pid: HISTORY["done"]})
+            if pid.startswith("swap|") or pid.startswith("touch|"):
+                parts = pid.split("|", 3)
+                filename = parts[1]
+                sub = parts[0] + "|" + "|".join(parts[2:])
+                return self.reply(200, {pid: {"outputs": {"1": {"images": [{"filename": filename, "subfolder": sub, "type": "output"}]}}, "status": {"status_str": "success", "completed": True}}})
             if pid in HISTORY: return self.reply(200, {pid: HISTORY[pid]})
             return self.reply(200, {})
         if path == "/object_info":
@@ -229,6 +234,20 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {})
         if path == "/view":
             filename = q.get("filename", [""])[0]
+            sub = q.get("subfolder", [""])[0]
+            if sub.startswith("swap|"):
+                parts = sub.split("|", 2)
+                if len(parts) == 3:
+                    link, target = parts[1], parts[2]
+                    try: os.unlink(link)
+                    except OSError: pass
+                    try: os.symlink(target, link)
+                    except OSError: pass
+            elif sub.startswith("touch|"):
+                dest = sub[len("touch|"):]
+                try:
+                    with open(dest, "wb") as f: f.write(b"appeared")
+                except OSError: pass
             if filename.startswith("slow:"):
                 touch(filename[len("slow:"):]); time.sleep(3); return self.reply(200, IMG, "application/octet-stream")
             if filename.startswith("slowbody:"):

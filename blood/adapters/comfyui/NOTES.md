@@ -24,7 +24,9 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 `/dev/full`, the failed prompt write reports `{"error": "[Errno 28] No space left on device", "type": "OSError"}`
 on stdout and exits 120.
 
-Non-UTF-8 arguments and paths are read as raw bytes with `std.os.args_bytes`; workflow files, directories and image
+Non-UTF-8 arguments and paths are read as raw bytes with `std.os.args_bytes`; each option value is taken from its
+own position in argv, and if two values cannot be told apart after lossy decoding it fails before sending or
+writing. Workflow files, directories and image
 output paths stay raw bytes in `std.path.OsPath` from the argument to the filesystem call. Output text from the
 server or a workflow is always plain text (a NUL byte in it is printed as-is). Output strings built from raw
 arguments carry Python's surrogate escapes: plain `stderr` and JSON escape a byte as `\udcXX`, and plain `stdout`
@@ -33,7 +35,8 @@ refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines 
 `--subfolder` refuse non-UTF-8 values with `UnicodeEncodeError` before sending a request; path values in URLs
 (`models node-info`, `images list`, `/history` ids and the base path) percent-encode the surrogate's UTF-8 bytes as
 Python's request path does. New image files are created with mode `0666` less the umask; created directories use
-`0777` less the umask.
+`0777` less the umask. Files and folders opened for writing are opened write-only, so with `--overwrite` a `0200`
+existing file and a `0300` subfolder work as in Python.
 
 ## Different from Python on purpose
 
@@ -44,13 +47,19 @@ Python's request path does. New image files are created with mode `0666` less th
 | an error while `--url` has userinfo | — | masks everything up to the last `@` of the whole address, even with `/`, `?`, `#`, `%`, `\` or spaces in it and whether or not there is `://`, in plain and in `--json` |
 | `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
 | `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; every name is checked before the first download |
-| `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
+| `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if a link inside or the requested folder itself is swapped while it answers: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
 | `images download-all` with a server image name containing NUL | creates the output folder, then raises `ValueError: embedded null byte` before `/view` | raises the same `ValueError` before creating the folder or requesting `/view` |
-| `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the resolved folder |
+| `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`, or after `/view` if the last part becomes a link while it answers: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the resolved folder |
+| a file that appears at the destination during `/view` without `--overwrite` | overwrites it with the downloaded bytes | `images download` (for a non-link path) and `download-all` open with `O_EXCL` and fail with `FileExistsError`, keeping the file |
 | `queue prompt` with a non-UTF-8 `--client-id`, `images download` with non-UTF-8 `--filename` or `--subfolder` | — | refuses before any request with `UnicodeEncodeError` |
 | connection dropped before headers vs. body cut mid-response | `ConnectionError` wording vs. `ChunkedEncodingError` with its `IncompleteRead` counts | the shared `net` reports both as one body-read detail, so both take the `Cannot connect to ComfyUI at ...` wording (`RuntimeError`) |
 | a failed prompt write on stdout (`/dev/full`, closed pipe) | exits 120 with the first `Error: [Errno ...]` line plus the interpreter's `Exception ignored` lines | exits 120 with that `Error: [Errno ...]` line (plain); in `--json` the exit code is the same |
 | a transport error the shared `net` words itself (IPv6 literal, invalid header) | requests' own wording | `net`'s wording and class; connection failures instead use requests' host/port/url wording as above |
+| `--url http://127.0.0.1:0` | `RuntimeError`: `Cannot connect to ComfyUI at ...` | `MissingSchema`: `Invalid URL '.../system_stats': No scheme supplied. Perhaps you meant https://...?` |
+| `--url http://127.0.0.1:65536` | `InvalidURL`: `Failed to parse: http://127.0.0.1:65536/system_stats` | `InvalidURL`: `Failed to parse: '127.0.0.1:65536' is not a valid host or port` |
+| `--url http://[::1` or `http://[fe80::1%25lo]:1` (no userinfo) | `InvalidURL` / connection failure | `MissingSchema`: `Invalid URL '.../system_stats': No scheme supplied. Perhaps you meant https://...?` |
+| `--url` ending with a space or a newline | `InvalidURL`: `Failed to parse: Host '...' contains invalid character ' '` (or `\n`) | `InvalidURL`: `Failed to parse: '...' is not a valid host or port` (with the real newline in the quote) |
+| `--url http:/h` or `http:h` | `InvalidURL`: `Invalid URL '...': No host supplied` | `MissingSchema`: `Invalid URL '...': No scheme supplied. Perhaps you meant https://...?` |
 
 ## Shared kit and net limits kept by this port
 
@@ -117,7 +126,8 @@ Python's request path does. New image files are created with mode `0666` less th
   is an invalid answer and repeats the prompt; EOF aborts.
 - `--url` forms with credentials (a password with `/`, `?`, `#`, `@`, `%`, `\` or spaces, invalid ports, no host,
   another scheme and forms without `://` such as `http:/u:C@h`, `//u:C@h`, `http:u:C@h` and `u:C@h`) were compared on
-  local or reserved names, plain and `--json`: no text up to the last `@` shows in Blood's output.
+  local or reserved names, plain and `--json`: no text up to the last `@` shows in Blood's output. `//h` matches
+  Python in plain and `--json`; the other rare forms without credentials have their exact wording in the table above.
 
 ## Not tested
 

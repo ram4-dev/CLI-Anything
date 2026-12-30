@@ -1,9 +1,11 @@
 /// Output images: listing from history and downloading through /view.
 namespace comfyui
 
-fn write_bytes_file(path: std.path.OsPath, data: Vec<u8>) needs { std.sys.Fs } fails { kit.Fail } {
+fn write_bytes_file(path: std.path.OsPath, data: Vec<u8>, overwrite: bool) needs { std.sys.Fs } fails { kit.Fail } {
     let raw = path.view_of().to_vec()
-    let fd = std.sys.Fs.open_mode_os(path, .Truncate, 0o666) catch { e => fail os_fail_raw(e.kind, raw.clone()) }
+    let link = path_is_link(path)
+    let how: std.sys.OpenHow = if link { .Truncate } else if !overwrite { .CreateNew } else { .Truncate }
+    let fd = std.sys.Fs.open_mode_os(path, how, 0o666) catch { e => fail os_fail_raw(e.kind, raw.clone()) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
@@ -42,7 +44,7 @@ fn download_image(base: str, filename_raw: Vec<u8>, output_raw: Vec<u8>, subfold
     let image_bytes = api_get_raw(base, "/view", params)?
     let parent = py_parent(dest)
     path_make_dirs(parent)?
-    write_bytes_file(dest, image_bytes.clone())?
+    write_bytes_file(dest, image_bytes.clone(), overwrite)?
     let real = real_path(dest)
     pv_dict([
         ("status", pv_str("downloaded")),
@@ -132,6 +134,38 @@ fn safe_component(part: [u8]) -> bool {
     true
 }
 
+/// Opens a directory without following a link and without needing read permission: O_PATH on Linux keeps
+/// search-only folders (0300) usable, as Python's open() by full path does.
+fn o_search_flag() -> i32 { if std.os.linux() { 2097152i32 } else { 0i32 } }
+
+fn open_dir_abs(raw: [u8]) -> Result<std.os.DirFd, std.os.Errno> needs { std.os.Libc } {
+    let flags = o_search_flag() | std.os.o_directory() | std.os.o_nofollow()
+    let s_opt = str_of_bytes(raw)
+    if s_opt is .Some(s) {
+        let r = std.os.Libc.open(s.clone(), flags, 0u32) catch { e => return .Err(e) }
+        return .Ok(std.os.DirFd.from_raw(r))
+    }
+    let d = std.os.DirFd.open_dir_nofollow_bytes(raw) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
+fn open_dir_child(parent: std.os.DirFd, part: [u8]) -> Result<std.os.DirFd, std.os.Errno> needs { std.os.Libc } {
+    let flags = o_search_flag() | std.os.o_directory() | std.os.o_nofollow()
+    let s_opt = str_of_bytes(part)
+    if s_opt is .Some(s) {
+        let dfd = std.os.from_raw(parent.raw_fd())
+        let got = std.os.openat(dfd, s.clone(), flags, 0u32) catch { e => {
+            std.os.into_raw(dfd)
+            return .Err(e)
+        } }
+        std.os.into_raw(dfd)
+        let raw = std.os.into_raw(got)
+        return .Ok(std.os.DirFd.from_raw(raw))
+    }
+    let d = std.os.DirFd.open_dir_at_nofollow_bytes(parent, part) catch { e => return .Err(e) }
+    .Ok(d)
+}
+
 fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u8], filename: str) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
     if at >= parts.len() { return cur }
     let part = parts[at].clone()
@@ -139,8 +173,7 @@ fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u
         std.os.DirFd.close_quiet(move cur)
         fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
     }
-    let b = cur.borrow_dir()
-    let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow_bytes(part.view_of())
+    let child = open_dir_child(cur, part.view_of())
     match child {
         .Ok(dir) => {
             std.os.DirFd.close_quiet(move cur)
@@ -151,14 +184,17 @@ fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u
                 std.os.DirFd.close_quiet(move cur)
                 fail os_fail_code(e.code, raw_path)
             }
-            b.mkdir_at_bytes(part.view_of(), 0o777) catch { e2 => {
+            std.os.DirFd.mkdir_at_bytes(cur, part.view_of(), 0o777) catch { e2 => {
                 std.os.DirFd.close_quiet(move cur)
                 fail os_fail_code(e2.code, raw_path)
             } }
-            let dir = b.open_dir_at_nofollow_bytes(part.view_of()) catch { e2 => {
-                std.os.DirFd.close_quiet(move cur)
-                fail os_fail_code(e2.code, raw_path)
-            } }
+            let dir = match open_dir_child(cur, part.view_of()) {
+                .Ok(d) => d,
+                .Err(e2) => {
+                    std.os.DirFd.close_quiet(move cur)
+                    fail os_fail_code(e2.code, raw_path)
+                },
+            }
             std.os.DirFd.close_quiet(move cur)
             open_under(move dir, parts, at + 1u64, raw_path, filename.clone())?
         },
@@ -183,23 +219,23 @@ fn relative_parts(parent_real: std.path.OsPath, root_real: std.path.OsPath) -> V
     parts
 }
 
-/// Opens the final path under the pinned directory without following a link, truncates and writes the bytes.
-fn secure_write(root_real: std.path.OsPath, parent_real: std.path.OsPath, leaf: Vec<u8>, data: Vec<u8>, dest_raw: [u8], filename: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+/// Opens the final path under the pinned directory without following a link, write-only, and writes the bytes;
+/// O_EXCL without --overwrite refuses a file that appeared while downloading.
+fn secure_write(root_real: std.path.OsPath, parent_real: std.path.OsPath, leaf: Vec<u8>, data: Vec<u8>, dest_raw: [u8], filename: str, overwrite: bool) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
     if !safe_component(leaf.view_of()) { fail kit.runtime_error("Refusing image filename outside the output directory: $filename") }
-    let root = std.os.DirFd.open_dir_bytes(root_real.view_of()) catch { e => fail os_fail_code(e.code, dest_raw) }
+    let root = match open_dir_abs(root_real.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => fail os_fail_code(e.code, dest_raw),
+    }
     let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, dest_raw, filename.clone())?
     let b = dir.borrow_dir()
-    let flags = std.sys.open_flags(.ReadWriteCreateNoFollow)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.o_nofollow() | (if overwrite { std.os.O_TRUNC } else { std.os.O_EXCL })
     let fd = b.open_at_bytes(leaf.view_of(), flags, 0o666) catch { e => {
         std.os.DirFd.close_quiet(move dir)
         if e.code == std.os.ELOOP { fail refusal_link(filename) }
         fail os_fail_code(e.code, dest_raw)
     } }
     std.os.DirFd.close_quiet(move dir)
-    std.sys.Fs.truncate(fd, 0u64) catch { e => {
-        std.sys.Fs.close_quiet(move fd)
-        fail os_fail_raw(e.kind, dest_raw)
-    } }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
@@ -275,7 +311,7 @@ fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8
         if leaf.len() == 0u64 || raw_eq_lit(leaf.view_of(), ".") || raw_eq_lit(leaf.view_of(), "..") {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
         }
-        secure_write(out_real, parent_real, leaf, image_bytes.clone(), dest_raw.view_of(), filename)?
+        secure_write(out_real, parent_real, leaf, image_bytes.clone(), dest_raw.view_of(), filename, overwrite)?
         let real = real_path(dest)
         results.push(pv_dict([
             ("status", pv_str("downloaded")),

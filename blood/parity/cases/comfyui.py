@@ -355,6 +355,21 @@ def hostile_names_contained(python, blood):
     if any(row["diff"] for row in br): return False
     return any(row["diff"] for row in pr)
 
+ODD_URLS = ['http://127.0.0.1:0', 'http://127.0.0.1:65536', 'http://[::1', 'http://[fe80::1%25lo]:1', 'http://127.0.0.1:1 ', 'http://127.0.0.1:1\n', 'http:/h', 'http:h', '//h']
+ODD_URL_EXPECT = json.loads('[{"url": "http://127.0.0.1:0", "json": false, "python": [1, "", "Error: Cannot connect to ComfyUI at http://127.0.0.1:0. Is ComfyUI running? Start it with: python main.py\\n"], "blood": [1, "", "Error: Invalid URL \'http://127.0.0.1:0/system_stats\': No scheme supplied. Perhaps you meant https://http://127.0.0.1:0/system_stats?\\n"]}, {"url": "http://127.0.0.1:0", "json": true, "python": [1, "{\\"error\\": \\"Cannot connect to ComfyUI at http://127.0.0.1:0. Is ComfyUI running? Start it with: python main.py\\", \\"type\\": \\"RuntimeError\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://127.0.0.1:0/system_stats\': No scheme supplied. Perhaps you meant https://http://127.0.0.1:0/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://127.0.0.1:65536", "json": false, "python": [1, "", "Error: Failed to parse: http://127.0.0.1:65536/system_stats\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:65536\' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:65536", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: http://127.0.0.1:65536/system_stats\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:65536\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http://[::1", "json": false, "python": [1, "", "Error: Failed to parse: \'[::1\' is not a valid host or port\\n"], "blood": [1, "", "Error: Invalid URL \'http://[::1/system_stats\': No scheme supplied. Perhaps you meant https://http://[::1/system_stats?\\n"]}, {"url": "http://[::1", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: \'[::1\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://[::1/system_stats\': No scheme supplied. Perhaps you meant https://http://[::1/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://[fe80::1%25lo]:1", "json": false, "python": [1, "", "Error: Cannot connect to ComfyUI at http://[fe80::1%25lo]:1. Is ComfyUI running? Start it with: python main.py\\n"], "blood": [1, "", "Error: Invalid URL \'http://[fe80::1%25lo]:1/system_stats\': No scheme supplied. Perhaps you meant https://http://[fe80::1%25lo]:1/system_stats?\\n"]}, {"url": "http://[fe80::1%25lo]:1", "json": true, "python": [1, "{\\"error\\": \\"Cannot connect to ComfyUI at http://[fe80::1%25lo]:1. Is ComfyUI running? Start it with: python main.py\\", \\"type\\": \\"RuntimeError\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http://[fe80::1%25lo]:1/system_stats\': No scheme supplied. Perhaps you meant https://http://[fe80::1%25lo]:1/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http://127.0.0.1:1 ", "json": false, "python": [1, "", "Error: Failed to parse: Host \'127.0.0.1:1 \' contains invalid character \' \'\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:1 \' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:1 ", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: Host \'127.0.0.1:1 \' contains invalid character \' \'\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:1 \' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http://127.0.0.1:1\\n", "json": false, "python": [1, "", "Error: Failed to parse: Host \'127.0.0.1:1\\\\n\' contains invalid character \'\\\\n\'\\n"], "blood": [1, "", "Error: Failed to parse: \'127.0.0.1:1\\n\' is not a valid host or port\\n"]}, {"url": "http://127.0.0.1:1\\n", "json": true, "python": [1, "{\\"error\\": \\"Failed to parse: Host \'127.0.0.1:1\\\\\\\\n\' contains invalid character \'\\\\\\\\n\'\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Failed to parse: \'127.0.0.1:1\\\\n\' is not a valid host or port\\", \\"type\\": \\"InvalidURL\\"}\\n", ""]}, {"url": "http:/h", "json": false, "python": [1, "", "Error: Invalid URL \'http:/h/system_stats\': No host supplied\\n"], "blood": [1, "", "Error: Invalid URL \'http:/h/system_stats\': No scheme supplied. Perhaps you meant https://http:/h/system_stats?\\n"]}, {"url": "http:/h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'http:/h/system_stats\': No host supplied\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http:/h/system_stats\': No scheme supplied. Perhaps you meant https://http:/h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "http:h", "json": false, "python": [1, "", "Error: Invalid URL \'http:h/system_stats\': No host supplied\\n"], "blood": [1, "", "Error: Invalid URL \'http:h/system_stats\': No scheme supplied. Perhaps you meant https://http:h/system_stats?\\n"]}, {"url": "http:h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'http:h/system_stats\': No host supplied\\", \\"type\\": \\"InvalidURL\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'http:h/system_stats\': No scheme supplied. Perhaps you meant https://http:h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}, {"url": "//h", "json": false, "python": [1, "", "Error: Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\n"], "blood": [1, "", "Error: Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\n"]}, {"url": "//h", "json": true, "python": [1, "{\\"error\\": \\"Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""], "blood": [1, "{\\"error\\": \\"Invalid URL \'//h/system_stats\': No scheme supplied. Perhaps you meant https:////h/system_stats?\\", \\"type\\": \\"MissingSchema\\"}\\n", ""]}]')
+
+def odd_urls_exact(python, blood):
+    """Rare --url errors differ word for word between requests and Blood's net; every case is kept here with
+    its exact text and JSON on both sides, and the differences are listed in NOTES.md."""
+    (pl, pf), (bl, bf) = python, blood
+    if pf != {} or bf != {}: return False
+    if len(pl) != len(ODD_URL_EXPECT) or len(bl) != len(ODD_URL_EXPECT): return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        row = ODD_URL_EXPECT[i]
+        if [pc, po, pe] != row["python"] or [bc, bo, be] != row["blood"]: return False
+    return True
+
 CASES = [
     ("help everywhere", [["--help"], ["workflow", "--help"], ["workflow", "list", "--help"], ["workflow", "load", "--help"],
         ["workflow", "validate", "--help"], ["queue", "--help"], ["queue", "prompt", "--help"], ["queue", "status", "--help"],
@@ -646,6 +661,27 @@ CASES = [
     ("download-all hostile names stay contained", [
         ("write", "hostile.py", HOSTILE),
         ("sh", f'"{sys.executable}" hostile.py "{RUN}" hostile.json'),
+    ]),
+    ("person file permissions with --overwrite", [
+        ("sh", "mkdir -p d200 d300/sub && printf old > d200/ok.png && printf old > d200/echo.png && chmod 200 d200/ok.png d200/echo.png && chmod 300 d300/sub"),
+        *both("images", "download-all", "--prompt-id", "done", "--output-dir", "d200", "--overwrite"),
+        ("sh", "chmod 600 d200/ok.png d200/echo.png"),
+        *both("images", "download-all", "--prompt-id", "nested", "--output-dir", "d300", "--overwrite"),
+        ("sh", "chmod 700 d300/sub"),
+    ]),
+    ("download-all refuses links changed during /view", [
+        ("sh", "mkdir -p outA/inside outsideA rootA outsideB outC outsideC && printf keep > outsideA/target.png && ln -s inside outA/sub && ln -s rootA rootlink && printf keep > outsideB/target.png && printf keep > outsideC/target.png"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "swap|sub/inner.png|{WORK}/outA/sub|{WORK}/outsideA", "--output-dir", "outA"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "swap|ok.png|{WORK}/rootlink|{WORK}/outsideB", "--output-dir", "rootlink"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "swap|ok.png|{WORK}/outC/ok.png|{WORK}/outsideC/target.png", "--output-dir", "outC", "--overwrite"],
+    ]),
+    ("download-all refuses a file that appears during /view", [
+        ("sh", "mkdir -p outR outR2"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "touch|ok.png|{WORK}/outR/ok.png", "--output-dir", "outR"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "touch|ok.png|{WORK}/outR2/ok.png", "--output-dir", "outR2"],
+    ]),
+    ("odd --url wording", [
+        *[step for u in ODD_URLS for step in (["--url", u, "system", "stats"], ["--url", u, "--json", "system", "stats"])],
     ]),
     ("download-all safe names and refused escapes", [
         ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "n"],
@@ -989,6 +1025,71 @@ def links_escaping_refused(python, blood):
     }
     return pf == want_python and bf == want_blood
 
+def links_changed_refused(python, blood):
+    """A link swapped during /view (a folder inside the output directory, the requested folder itself, or the last
+    part) is refused: the second check catches the folder and root swaps, and the no-follow open catches the leaf.
+    Both sides' whole text or JSON and every file are compared exactly."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 3 or len(bl) != 3: return False
+    img = _image_bytes()
+    py_expected = [
+        (0, _plain_dl("outA", [("<WORK>/outsideA/inner.png", "sub/inner.png", 281)]), ""),
+        (0, _json_dl([("<WORK>/outsideB/ok.png", "ok.png", 281)]), ""),
+        (0, _plain_dl("outC", [("<WORK>/outsideC/target.png", "ok.png", 281)]), ""),
+    ]
+    blood_msgs = [
+        "Refusing image filename outside the output directory: sub/inner.png",
+        "Refusing image filename outside the output directory: ok.png",
+        "Refusing to write image through a link: ok.png",
+    ]
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if (pc, po, pe) != py_expected[i]: return False
+        if (bc, bo, be) != _refusal(blood_msgs[i], "--json" in pa): return False
+    want_python = {
+        "<WORK>/outA/sub": "-> <WORK>/outsideA",
+        "<WORK>/outC/ok.png": "-> <WORK>/outsideC/target.png",
+        "<WORK>/outsideA/inner.png": img,
+        "<WORK>/outsideA/target.png": "keep",
+        "<WORK>/outsideB/ok.png": img,
+        "<WORK>/outsideB/target.png": "keep",
+        "<WORK>/outsideC/target.png": img,
+        "<WORK>/rootlink": "-> <WORK>/outsideB",
+    }
+    want_blood = {
+        "<WORK>/outA/sub": "-> <WORK>/outsideA",
+        "<WORK>/outC/ok.png": "-> <WORK>/outsideC/target.png",
+        "<WORK>/outsideA/target.png": "keep",
+        "<WORK>/outsideB/target.png": "keep",
+        "<WORK>/outsideC/target.png": "keep",
+        "<WORK>/rootlink": "-> <WORK>/outsideB",
+    }
+    return pf == want_python and bf == want_blood
+
+def appearing_file_kept(python, blood):
+    """A file created while /view answers is not overwritten without --overwrite: Blood opens with O_EXCL and keeps
+    its contents, while Python truncates it. Whole text, JSON and all files are compared exactly."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    img = _image_bytes()
+    py_expected = [
+        (0, _plain_dl("outR", [("<WORK>/outR/ok.png", "ok.png", 281)]), ""),
+        (0, _json_dl([("<WORK>/outR2/ok.png", "ok.png", 281)]), ""),
+    ]
+    blood_msg = "[Errno 17] File exists: 'outR/ok.png'"
+    blood_msg2 = "[Errno 17] File exists: 'outR2/ok.png'"
+    blood_expected = [
+        (1, "", f"Error: {blood_msg}\n"),
+        (1, json.dumps({"error": blood_msg2, "type": "FileExistsError"}) + "\n", ""),
+    ]
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if (pc, po, pe) != py_expected[i]: return False
+        if (bc, bo, be) != blood_expected[i]: return False
+    want_python = {"<WORK>/outR/ok.png": img, "<WORK>/outR2/ok.png": img}
+    want_blood = {"<WORK>/outR/ok.png": "appeared", "<WORK>/outR2/ok.png": "appeared"}
+    return pf == want_python and bf == want_blood
+
 def raw_client_id_refused(python, blood):
     """Blood refuses a non-UTF-8 --client-id before sending a request, with the exact UnicodeEncodeError
     envelope in plain and JSON modes."""
@@ -1021,6 +1122,9 @@ ACCEPTED = {
     "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
     "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request instead of changing the bytes", raw_client_id_refused),
     "download-all hostile names stay contained": ("Blood refuses or contains every hostile server image name; Python writes outside for some", hostile_names_contained),
+    "download-all refuses links changed during /view": ("Blood refuses a link swapped while /view answers; Python follows it outside", links_changed_refused),
+    "download-all refuses a file that appears during /view": ("Blood opens with O_EXCL and keeps a file that appeared during /view; Python overwrites it", appearing_file_kept),
+    "odd --url wording": ("rare --url parse errors use Blood net's wording; every exact text and JSON is listed in NOTES.md", odd_urls_exact),
 }
 
 IO = {
