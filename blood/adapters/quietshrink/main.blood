@@ -348,45 +348,73 @@ fn lock_file_bad(path: str) -> kit.Fail {
     kit.Fail { kind: "FileExistsError", message: "Lock file cannot be used: $path. It must be a regular file you own with mode 0600, not a link." }
 }
 
-/// Per-path lock files live in a hidden folder in the user's home. The files are unlinked under a short directory
-/// mutex when released; if a process dies its flock is released by the kernel and a later run reuses and unlinks the
-/// sentinel.
-fn lock_dir() -> str needs { std.sys.Env } fails { kit.Fail } {
-    let home = match std.sys.home_dir() { .Some(h) => h, .None => "" }
-    if home.is_empty() {
-        fail kit.Fail { kind: "FileExistsError", message: "Cannot find your home folder to keep the compress locks in." }
-    }
+/// Per-path lock files live in a hidden folder in the user's home, or in a private 0700 folder under TMPDIR when
+/// there is no usable HOME (unset, empty or not writable). The files are unlinked under a short directory mutex when
+/// released; if a process dies its flock is released by the kernel and a later run reuses and unlinks the sentinel.
+fn home_lock_dir() -> Option<str> needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => return .None }
+    if home.is_empty() { return .None }
     let base = if home.len() > 1 && home.ends_with("/") { home[0..home.len() - 1].clone() } else { home }
-    "$base/.cli-anything-quietshrink-locks"
+    .Some("$base/.cli-anything-quietshrink-locks")
 }
 
-/// Creates the lock folder if needed and verifies the opened folder itself (no link followed): it must be a folder
-/// owned by this user with mode 0700. Returns the open folder, whose flock is the directory mutex.
-fn open_verified_lock_dir(dir: str) -> std.os.DirFd needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
-    try { std.sys.Fs.create_dir_mode(dir.clone(), 0o700)? } catch { std.sys.IoError { kind, .. } => if kind is .Exists { } else { fail lock_folder_bad(dir) } }
-    let opened = std.os.DirFd.open_dir_nofollow(dir.clone()) catch { _ => fail lock_folder_bad(dir) }
-    let st = opened.borrow().fstat() catch { _ => { opened.close_quiet(); fail lock_folder_bad(dir) } }
+fn temp_lock_dir() -> str needs { std.sys.Env, std.os.Libc } {
+    let uid = std.os.current_euid() ?? 4294967295u32
+    "${std.sys.temp_dir()}/.cli-anything-quietshrink-locks-$uid"
+}
+
+enum LockDirOpen { Ready(std.os.DirFd), Invalid, Unusable(str) }
+enum LockFileOpen { Ready(std.os.Fd), Invalid, Unusable(str) }
+enum LockAttempt { Done(PathLocks), Fatal(kit.Fail), Unusable(str) }
+
+fn unwritable_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true,
+        .NotPermitted => true,
+        .NotFound => true,
+        .Other { code } => code == 30,
+        _ => false,
+    }
+}
+
+/// Creates the lock folder if needed (an unwritable home is Unusable, to fall back to TMPDIR) and verifies the
+/// opened folder itself (no link followed): it must be a folder owned by this user with mode 0700. Returns the open
+/// folder, whose flock is the directory mutex.
+fn try_open_lock_dir(dir: str) -> LockDirOpen needs { std.sys.Fs, std.os.Libc } {
+    try { std.sys.Fs.create_dir_mode(dir.clone(), 0o700)? } catch { e => {
+        if !(e.kind is .Exists) { return .Unusable("cannot create the lock folder (${e.kind.message()})") }
+    } }
+    let opened = std.os.DirFd.open_dir_nofollow(dir.clone()) catch { _ => return .Invalid }
+    let st = opened.borrow().fstat() catch { _ => { opened.close_quiet(); return .Invalid } }
     let mode = std.sys.stat_mode(st)
     let uid = std.sys.stat_uid(st)
     let euid = std.os.current_euid() ?? 4294967295u32
     if (mode & 0o170000) != 0o040000 || uid != euid || (mode & 0o777) != 0o700 {
         opened.close_quiet()
-        fail lock_folder_bad(dir)
+        return .Invalid
     }
-    opened
+    .Ready(opened)
 }
 
-fn open_verified_file(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNoFollow, 0o600) catch { _ => fail lock_file_bad(path) }
-    let st = fd.borrow().fstat() catch { _ => { std.sys.Fs.close_quiet(move fd); fail lock_file_bad(path) } }
+fn try_open_lock_file(path: str) -> LockFileOpen needs { std.sys.Fs, std.os.Libc } {
+    let existed = entry_exists(path.clone())
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNoFollow, 0o600)?) } catch { e => .Err(e) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => {
+            if !existed && unwritable_kind(e.kind) { return .Unusable("cannot create a lock file (${e.kind.message()})") }
+            return .Invalid
+        },
+    }
+    let st = fd.borrow().fstat() catch { _ => { std.sys.Fs.close_quiet(move fd); return .Invalid } }
     let mode = std.sys.stat_mode(st)
     let uid = std.sys.stat_uid(st)
     let euid = std.os.current_euid() ?? 4294967295u32
     if (mode & 0o170000) != 0o100000 || uid != euid || (mode & 0o777) != 0o600 {
         std.sys.Fs.close_quiet(move fd)
-        fail lock_file_bad(path)
+        return .Invalid
     }
-    fd
+    .Ready(fd)
 }
 
 fn open_lock_dir_quiet(dir: str) -> Option<std.os.DirFd> needs { std.sys.Fs, std.os.Libc } {
@@ -515,15 +543,21 @@ fn busy_fail(role: str, shown: str) -> kit.Fail {
     kit.Fail { kind: "FileExistsError", message: "Another compress is running on the $role file: $shown. Wait for it to finish and try again." }
 }
 
+/// Takes locks for one lock folder. Unsafe folders/files and a busy mutex are Fatal; a folder or lock file that
+/// cannot be created because the location is not writable is Unusable, so the caller can try TMPDIR.
 /// Takes a non-blocking flock for each resolved path the run will write (input, real output and backup, duplicates
 /// once) before the guard checks, in resolved-path order input, output, backup. Holds all of them until the script
 /// finishes. A lock folder that is not safe or a busy directory mutex fails before anything else is touched.
-fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } fails { kit.Fail } {
-    let dir = lock_dir()?
-    let dirfd = open_verified_lock_dir(dir.clone())?
+fn try_acquire_in(dir: str, input: str, output: str, backup: str) -> LockAttempt needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let opened_dir = try_open_lock_dir(dir.clone())
+    let dirfd = match opened_dir {
+        .Ready(d) => d,
+        .Invalid => return .Fatal(lock_folder_bad(dir)),
+        .Unusable(why) => return .Unusable(why),
+    }
     if !flock_dir_within(dirfd.raw_fd(), 500_000_000) {
         dirfd.close_quiet()
-        fail kit.Fail { kind: "FileExistsError", message: "Lock folder is busy: $dir. Try again." }
+        return .Fatal(kit.Fail { kind: "FileExistsError", message: "Lock folder is busy: $dir. Try again." })
     }
     defer { dirfd.close_quiet() }
     sweep_stale_locks(dir.clone())
@@ -543,10 +577,10 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
     for spec in specs {
         if busy || unsafe { continue }
         let file = lock_file_path(dir.clone(), spec.0.clone())
-        let opened: Result<std.os.Fd, kit.Fail> = try { .Ok(open_verified_file(file.clone())?) } catch { e => .Err(e) }
-        let fd = match opened {
-            .Ok(f) => f,
-            .Err(e) => { drop_held(move held, true); fail e },
+        let fd = match try_open_lock_file(file.clone()) {
+            .Ready(f) => f,
+            .Invalid => { drop_held(move held, true); return .Fatal(lock_file_bad(file)) },
+            .Unusable(why) => { let _ = file; drop_held(move held, true); return .Unusable(why) },
         }
         let state: i64 = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; 0i64 } catch { e => if e.kind is .WouldBlock { 1i64 } else { 2i64 } }
         if state == 0 {
@@ -567,13 +601,33 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
     }
     if busy {
         drop_held(move held, true)
-        fail busy_fail(busy_role, busy_shown)
+        return .Fatal(busy_fail(busy_role, busy_shown))
     }
     if unsafe {
         drop_held(move held, true)
-        fail lock_file_bad(unsafe_file)
+        return .Fatal(lock_file_bad(unsafe_file))
     }
-    PathLocks { dir, held }
+    .Done(PathLocks { dir: dir.clone(), held })
+}
+
+fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } fails { kit.Fail } {
+    let home_note = "HOME is not set"
+    match home_lock_dir() {
+        .Some(dir) => {
+            match try_acquire_in(dir.clone(), input.clone(), output.clone(), backup.clone()) {
+                .Done(locks) => return locks,
+                .Fatal(f) => fail f,
+                .Unusable(why) => { home_note = "in $dir: $why" }
+            }
+        },
+        .None => {},
+    }
+    let tmp = temp_lock_dir()
+    match try_acquire_in(tmp.clone(), input, output, backup) {
+        .Done(locks) => locks,
+        .Fatal(f) => fail f,
+        .Unusable(why) => fail kit.Fail { kind: "FileExistsError", message: "Cannot keep compress locks: $home_note; in $tmp: $why." },
+    }
 }
 
 fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { kit.Fail, Aborted } {

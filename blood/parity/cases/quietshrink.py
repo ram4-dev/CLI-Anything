@@ -1,6 +1,6 @@
 """quietshrink wraps the `quietshrink` bash CLI and ffprobe/ffmpeg; all three here are parity/fake_quietshrink.py,
 found only in temporary folders on PATH, so no installed program is run and no real home is used."""
-import atexit, json, pathlib, shutil, sys
+import atexit, json, os, pathlib, shutil, sys
 from tmpdir import mkdtemp
 
 PARITY = pathlib.Path(__file__).resolve().parent.parent
@@ -832,6 +832,21 @@ res["bad_lock"] = bad_lock_file()
 reset_lockdir()
 try: (home / "elsewhere").rmdir()
 except OSError: pass
+def fallback_home():
+    reset_lockdir()
+    inp = work / "fb.mov"
+    inp.write_text("x\n")
+    outp = work / "fb_out.mov"
+    env = env_for()
+    env.pop("HOME", None)
+    p = subprocess.run([RUN, "compress", inp.name, outp.name], cwd=work, env=env, capture_output=True, text=True, timeout=4)
+    tmp = pathlib.Path(os.environ["TMPDIR"])
+    dirs = []
+    for d in sorted(tmp.iterdir()):
+        if d.name.startswith(".cli-anything-quietshrink-locks-"):
+            dirs.append({"name": d.name, "mode": stat.S_IMODE(d.lstat().st_mode), "uid": d.lstat().st_uid, "is_link": d.is_symlink(), "files": sorted(x.name for x in d.iterdir()) if d.is_dir() else None})
+    return {"rc": p.returncode, "out": p.stdout, "err": p.stderr, "out_exists": outp.exists(), "dirs": dirs, "euid": os.geteuid()}
+res["fallback"] = fallback_home()
 pathlib.Path("result.txt").write_text(json.dumps(res, sort_keys=True))
 """
 LOCK_DIR = LOCK_DIR_SRC.replace("__RUN__", repr(str(RUN))).replace("__FAST__", repr(str(FAST))).replace("__SLOW__", repr(str(SLOW)))
@@ -1097,6 +1112,20 @@ CASES.append(("compress input that is a fifo does not block", [
     ("sh", f'"{sys.executable}" fifo.py'),
 ]))
 
+CASES.append(("compress works without HOME or a writable HOME", [
+    ("write", "in.mov", "x\n"),
+    ("env", {"HOME": ""}),
+    ["compress", "in.mov", "out.mov", "--json"],
+    ("sh", f'"{sys.executable}" -c "import os; os.mkdir(\'rohome\'); os.chmod(\'rohome\', 0o555)"'),
+    ("env", {"HOME": "rohome"}),
+    ["compress", "in.mov", "ro_out.mov", "--json"],
+]))
+CASES.append(("compress reports when no lock folder can be used", [
+    ("write", "in.mov", "x\n"),
+    ("sh", f'"{sys.executable}" -c "import os; os.mkdir(\'rotmp\'); os.chmod(\'rotmp\', 0o555)"'),
+    ("env", {"HOME": "", "TMPDIR": "rotmp"}),
+    ["compress", "in.mov", "out.mov"],
+]))
 CASES.append(("compress refuses an output that resolves to the backup", [
     ("write", "in.mov", "orig\n"),
     ("write", "mk.py", "import os\nos.symlink('in.mov.quietshrink_backup', 'out.mov')\n"),
@@ -1447,6 +1476,17 @@ def lock_dir_ok(python, blood):
         return False
     if not (err.startswith(prefix) and err.endswith(suffix)) or len(err) != len(prefix) + 64 + len(suffix):
         return False
+    fb = br.get("fallback") or {}
+    dirs = fb.get("dirs") or []
+    if fb.get("rc") != 0 or fb.get("out") != "ok: 1\n" or fb.get("err") != "" or fb.get("out_exists"):
+        return False
+    if len(dirs) != 1:
+        return False
+    d = dirs[0]
+    if d.get("mode") != 0o700 or d.get("uid") != fb.get("euid") or d.get("is_link") or d.get("files") != []:
+        return False
+    if not d.get("name", "").startswith(".cli-anything-quietshrink-locks-"):
+        return False
     return True
 
 def symlink_key_ok(python, blood):
@@ -1475,6 +1515,14 @@ def leading_dash_output_ok(python, blood):
     py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
     return py[0] == fake_plain(QS_ARGS + ["-screen"]) and bb[0] == existing_output("_compressed./-screen.mov") \
         and bf.get("<WORK>/-screen") == "orig\n" and bf.get("<WORK>/_compressed./-screen.mov") == "PRECIOUS\n"
+
+def locking_impossible(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf or pl[0][0] != bl[0][0]:
+        return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    used = (1, "", f"Error: Cannot keep compress locks: HOME is not set; in rotmp/.cli-anything-quietshrink-locks-{os.geteuid()}: cannot create the lock folder (Permission denied).\n")
+    return py[0] == fake_plain(QS_ARGS + ["in.mov", "out.mov"]) and bb[0] == used
 
 def backup_output_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -1523,6 +1571,7 @@ ACCEPTED = {
     "two compress runs: tilde is a folder, not home": ("Blood does not expand ~ when keying locks", two_runs_tilde),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "compress refuses an output that resolves to the backup": ("Blood refuses an output that resolves to <input>.quietshrink_backup", backup_output_ok),
+    "compress reports when no lock folder can be used": ("Blood reports why neither HOME nor TMPDIR can hold the lock folder", locking_impossible),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
     "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
