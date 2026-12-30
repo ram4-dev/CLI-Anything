@@ -58,7 +58,7 @@ fn json_value_end(text: str, start: u64) -> Option<u64> {
     .Some(j)
 }
 
-fn json_collect(text: str, start: u64, ancestor_sensitive: bool, mut edits: Vec<(u64, u64, str)>) -> Option<u64> {
+fn json_collect(text: str, start: u64, mut edits: Vec<(u64, u64, str)>) -> Option<u64> {
     let n = text.len()
     let i = json_skip_ws(text.clone(), start)
     if i >= n { return .None }
@@ -70,7 +70,7 @@ fn json_collect(text: str, start: u64, ancestor_sensitive: bool, mut edits: Vec<
             j = json_skip_ws(text.clone(), j)
             if j >= n { return .None }
             if text.byte(j) == ']' { return .Some(j + 1) }
-            let e = json_collect(text.clone(), j, false, mut edits)?
+            let e = json_collect(text.clone(), j, mut edits)?
             j = json_skip_ws(text.clone(), e)
             if j >= n { return .None }
             if text.byte(j) == ',' { j += 1; continue }
@@ -78,9 +78,7 @@ fn json_collect(text: str, start: u64, ancestor_sensitive: bool, mut edits: Vec<
             return .None
         }
     }
-    if b != '{' {
-        return json_value_end(text, i)
-    }
+    if b != '{' { return json_value_end(text, i) }
     let j = i + 1
     while true {
         j = json_skip_ws(text.clone(), j)
@@ -88,20 +86,25 @@ fn json_collect(text: str, start: u64, ancestor_sensitive: bool, mut edits: Vec<
         if text.byte(j) == '}' { return .Some(j + 1) }
         if text.byte(j) != '"' { return .None }
         let ke = json_string_end(text.clone(), j)?
-        let key_val = kit.loads(text[j..ke].clone()) catch { kit.BadJson { .. } => return .None }
-        let key = if key_val is .Str(s) { s.clone() } else { return .None }
+        let raw_key = text[j..ke].clone()
+        let key = decode_name(raw_key.clone())
         let colon = json_skip_ws(text.clone(), ke)
         if colon >= n || text.byte(colon) != ':' { return .None }
         let vs = json_skip_ws(text.clone(), colon + 1)
-        let sensitive = ancestor_sensitive || is_sensitive_key(key)
+        let sensitive = is_sensitive_key(key)
         if sensitive {
+            if raw_key.contains("\\") { return .None }
             let ve = json_value_end(text.clone(), vs)?
-            let parsed = kit.loads(text[vs..ve].clone()) catch { kit.BadJson { .. } => return .None }
-            let masked = if parsed is .Str(s) { mask_secret_string(s.clone()) } else { "***".clone() }
+            let raw = kit.strip(text[vs..ve].clone())
+            let masked = if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+                mask_secret_string(decode_escapes(raw[1..raw.len() - 1].clone()))
+            } else {
+                "***".clone()
+            }
             edits.push((vs, ve, json_quote_str(masked)))
             j = ve
         } else {
-            j = json_collect(text.clone(), vs, false, mut edits)?
+            j = json_collect(text.clone(), vs, mut edits)?
         }
         j = json_skip_ws(text.clone(), j)
         if j >= n { return .None }
@@ -115,7 +118,7 @@ fn json_collect(text: str, start: u64, ancestor_sensitive: bool, mut edits: Vec<
 fn mask_json_text(text: str) -> Option<str> {
     let edits: Vec<(u64, u64, str)> = []
     let start = json_skip_ws(text.clone(), 0)
-    let end = json_collect(text.clone(), start, false, mut edits)?
+    let end = json_collect(text.clone(), start, mut edits)?
     if json_skip_ws(text.clone(), end) != text.len() { return .None }
     if edits.is_empty() { return .Some(text.clone()) }
     .Some(apply_edits(text, edits))
@@ -230,18 +233,14 @@ fn toml_skip_blank(text: str, start: u64, limit: u64) -> u64 {
 
 fn toml_masked_value(raw_slice: str) -> str {
     let raw = kit.strip(raw_slice.clone())
-    let snippet = "x = ${raw}"
-    match try_parse_toml(snippet) {
-        .Ok(v) => {
-            let x = match v {
-                .Dict(d) => match d.index("x") { .Some(i) => d.values[i].clone(), .None => kit.Value.Null },
-                _ => kit.Value.Null,
-            }
-            if x is .Str(s) { store.toml.encode_basic(mask_secret_string(s.clone())) }
-            else { store.toml.encode_basic("***".clone()) }
-        },
-        .Err(_) => store.toml.encode_basic("***".clone()),
+    let masked = if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        mask_secret_string(decode_escapes(raw[1..raw.len() - 1].clone()))
+    } else if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") {
+        mask_secret_string(raw[1..raw.len() - 1].clone())
+    } else {
+        "***".clone()
     }
+    store.toml.encode_basic(masked)
 }
 
 fn toml_key_equals(text: str, start: u64, limit: u64) -> Option<u64> {
@@ -418,7 +417,7 @@ fn yaml_masked_token(original_raw: str, masked: str) -> str {
     if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { return json_quote_str(masked) }
     if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
         if masked.contains("'") { return json_quote_str(masked) }
-        return "'$masked'"
+        return "'${masked}'"
     }
     let first = if masked.is_empty() { 0u8 } else { masked.byte(0) }
     let risky = first == '*' || first == '&' || first == '!' || first == '%' || first == '@' || first == '`' ||
@@ -427,187 +426,17 @@ fn yaml_masked_token(original_raw: str, masked: str) -> str {
     masked.clone()
 }
 
-fn yaml_flow_skip_ws(s: str, start: u64, limit: u64) -> u64 {
-    let i = start
-    while i < limit {
-        let b = s.byte(i)
-        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
-    }
-    i
-}
-
-fn yaml_flow_quote_end(s: str, start: u64, limit: u64) -> Option<u64> {
-    let q = s.byte(start)
-    let i = start + 1
-    while i < limit {
-        let b = s.byte(i)
-        if q == '"' && b == '\\' { i += 2; continue }
-        if b == q {
-            if q == '\'' && i + 1 < limit && s.byte(i + 1) == '\'' { i += 2; continue }
-            return .Some(i + 1)
-        }
-        i += 1
-    }
-    .None
-}
-
-fn yaml_flow_container_end(s: str, start: u64, limit: u64) -> Option<u64> {
-    let depth: i64 = 0
-    let i = start
-    while i < limit {
-        let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            match yaml_flow_quote_end(s.clone(), i, limit) { .Some(e) => i = e, .None => return .None }
-            continue
-        }
-        if b == '{' || b == '[' { depth += 1 }
-        else if b == '}' || b == ']' {
-            depth -= 1
-            if depth == 0 { return .Some(i + 1) }
-            if depth < 0 { return .None }
-        }
-        i += 1
-    }
-    .None
-}
-
-fn yaml_flow_colon(s: str, start: u64, limit: u64) -> Option<u64> {
-    let i = start
-    while i < limit {
-        let b = s.byte(i)
-        if b == '"' || b == '\'' {
-            match yaml_flow_quote_end(s.clone(), i, limit) { .Some(e) => i = e, .None => return .None }
-            continue
-        }
-        if b == '{' || b == '[' {
-            match yaml_flow_container_end(s.clone(), i, limit) { .Some(e) => i = e, .None => return .None }
-            continue
-        }
-        if b == ',' || b == '}' || b == ']' { return .None }
-        if b == ':' { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-fn yaml_flow_value_end(s: str, start: u64, limit: u64) -> Option<u64> {
-    let i = yaml_flow_skip_ws(s.clone(), start, limit)
-    if i >= limit { return .None }
-    let b = s.byte(i)
-    if b == '"' || b == '\'' { return yaml_flow_quote_end(s, i, limit) }
-    if b == '{' || b == '[' { return yaml_flow_container_end(s, i, limit) }
-    let j = i
-    while j < limit {
-        let c = s.byte(j)
-        if c == '"' || c == '\'' {
-            match yaml_flow_quote_end(s.clone(), j, limit) { .Some(e) => j = e, .None => return .None }
-            continue
-        }
-        if c == '{' || c == '[' {
-            match yaml_flow_container_end(s.clone(), j, limit) { .Some(e) => j = e, .None => return .None }
-            continue
-        }
-        if c == ',' || c == '}' || c == ']' { break }
-        j += 1
-    }
-    while j > i && (s.byte(j - 1) == ' ' || s.byte(j - 1) == '\t') { j -= 1 }
-    .Some(j)
-}
-
-fn yaml_flow_collect(s: str, start: u64, limit: u64, mut edits: Vec<(u64, u64, str)>) -> bool {
-    let i0 = yaml_flow_skip_ws(s.clone(), start, limit)
-    if i0 >= limit { return false }
-    let open = s.byte(i0)
-    let close = yaml_flow_container_end(s.clone(), i0, limit)
-    let after = match close { .Some(e) => e, .None => return false }
-    let limit_i = after - 1
-    if open == '{' {
-        let i = i0 + 1
-        while true {
-            i = yaml_flow_skip_ws(s.clone(), i, limit_i)
-            if i >= limit_i { return true }
-            let colon = match yaml_flow_colon(s.clone(), i, limit_i) { .Some(c) => c, .None => return false }
-            let key_label = yaml_unquote(s[i..colon].clone())
-            let sensitive = is_sensitive_key(key_label)
-            let vs = yaml_flow_skip_ws(s.clone(), colon + 1, limit_i)
-            let ve = match yaml_flow_value_end(s.clone(), vs, limit_i) { .Some(e) => e, .None => return false }
-            if sensitive {
-                let raw = kit.strip(s[vs..ve].clone())
-                let rep = if raw.starts_with("{") || raw.starts_with("[") { json_quote_str("***".clone()) } else { yaml_sensitive_token(raw) }
-                edits.push((vs, ve, rep))
-            } else if ve > vs {
-                let fb = s.byte(vs)
-                if fb == '{' || fb == '[' {
-                    if !yaml_flow_collect(s.clone(), vs, ve, mut edits) { return false }
-                }
-            }
-            i = yaml_flow_skip_ws(s.clone(), ve, limit_i)
-            if i < limit_i {
-                if s.byte(i) == ',' { i += 1; continue }
-                return false
-            }
-            return true
-        }
-        return true
-    }
-    // sequence
-    let i = i0 + 1
-    while true {
-        i = yaml_flow_skip_ws(s.clone(), i, limit_i)
-        if i >= limit_i { return true }
-        let ve = match yaml_flow_value_end(s.clone(), i, limit_i) { .Some(e) => e, .None => return false }
-        let fb = s.byte(i)
-        if fb == '{' || fb == '[' {
-            if !yaml_flow_collect(s.clone(), i, ve, mut edits) { return false }
-        }
-        i = yaml_flow_skip_ws(s.clone(), ve, limit_i)
-        if i < limit_i {
-            if s.byte(i) == ',' { i += 1; continue }
-            return false
-        }
-        return true
-    }
-    true
-}
-
-fn mask_yaml_flow(s: str) -> str {
-    let start = yaml_flow_skip_ws(s.clone(), 0, s.len())
-    if start >= s.len() { return s.clone() }
-    let b = s.byte(start)
-    if b != '{' && b != '[' { return s.clone() }
-    let edits: Vec<(u64, u64, str)> = []
-    if !yaml_flow_collect(s.clone(), start, s.len(), mut edits) { return s.clone() }
-    if edits.is_empty() { return s.clone() }
-    apply_edits(s, edits)
-}
-
-fn yaml_sensitive_token(raw_slice: str) -> str {
-    let t = kit.strip(raw_slice.clone())
-    if t.starts_with("{") || t.starts_with("[") { return json_quote_str("***".clone()) }
-    let loaded: Result<store.yaml.Value, ()> = try { .Ok(store.yaml.load("x: ${t}")?) } catch { _ => .Err(()) }
-    if loaded is .Ok(yv) {
-        let kv = yv.to_kit()
-        if kv is .Dict(d) {
-            match d.index("x") {
-                .Some(i) => {
-                    let v = d.values[i].clone()
-                    if v is .Str(s) { return yaml_masked_token(raw_slice.clone(), mask_secret_string(s.clone())) }
-                    return json_quote_str("***".clone())
-                },
-                .None => (),
-            }
-        }
-    }
-    yaml_masked_token(raw_slice.clone(), mask_secret_string(yaml_unquote(raw_slice)))
-}
-
 fn yaml_key_colon(body: str) -> Option<u64> {
     let quote = 0u8
     let i: u64 = 0
     while i < body.len() {
         let b = body.byte(i)
         if quote != 0 {
-            if b == quote && (quote == 39 || i == 0 || body.byte(i - 1) != '\\') { quote = 0 }
+            if quote == '"' && b == '\\' { i += 2; continue }
+            if b == quote {
+                if quote == '\'' && i + 1 < body.len() && body.byte(i + 1) == '\'' { i += 2; continue }
+                quote = 0
+            }
         } else if b == '"' || b == '\'' {
             quote = b
         } else if b == ':' {
@@ -620,102 +449,207 @@ fn yaml_key_colon(body: str) -> Option<u64> {
     .None
 }
 
-fn mask_yaml_text(text: str) -> Option<str> {
+/// Decoded value and masked replacement for one simple YAML scalar, or None when it is not simple.
+fn yaml_simple_value(raw_slice: str) -> Option<(str, str)> {
+    let t = kit.strip(raw_slice.clone())
+    if t.is_empty() { return .None }
+    let b = t.byte(0)
+    if b == '"' {
+        let j = 1
+        let closed = false
+        while j < t.len() {
+            let c = t.byte(j)
+            if c == '\\' { j += 2; continue }
+            if c == '"' { closed = true; break }
+            j += 1
+        }
+        if !closed || j != t.len() - 1 { return .None }
+        let s = decode_escapes(t[1..j].clone())
+        return .Some((s.clone(), json_quote_str(mask_secret_string(s))))
+    }
+    if b == '\'' {
+        let j = 1
+        let closed = false
+        while j < t.len() {
+            let c = t.byte(j)
+            if c == '\'' {
+                if j + 1 < t.len() && t.byte(j + 1) == '\'' { j += 2; continue }
+                closed = true
+                break
+            }
+            j += 1
+        }
+        if !closed || j != t.len() - 1 { return .None }
+        let s = t[1..j].clone().replace("''", "'")
+        let masked = mask_secret_string(s.clone())
+        let rep = if masked.contains("'") { json_quote_str(masked) } else { "'${masked}'" }
+        return .Some((s, rep))
+    }
+    let bads: Vec<u8> = ['{', '[', '|', '>', '&', '*', '!', '?', '@', '`', '%']
+    for bad in bads {
+        if b == bad { return .None }
+    }
+    if t.contains("\n") || t.contains("\r") || t.contains("\"") || t.contains("'") || t.contains(": ") { return .None }
+    let first = b
+    if (first >= 48 && first <= 57) || first == 43 || first == 45 || first == 46 { return .None }
+    let plain_bad: Vec<str> = ["true", "false", "null", "yes", "no", "on", "off", "~"]
+    for w in plain_bad { if t == w { return .None } }
+    let masked = mask_secret_string(t.clone())
+    .Some((t.clone(), yaml_masked_token(t, masked)))
+}
+
+/// Replacement for one sensitive YAML value, or None when the value is not a simple one-line scalar.
+fn yaml_mask_value(raw_slice: str) -> Option<str> {
+    match yaml_simple_value(raw_slice) { .Some(pair) => .Some(pair.1), .None => .None }
+}
+
+/// One uncommented value slice end for a simple YAML line, or None when quotes do not close.
+fn yaml_value_end_simple(body: str, vs: u64) -> Option<u64> {
+    let ve = body.len()
+    while ve > vs && (body.byte(ve - 1) == ' ' || body.byte(ve - 1) == '\t') { ve -= 1 }
+    let quote = 0u8
+    let j = vs
+    while j < ve {
+        let b = body.byte(j)
+        if quote != 0 {
+            if quote == '"' && b == '\\' { j += 2; continue }
+            if b == quote {
+                if quote == '\'' && j + 1 < ve && body.byte(j + 1) == '\'' { j += 2; continue }
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '#' && (j == vs || body.byte(j - 1) == ' ' || body.byte(j - 1) == '\t') {
+            let e = j
+            while e > vs && (body.byte(e - 1) == ' ' || body.byte(e - 1) == '\t') { e -= 1 }
+            return .Some(e)
+        }
+        j += 1
+    }
+    if quote != 0 { return .None }
+    .Some(ve)
+}
+
+/// Strict fast path for large simple YAML: every line is a simple key: value; answers (masked, secrets).
+fn yaml_simple_mask(text: str) -> Option<(str, Vec<str>)> {
     let edits: Vec<(u64, u64, str)> = []
-    let stack: Vec<(u64, bool)> = []
-    let block_indent: i64 = -1
-    let block_sensitive: bool = false
+    let secrets: Vec<str> = []
     let offset: u64 = 0
     for raw in text.split("\n") {
         let line_len = raw.len()
         let body_end = if line_len > 0 && raw.byte(line_len - 1) == '\r' { line_len - 1 } else { line_len }
         let body = raw[0..body_end].clone()
         let trimmed = kit.strip(body.clone())
-        let ind: u64 = 0
-        while ind < body.len() && (body.byte(ind) == ' ' || body.byte(ind) == '\t') { ind += 1 }
-        let ind_i = ind.to_i64()
-        if block_indent >= 0 {
-            if trimmed.is_empty() {
-                // blank line inside block scalar
-            } else if ind_i > block_indent {
-                if block_sensitive && body.len() > ind {
-                    edits.push((offset + ind, offset + body_end, "***"))
-                }
-                offset += line_len + 1
-                continue
-            } else {
-                block_indent = -1
-                block_sensitive = false
-            }
-        }
         if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("---") && !trimmed.starts_with("...") {
-            let line_sensitive = false
+            if trimmed.starts_with("{") || trimmed.starts_with("[") || trimmed.starts_with("?") { return .None }
             let parse_body = body.clone()
-            let base_ind = ind
             let delta: u64 = 0
             if trimmed.starts_with("-") && (trimmed.len() == 1 || trimmed.byte(1) == ' ' || trimmed.byte(1) == '\t') {
-                // list item: work on the rest after "- ", keeping its column for sibling keys
+                let after = kit.strip(trimmed[1..trimmed.len()].clone())
+                if after.is_empty() { return .None }
+                delta = body.len() - after.len()
+                parse_body = after.clone()
+            }
+            let colon = match yaml_key_colon(parse_body.clone()) { .Some(c) => c, .None => return .None }
+            let key_raw = parse_body[0..colon].clone()
+            if key_raw.is_empty() || key_raw.contains("\\") || key_raw.contains("?") || key_raw.contains("&") ||
+                key_raw.contains("*") || key_raw.contains("!") || key_raw.contains("{") || key_raw.contains("[") ||
+                key_raw.contains(",") { return .None }
+            let key_label = yaml_unquote(key_raw)
+            let sensitive = is_sensitive_key(key_label)
+            let vs = colon + 1
+            let vs2 = vs
+            while vs2 < parse_body.len() && (parse_body.byte(vs2) == ' ' || parse_body.byte(vs2) == '\t') { vs2 += 1 }
+            let ve = match yaml_value_end_simple(parse_body.clone(), vs2) { .Some(e) => e, .None => return .None }
+            if ve <= vs2 {
+                if sensitive { return .None }
+            } else {
+                let val = parse_body[vs2..ve].clone()
+                let first = val.byte(0)
+                if !sensitive {
+                    let cbads: Vec<u8> = ['{', '[', '|', '>', '&', '*', '!', '?', '%', '@', '`']
+                    for bad in cbads { if first == bad { return .None } }
+                    if first == '"' || first == '\'' {
+                        match yaml_simple_value(val) { .None => return .None, .Some(_) => () }
+                    }
+                } else {
+                    match yaml_simple_value(val) {
+                        .Some(pair) => {
+                            secrets.push(pair.0)
+                            edits.push((offset + vs2 + delta, offset + ve + delta, pair.1))
+                        },
+                        .None => return .None,
+                    }
+                }
+            }
+        }
+        offset += line_len + 1
+    }
+    let masked = if edits.is_empty() { text.clone() } else { apply_edits(text, edits) }
+    .Some((masked, secrets))
+}
+
+/// Simple one-line key: value masking for readable YAML; anything else is left for the safety net.
+fn mask_yaml_text(text: str) -> Option<str> {
+    let edits: Vec<(u64, u64, str)> = []
+    let offset: u64 = 0
+    for raw in text.split("\n") {
+        let line_len = raw.len()
+        let body_end = if line_len > 0 && raw.byte(line_len - 1) == '\r' { line_len - 1 } else { line_len }
+        let body = raw[0..body_end].clone()
+        let trimmed = kit.strip(body.clone())
+        if !trimmed.is_empty() && !trimmed.starts_with("#") && !trimmed.starts_with("---") && !trimmed.starts_with("...") {
+            let parse_body = body.clone()
+            let delta: u64 = 0
+            if trimmed.starts_with("-") && (trimmed.len() == 1 || trimmed.byte(1) == ' ' || trimmed.byte(1) == '\t') {
                 let after = kit.strip(trimmed[1..trimmed.len()].clone())
                 if !after.is_empty() {
                     delta = body.len() - after.len()
                     parse_body = after.clone()
-                    base_ind = delta
                 }
             }
-            while !stack.is_empty() && stack[stack.len() - 1].0 >= base_ind {
-                let _ = stack.pop() ?? (0u64, false)
-            }
-            let ancestor = if stack.is_empty() { false } else { stack[stack.len() - 1].1 }
-            line_sensitive = ancestor
             match yaml_key_colon(parse_body.clone()) {
                 .Some(colon) => {
                     let key_raw = parse_body[0..colon].clone()
-                    let key_label = yaml_unquote(key_raw)
-                    let this_sensitive = line_sensitive || is_sensitive_key(key_label)
-                    let vs = colon + 1
-                    while vs < parse_body.len() && (parse_body.byte(vs) == ' ' || parse_body.byte(vs) == '\t') { vs += 1 }
-                    let ve = parse_body.len()
-                    while ve > vs && (parse_body.byte(ve - 1) == ' ' || parse_body.byte(ve - 1) == '\t') { ve -= 1 }
-                    // strip trailing comment outside quotes
-                    let quote = 0u8
-                    let j = vs
-                    while j < ve {
-                        let b = parse_body.byte(j)
-                        if quote != 0 {
-                            if b == quote { quote = 0 }
-                        } else if b == '"' || b == '\'' {
-                            quote = b
-                        } else if b == '#' && (j == vs || parse_body.byte(j - 1) == ' ' || parse_body.byte(j - 1) == '\t') {
-                            ve = j
+                    if !key_raw.contains("\\") && !key_raw.contains("?") && !key_raw.contains("&") &&
+                        !key_raw.contains("*") && !key_raw.contains("!") {
+                        let key_label = yaml_unquote(key_raw)
+                        if is_sensitive_key(key_label) {
+                            let vs = colon + 1
+                            while vs < parse_body.len() && (parse_body.byte(vs) == ' ' || parse_body.byte(vs) == '\t') { vs += 1 }
+                            let ve = parse_body.len()
                             while ve > vs && (parse_body.byte(ve - 1) == ' ' || parse_body.byte(ve - 1) == '\t') { ve -= 1 }
-                            break
-                        }
-                        j += 1
-                    }
-                    if ve > vs {
-                        let val = parse_body[vs..ve].clone()
-                        let first = val.byte(0)
-                        if first == '|' || first == '>' {
-                            block_indent = ind_i
-                            block_sensitive = this_sensitive
-                        } else if this_sensitive {
-                            edits.push((offset + vs + delta, offset + ve + delta, yaml_sensitive_token(val)))
-                        } else if first == '{' || first == '[' {
-                            let masked_flow = mask_yaml_flow(val.clone())
-                            if masked_flow != val {
-                                edits.push((offset + vs + delta, offset + ve + delta, masked_flow))
+                            let quote = 0u8
+                            let j = vs
+                            let tok_end = ve
+                            while j < ve {
+                                let b = parse_body.byte(j)
+                                if quote != 0 {
+                                    if quote == '"' && b == '\\' { j += 2; continue }
+                                    if b == quote {
+                                        if quote == '\'' && j + 1 < ve && parse_body.byte(j + 1) == '\'' { j += 2; continue }
+                                        quote = 0
+                                    }
+                                } else if b == '"' || b == '\'' {
+                                    quote = b
+                                } else if b == '#' && (j == vs || parse_body.byte(j - 1) == ' ' || parse_body.byte(j - 1) == '\t') {
+                                    tok_end = j
+                                    break
+                                }
+                                j += 1
+                            }
+                            let mut_end = tok_end
+                            while mut_end > vs && (parse_body.byte(mut_end - 1) == ' ' || parse_body.byte(mut_end - 1) == '\t') { mut_end -= 1 }
+                            if mut_end > vs {
+                                match yaml_mask_value(parse_body[vs..mut_end].clone()) {
+                                    .Some(rep) => edits.push((offset + vs + delta, offset + mut_end + delta, rep)),
+                                    .None => (),
+                                }
                             }
                         }
                     }
-                    stack.push((base_ind, this_sensitive))
                 },
-                .None => {
-                    // scalar list item or continuation
-                    if line_sensitive {
-                        let cstart = ind + delta
-                        edits.push((offset + cstart, offset + body_end, "***"))
-                    }
-                },
+                .None => (),
             }
         }
         offset += line_len + 1
