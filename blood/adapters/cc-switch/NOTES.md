@@ -20,7 +20,7 @@ this harness.
 | `providers set-current` when a two-file app (gemini, codex) fails | — | both files are prepared first; a failure before replacing leaves both files and the database as they were, and a partial replace names the file already changed |
 | `providers set-current` over a self-referential link | — | fails with `OSError: [Errno 40] Too many levels of symbolic links` before touching it |
 | `providers set-current` over a dangling link | — | keeps the link and creates its target |
-| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; overrides keys in place and appends new keys sorted |
+| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; reads `export`, quotes, spaces around `=` and trailing comments; replaces every line of an override key with one line and appends new keys sorted |
 | `providers set-current` over an existing JSON file whose content is not an object, or an `env`/`provider` that is not an object | — | drops the value and writes the merged result, with a `.bak` copy of what was dropped |
 | `providers set-current` in a folder that accepts no new files | — | writes an existing writable file in place when no copy is needed; when its old values need a copy, fails with `PermissionError` naming the `.bak` path; a new file fails with `PermissionError` naming the target path |
 | `HOME` empty | — | refuses with a clear `RuntimeError` instead of using `/` or the current folder; a non-UTF-8 `HOME` or `CCSWITCH_HOME` is refused |
@@ -28,6 +28,7 @@ this harness.
 | a broken `config.toml` | — | `Error: Invalid Codex config.toml: ...`, exit 1, with the shared `store` TOML parser's wording |
 | `--db` pointing to `/dev/null` or a directory | — | fails with `sqlite3.OperationalError: attempt to write a readonly database` / `unable to open database file` |
 | a `providers get` human line whose `settings_config` is not an object | prints the heading and then fails | the same heading on stdout and the same traceback last line on stderr |
+| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | prints the text as stored | masks the values of keys that look like credentials inside the text, by fields when it can be parsed and by lines when damaged, keeping the rest of the text and its line breaks |
 
 ### Error names
 

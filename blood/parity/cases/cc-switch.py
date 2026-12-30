@@ -1217,6 +1217,84 @@ def env_reader_ok(python, blood):
 ACCEPTED["env replaces every line of a key"] = ("heterogeneous .env lines are parsed by dotenv rules, every line of an overridden key is replaced, the copy is decided from all old values while comments and other lines stay", env_reader_ok)
 
 
+
+# ── masking keys inside TOML, YAML, JSON and .env text stored in a string value ────────────────
+
+MASK_CODEX = '# codex comment\nmodel = "gpt-5"\nexperimental_bearer_token = "sk-bearer-1234567890abcdef" # trailing\nheaders = { Authorization = "Bearer abcdefghijklmnop", X = "1" }\n[model_providers.x]\napi_key = "sk-nested-1234567890abcdef"\n'
+MASK_YAML = 'model: hermes\n# yaml comment\napi_key: sk-yaml-1234567890abcdef\nnested:\n  token: "short"\n  secret: "sk-literal-1234567890"\n  keep: value\nflow: {Authorization: "Bearer flowtoken1234567890", keep: yes}\n'
+MASK_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE id IN ('mx','mh')")
+db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("mx", "codex", "Mask Codex", None, 0, 10, json.dumps({"config": __CODEX__})))
+db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("mh", "hermes", "Mask Hermes", None, 0, 11, json.dumps({"config": __YAML__})))
+vals = {
+ "env_text": '# env comment\nexport API_KEY="sk-env-1234567890abcdef"  # tail\nKEEP=1\n',
+ "toml_text": 'model = "gpt-5"\napi_key = "sk-toml-1234567890abcdef" # c\nnested = { token = "short", keep = "yes" }\n',
+ "json_text": '{\n  "model": "gpt",\n  "apiKey": "sk-json-1234567890abcdef",\n  "nested": {"token": "short", "keep": true}\n}\n',
+ "bad_json": '{\n  "apiKey": "sk-bad-1234567890abcdef",\n  "keep": 1,\n',
+ "bad_toml": 'model = "gpt"\napi_key = "sk-badtoml-1234567890abcdef"\nbroken = [\n',
+ "bad_yaml": 'model: gpt\napi_key: "sk-badyaml-1234567890abcdef\n',
+ "plain": 'hello world',
+}
+for k, v in vals.items():
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
+db.commit(); db.close()
+'''.replace("__CODEX__", repr(MASK_CODEX)).replace("__YAML__", repr(MASK_YAML))
+
+MASK_STEPS = [
+    ("write", "seed.py", SEED), ("write", "mask_seed.py", MASK_SEED_PY),
+    sh_in(SEED_IN + ' && python3 mask_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+    *both("providers", "get", "mx", "-a", "codex"),
+    *both("providers", "get", "mh", "-a", "hermes"),
+    *both("settings", "list"),
+    *both("settings", "get", "env_text"),
+    *both("settings", "get", "toml_text"),
+    *both("settings", "get", "json_text"),
+    *both("settings", "get", "bad_json"),
+    *both("settings", "get", "bad_toml"),
+    *both("settings", "get", "bad_yaml"),
+    *both("settings", "get", "plain"),
+    ["settings", "set", "note_toml", 'api_key = "sk-set-1234567890abcdef"'],
+    *both("settings", "get", "note_toml"),
+]
+CASES.append(("masking keys inside text values", MASK_STEPS))
+
+def mask_text_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    secrets = [
+        "sk-bearer-1234567890abcdef", "Bearer abcdefghijklmnop", "sk-nested-1234567890abcdef",
+        "sk-yaml-1234567890abcdef", "Bearer flowtoken1234567890", "sk-literal-1234567890",
+        "sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef",
+        "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef",
+        "sk-set-1234567890abcdef", "short",
+    ]
+    mapping = {s: (s[:8] + "..." + s[-4:]) if len(s) > 12 else "***" for s in secrets}
+    def expected(out):
+        # longest first so shorter secrets do not split longer replacements
+        for s in sorted(mapping, key=len, reverse=True):
+            out = out.replace(s, mapping[s])
+        return out
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or pe != "" or be != "": return False
+        exp = expected(po)
+        if pa == ["settings", "list"]:
+            # table widths and the 80-character cell truncation change when masked values get shorter
+            if "Key" not in bo or "Value" not in bo: return False
+            for row_key in ("bad_json", "bad_toml", "bad_yaml", "env_text", "json_text", "plain", "toml_text"):
+                if row_key not in bo: return False
+            for s in ("sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef",
+                      "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef"):
+                if mapping[s] not in bo: return False
+        elif bo != exp:
+            return False
+        for s in secrets:
+            if s in bo: return False
+    return True
+
+ACCEPTED["masking keys inside text values"] = ("Blood masks keys inside stored TOML, YAML, JSON and .env text with the field rule (by fields when parseable, by lines when damaged), keeping the rest of the text and its line breaks", mask_text_ok)
+
+
 # ── Codex config.toml merge matrix: 12 existing shapes x 7 providers, compared through tomllib ────
 
 CODEX_MATRIX_FILES = {
