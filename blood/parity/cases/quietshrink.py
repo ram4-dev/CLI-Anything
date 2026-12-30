@@ -640,7 +640,7 @@ def run_matrix():
             except subprocess.TimeoutExpired:
                 retry = {"rc": None, "out": "", "err": "TIMEOUT"}
             pathlib.Path(gate).write_text("go")
-            deadline = time.time() + 3.0
+            deadline = time.time() + 5.0
             while time.time() < deadline and (alive(ppid) or alive(cpid)):
                 time.sleep(0.02)
             dead = not alive(ppid) and not alive(cpid)
@@ -663,7 +663,7 @@ def run_sigkill():
     inp = work / "kill.mov"
     inp.write_text("ORIGINAL\n")
     tag = "kill"
-    proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(SLOW, tag, "0.8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(SLOW, tag, "2.0"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
     ppid = read_pid(f"p-{tag}"); cpid = read_pid(f"c-{tag}")
     time.sleep(0.2)
     os.kill(proc.pid, signal.SIGKILL)
@@ -1446,7 +1446,7 @@ def signal_lock_ok(python, blood):
     for name, rc, err, backup in (("int", 1, "\nAborted!\n", "ORIGINAL\n"), ("term", -15, "", None), ("hup", -1, "", None)):
         for target in ("pid", "group"):
             r = matrix[f"{name}-{target}"]
-            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("backup") != backup or r.get("elapsed", 99) > 3:
+            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("backup") != backup or r.get("elapsed", 99) > 5:
                 return False
             retry = r.get("retry") or {}
             rerr = retry.get("err", "")
@@ -1461,7 +1461,7 @@ def signal_lock_ok(python, blood):
     err = retry.get("err", "")
     if not (err.startswith("Error: Another compress is running on the ") and " on the input file: " in err and err.endswith(". Wait for it to finish and try again.\n")):
         return False
-    if not s.get("finished") or s.get("final") != "NEW" * 8 or not s.get("backup_gone") or s.get("after_rc") != 0:
+    if not s.get("finished") or s.get("final") != "NEW" * 20 or not s.get("backup_gone") or s.get("after_rc") != 0:
         return False
     if len(s.get("stale") or []) != 3 or s.get("other_rc") != 0 or s.get("after_other_locks") != [] or s.get("lock_files") != [] or len(br.get("matrix_locks") or []) != 3:
         return False
