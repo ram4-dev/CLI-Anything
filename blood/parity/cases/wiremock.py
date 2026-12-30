@@ -1,12 +1,12 @@
 """Every WireMock admin command against parity/fake_wiremock.py (the real server is tested apart)."""
-import json, pathlib, sys, urllib.request
+import json, pathlib, re, sys, urllib.request
 from _server import start
 from _checks import answers_describe
 
 PORT = start("fake_wiremock.py")
 H = ["--host", "127.0.0.1", "--port", str(PORT)]
 SERIAL = True
-MASKS = [(r"id=\d+", "id=<id>")]
+MASKS = [(r"\x1b]8;id=\d+;", "\x1b]8;id=<id>;")]
 
 def sh(cmd): return ("sh", cmd)
 def both(*a): return [H + list(a), ["--json"] + H + list(a)]
@@ -19,6 +19,11 @@ def HIT(n): return sh(f'curl -s http://127.0.0.1:{PORT}/__hits > hits-{n}.txt')
 
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-wiremock"
 ADAPTER = pathlib.Path(__file__).resolve().parents[2] / "adapters" / "wiremock"
+def check_link_mask():
+    pat, repl = MASKS[0]
+    text = "\x1b]8;id=987654;https://x.test/a\x07text id=42\x1b]8;;\x07"
+    assert re.sub(pat, repl, text) == "\x1b]8;id=<id>;https://x.test/a\x07text id=42\x1b]8;;\x07"
+
 def check_rich_license():
     lic = (ADAPTER / "LICENSE-rich").read_text(encoding="utf-8")
     assert "Copyright (c) 2020 Will McGugan" in lic and "Permission is hereby granted" in lic and "THE SOFTWARE IS PROVIDED" in lic
@@ -248,6 +253,7 @@ CASES = [
         ["--host", "127.0.0.1", "--port", "1", "settings", "get"],
         ["--host", "127.0.0.1", "--port", "1", "record", "stop"],
     ]),
+    ("link id mask", [("call", check_link_mask)]),
     ("rich license", [("call", check_rich_license)]),
     ("--describe", [["--describe"]]),
 ]
@@ -624,7 +630,7 @@ ACCEPTED = {
         "request list", "request reset", "request unmatched", "reset", "scenario list", "scenario reset",
         "scenario set", "settings get", "settings version", "shutdown", "status", "stub create", "stub delete",
         "stub get", "stub import", "stub list", "stub quick", "stub reset", "stub save"])),
-    **{title: ("non-UTF-8 environment bytes are refused instead of falling back to defaults; neither side sends a request or prints credentials", env_bytes(title, var, env)) for title, var, env in ENV_BYTES},
+    **{title: ("non-UTF-8 environment bytes are refused before any request; neither side sends a request or prints credentials", env_bytes(title, var, env)) for title, var, env in ENV_BYTES},
 }
 
 IO = {
