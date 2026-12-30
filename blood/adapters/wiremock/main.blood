@@ -433,19 +433,27 @@ fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.C
     kit.Outcome.Done { out: "$icon WireMock at ${c.host}:${c.port} is $state\n" }
 }
 
-/// Click's option prompt (`confirmation_option`): reads stdin, EOF or no aborts.
+/// Click's option prompt (`confirmation_option`): reads stdin, EOF or no aborts; bad input is asked again.
 fn confirm_shutdown() -> (bool, str) needs { std.sys.Stdio } {
     let prompt = "Shutdown the WireMock server? [y/N]: "
     let got = std.sys.Stdio.read_all_bytes(1 << 20) catch { _ => return (false, prompt) }
     let raw = got.view_of()
-    let bytes = std.bytes.Bytes.new()
+    let out = ""
     let at: u64 = 0
-    while at < raw.len() && raw[at] != 10 { bytes.push_byte(raw[at]); at += 1 }
-    if raw.len() == 0 { return (false, prompt) }
-    let line = std.text.from_utf8_lossy(bytes.view_of())
-    let value = kit.lower(kit.strip(line))
-    if value == "y" || value == "yes" { return (true, prompt) }
-    (false, prompt)
+    while true {
+        out.push(prompt)
+        if at >= raw.len() { return (false, out) }
+        let start = at
+        while at < raw.len() && raw[at] != 10 { at += 1 }
+        let line_bytes = raw[start..at]
+        if at < raw.len() { at += 1 }
+        let line = std.text.from_utf8_lossy(line_bytes)
+        let value = kit.lower(kit.strip(line))
+        if value == "y" || value == "yes" { return (true, out) }
+        if value == "n" || value == "no" || value == "" { return (false, out) }
+        out.push("Error: invalid input\n")
+    }
+    (false, out)
 }
 
 fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
