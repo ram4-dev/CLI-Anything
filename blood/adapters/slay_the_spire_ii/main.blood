@@ -18,20 +18,79 @@ fn int_too_long(inv: kit.Invocation, name: str, shown: str) -> kit.Exit fails { 
     kit.Exit { code: 2, err: "${spec.nodes[ni].usage}\nTry '$where --help' for help.\n\nError: Invalid value for $hint: ${kit.str_repr(shown)} is not a valid integer.\n" }
 }
 
-fn int_arg(inv: kit.Invocation, name: str) -> kit.Value fails { kit.Fail, kit.Exit } {
+/// The options of this adapter that take a separate value, as Click parses them.
+fn option_takes_value(name: str) -> bool {
+    name == "--base-url" || name == "--timeout" || name == "--kv" || name == "--target" || name == "--character" || name == "--ascension"
+}
+
+/// The text the person wrote for an option, since the parsed value has lost its leading zeros and spelling.
+fn raw_option_value(opt: str) -> Option<str> needs { std.sys.Env } {
+    let argv = std.os.args()
+    let value: Option<str> = .None
+    let i: u64 = 0
+    let after_dashdash = false
+    while i < argv.len() {
+        let tok = argv[i].clone()
+        if !after_dashdash && tok == "--" { after_dashdash = true; i += 1; continue }
+        if after_dashdash || !tok.starts_with("-") { i += 1; continue }
+        let name = tok.clone()
+        let inline: Option<str> = .None
+        if (try tok.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = .Some(p.after.clone()) }
+        if name == opt {
+            if inline is .Some(v) { value = .Some(v.clone()); i += 1 }
+            else if i + 1 < argv.len() { value = .Some(argv[i + 1].clone()); i += 2 }
+            else { i += 1 }
+            continue
+        }
+        if inline is .None && option_takes_value(name) { i += 2 } else { i += 1 }
+    }
+    value
+}
+
+/// The text the person wrote for the single positional integer argument of a command.
+fn raw_int_argument() -> Option<str> needs { std.sys.Env } {
+    let argv = std.os.args()
+    let loose: Vec<str> = []
+    let i: u64 = 0
+    let after_dashdash = false
+    while i < argv.len() {
+        let tok = argv[i].clone()
+        if !after_dashdash && tok == "--" { after_dashdash = true; i += 1; continue }
+        if after_dashdash { loose.push(tok); i += 1; continue }
+        if tok.starts_with("--") {
+            let name = tok.clone()
+            let inline = false
+            if (try tok.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = true }
+            if !inline && option_takes_value(name) { i += 2 } else { i += 1 }
+            continue
+        }
+        if tok.starts_with("-") && tok.len() >= 2 { i += 1; continue }
+        loose.push(tok)
+        i += 1
+    }
+    if loose.len() >= 2 { return .Some(loose[1].clone()) }
+    .None
+}
+
+/// CPython's 4300-digit limit counts the decimal digits of the text as written, not the converted value.
+fn int_arg(inv: kit.Invocation, name: str, option: bool) -> kit.Value needs { std.sys.Env } fails { kit.Fail, kit.Exit } {
     let v = inv.args.at(name)
-    let check = v.clone()
-    match check {
-        .Big(d) => {
-            let digits = if d.starts_with("-") { d[1..d.len()].clone() } else { d.clone() }
-            if digits.len() > 4300 { fail int_too_long(inv, name, d.clone())? }
+    let raw: Option<str> = if option { raw_option_value("--$name") } else { raw_int_argument() }
+    match raw {
+        .Some(shown) => {
+            let count: u64 = 0
+            for c in shown.chars() {
+                let cp: u32 = c
+                if kit.decimal_value(cp) is .Some(_) { count += 1 }
+            }
+            if count > 4300 { fail int_too_long(inv, name, shown.clone())? }
         },
-        _ => {},
+        .None => {},
     }
     v
 }
 
-fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
     let path = inv.path
     if path.is_empty() { fail kit.no_repl(inv.prog) }
     match path {
@@ -50,12 +109,12 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
             post_action(base, timeout, payload)?
         },
         "play-card" => {
-            let pairs: Vec<(str, kit.Value)> = [("card_index", int_arg(inv, "card_index")?)]
+            let pairs: Vec<(str, kit.Value)> = [("card_index", int_arg(inv, "card_index", false)?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
             post_action(base, timeout, body_with_action(move pairs, "play_card"))?
         },
         "use-potion" => {
-            let pairs: Vec<(str, kit.Value)> = [("slot", int_arg(inv, "slot")?)]
+            let pairs: Vec<(str, kit.Value)> = [("slot", int_arg(inv, "slot", false)?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
             post_action(base, timeout, body_with_action(move pairs, "use_potion"))?
         },
@@ -66,27 +125,27 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
         "start-game" => {
             let pairs: Vec<(str, kit.Value)> = [
                 ("character", kit.text(inv.text("character"))),
-                ("ascension", int_arg(inv, "ascension")?),
+                ("ascension", int_arg(inv, "ascension", true)?),
             ]
             post_action(base, timeout, body_with_action(move pairs, "start_new_game"))?
         },
-        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_map_node"))?,
-        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_reward"))?,
-        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index")?)], "select_card_reward"))?,
+        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_map_node"))?,
+        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_reward"))?,
+        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index", false)?)], "select_card_reward"))?,
         "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"))?,
         "proceed" => post_action(base, timeout, body_with_action([], "proceed"))?,
-        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_event_option"))?,
+        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_event_option"))?,
         "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"))?,
-        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_rest_option"))?,
-        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "shop_purchase"))?,
-        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_card"))?,
+        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "choose_rest_option"))?,
+        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "shop_purchase"))?,
+        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_card"))?,
         "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"))?,
         "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"))?,
-        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index")?)], "combat_select_card"))?,
+        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index", false)?)], "combat_select_card"))?,
         "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"))?,
-        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_relic"))?,
+        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "select_relic"))?,
         "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"))?,
-        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_treasure_relic"))?,
+        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index", false)?)], "claim_treasure_relic"))?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
@@ -210,7 +269,7 @@ fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.sys.Env, std.tasks.Tasks } {
     let base = inv.root.at("base_url").as_text()
     let timeout = inv.root.at("timeout").as_f64()
     inv.ready() catch { e => return .Ok(render_outcome(kit.Outcome.Leave { exit: e })) }
