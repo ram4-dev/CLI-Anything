@@ -28,7 +28,7 @@ this harness.
 | a broken `config.toml` | — | `Error: Invalid Codex config.toml: ...`, exit 1, with the shared `store` TOML parser's wording |
 | `--db` pointing to `/dev/null` or a directory | — | fails with `sqlite3.OperationalError: attempt to write a readonly database` / `unable to open database file` |
 | a `providers get` human line whose `settings_config` is not an object | prints the heading and then fails | the same heading on stdout and the same traceback last line on stderr |
-| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | prints the text as stored | masks the values of keys that look like credentials inside the text, by fields when it can be parsed and by lines when damaged, keeping the rest of the text and its line breaks |
+| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | — | masks the values of keys that look like credentials inside the text, by fields when it can be parsed and by lines when damaged, keeping the rest of the text and its line breaks |
 
 ### Error names
 
