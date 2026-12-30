@@ -10,7 +10,7 @@ fn path_suffix(path: str) -> str {
 
 fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     if !kit.exists(path) { fail kit.runtime_error("Workflow file not found: $path") }
-    if path_suffix(path) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
+    if kit.lower(path_suffix(path)) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
     let text = kit.read_text(path)?
     let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $path: $message") }
     if !(data is .Dict(_)) {

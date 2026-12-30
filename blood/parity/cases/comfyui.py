@@ -171,6 +171,11 @@ CASES = [
         *both("workflow", "validate", "wf.json"), *both("workflow", "validate", "empty.json"),
         *both("workflow", "validate", "broken.json"), ["--url", BASE, "workflow", "load", "missing.json"],
     ]),
+    ("uppercase workflow extensions", [
+        ("write", "UP.JSON", WF), ("write", "mixed.JsOn", WF),
+        *both("workflow", "load", "UP.JSON"), *both("workflow", "validate", "mixed.JsOn"),
+        *both("queue", "prompt", "-w", "UP.JSON", "--client-id", "upper"),
+    ]),
     ("validate shapes", [
         ("write", "bad.json", '{"1": "x", "2": {"inputs": 5}, "3": {"class_type": "T"}, "4": {"inputs": {}, "class_type": "U"}, "5": {"inputs": null}}'),
         *both("workflow", "validate", "bad.json"),
