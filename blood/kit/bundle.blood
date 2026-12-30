@@ -47,12 +47,45 @@ fn previews_dir(project: Option<str>, root: Option<str>) -> str needs { std.sys.
 pub fn bundle_root(software: str, recipe: str, project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     "${previews_dir(project, root)}/${slug(software)}/${slug(recipe)}"
 }
-
-/// Every manifest.json under `dir`, last path first.
+fn strip_leading_zeros(s: str) -> str {
+    let at: u64 = 0
+    while at + 1 < s.len() && s.byte(at) == 48 { at += 1 }
+    s[at..s.len()].clone()
+}
+fn compare_digits(a: str, b: str) -> Ordering {
+    let da = strip_leading_zeros(a)
+    let db = strip_leading_zeros(b)
+    if da.len() != db.len() { return if da.len() < db.len() { .Less } else { .Greater } }
+    std.text.cmp(da, db)
+}
+/// Splits `base_12` into `base` and `12`, only when the tail is all digits.
+fn digit_suffix(name: str) -> Option<(str, str)> {
+    let at = name.rfind("_") catch { _ => return .None }
+    let tail = name[at + 1..name.len()].clone()
+    if tail.is_empty() { return .None }
+    for c in tail.chars() { if !(c >= 48 && c <= 57) { return .None } }
+    .Some((name[0..at].clone(), tail))
+}
+/// Orders bundle directories of the same parent: `_10` after `_9`, and different names lexicographically like `sorted(rglob)`.
+fn natural_cmp(a: str, b: str) -> Ordering {
+    let da = parent(a)
+    let db = parent(b)
+    if parent(da) != parent(db) { return std.text.cmp(a, b) }
+    let na = basename(da)
+    let nb = basename(db)
+    if na == nb { return .Equal }
+    match (digit_suffix(na), digit_suffix(nb)) {
+        (.Some((ba, sa)), .Some((bb, sb))) if ba == bb => compare_digits(sa, sb),
+        (.None, .Some((bb, _))) if na == bb => .Less,
+        (.Some((ba, _)), .None) if ba == nb => .Greater,
+        _ => std.text.cmp(na, nb),
+    }
+}
+/// Every manifest.json under `dir`, last path first, with numeric suffixes in numeric order.
 fn manifests(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     walk(dir, mut out)
-    out.sort()
+    out.sort_by({ (a: str, b: str) -> Ordering => natural_cmp(a, b) })
     let n = out.len()
     let back: Vec<str> = []
     for i in 0..n { back.push(out[n - 1 - i].clone()) }
@@ -62,15 +95,26 @@ fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
     for e in entries {
         let p = "$dir/${e.name}"
-        if e.kind is .Dir { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(p)
+        let real_dir = if st is .Some(s) { s.kind is .Dir } else { false }
+        if real_dir { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
     }
 }
-fn located(move m: Value, path: str) -> Value {
-    let dir = parent(path)
+/// Reads a manifest the tool owns; a link or a broken file counts as absent.
+fn read_manifest(path: str) -> Value needs { std.sys.Fs } {
+    let found: Result<Option<Value>, Fail> = try read_json_owned(path)
+    match found {
+        .Ok(.Some(v)) => v,
+        _ => .Null,
+    }
+}
+fn located(move m: Value, path: str) -> Value needs { std.sys.Fs, std.sys.Env } {
+    let full = resolve(path)
+    let dir = parent(full)
     let summary = if m.has("summary_path") { m.at("summary_path").as_text() } else { "summary.json" }
-    m.set("_manifest_path", text(path))
+    m.set("_manifest_path", text(full))
     m.set("_bundle_dir", text(dir))
-    m.set("_summary_path", text("$dir/$summary"))
+    m.set("_summary_path", text(resolve("$dir/$summary")))
     m
 }
 fn usable(m: Value) -> bool { let s = m.at("status").as_text(); s == "ok" || s == "partial" }
@@ -80,13 +124,32 @@ pub fn latest_bundle(software: str, recipe: Option<str>, kind: Option<str>, proj
     let base = "${previews_dir(project, root)}/${slug(software)}"
     if recipe is .Some(r) { base = "$base/${slug(r)}" }
     for path in manifests(base) {
-        let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+        let m = read_manifest(path)
         if !usable(m) || m.at("software").as_text() != software { continue }
         if recipe is .Some(r) { if m.at("recipe").as_text() != r { continue } }
         if kind is .Some(k) { if m.at("bundle_kind").as_text() != k { continue } }
         return located(move m, path)
     }
     .Null
+}
+
+/// Makes the bundle's folder, adding `_2`, `_3`... when the same second already made one, atomically so two
+/// captures at once never share it.
+fn new_bundle_dir(base: str, base_id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(base)?
+    loop (n: u64 = 1) {
+        let id = if n == 1 { base_id.clone() } else { "${base_id}_$n" }
+        let dir = "$base/$id"
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(dir)
+        match made {
+            .Ok(_) => {
+                let inner: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir("$dir/artifacts")
+                if inner is .Err(e) { let _ = try std.sys.Fs.remove(dir); fail e }
+                break dir
+            },
+            .Err(e) => if e.kind is .Exists { continue(n + 1) } else { fail e },
+        }
+    }
 }
 
 /// `prepare_bundle`: `{"cached": true, "manifest", ...}`, or a new empty folder to fill.
@@ -99,7 +162,7 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
     let base = bundle_root(k.software, k.recipe, k.project, k.root)
     if !force {
         for path in manifests(base) {
-            let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+            let m = read_manifest(path)
             if !usable(m) || m.at("cache_key").as_text() != cache_key || m.at("software").as_text() != k.software || m.at("recipe").as_text() != k.recipe || m.at("bundle_kind").as_text() != k.kind || m.at("protocol_version").as_text() != BUNDLE_PROTOCOL { continue }
             let found = located(move m, path)
             return dict([("cached", boolean(true)), ("cache_key", text(cache_key)), ("bundle_id", found.at("bundle_id")), ("bundle_dir", found.at("_bundle_dir")),
@@ -108,10 +171,9 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
     }
     let now = iso(std.sys.Clock.wall().ns)
     let stamp = now[0..19].clone().replace("-", "").replace(":", "")
-    let id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
-    let dir = "$base/$id"
-    if std.sys.Fs.exists("$dir/artifacts")? { fail std.sys.IoError { kind: .Exists, path: "$dir/artifacts" } }
-    std.sys.Fs.make_dir_all("$dir/artifacts")?
+    let base_id = "${stamp}Z_${cache_key[7..15]}_${slug(k.recipe)}"
+    let dir = new_bundle_dir(base, base_id)?
+    let id = basename(dir)
     let full = resolve(dir)
     dict([("cached", boolean(false)), ("cache_key", text(cache_key)), ("bundle_id", text(id)), ("bundle_dir", text(full)), ("artifacts_dir", text("$full/artifacts")),
         ("manifest_path", text("$full/manifest.json")), ("summary_path", text("$full/summary.json"))])
@@ -129,8 +191,10 @@ pub fn artifact(bundle_dir: str, path: str, id: str, role: str, kind: str, label
     r
 }
 
-/// `write_json`: indented, UTF-8, ending in a newline.
-pub fn write_json_file(path: str, v: Value) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { write_text(path, "${dumps(v, .{ indent: 2, ascii: false })}\n")? }
+/// Writes a JSON file the tool owns: indented, UTF-8, ending in a newline. The final name is replaced whole.
+pub fn write_json_file(path: str, v: Value) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    write_owned(path, "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666)?
+}
 
 /// The parts of a manifest. Null or empty `warnings`, `context`, `metrics`, `labels` are left out.
 pub struct Finish {
@@ -165,19 +229,42 @@ pub fn without_nulls(v: Value) -> Value {
     Value.Dict { dict: out }
 }
 pub fn trajectory_path(session_dir: str) -> str needs { std.sys.Fs, std.sys.Env } { "${resolve(session_dir)}/trajectory.json" }
-/// The trajectory, or an empty dict.
-pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } {
-    loads(std.sys.Fs.read_text(trajectory_path(session_dir)) ?? "{}") ?? dict([])
+/// The trajectory for readers: an empty dict when there is none, and falsy JSON (null, [], 0, "") counts as empty like
+/// Python's `if trajectory:`. A truthy non-object fails like Python's `.get` on it. Malformed JSON is still an error.
+pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
+    let path = trajectory_path(session_dir)
+    let .Some(t) = read_json_owned(path)? else { return dict([]) }
+    if !t.truthy() { return dict([]) }
+    if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
+    t
 }
-pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value {
-    let steps = t.at("steps").items()
+
+/// The trajectory for adding a step: any non-object, even a falsy one, fails like Python's `existing.get`.
+fn load_for_append(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
+    let path = trajectory_path(session_dir)
+    let .Some(t) = read_json_owned(path)? else { return dict([]) }
+    if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
+    t
+}
+
+pub fn summarize_trajectory(t: Value, recent: u64 = 3) -> Value fails { Fail } {
+    let raw_steps = t.at("steps")
+    if raw_steps.truthy() && !(raw_steps is .List(_)) {
+        if raw_steps is .Dict(_) || raw_steps is .Str(_) { fail Fail { kind: "AttributeError", message: "'str' object has no attribute 'get'" } }
+        fail type_error("'${type_name(raw_steps)}' object is not iterable")
+    }
+    let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let n = steps.len()
     let last = if n > 0 { steps[n - 1].clone() } else { dict([]) }
+    // Python calls `.get` on the latest step and on each recent step: anything that isn't an object fails there.
+    if n > 0 { let _ = get(last.clone(), "command")? }
     let tail: Vec<Value> = []
     let want = std.num.max(recent, 1)
     for i in (if n > want { n - want } else { 0 })..n {
         let item = Value.Null
-        for key in ["step_id", "step_index", "bundle_id", "publish_reason", "command", "command_finished_at", "status", "cached"] { item.set(key, steps[i].at(key)) }
+        for key in ["step_id", "step_index", "bundle_id", "publish_reason", "command", "command_finished_at", "status", "cached"] {
+            item.set(key, get(steps[i].clone(), key)?)
+        }
         tail.push(without_nulls(item))
     }
     without_nulls(dict([("protocol_version", t.at("protocol_version")), ("software", t.at("software")), ("recipe", t.at("recipe")), ("step_count", if t.has("step_count") { t.at("step_count") } else { uint(n) }),
@@ -198,9 +285,16 @@ pub fn history_item(m: Value, s: Step) -> Value {
 /// The session a step belongs to; Null members are left out.
 pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value.Null, project_name: Value = Value.Null, session_name: Value = Value.Null }
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
-pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let t = load_trajectory(session_dir)
-    let steps = t.at("steps").items()
+/// Read-modify-write: callers that need serialization hold `lock_folder(session_dir)` around it (Blender's `publish`
+/// does; OpenScreen's capture and the Python harness don't).
+pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
+    let t = load_for_append(session_dir)?
+    let raw_steps = t.at("steps")
+    if raw_steps.truthy() && !(raw_steps is .List(_)) {
+        if raw_steps is .Dict(_) || raw_steps is .Str(_) { fail Fail { kind: "AttributeError", message: "'str' object has no attribute 'get'" } }
+        fail type_error("'${type_name(raw_steps)}' object is not iterable")
+    }
+    let steps: Vec<Value> = if raw_steps.truthy() { raw_steps.items() } else { [] }
     let finished = either(s.finished_at, either(m.at("created_at"), text(now_utc())))
     let n = steps.len() + 1
     let id = "step-${std.text.repeat("0", 4 - std.num.min("$n".len(), 4))}$n"
@@ -216,7 +310,7 @@ pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: 
     if fields is .Dict(d) { for i in 0..d.len() { t.set(d.keys[i], d.values[i].clone()) } }
     t.set("steps", list(move steps))
     let path = trajectory_path(session_dir)
-    write_json_file(path, t)?
+    write_owned(path, "${dumps(t, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
     t.set("_trajectory_path", text(path))
     t.set("latest_step", step)
     t

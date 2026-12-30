@@ -1,0 +1,200 @@
+namespace kit
+
+const PY_LOCK: str = r#"import fcntl, os, sys, time
+parent = int(sys.argv[3])
+fd = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").write("locked")
+end = time.time() + 5
+while time.time() < end and os.getppid() == parent:
+    time.sleep(0.02)"#
+const PERL_LOCK: str = r#"use Fcntl qw(:flock);
+my $parent = $ARGV[2];
+sysopen(my $fh, $ARGV[0], 0) or die "open";
+flock($fh, LOCK_EX) or die "lock";
+open(my $m, ">", $ARGV[1]) or die "marker";
+print $m "locked";
+close $m;
+my $end = time() + 5;
+while (time() < $end && getppid() == $parent) { select undef, undef, undef, 0.02; }"#
+
+fn session_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${std.sys.temp_dir()}/kit-session-$name-${uuid_hex()?}"
+    make_dirs(dir)?
+    dir
+}
+fn discard_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+fn session_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, mode)?
+}
+fn session_mode(path: str) -> u32 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.mode.to_u32() & 0o777 } else { 0 } }
+fn session_mtime(path: str) -> i64 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.modified.ns } else { 0 } }
+fn session_is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if st is .Some(s) { s.kind is .Symlink } else { false }
+}
+fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+fn wait_file(path: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if is_file(path) { return true }
+        sleep_ms(10)
+        waited += 10
+    }
+    is_file(path)
+}
+
+fn hold_lock_elsewhere(dir: str, marker: str) -> Option<Child> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let parent = "${std.sys.Process.pid()}"
+    let argv: Vec<str> = if which("python3") is .Some(py) { [py, "-c", PY_LOCK, dir.clone(), marker.clone(), parent] }
+        else if which("perl") is .Some(pe) { [pe, "-e", PERL_LOCK, dir.clone(), marker.clone(), parent] }
+        else { return .None }
+    .Some(launch(argv, .Null, .Null)?)
+}
+
+fn update_writer(dir: str, id: str, count: u64) -> Result<bool, Fail> needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..count {
+        let done: Result<(), Fail> = try update_session(dir, dict([("w_${id}_$i", text("${id}_$i ${"x".repeat(400)}"))]))
+        if done is .Err(e) { return .Err(e) }
+    }
+    .Ok(true)
+}
+fn read_reader(dir: str, count: u64) -> Result<bool, Fail> needs { std.sys.Fs } {
+    for _ in 0..count {
+        let raw = std.sys.Fs.read_text("$dir/session.json") catch { _ => return .Ok(false) }
+        let parsed = loads(raw) catch { BadJson { .. } => return .Ok(false) }
+        if !(parsed is .Dict(_)) { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+test "a folder locked by another process keeps the lock, and a session file is replaced whole" {
+    provide { std.sys.Host } {
+        let dir = session_folder("lock")?
+        defer discard_tree(dir)
+        let marker = "$dir/marker"
+        let holder = hold_lock_elsewhere(dir, marker)?
+        let held = wait_file(marker, 2000)
+        let was_held = held && holder.is_some()
+        let fd = std.sys.Fs.open(dir, .Read)?
+        let denied = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { _ => true }
+        let (stopped, gone) = if holder is .Some(c) {
+            let sent = c.stop() catch { _ => false }
+            let left = c.wait_gone(2000)
+            if left { (sent, left) } else { let _ = c.stop() catch { _ => false }; (sent, c.wait_gone(2000)) }
+        } else { (false, true) }
+        let acquired = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        discard_tree(dir)
+        assert was_held && denied
+        assert stopped && gone && acquired
+    }
+}
+
+test "two writers at once keep every update and every read sees whole JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = session_folder("writers")?
+        defer discard_tree(dir)
+        write_session(dir, dict([("seed", text("x"))]))?
+        let before = std.sys.Fs.stat("$dir/session.json")?.inode
+        session_chmod("$dir/session.json", 0o600)?
+        update_session(dir, dict([("seed", text("x"))]))?
+        let after = std.sys.Fs.stat("$dir/session.json")?.inode
+        let replaced = before != after && session_mode("$dir/session.json") == 0o600
+        let count: u64 = 12
+        let ran = std.tasks.all_n(3, 3, { i => if i == 2 { read_reader(dir, 200) } else { update_writer(dir, if i == 0 { "a" } else { "b" }, count) } })
+        let all = match ran { .Ok(xs) => xs.len() == 3 && xs[0] && xs[1] && xs[2], .Err(_) => false }
+        let v = load_session(dir)?
+        let have: u64 = 0
+        let seen: u64 = 0
+        if v is .Dict(d) {
+            for i in 0..d.len() {
+                let k = d.keys[i]
+                if k.starts_with("w_") {
+                    have += 1
+                    let after = k[2..k.len()].clone()
+                    let parts = after.split("_")
+                    if parts.len() == 2 { seen += 1 }
+                }
+            }
+        }
+        let seed = v.at("seed").as_text()
+        discard_tree(dir)
+        assert replaced && all && seed == "x" && have == count * 2 && seen == have
+    }
+}
+
+const SESSION_MARK: str = "marca-secreta-sesion-91c7"
+const SESSION_LINK_SEED: str = "{\"marca\": \"marca-secreta-sesion-91c7\"}\n"
+
+fn session_make_link(kind: str, dir: str, path: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind == "direct" { std.sys.Fs.symlink(target, path)? }
+    else if kind == "chain" {
+        let mid = "$dir/mid.json"
+        std.sys.Fs.symlink(target, mid)?
+        std.sys.Fs.symlink(mid, path)?
+    } else {
+        std.sys.Fs.symlink("$dir/never-made.json", path)?
+    }
+}
+
+test "a session file link is absent to reads and replaced whole on write" {
+    provide { std.sys.Host } {
+        for kind in ["direct", "chain", "broken"] {
+            let base = session_folder("owned-$kind")?
+            defer discard_tree(base)
+            let outside = "$base/outside.json"
+            write_text(outside, SESSION_LINK_SEED)?
+            session_chmod(outside, 0o600)?
+            let before_text = read_text(outside)?
+            let before_mode = session_mode(outside)
+            let before_time = session_mtime(outside)
+            let sdir = "$base/s"
+            make_dirs(sdir)?
+            session_make_link(kind, base, "$sdir/session.json", outside)?
+            let missing = load_session_found(sdir)?.is_none() && !load_session(sdir)?.truthy()
+            write_session(sdir, dict([("a", int(1))]))?
+            let path = "$sdir/session.json"
+            let expected = "${dumps(dict([("a", int(1))]), .{ indent: 2, ascii: false })}\n"
+            let content = read_text(path)?
+            let own = !session_is_link(path) && content == expected && !content.contains(SESSION_MARK)
+            let outside_kept = read_text(outside)? == before_text && session_mode(outside) == before_mode && session_mtime(outside) == before_time
+            let missing_target = kind != "broken" || !exists("$base/never-made.json")
+            assert missing && own && outside_kept && missing_target
+        }
+    }
+}
+
+test "a linked session folder is followed" {
+    provide { std.sys.Host } {
+        let base = session_folder("folder-link")?
+        defer discard_tree(base)
+        let disk = "$base/disk"
+        let target = "$disk/s1"
+        make_dirs(target)?
+        let link = "$base/session-link"
+        std.sys.Fs.symlink(target, link)?
+        write_session(link, dict([("a", int(2))]))?
+        let expected = "${dumps(dict([("a", int(2))]), .{ indent: 2, ascii: false })}\n"
+        let written = read_text("$target/session.json")? == expected
+        let loaded = load_session(link)?.at("a").as_i64() == 2
+        assert written && loaded
+    }
+}
+
+test "a new session file gets the mode for a new file under the umask" {
+    provide { std.sys.Host } {
+        let dir = session_folder("newmode")?
+        defer discard_tree(dir)
+        write_session(dir, dict([("a", int(1))]))?
+        let fresh = session_mode("$dir/session.json")
+        session_chmod("$dir/session.json", 0o600)?
+        write_session(dir, dict([("a", int(2))]))?
+        let kept = session_mode("$dir/session.json")
+        discard_tree(dir)
+        // 0666 under the test process umask, or 0644 under the common 0022: not the compiler's private 0600.
+        assert fresh != 0o600 && (fresh & 0o600) == 0o600 && kept == 0o600
+    }
+}
