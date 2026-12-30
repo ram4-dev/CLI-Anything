@@ -208,6 +208,97 @@ def env_bytes(title, var, env):
         return bool(perr) and berr == f"✗ Environment variable {var} is not valid UTF-8\n" and perr != berr
     return check
 
+SHUTDOWN_RUN = r'''import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+mode, outfile, blood, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+if os.environ.get("PYTHONPATH"):
+    cmd = [sys.executable, "-c", "import sys; from cli_anything.wiremock.wiremock_cli import cli; cli()"]
+else:
+    cmd = [blood]
+args = ["--host", "127.0.0.1", "--port", port, "shutdown"]
+env = os.environ.copy()
+env["COLUMNS"] = "80"
+env["TERM"] = "dumb"
+PROMPT = b"Shutdown the WireMock server? [y/N]: "
+
+def pty_run(after_prompt, ctrlc=False):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    attrs = termios.tcgetattr(slave)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    def pre():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    p = subprocess.Popen(cmd + args, stdin=slave, stdout=slave, stderr=slave, env=env,
+                         preexec_fn=pre, close_fds=True, pass_fds=(slave,))
+    os.close(slave)
+    buf = b""
+    def read_some(timeout):
+        nonlocal buf
+        r, _, _ = select.select([master], [], [], timeout)
+        if not r: return b""
+        try: chunk = os.read(master, 4096)
+        except OSError: return b""
+        buf += chunk
+        return chunk
+    def wait_for(needle, count=1, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if buf.count(needle) >= count: return True
+            if not read_some(0.05) and p.poll() is not None:
+                read_some(0.05)
+                return buf.count(needle) >= count
+        return False
+    prompt_seen = wait_for(PROMPT, 1, 5)
+    for action, arg, count in after_prompt:
+        if action == "send": os.write(master, arg)
+        else: wait_for(arg, count, 5)
+    if ctrlc: os.write(master, b"\x03")
+    end = time.time() + 8
+    while time.time() < end:
+        read_some(0.05)
+        if p.poll() is not None:
+            while read_some(0.05): pass
+            break
+    if p.poll() is None:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
+        p.wait()
+        code = "timeout"
+    else:
+        code = p.returncode
+    os.close(master)
+    return {"code": code, "out": buf.decode("utf-8", "replace"), "stderr": "", "prompt": prompt_seen}
+
+if mode == "pty":
+    res = pty_run([("send", b"y\n", 1)])
+elif mode == "invalid":
+    res = pty_run([("send", b"x\n", 1), ("wait", b"Error: invalid input", 1),
+                   ("wait", PROMPT, 2), ("send", b"y\n", 1)])
+elif mode == "ctrlc":
+    res = pty_run([], ctrlc=True)
+elif mode == "yespipe":
+    yp = subprocess.Popen(["yes"], stdout=subprocess.PIPE)
+    p = subprocess.Popen(cmd + args, stdin=yp.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    yp.stdout.close()
+    try:
+        out, err = p.communicate(timeout=8)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill(); out, err = p.communicate(); code = "timeout"
+    try: yp.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        yp.kill(); yp.wait()
+    res = {"code": code, "out": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace")}
+elif mode == "nonewline":
+    p = subprocess.run(cmd + args, input=b"y", stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=8)
+    res = {"code": p.returncode, "out": p.stdout.decode("utf-8", "replace"), "stderr": p.stderr.decode("utf-8", "replace")}
+else:
+    raise SystemExit("unknown mode " + mode)
+with open(outfile, "w", encoding="utf-8") as f:
+    f.write(json.dumps(res, ensure_ascii=True, indent=1))
+'''
+
 def hits_empty(files):
     for k, v in files.items():
         if k.endswith("/hits.txt"):
@@ -238,6 +329,17 @@ CASES += [
         sh(f'"{sys.executable}" ctrl.py sigint-json out-sig-json.txt "{BLOOD}" {PORT}'),
         ("call", lambda: urllib.request.urlopen(f"http://127.0.0.1:{PORT}/__admin/reset", data=b"{}", timeout=5).read()),
         sh(f'"{sys.executable}" ctrl.py ignored out-ignored.txt "{BLOOD}" {PORT}')]),
+]
+
+
+CASES += [
+    ("shutdown prompt", [RESET, ("write", "shut_run.py", SHUTDOWN_RUN),
+        sh(f'"{sys.executable}" shut_run.py pty res-pty.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" shut_run.py invalid res-invalid.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" shut_run.py ctrlc res-ctrlc.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" shut_run.py yespipe res-yespipe.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" shut_run.py nonewline res-nonewline.json "{BLOOD}" {PORT}'),
+    ]),
 ]
 
 

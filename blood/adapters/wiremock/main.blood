@@ -430,27 +430,98 @@ fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.C
     kit.Outcome.Done { out: "$icon WireMock at ${c.host}:${c.port} is $state\n" }
 }
 
-/// Click's option prompt (`confirmation_option`): reads stdin, EOF or no aborts; bad input is asked again.
-fn confirm_shutdown() -> (bool, str) needs { std.sys.Stdio } {
-    let prompt = "Shutdown the WireMock server? [y/N]: "
-    let got = std.sys.Stdio.read_all_bytes(1 << 20) catch { _ => return (false, prompt) }
-    let raw = got.view_of()
-    let out = ""
-    let at: u64 = 0
+const SHUTDOWN_PROMPT: str = "Shutdown the WireMock server? [y/N]: "
+
+enum Confirm { Yes, No, Aborted }
+enum LineWait { Line { s: str }, Eof, Aborted }
+
+fn write_prompt(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(s)?
+        true
+    } catch { _ => false }
+}
+
+fn confirm_line(value: str) -> Option<Confirm> {
+    let v = kit.lower(kit.strip(value))
+    if v == "y" || v == "yes" { return .Some(.Yes) }
+    if v == "n" || v == "no" || v == "" { return .Some(.No) }
+    .None
+}
+
+fn confirm_direct(mut r: std.io.StdinLineReader) -> Confirm needs { std.sys.Stdio } {
     while true {
-        out.push(prompt)
-        if at >= raw.len() { return (false, out) }
-        let start = at
-        while at < raw.len() && raw[at] != 10 { at += 1 }
-        let line_bytes = raw[start..at]
-        if at < raw.len() { at += 1 }
-        let line = std.text.from_utf8_lossy(line_bytes)
-        let value = kit.lower(kit.strip(line))
-        if value == "y" || value == "yes" { return (true, out) }
-        if value == "n" || value == "no" || value == "" { return (false, out) }
-        out.push("Error: invalid input\n")
+        if !write_prompt(SHUTDOWN_PROMPT) { return .Aborted }
+        let bytes = (r.next_line_bytes() catch { _ => return .No }) ?? return .No
+        let line = std.text.from_utf8_lossy(bytes.view_of())
+        match confirm_line(line) {
+            .Some(c) => return c,
+            .None => if !write_prompt("Error: invalid input\n") { return .Aborted },
+        }
     }
-    (false, out)
+    .No
+}
+
+fn wait_confirmation_line(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, w: std.sys.SignalWatcher) -> LineWait needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while true {
+        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+        let ready = false
+        let _ = (std.sys.Poll.wait(mut p, mut events, .Some(10_000_000)) catch { _ => 0 })
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { ready = true }
+        }
+        if ready {
+            let bytes = (r.next_line_bytes() catch { _ => return .Eof }) ?? return .Eof
+            return .Line { s: std.text.from_utf8_lossy(bytes.view_of()) }
+        }
+    }
+    .Eof
+}
+
+fn confirm_watched(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, w: std.sys.SignalWatcher) -> Confirm needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    while true {
+        if !write_prompt(SHUTDOWN_PROMPT) { return .Aborted }
+        match wait_confirmation_line(mut r, mut p, w) {
+            .Aborted => return .Aborted,
+            .Eof => return .No,
+            .Line { s } => match confirm_line(s) {
+                .Some(c) => return c,
+                .None => if !write_prompt("Error: invalid input\n") { return .Aborted },
+            },
+        }
+    }
+    .No
+}
+
+/// Click's option prompt (`confirmation_option`): the prompt is shown before reading; a line at a time;
+/// EOF or no aborts; bad input is asked again; Ctrl-C aborts without waiting for a line.
+fn confirm_shutdown() -> Confirm needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 20, buffer_bytes: 1 })
+    if sigint_ignored() { return confirm_direct(mut r) }
+    let w = std.sys.Signals.open([.Int]) catch { _ => return confirm_direct(mut r) }
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
+    let p = match p_opt {
+        .None => {
+            let _ = try std.sys.Signals.close(move w)
+            return confirm_direct(mut r)
+        },
+        .Some(v) => v,
+    }
+    let reg = try {
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        let _ = try std.sys.Poll.close(mut p)
+        let _ = try std.sys.Signals.close(move w)
+        return confirm_direct(mut r)
+    }
+    let result = confirm_watched(mut r, mut p, w)
+    let _ = try std.sys.Poll.close(mut p)
+    let _ = try std.sys.Signals.close(move w)
+    result
 }
 
 fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
@@ -470,12 +541,13 @@ fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.
     }
 }
 
-fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
-    let prompt = ""
+fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
     if !inv.flag("yes") {
-        let (ok, text) = confirm_shutdown()
-        prompt = text.clone()
-        if !ok { return kit.Outcome.Done { raw: prompt.clone(), err: "Aborted!\n", code: 1 } }
+        match confirm_shutdown() {
+            .Yes => (),
+            .No => return kit.Outcome.Done { err: "Aborted!\n", code: 1 },
+            .Aborted => return kit.Outcome.Done { err: "Aborted!\n", code: 1 },
+        }
     }
     let closed = false
     match post_shutdown(c) {
@@ -488,10 +560,10 @@ fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs {
         let v = kit.dict([("status", kit.text("ok")), ("message", kit.text("Shutdown signal sent"))])
         "${kit.dumps(v, .{ indent: 2 })}\n"
     } else { "$text\n" }
-    kit.Outcome.Done { raw: "$prompt$line" }
+    kit.Outcome.Done { raw: line.clone() }
 }
 
-fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Tty, std.sys.Env } fails { kit.Fail, kit.Exit } {
+fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Poll, std.sys.Tty, std.sys.Env } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "status" => status_cmd(c, js),
         "stub list" => stub_list(c, inv, js)?,
@@ -546,7 +618,7 @@ fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { ht
     kit.Outcome.Done { raw: table(["ID", "Name", "Method", "URL", "Status"], rows, title.clone())? }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Tty } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Poll, std.sys.Tty } {
     if bad_json_env(inv) is .Some(raw) {
         let msg = "Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes"
         return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 2, err: "Usage: cli-anything-wiremock [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-wiremock --help' for help.\n\nError: $msg\n" } })
