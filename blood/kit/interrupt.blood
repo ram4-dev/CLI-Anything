@@ -214,7 +214,7 @@ pub fn write_aborted() -> u8 needs { std.sys.Stdio, std.sys.Poll } {
 
 /// Opens a blocking operation in the run's task scope and cancels its token when Ctrl-C arrives. When the process
 /// started with SIGINT ignored it just runs `f`. A cut leaves `aborted()`.
-pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> Result<T, Fail>) -> Result<T, Fail> needs { std.tasks.Tasks, std.sys.Poll } {
+pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> Result<T, Fail>) -> Result<T, Fail> needs { std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
     if inv.ctrl_fd < 0 {
         return scope {
             let tok = std.tasks.scope_token()
@@ -222,21 +222,38 @@ pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> R
         }
     }
     if inv.interrupted() { return .Err(aborted()) }
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let has_pipe = try {
+        let _ = std.sys.ProcSys.pipe(mut pair)?
+        true
+    } catch { _ => false }
     let result: Result<T, Fail> = scope {
         let tok = std.tasks.scope_token()
+        let done_fd = if has_pipe { pair.read } else { -1i32 }
         let canceler = fork {
-            watch_cancel(inv.ctrl_fd, tok)
+            watch_cancel(inv.ctrl_fd, done_fd, tok)
         }
         let outcome = f(tok)
+        if has_pipe { std.sys.Fs.close_quiet(std.os.from_raw(pair.write)) }
         tok.cancel()
         let _ = std.tasks.Task.join_ok<()>(move canceler)
         outcome
     }
+    if has_pipe { std.sys.Fs.close_quiet(std.os.from_raw(pair.read)) }
     if inv.interrupted() { return .Err(aborted()) }
     result
 }
 
-fn watch_cancel(fd: i32, tok: std.tasks.CancelToken) -> () needs { std.tasks.Tasks, std.sys.Poll } {
+/// Watches Ctrl-C for the operation; when the operation ends, closing the pipe's write end wakes the wait with
+/// `done_fd` readable, so it sleeps until one of the two without a polling timer. Without a pipe it wakes every
+/// 50 ms (under 100 ms to cancel) just to notice the operation ended.
+/// How long the cancel watcher waits for an event before checking its token again: with a done descriptor it
+/// sleeps until a signal or the end of the operation; without one it checks every 50 ms (under 100 ms to cancel).
+pub fn cancel_wait_timeout(has_done: bool) -> Option<u64> {
+    if has_done { Option.None } else { Option.Some(50_000_000u64) }
+}
+
+fn watch_cancel(fd: i32, done_fd: i32, tok: std.tasks.CancelToken) -> () needs { std.tasks.Tasks, std.sys.Poll } {
     let p = std.sys.Poll.open() catch { _ => return }
     defer std.sys.Poll.close(mut p) ?? ()
     let reg: bool = try {
@@ -244,20 +261,31 @@ fn watch_cancel(fd: i32, tok: std.tasks.CancelToken) -> () needs { std.tasks.Tas
         true
     } catch { _ => false }
     if !reg { return }
-    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    if done_fd >= 0 {
+        let dreg: bool = try {
+            std.sys.Poll.register(mut p, done_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { _ => false }
+        if !dreg { return }
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     while !tok.is_cancelled() {
         evs.clear()
-        let n = std.sys.Poll.wait(mut p, mut evs, .Some(2_000_000u64)) catch { _ => 0u64 }
+        let timeout: Option<u64> = cancel_wait_timeout(done_fd >= 0)
+        let n = std.sys.Poll.wait(mut p, mut evs, timeout) catch { _ => return }
         if n == 0u64 { continue }
         let hit = false
+        let done = false
         for i in 0..evs.len() {
             let ev = evs[i]
             if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { hit = true }
+            if ev.token.raw == 2u64 && (ev.readable || ev.hangup || ev.error) { done = true }
         }
         if hit && !tok.is_cancelled() {
             tok.cancel()
             return
         }
+        if done { return }
     }
 }
 

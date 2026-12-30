@@ -35,7 +35,7 @@ fn big_text() -> str needs { std.sys.Env } {
     std.text.repeat("0123456789", whole / 10u64)
 }
 
-fn run_cmd(inv: kit.Invocation, _js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+fn run_cmd(inv: kit.Invocation, _js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let marker = env_or("CTRLC_MARKER", "")
     let hit = env_or("CTRLC_HIT", "")
     let path = env_or("CTRLC_PATH", "")
@@ -94,7 +94,7 @@ fn run_cmd(inv: kit.Invocation, _js: bool) -> kit.Outcome needs { std.sys.Fs, st
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     try { .Ok(run_cmd(inv, js)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
 }
