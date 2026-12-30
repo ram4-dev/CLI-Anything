@@ -538,6 +538,16 @@ def _bl_link_check(kind, py, bl):
         for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
     blood_log_clean = all(BL_MARK not in po and BL_MARK not in pe for _, _, po, pe in blg)
     if not _blood_preview_paths(blg, bf, BL_MARK): return False
+    # Blood's outputs of both preview live start runs and of push must carry each path field exactly once, with its value.
+    steps = ["new", "init-start"] + [op for op, _, _ in _bl_link_ops()]
+    if len(blg) != len(steps): return False
+    session_dirs = sorted({k[:-len("/session.json")] for k in bf if k.startswith("<WORK>/root/blender/live/") and k.endswith("/session.json")})
+    if len(session_dirs) != 1: return False
+    expected_fields = {"trajectory_path": "trajectory.json", "_trajectory_path": f"{session_dirs[0]}/trajectory.json"}
+    for step, (_, _, out, _) in zip(steps, blg):
+        if step in ("init-start", "start", "push"):
+            fields = _blood_fields(out)
+            if any(fields.get(key) != [value] for key, value in expected_fields.items()): return False
     expected_seed = (BL_SEED + "\n") if kind != "broken" else "AUSENTE\n"
     expected_local = {
         "start": (BL_START_SESSION, BL_START_TRAJ),
