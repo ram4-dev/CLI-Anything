@@ -20,6 +20,39 @@ Python harnesses need it.
   timeout leaves no half file (requests leaves the partial file).
 - `net.Session.new()` keeps headers, default auth and cookies across the requests of one command;
   `Session.send`, `.stream_lines` and `.download` take the same `Request`.
+- `net.try_send(r)`, `net.try_stream_lines(r, on_line)` and `net.try_download(r, path)` (and the
+  `Session.try_*` forms) return `Result<Reply, Failure>` instead of failing with `Error`.
+
+## Failure phases
+
+`Failure` says where a request failed, so an adapter can tell a connection that never opened from
+an answer that was cut after the request may have reached the server:
+
+```blood
+match net.try_send(req) {
+    .Ok(reply) => reply,
+    .Err(f) => match f.phase {
+        .Resolve => fail kit.runtime_error("cannot resolve the host: ${f.detail}"),
+        .Connect => fail kit.runtime_error("cannot connect: ${f.detail}"),
+        .Tls => fail kit.runtime_error("tls handshake failed: ${f.detail}"),
+        .Send => fail kit.runtime_error("the request may have arrived and sending ended: ${f.detail}"),
+        .Response => fail kit.runtime_error("no answer from ${f.url}: ${f.detail}"),
+        .Body => fail kit.runtime_error("body ended after ${f.bytes_read} of ${f.expected_bytes} bytes: ${f.detail}"),
+        .Prepare => fail kit.runtime_error(f.detail),
+    },
+}
+```
+
+- `phase`: `Prepare` (before a server is spoken to: URL, header, redirect or local file),
+  `Resolve` (host name), `Connect` (TCP), `Tls` (handshake), `Send` (writing the request),
+  `Response` (waiting for the status line and headers), `Body` (reading or decoding the body).
+- `timed_out`: true when a timeout ended that phase (`timeout_ms`); `detail` says the phase and
+  what timed out. For a body cut by `Content-Length`, `bytes_read` and `expected_bytes` are set
+  and `detail` has Python's `IncompleteRead(...)` counts. `url` is the server of the hop that
+  failed (after redirects it is the redirect target, never the first URL), without credentials.
+- `Failure.as_error()` maps back to the old `Error` (`Connect` for resolve/connect/TLS, `Timeout`
+  when timed out, `Other` otherwise), keeping its exact old details. The old `send`,
+  `stream_lines`, `download` and `Session` methods keep their signatures and output.
 
 `Request.own_headers` names the headers that go only to the requested server, such as `["x-api-key"]`.
 Names match ASCII case-insensitively. On a redirect that changes host, scheme or port (the same rule
@@ -48,9 +81,9 @@ methods. It is an addition of `net`, a difference on purpose: in `requests`, a c
   parameter wins, as in `requests`' `get_encoding_from_headers`.
 - Repeated response headers are joined with `", "` in `Reply.header()`, as in `requests`' headers,
   and every `Set-Cookie` header is stored in the cookie jar.
-- Errors: `Error.Connect { detail }`, `Error.Timeout` and `Error.Other { detail }`. Details never
-  carry the URL's userinfo, auth headers or cookie values. A host that only speaks TLS 1.2 fails
-  here because Blood's TLS is 1.3 only and unaudited.
+- Errors: `Error.Connect { detail }`, `Error.Timeout` and `Error.Other { detail }`, and `Failure`
+  for the `try_*` calls. Details never carry the URL's userinfo, auth headers or cookie values.
+  A host that only speaks TLS 1.2 fails here because Blood's TLS is 1.3 only and unaudited.
 
 ## Known differences
 
@@ -65,9 +98,13 @@ From `pkg/http`:
   (`application/octet-stream` for bytes); `requests` sends no Content-Type.
 - `DELETE` and `OPTIONS` without a body send no `Content-Length`; `requests` sends `Content-Length: 0`.
 - `data={"a": None}` sends `Content-Length: 0`; `requests` sends a chunked, empty body.
-- `pkg/http` does not expose the reason phrase the server sent, so `Reply.reason` and
+- `pkg/http` v0.0.24 does not expose the reason phrase the server sent, so `Reply.reason` and
   `raise_for_status()` use Python's `HTTPStatus` table: a server's custom phrase (or a non-standard
-  code such as 599) reads differently from `requests`.
+  code such as 599) reads differently from `requests`. It also reports a malformed response head
+  only as a byte offset (`bad reply at byte N`) and an in-flight reset without saying whether the
+  request body was still being sent, so `Failure.detail` names the offset (no raw status line) and
+  `Failure.phase` treats a transport reset on a body of 16 KiB or more as `Send`, otherwise
+  `Response`.
 
 From this wrapper:
 
@@ -83,10 +120,11 @@ From this wrapper:
   is ASCII, then valid UTF-8, then BOM-marked UTF-16, then ISO-8859-1; that guess is also what
   happens with no JSON/text type (for example `application/vnd.api+json`, octet-stream). None of
   the harnesses still to port receives those Asian codecs:
-  the pending ones that use `net` (adguardhome, anygen, chromadb, comfyui, firefly-iii, jumpserver,
-  mailchimp, minimax, n8n, novita, openrefine, rms, seaclip, siyuan, wiremock, zoom) talk JSON APIs
-  in UTF-8, including the Chinese ones (minimax, novita, siyuan, jumpserver); the other Chinese
-  harness, mubu, calls its service with urllib rather than `net`.
+  the adapters that use `net` (already ported: exa, mermaid, minimax, novita, obsidian, ollama,
+  seaclip, wiremock; waiting in open pull requests: adguardhome #107, slay_the_spire_ii #114;
+  still to port: anygen, chromadb, comfyui, firefly-iii, jumpserver, mailchimp, n8n, openrefine,
+  rms, siyuan, zoom) talk JSON APIs in UTF-8, including the Chinese ones (minimax, novita, siyuan,
+  jumpserver); the other Chinese harness, mubu, calls its service with urllib rather than `net`.
 - Cookies follow RFC 6265 rather than Python's `cookielib`: a cookie without `=`, a `Max-Age` that
   is not a number, and `Domain=localhost` are kept or dropped differently (`requests` keeps `c` and
   drops `b=1; Max-Age=abc`, and accepts `a=1; Domain=localhost` on localhost where `pkg/http`

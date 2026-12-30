@@ -244,9 +244,13 @@ test "phase: body cut and body timeout keep the counts and the old detail" {
             .Err(f) => assert f.phase is .Body && f.bytes_read == 5u64,
             .Ok(_) => assert false,
         }
-        match try_download(Request { method: "GET".clone(), url: "http://example.test/cut".clone() }, "/tmp/net-phase-unused") {
-            .Err(f) => assert f.phase is .Body && f.bytes_read == 5u64,
-            .Ok(_) => assert false,
+        let tdir = std.test.TempDir.with_prefix("net-phase") catch { _ => { assert false; return } }
+        let dir = std.test.TempDir.path(tdir)
+        let dl_ok: bool = match try_download(Request { method: "GET".clone(), url: "http://example.test/cut".clone() }, "$dir/unused") {
+            .Err(f) => f.phase is .Body && f.bytes_read == 5u64,
+            .Ok(_) => false,
         }
+        std.test.TempDir.close_quiet(move tdir)
+        assert dl_ok
     }
 }
