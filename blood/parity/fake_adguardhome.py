@@ -1,10 +1,11 @@
 """A deterministic stand-in for AdGuardHome's REST API, so both implementations see the same answers.
 Control endpoints (not recorded, no auth): /_reset clears hits and mode, /_mode?k=v sets behavior,
 /_hits returns what was received (method, path, query, body, auth, cookie, content-type)."""
-import base64, http.server, json, socket, struct, sys, time, urllib.parse
+import base64, http.server, json, socket, struct, sys, threading, time, urllib.parse
 
 MODE = {}
 HITS = []
+HOLD = {"on": False, "event": threading.Event()}
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -22,7 +23,9 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
         if p == "/_reset":
-            HITS.clear(); MODE.clear(); return self.out(200, {})
+            HITS.clear(); MODE.clear()
+            HOLD["event"].set(); HOLD["event"] = threading.Event(); HOLD["on"] = False
+            return self.out(200, {})
         if p == "/_mode":
             for k, v in urllib.parse.parse_qsl(u.query):
                 if v == "": MODE.pop(k, None)
@@ -30,6 +33,11 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out(200, MODE)
         if p == "/_hits":
             return self.out(200, HITS)
+        if p == "/_held":
+            return self.out(200, {"held": HOLD["on"]})
+        if p == "/_release":
+            HOLD["event"].set()
+            return self.out(200, {})
         HITS.append({
             "method": self.command, "path": p, "query": u.query, "body": raw,
             "auth": self.headers.get("Authorization"), "cookie": self.headers.get("Cookie"),
@@ -104,9 +112,13 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out(200, {"data": "ñ" * 500000})
         if resp == "big_two_step":
             size = int(MODE.get("size", "60000000"))
-            if self.command == "GET" and p == "/control/filtering/status":
-                return self.out(200, b'{"enabled":true,"interval":12,"filters":[],"pad":"' + b"x" * size + b'"}')
-            if self.command == "GET" and p == "/control/querylog_config":
+            if self.command == "GET" and p in ("/control/filtering/status", "/control/querylog_config"):
+                if MODE.get("hold") == "1":
+                    ev = HOLD["event"]; HOLD["on"] = True
+                    try: ev.wait(float(MODE.get("hold_seconds", "20")))
+                    finally: HOLD["on"] = False
+                if p == "/control/filtering/status":
+                    return self.out(200, b'{"enabled":true,"interval":12,"filters":[],"pad":"' + b"x" * size + b'"}')
                 return self.out(200, b'{"enabled":true,"interval":24,"pad":"' + b"x" * size + b'"}')
         if resp == "delay_body":
             part1 = b'{"version": "v0.107.0", "pad": "'
