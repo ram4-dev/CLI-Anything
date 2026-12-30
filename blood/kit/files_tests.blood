@@ -2,6 +2,7 @@ namespace kit
 
 fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } { let dir = "${std.sys.temp_dir()}/kit-$name-${uuid_hex()?}"; make_dirs(dir)?; dir }
 fn mode_of(path: str) -> u32 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.mode.to_u32() & 0o777 } else { 0 } }
+fn mtime_of(path: str) -> i64 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.modified.ns } else { 0 } }
 fn chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer { std.sys.Fs.close_quiet(move fd) }
@@ -42,7 +43,7 @@ test "saving a project keeps permissions, links and read-only files" {
     }
 }
 
-test "write_new writes through a link, leaving the link, and follows a broken one as Python's open does" {
+test "write_new writes through a link, leaving the link, and creates a broken link's target" {
     provide { std.sys.Host } {
         let dir = folder("newlink")?
         defer { std.sys.Fs.remove_tree(dir)? }
@@ -74,67 +75,111 @@ test "write_new writes through a link, leaving the link, and follows a broken on
     }
 }
 
-test "a file the tool owns replaces a final link and leaves its target alone" {
-    provide { std.sys.Host } {
-        let dir = folder("owned")?
-        defer { std.sys.Fs.remove_tree(dir)? }
-        let outside = "$dir/outside.json"
-        write_text(outside, "OLD")?
-        chmod(outside, 0o444)?
-        std.sys.Fs.symlink(outside, "$dir/link.json")?
-        write_owned("$dir/link.json", "NEW", 0o666)?
-        let outside_kept = read_text(outside)? == "OLD" && mode_of(outside) == 0o444
-        let replaced = !is_link("$dir/link.json") && read_text("$dir/link.json")? == "NEW"
-        let made = "$dir/made.json"
-        std.sys.Fs.symlink(made, "$dir/broken.json")?
-        write_owned("$dir/broken.json", "CREATED", 0o666)?
-        let broken_ok = !is_link("$dir/broken.json") && !exists(made) && read_text("$dir/broken.json")? == "CREATED"
-        make_dirs("$dir/otra")?
-        let other = "$dir/otra/real.json"
-        write_text(other, "OTHER")?
-        std.sys.Fs.symlink(other, "$dir/another.json")?
-        write_owned("$dir/another.json", "MINE", 0o666)?
-        let other_ok = read_text(other)? == "OTHER" && !is_link("$dir/another.json") && read_text("$dir/another.json")? == "MINE"
-        let ro = "$dir/ro.json"
-        write_text(ro, "R")?
-        chmod(ro, 0o444)?
-        let denied = try { write_owned(ro, "X", 0o666)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied }
-        let ro_kept = denied && read_text(ro)? == "R"
-        let keep = "$dir/keep.json"
-        write_text(keep, "A")?
-        chmod(keep, 0o640)?
-        write_owned(keep, "B", 0o666)?
-        let keep_ok = read_text(keep)? == "B" && mode_of(keep) == 0o640
-        assert outside_kept && replaced
-        assert broken_ok && other_ok
-        assert ro_kept && keep_ok
+const OWNED_MARK: str = "marca-secreta-4f2a"
+
+fn seed_outside(path: str) -> (str, u32, i64) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Fail } {
+    write_text(path, "{\"marca\": \"$OWNED_MARK\"}\n")?
+    chmod(path, 0o600)?
+    let text = read_text(path)?
+    (text, mode_of(path), mtime_of(path))
+}
+fn kept_outside(path: str, before: (str, u32, i64)) -> bool needs { std.sys.Fs } {
+    let text = read_text(path) catch { _ => return false }
+    text == before.0 && mode_of(path) == before.1 && mtime_of(path) == before.2
+}
+/// Makes `path` a direct link, a link in a chain, or a broken link to `$dir/outside.json`.
+fn make_link(kind: str, dir: str, path: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind == "direct" { std.sys.Fs.symlink(target, path)? }
+    else if kind == "chain" {
+        let mid = "$dir/mid-link.json"
+        let _ = try std.sys.Fs.remove(mid)
+        std.sys.Fs.symlink(target, mid)?
+        std.sys.Fs.symlink(mid, path)?
+    } else {
+        std.sys.Fs.symlink("$dir/never-made.json", path)?
     }
 }
 
-test "links below an anchor that leave it are refused, while the anchor itself may be a link" {
+test "a file the tool owns replaces direct, chained and broken links, and reads count them absent" {
     provide { std.sys.Host } {
-        let base = folder("anchor")?
-        defer { std.sys.Fs.remove_tree(base)? }
+        for kind in ["direct", "chain", "broken"] {
+            let dir = folder("owned-$kind")?
+            defer std.sys.Fs.remove_tree(dir)?
+            let outside = "$dir/outside.json"
+            let before = seed_outside(outside)?
+            let own = "$dir/own.json"
+            make_link(kind, dir, own, outside)?
+            let missing_read = read_owned(own)?.is_none() && read_json_owned(own)?.is_none()
+            write_owned(own, "{\"own\": true}\n", 0o666)?
+            let own_text = read_text(own)?
+            let ok = missing_read && !is_link(own) && own_text == "{\"own\": true}\n" && !own_text.contains(OWNED_MARK) && kept_outside(outside, before)
+            assert ok && !is_link(own)
+        }
+        let dir = folder("owned-json")?
+        defer std.sys.Fs.remove_tree(dir)?
+        let outside = "$dir/outside.json"
+        let before = seed_outside(outside)?
+        let file = "$dir/own.json"
+        std.sys.Fs.symlink(outside, file)?
+        write_owned(file, "{\"k\": 1}\n", 0o666)?
+        let kept = kept_outside(outside, before) && (read_json_owned(file)? is .Some(_))
+        assert kept
+    }
+}
+
+test "open_owned replaces a link before opening and keeps an existing own file" {
+    provide { std.sys.Host } {
+        for kind in ["direct", "chain", "broken"] {
+            let dir = folder("log-$kind")?
+            defer std.sys.Fs.remove_tree(dir)?
+            let outside = "$dir/outside.json"
+            let before = seed_outside(outside)?
+            let log = "$dir/poller.log"
+            make_link(kind, dir, log, outside)?
+            let fd = open_owned(log)?
+            std.sys.Fs.close_quiet(move fd)
+            let ok = !is_link(log) && read_text(log)? == "" && kept_outside(outside, before)
+            let made = "$dir/never-made.json"
+            let no_target = kind != "broken" || !exists(made)
+            assert ok && no_target
+        }
+        let dir = folder("log-keep")?
+        defer std.sys.Fs.remove_tree(dir)?
+        let log = "$dir/poller.log"
+        write_text(log, "old\n")?
+        chmod(log, 0o640)?
+        let fd = open_owned(log)?
+        std.sys.Fs.close_quiet(move fd)
+        assert read_text(log)? == "old\n" && mode_of(log) == 0o640
+    }
+}
+
+test "folder links are followed at every level" {
+    provide { std.sys.Host } {
+        let base = folder("folders")?
+        defer std.sys.Fs.remove_tree(base)?
         let disk = "$base/disk"
-        make_dirs("$disk/.cli-anything/previews")?
+        make_dirs("$disk/.cli-anything/previews/openscreen/quick")?
         make_dirs("$base/proj")?
         std.sys.Fs.symlink("$disk/.cli-anything", "$base/proj/.cli-anything")?
-        let anchor = "$base/proj/.cli-anything"
-        let through_anchor = within(anchor, "$base/proj/.cli-anything/previews/openscreen/quick")
-        let outside = "$base/outside"
-        make_dirs(outside)?
-        std.sys.Fs.symlink(outside, "$disk/.cli-anything/previews/escape")?
-        let denied = try { stay_inside(anchor, "$base/proj/.cli-anything/previews/escape/bundle")?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied }
-        std.sys.Fs.symlink("$base/proj", "$base/proj-link")?
-        let project_link = within("$base/proj-link/.cli-anything", "$base/proj-link/.cli-anything/previews/x")
-        make_dirs("$base/root-disk")?
-        std.sys.Fs.symlink("$base/root-disk", "$base/root-link")?
-        let root_link = within("$base/root-link", "$base/root-link/blender/quick") && !within("$base/root-link", "$outside/x")
-        assert through_anchor && denied
-        assert project_link && root_link
+        let deep = "$base/proj/.cli-anything/previews/openscreen/quick/sesion"
+        make_dirs("$disk/session-target")?
+        std.sys.Fs.symlink("$disk/session-target", deep)?
+        let file = "$deep/session.json"
+        write_owned(file, "{\"a\": 1}\n", 0o666)?
+        let written = read_owned(file)? == .Some("{\"a\": 1}\n") && read_text("$disk/session-target/session.json")? == "{\"a\": 1}\n"
+        write_owned(file, "{\"a\": 2}\n", 0o666)?
+        let read_back = read_owned(file)?
+        let preview_disk = "$base/previews-disk"
+        make_dirs("$preview_disk/openscreen/quick")?
+        make_dirs("$base/proj2/.cli-anything")?
+        std.sys.Fs.symlink(preview_disk, "$base/proj2/.cli-anything/previews")?
+        let another = "$base/proj2/.cli-anything/previews/openscreen/quick/a.json"
+        write_owned(another, "{\"b\": true}\n", 0o666)?
+        let preview_ok = read_text("$preview_disk/openscreen/quick/a.json")? == "{\"b\": true}\n"
+        assert written && read_back == .Some("{\"a\": 2}\n") && preview_ok
     }
 }
-
 test "folders that can't be made are blamed" {
     provide { std.sys.Host } {
         let dir = folder("dirs")?
@@ -162,7 +207,7 @@ test "which wants a program" {
     }
 }
 
-test "write_new follows Python's open for permissions, links, loops and folders" {
+test "write_new follows its rules for permissions, links, loops and folders" {
     provide { std.sys.Host } {
         let base = folder("rules")?
         let ro_direct = "$base/ro_direct"

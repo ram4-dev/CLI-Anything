@@ -10,16 +10,17 @@ pub fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
     fd
 }
 
-/// The session in `dir`, or an empty dict when there is none yet. A broken one is an error. Retries briefly because
-/// the Python harness rewrites `session.json` in place and another process can read it mid-write.
-pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+/// The session in `dir` when `session.json` is a regular file, or Null when there is none or its final name is a link.
+/// A broken one is an error. Retries briefly because the Python harness rewrites `session.json` in place and another
+/// process can read it mid-write.
+pub fn load_session_found(dir: str) -> Option<Value> needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     let path = "$dir/session.json"
-    if !is_file(path) { return dict([]) }
     let tries: u64 = 0
     while true {
-        let attempt: Result<Value, Fail> = try read_json(path)
+        let attempt: Result<Option<Value>, Fail> = try read_json_owned(path)
         match attempt {
-            .Ok(v) => return v,
+            .Ok(.Some(v)) => return .Some(v),
+            .Ok(.None) => return .None,
             .Err(e) => {
                 if tries >= 40 { fail e }
                 tries += 1
@@ -27,14 +28,20 @@ pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails
             },
         }
     }
-    dict([])
+    .None
+}
+
+/// The session in `dir`, or an empty dict when there is none yet.
+pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    match load_session_found(dir)? {
+        .Some(v) => v,
+        .None => dict([]),
+    }
 }
 
 /// Replaces session.json whole: the poller, the viewer and the commands read it at any time. A final link is replaced,
 /// never written through; an existing file keeps its mode, and a new one gets 0666 under the umask (the usual 0664).
-/// With an anchor, the session folder must stay inside it through any links.
-pub fn write_session(dir: str, v: Value, anchor: str = "") needs { std.sys.Fs } fails { Fail } {
-    stay_inside(anchor, dir) catch { e => fail os_fail(e) }
+pub fn write_session(dir: str, v: Value) needs { std.sys.Fs } fails { Fail } {
     write_owned("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
 }
 
@@ -49,18 +56,18 @@ pub fn merge_session(mut into: Value, more: Value) {
 }
 
 /// Merges `updates` into session.json and writes it, while the caller already holds `dir`.
-pub fn merge_updates(dir: str, updates: Value, anchor: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+pub fn merge_updates(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     let v = load_session(dir)?
     if !v.truthy() { fail not_found("Live preview session not found: $dir") }
     merge_session(mut v, updates)
     v.set("updated_at", text(now_utc()))
-    write_session(dir, v, anchor)?
+    write_session(dir, v)?
 }
 
 /// Reads, merges `updates` into session.json and replaces it whole, under the folder lock.
-pub fn update_session(dir: str, updates: Value, anchor: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+pub fn update_session(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     if !is_dir(dir) { fail not_found("Live preview session not found: $dir") }
     let held = lock_folder(dir)?
     defer std.sys.Fs.close_quiet(move held)
-    merge_updates(dir, updates, anchor)?
+    merge_updates(dir, updates)?
 }

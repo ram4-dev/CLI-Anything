@@ -47,15 +47,6 @@ fn previews_dir(project: Option<str>, root: Option<str>) -> str needs { std.sys.
 pub fn bundle_root(software: str, recipe: str, project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
     "${previews_dir(project, root)}/${slug(software)}/${slug(recipe)}"
 }
-/// The folder previews must stay inside: `.cli-anything` beside the project, or the one in the home. Links in this
-/// folder itself are followed; links below it must not lead outside. Empty when `--root-dir` chooses the folder: its
-/// own links and links inside it are followed.
-pub fn bundle_anchor(project: Option<str>, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
-    if root is .Some(_) { return "" }
-    if project is .Some(p) { return resolve("${parent(resolve(p))}/.cli-anything") }
-    resolve("${std.sys.Env.var("HOME") ?? ""}/.cli-anything")
-}
-
 fn strip_leading_zeros(s: str) -> str {
     let at: u64 = 0
     while at + 1 < s.len() && s.byte(at) == 48 { at += 1 }
@@ -104,15 +95,24 @@ fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
     for e in entries {
         let p = "$dir/${e.name}"
-        if e.kind is .Dir { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
+        if is_dir(p) { walk(p, mut out) } else if e.name == "manifest.json" { out.push(p) }
     }
 }
-fn located(move m: Value, path: str) -> Value {
-    let dir = parent(path)
+/// Reads a manifest the tool owns; a link or a broken file counts as absent.
+fn read_manifest(path: str) -> Value needs { std.sys.Fs } {
+    let found: Result<Option<Value>, Fail> = try read_json_owned(path)
+    match found {
+        .Ok(.Some(v)) => v,
+        _ => .Null,
+    }
+}
+fn located(move m: Value, path: str) -> Value needs { std.sys.Fs, std.sys.Env } {
+    let full = resolve(path)
+    let dir = parent(full)
     let summary = if m.has("summary_path") { m.at("summary_path").as_text() } else { "summary.json" }
-    m.set("_manifest_path", text(path))
+    m.set("_manifest_path", text(full))
     m.set("_bundle_dir", text(dir))
-    m.set("_summary_path", text("$dir/$summary"))
+    m.set("_summary_path", text(resolve("$dir/$summary")))
     m
 }
 fn usable(m: Value) -> bool { let s = m.at("status").as_text(); s == "ok" || s == "partial" }
@@ -122,7 +122,7 @@ pub fn latest_bundle(software: str, recipe: Option<str>, kind: Option<str>, proj
     let base = "${previews_dir(project, root)}/${slug(software)}"
     if recipe is .Some(r) { base = "$base/${slug(r)}" }
     for path in manifests(base) {
-        let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+        let m = read_manifest(path)
         if !usable(m) || m.at("software").as_text() != software { continue }
         if recipe is .Some(r) { if m.at("recipe").as_text() != r { continue } }
         if kind is .Some(k) { if m.at("bundle_kind").as_text() != k { continue } }
@@ -157,12 +157,10 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
         ("protocol_version", text(BUNDLE_PROTOCOL)), ("software", text(k.software)), ("recipe", text(k.recipe)), ("bundle_kind", text(k.kind)),
         ("source_fingerprint", text(k.source)), ("options", move options), ("harness_version", text(k.version)),
     ]))
-    let anchor = bundle_anchor(k.project, k.root)
     let base = bundle_root(k.software, k.recipe, k.project, k.root)
-    stay_inside(anchor, base)?
     if !force {
         for path in manifests(base) {
-            let m = loads(std.sys.Fs.read_text(path) ?? "") ?? .Null
+            let m = read_manifest(path)
             if !usable(m) || m.at("cache_key").as_text() != cache_key || m.at("software").as_text() != k.software || m.at("recipe").as_text() != k.recipe || m.at("bundle_kind").as_text() != k.kind || m.at("protocol_version").as_text() != BUNDLE_PROTOCOL { continue }
             let found = located(move m, path)
             return dict([("cached", boolean(true)), ("cache_key", text(cache_key)), ("bundle_id", found.at("bundle_id")), ("bundle_dir", found.at("_bundle_dir")),
@@ -176,7 +174,7 @@ pub fn prepare_bundle(k: BundleKey, force: bool) -> Value needs { std.sys.Fs, st
     let id = basename(dir)
     let full = resolve(dir)
     dict([("cached", boolean(false)), ("cache_key", text(cache_key)), ("bundle_id", text(id)), ("bundle_dir", text(full)), ("artifacts_dir", text("$full/artifacts")),
-        ("manifest_path", text("$full/manifest.json")), ("summary_path", text("$full/summary.json")), ("_anchor", text(anchor))])
+        ("manifest_path", text("$full/manifest.json")), ("summary_path", text("$full/summary.json"))])
 }
 
 /// `artifact_record`; `extra` members that are Null are left out.
@@ -191,9 +189,8 @@ pub fn artifact(bundle_dir: str, path: str, id: str, role: str, kind: str, label
     r
 }
 
-/// `write_json`: indented, UTF-8, ending in a newline, replacing a final link; with an anchor, its folder must stay inside.
-pub fn write_json_file(path: str, v: Value, anchor: str = "") needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    stay_inside(anchor, parent(abspath(path)))?
+/// Writes a JSON file the tool owns: indented, UTF-8, ending in a newline. The final name is replaced whole.
+pub fn write_json_file(path: str, v: Value) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     write_owned(path, "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666)?
 }
 
@@ -205,8 +202,7 @@ pub struct Finish {
 /// `finalize_bundle`: writes summary.json and manifest.json, and returns the manifest with its paths.
 pub fn finish_bundle(f: Finish) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = f.prepared.at("bundle_dir").as_text()
-    let anchor = if f.prepared.has("_anchor") { f.prepared.at("_anchor").as_text() } else { "" }
-    write_json_file("$dir/summary.json", f.summary, anchor)?
+    write_json_file("$dir/summary.json", f.summary)?
     let m = dict([("protocol_version", text(BUNDLE_PROTOCOL)), ("bundle_id", f.prepared.at("bundle_id")), ("bundle_kind", text(f.kind)), ("software", text(f.software)), ("recipe", text(f.recipe)),
         ("status", text(f.status)), ("created_at", text(now_utc())), ("cache_key", f.prepared.at("cache_key")), ("generator", f.generator.clone()), ("source", f.source.clone()),
         ("summary_path", text("summary.json")), ("artifacts", f.artifacts.clone())])
@@ -215,7 +211,7 @@ pub fn finish_bundle(f: Finish) -> Value needs { std.sys.Fs, std.sys.Env, std.sy
     if f.metrics.truthy() { m.set("metrics", f.metrics.clone()) }
     if f.labels.truthy() { m.set("labels", f.labels.clone()) }
     if f.source_bundles.truthy() { m.set("source_bundles", f.source_bundles.clone()) }
-    write_json_file("$dir/manifest.json", m, anchor)?
+    write_json_file("$dir/manifest.json", m)?
     m.set("_manifest_path", text("$dir/manifest.json"))
     m.set("_bundle_dir", text(dir))
     m.set("_summary_path", text("$dir/summary.json"))
@@ -235,8 +231,7 @@ pub fn trajectory_path(session_dir: str) -> str needs { std.sys.Fs, std.sys.Env 
 /// Python's `if trajectory:`. A truthy non-object fails like Python's `.get` on it. Malformed JSON is still an error.
 pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     let path = trajectory_path(session_dir)
-    if !is_file(path) { return dict([]) }
-    let t = read_json(path)?
+    let .Some(t) = read_json_owned(path)? else { return dict([]) }
     if !t.truthy() { return dict([]) }
     if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
     t
@@ -245,8 +240,7 @@ pub fn load_trajectory(session_dir: str) -> Value needs { std.sys.Fs, std.sys.En
 /// The trajectory for adding a step: any non-object, even a falsy one, fails like Python's `existing.get`.
 fn load_for_append(session_dir: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     let path = trajectory_path(session_dir)
-    if !is_file(path) { return dict([]) }
-    let t = read_json(path)?
+    let .Some(t) = read_json_owned(path)? else { return dict([]) }
     if !(t is .Dict(_)) { fail Fail { kind: "AttributeError", message: "'${type_name(t)}' object has no attribute 'get'" } }
     t
 }
@@ -291,8 +285,7 @@ pub struct SessionInfo { software: str, recipe: str, project_path: Value = Value
 /// `append_live_trajectory`: adds a step, writes trajectory.json, and returns it with `_trajectory_path` and `latest_step`.
 /// Read-modify-write: callers that need serialization hold `lock_folder(session_dir)` around it (Blender's `publish`
 /// does; OpenScreen's capture and the Python harness don't).
-pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step, anchor: str = "") -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
-    stay_inside(anchor, session_dir) catch { e => fail os_fail(e) }
+pub fn append_trajectory(session_dir: str, info: SessionInfo, m: Value, move s: Step) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
     let t = load_for_append(session_dir)?
     let raw_steps = t.at("steps")
     if raw_steps.truthy() && !(raw_steps is .List(_)) {

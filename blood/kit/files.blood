@@ -62,44 +62,8 @@ pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails 
     make_dirs(parent(abspath(path)))?
     std.sys.write_text(path, body)?
 }
-priv fn absolute(path: str) -> str needs { std.sys.Fs } {
-    let whole = if path.starts_with("/") { path.clone() } else { "${std.sys.Fs.resolve(".") ?? ""}/$path" }
-    let parts: Vec<str> = []
-    for p in whole.split("/") {
-        if p.is_empty() || p == "." { continue }
-        if p == ".." { let _ = try parts.pop() } else { parts.push(p.clone()) }
-    }
-    "${if whole.starts_with("//") && !whole.starts_with("///") { "//" } else { "/" }}${std.text.join(parts, "/")}"
-}
-/// A path with the links it reaches followed as far as it exists.
-priv fn real_path(path: str) -> str needs { std.sys.Fs } {
-    let full = absolute(path)
-    let head = full.clone()
-    let tail = ""
-    while true {
-        let found: Option<str> = try std.sys.Fs.resolve(head)
-        if found is .Some(real) { return if tail.is_empty() { real.clone() } else if real == "/" { tail } else { "$real$tail" } }
-        if head == "/" { return full }
-        tail = "/${basename(head)}$tail"
-        head = parent(head)
-    }
-    full
-}
-/// Whether `path`, following the links it reaches, is `anchor` or a folder below it. Links in `anchor` itself are
-/// followed, so a project, `.cli-anything` or `--root-dir` folder linked elsewhere is still the anchor.
-pub fn within(anchor: str, path: str) -> bool needs { std.sys.Fs } {
-    let root = real_path(anchor)
-    let where = real_path(path)
-    if root == "/" { return where.starts_with("/") }
-    where == root || where.starts_with("$root/")
-}
-/// Refuses a folder path that leaves `anchor` through a link below it.
-pub fn stay_inside(anchor: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if anchor.is_empty() { return }
-    if !within(anchor, path) { fail std.sys.io(.Denied, path.clone()) }
-}
 /// The file `path` names when it is a link: the file to replace, so the link stays. A broken link names the file it
-/// would create, as Python's `open` does. A chain longer than 40 links fails with the system's loop error.
+/// would create. A chain longer than 40 links fails with the system's loop error.
 fn link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let cur = path.clone()
     let hops: u64 = 0
@@ -117,6 +81,15 @@ fn link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     cur
 }
 
+/// Whether an error means the path is absent or its final name is a link.
+fn missing_or_link(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound => true,
+        .Other(code) => code == std.os.ELOOP,
+        _ => false,
+    }
+}
+
 /// Replaces an existing regular file whole, restoring its exact mode after the umask.
 fn write_atomic(full: str, body: str, mode: u32, keep_mode: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let new = std.sys.AtomicFile.create(full.clone(), mode)?
@@ -131,24 +104,24 @@ fn write_atomic(full: str, body: str, mode: u32, keep_mode: bool) needs { std.sy
     }
 }
 
-/// Writes `body` whole: a new file gets `mode` narrowed by the umask, as Python's `open` does; an existing regular
-/// file is replaced keeping its mode. The rules are Python's `open(path, "w")`: a read-only file (directly or through
-/// a link), a folder, or a link loop fails with the same error; a link is written through and stays, and a broken link
-/// creates the file it points at. When the folder takes no new file (a read-only folder with a writable file) or the
-/// target isn't a regular file, it writes in place instead.
+/// Writes `body` whole to a file the person names: a new file gets `mode` narrowed by the umask; an existing regular
+/// file is replaced keeping its mode. A read-only file (directly or through a link), a folder, or a link loop fails
+/// with the same error; a link is written through and stays, and a broken link creates the file it points at. When
+/// the folder takes no new file (a read-only folder with a writable file) or the target isn't a regular file, it
+/// writes in place instead.
 pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let full = link_target(path.clone())?
     match stat(full.clone()) {
         .Some(old) => {
             if old.kind is .Dir { fail std.sys.io(.IsDir, path.clone()) }
             if old.kind is .File {
-                // Like Python's open: the file itself must allow writing, directly or through a link.
+                // The file itself must allow writing, directly or through a link.
                 let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
                 std.sys.Fs.close_quiet(move fd)
                 let whole = try { write_atomic(full.clone(), body.clone(), old.mode.to_u32() & 0o777, true)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Denied { false } else { fail std.sys.io(kind, path.clone()) } }
                 if whole { return }
             }
-            // The folder takes no new file, or the target isn't regular: write in place as Python's open does.
+            // The folder takes no new file, or the target isn't regular: write in place.
             try {
                 let fd = std.sys.Fs.open(full, .Truncate)?
                 defer { std.sys.Fs.close_quiet(move fd) }
@@ -160,39 +133,36 @@ pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { s
         },
     }
 }
-/// Writes `body` whole to a file the tool owns: a final link is replaced, never written through, and its target is
-/// left alone. A read-only regular file is refused, a folder is an error, and an existing regular file is replaced
-/// keeping its mode, as `write_new` does. A read-only folder with a writable file is written in place.
+/// Writes `body` whole to a file the tool owns. The final name is opened without following it: a link, a chain or a
+/// broken link is replaced by an own file and its target is left alone. An existing regular file keeps its mode and
+/// a read-only one is refused; a folder is an error. A read-only folder with a writable file is written in place.
 pub fn write_owned(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let found = std.sys.Fs.lstat(path.clone()) catch { std.sys.IoError { kind, .. } => {
-        if kind is .NotFound {
+    let fd = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow) catch { std.sys.IoError { kind, .. } => {
+        if missing_or_link(std.sys.IoError { kind, path: path.clone() }) {
             try { write_atomic(path.clone(), body.clone(), mode, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
             return
         }
+        if kind is .IsDir { fail std.sys.io(.IsDir, path.clone()) }
         fail std.sys.io(kind, path.clone())
     } }
+    let found = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(kind, path.clone()) } }
     match found.kind {
-        .Dir => fail std.sys.io(.IsDir, path.clone()),
         .File => {
-            let fd = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+            let old_mode = found.mode.to_u32() & 0o777
             std.sys.Fs.close_quiet(move fd)
-            let whole = try { write_atomic(path.clone(), body.clone(), found.mode.to_u32() & 0o777, true)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Denied { false } else { fail std.sys.io(kind, path.clone()) } }
+            let whole = try { write_atomic(path.clone(), body.clone(), old_mode, true)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Denied { false } else { fail std.sys.io(kind, path.clone()) } }
             if whole { return }
             try {
-                let fd = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)?
-                defer { std.sys.Fs.close_quiet(move fd) }
-                std.sys.Fs.truncate(fd, 0)?
-                std.sys.Fs.write_all(fd, body)?
+                let again = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)?
+                defer { std.sys.Fs.close_quiet(move again) }
+                std.sys.Fs.truncate(again, 0)?
+                std.sys.Fs.write_all(again, body)?
             } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
         },
-        .Symlink => {
-            // A link is replaced whole, leaving the file it points at untouched.
-            try { write_atomic(path.clone(), body.clone(), mode, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
-        },
+        .Dir => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(.IsDir, path.clone()) },
         _ => {
+            defer { std.sys.Fs.close_quiet(move fd) }
             try {
-                let fd = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)?
-                defer { std.sys.Fs.close_quiet(move fd) }
                 std.sys.Fs.truncate(fd, 0)?
                 std.sys.Fs.write_all(fd, body)?
             } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
@@ -230,6 +200,48 @@ pub fn os_fail(e: std.sys.IoError) -> Fail {
 pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail os_fail(std.sys.IoError { kind, path: path.clone() }) }
     decode_text(bytes)?
+}
+/// Opens a file the tool owns for writing without following a final link. A missing file or a link is replaced by an
+/// empty own file first; an existing regular file is opened as is.
+pub fn open_owned(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let attempt: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)
+    match attempt {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if missing_or_link(e) {
+                try { write_atomic(path.clone(), "", 0o666, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+                return std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow) catch { e2 => fail std.sys.io(e2.kind, path.clone()) }
+            }
+            if e.kind is .IsDir { fail std.sys.io(.IsDir, path.clone()) }
+            fail std.sys.io(e.kind, path.clone())
+        },
+    }
+}
+/// Reads a file the tool owns without following a final link: Null when it is missing, a directory, or a link
+/// (direct, in a chain or broken).
+pub fn read_owned(path: str) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.sys.MAX_FILE_LEN) catch { std.sys.IoError { kind, .. } => {
+        if missing_or_link(std.sys.IoError { kind, path: path.clone() }) { return .None }
+        if kind is .IsDir { return .None }
+        fail os_fail(std.sys.IoError { kind, path: path.clone() })
+    } }
+    .Some(decode_text(bytes.into_vec())?)
+}
+/// Whether a file the tool owns is a regular file, without following a final link.
+pub fn has_owned(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    match st {
+        .Some(s) => s.kind is .File,
+        .None => false,
+    }
+}
+/// Reads a JSON file the tool owns with `read_owned`, with Python's `JSONDecodeError` message when it is broken.
+pub fn read_json_owned(path: str) -> Option<Value> needs { std.sys.Fs } fails { Fail } {
+    let .Some(raw) = read_owned(path)? else { return .None }
+    let v = loads(raw) catch { BadJson { message } => fail Fail { kind: "JSONDecodeError", message: message.clone() } }
+    .Some(v)
 }
 /// `bytes.decode("utf-8")` as text files do it, with Python's message when it isn't UTF-8.
 pub fn decode_text(bytes: Vec<u8>) -> str fails { Fail } {
