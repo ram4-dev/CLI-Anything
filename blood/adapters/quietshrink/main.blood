@@ -301,20 +301,108 @@ fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs {
     }
 }
 
-/// An exclusive `flock` on the input file, held from before the guard checks until the bash script finishes, so a
-/// second compress on the same input refuses instead of both writing it.
-struct InputLock { fd: Option<std.os.Fd> }
+/// Per-path lock files live in a hidden folder in the system temp directory, one per user. The files are
+/// unlinked under a short directory mutex when released; if a process dies its flock is released by the kernel
+/// and a later run reuses and unlinks the sentinel.
+fn lock_dir() -> str {
+    let who = match std.os.current_euid() { .Some(u) => "$u", .None => "user" }
+    "/tmp/.cli-anything-quietshrink-locks-$who"
+}
 
-fn unlock_input(move lock: InputLock) needs { std.sys.Fs } {
-    let fd = lock.fd
+fn ensure_lock_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.create_dir_mode(dir.clone(), 0o700)?
+        true
+    } catch { e => e.kind is .Exists }
+    if !ok { return false }
+    let st = std.sys.Fs.lstat(dir.clone()) catch { _ => return false }
+    st.kind is .Dir
+}
+
+fn open_lock_mutex(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/mutex"), .ReadWriteCreateNoFollow, 0o600) catch { _ => return .None }
+    let got = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !got { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(fd)
+}
+
+fn close_lock_mutex(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
     match fd { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
 }
-/// Returns the lock and whether another run already holds it. An input that can't be opened is left to the script.
-fn lock_input(input: str) -> (InputLock, bool) needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(input, .Read) catch { _ => return (InputLock { fd: .None }, false) }
-    let busy = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; false } catch { e => e.kind is .WouldBlock }
-    if busy { std.sys.Fs.close_quiet(move fd); return (InputLock { fd: .None }, true) }
-    (InputLock { fd: .Some(fd) }, false)
+
+fn lock_file_path(dir: str, key: str) -> str {
+    let bytes = std.text.into_bytes(key.clone())
+    let digest = std.hash.blake3(bytes.view_of())
+    "$dir/${std.text.to_hex(std.slice.to_vec(digest.clone()))}.lock"
+}
+
+struct HeldLock { fd: Option<std.os.Fd>, file: str }
+struct PathLocks { dir: str, held: Vec<HeldLock> }
+
+fn drop_held(move held: Vec<HeldLock>, unlink: bool) needs { std.sys.Fs } {
+    for h in move held {
+        let HeldLock { fd, file } = move h
+        match fd {
+            .Some(f) => {
+                let _ = try std.sys.Fs.lock(f, .Unlock)
+                std.sys.Fs.close_quiet(move f)
+                if unlink { discard(file) }
+            },
+            .None => { if unlink { discard(file) } },
+        }
+    }
+}
+
+fn release_locks(move locks: PathLocks) needs { std.sys.Fs } {
+    let PathLocks { dir, held } = move locks
+    if held.len_linear() == 0 { drop_held(move held, false); return }
+    let mutex = open_lock_mutex(dir.clone())
+    let unlink = mutex is .Some(_)
+    drop_held(move held, unlink)
+    close_lock_mutex(move mutex)
+}
+
+fn busy_fail(role: str, shown: str) -> kit.Fail {
+    kit.Fail { kind: "FileExistsError", message: "Another compress is running on the $role file: $shown. Wait for it to finish and try again." }
+}
+
+/// Takes a non-blocking flock for each resolved path the run will write (input, real output and backup, duplicates
+/// once) before the guard checks, in resolved-path order input, output, backup. Holds all of them until the script
+/// finishes. Where the lock folder cannot be used the run goes on unchecked, like before.
+fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let dir = lock_dir()
+    if !ensure_lock_dir(dir.clone()) { return PathLocks { dir, held: Vec.new_linear<HeldLock>() } }
+    let mutex = open_lock_mutex(dir.clone())
+    let specs: Vec<(str, str, str)> = []
+    for pair in [(input.clone(), "input".clone()), (output.clone(), "output".clone()), (backup.clone(), "backup".clone())] {
+        let key = kit.resolve(pair.0.clone())
+        let seen = false
+        for s in specs { if s.0 == key { seen = true } }
+        if !seen { specs.push((key, pair.1.clone(), kit.abspath(pair.0.clone()))) }
+    }
+    let held: Vec<HeldLock> = Vec.new_linear<HeldLock>()
+    let busy = false
+    let busy_role = ""
+    let busy_shown = ""
+    for spec in specs {
+        if busy { continue }
+        let file = lock_file_path(dir.clone(), spec.0.clone())
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file.clone()), .ReadWriteCreateNoFollow, 0o600) catch { _ => continue }
+        let state: i64 = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; 0i64 } catch { e => if e.kind is .WouldBlock { 1i64 } else { 2i64 } }
+        if state == 0 {
+            held.push_linear(HeldLock { fd: .Some(fd), file: file.clone() })
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+            if state == 1 { busy = true; busy_role = spec.1.clone(); busy_shown = spec.2.clone() }
+        }
+    }
+    if busy {
+        drop_held(move held, mutex is .Some(_))
+        close_lock_mutex(move mutex)
+        fail busy_fail(busy_role, busy_shown)
+    }
+    close_lock_mutex(move mutex)
+    PathLocks { dir, held }
 }
 
 fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
@@ -326,11 +414,9 @@ fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, 
     let replace = inv.flag("replace")
     let given_out: Option<str> = match inv.opt_text("output_path") { .Some(p) => .Some(posix_path(p)), .None => .None }
     let actual = script_output(input.clone(), given_out.clone(), replace)
-    let (held, busy) = lock_input(input.clone())
-    defer unlock_input(move held)
-    if busy {
-        fail kit.Fail { kind: "FileExistsError", message: "Another compress is running on the input file: ${kit.abspath(input.clone())}. Wait for it to finish and try again." }
-    }
+    let backup = "${input}.quietshrink_backup"
+    let locks = acquire_locks(input.clone(), actual.clone(), backup)?
+    defer release_locks(move locks)
     output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
     let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
     if replace { args.push("--replace") }

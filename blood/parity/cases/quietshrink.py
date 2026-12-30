@@ -578,6 +578,97 @@ CASES.append(("two compress runs on the same input", [
     ("sh", f'"{sys.executable}" concurrent.py'),
 ]))
 
+
+WRITER_SRC = "#!" + sys.executable + "\n" + r"""import os, pathlib, sys, time
+args = sys.argv[1:]
+replace = False; pos = []; i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--quality", "-q", "--gop", "-g", "--audio", "-a"):
+        i += 2; continue
+    if a == "--replace": replace = True; i += 1; continue
+    if a in ("--json", "--verbose"): i += 1; continue
+    pos.append(a); i += 1
+inp = pos[0]; out = pos[1] if len(pos) > 1 else None
+if out is None:
+    if replace:
+        out = (inp[:-4] if inp.endswith(".mov") else inp) + ".quietshrink.mov"
+    elif "." in inp:
+        base, ext = inp.rsplit(".", 1); out = base + "_compressed." + ext
+    else:
+        out = inp + "_compressed." + inp
+if not (out.endswith(".mov") or out.endswith(".mp4")): out += ".mov"
+data = pathlib.Path(inp).read_bytes()
+marker = os.environ.get("WRITER_MARKER")
+if marker: pathlib.Path(marker).write_text(str(os.getpid()))
+time.sleep(float(os.environ.get("WRITER_SLEEP", "0.8")))
+payload = b"compressed:" + data
+p = pathlib.Path(out)
+with open(p, "wb") as f:
+    f.write(payload[:5]); f.flush(); time.sleep(0.02); f.write(payload[5:]); f.flush()
+if replace:
+    backup = pathlib.Path(inp + ".quietshrink_backup")
+    try:
+        pathlib.Path(inp).rename(backup)
+        p.rename(inp)
+        backup.unlink()
+    except OSError:
+        pass
+print('{"ok": 1}')
+"""
+TWO_RUNS_SRC = r"""import json, os, pathlib, subprocess, sys, time
+RUN = __RUN__
+SCENARIOS = {
+    "given_plain": (["compress", "a.mov", "out.mov"], ["compress", "c.mov", "out.mov"]),
+    "given_replace": (["compress", "a.mov", "tmp.mov", "--replace"], ["compress", "c.mov", "tmp.mov", "--replace"]),
+    "default_plain": (["compress", "x.mov"], ["compress", "x"]),
+    "default_replace": (["compress", "x.mov", "--replace"], ["compress", "x", "--replace"]),
+    "chain": (["compress", "a.mov", "b.mov"], ["compress", "b.mov", "c.mov"]),
+    "symlink": (["compress", "in.mov", "out1.mov"], ["compress", "link.mov", "out2.mov"]),
+}
+a1, a2 = SCENARIOS[sys.argv[1]]
+slow = pathlib.Path("slow"); (slow / "quietshrink").chmod(0o755)
+env = dict(os.environ); env["PATH"] = f"{slow.resolve()}:" + env["PATH"]
+env["WRITER_MARKER"] = "started"; env["WRITER_SLEEP"] = "0.8"
+p1 = subprocess.Popen([RUN, *a1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+deadline = time.time() + 10
+while not pathlib.Path("started").exists() and time.time() < deadline:
+    time.sleep(0.02)
+if sys.argv[1] == "chain":
+    pathlib.Path("b.mov").write_text("origB\n")
+try:
+    p2 = subprocess.run([RUN, *a2], capture_output=True, text=True, env=env, timeout=30)
+    second = {"rc": p2.returncode, "out": p2.stdout, "err": p2.stderr}
+except subprocess.TimeoutExpired:
+    second = {"rc": None, "out": "", "err": "timeout"}
+o1, e1 = p1.communicate(timeout=30)
+try: pathlib.Path("started").unlink()
+except OSError: pass
+pathlib.Path("result.txt").write_text(json.dumps({"first": {"rc": p1.returncode, "out": o1, "err": e1}, "second": second}, sort_keys=True))
+""".replace("__RUN__", repr(str(RUN)))
+
+for name, files, first_arg in [
+    ("given_plain", {"a.mov": "origA\n", "c.mov": "origC\n"}, "a.mov"),
+    ("given_replace", {"a.mov": "origA\n", "c.mov": "origC\n"}, "a.mov"),
+    ("default_plain", {"x.mov": "origXmov\n", "x": "origX\n"}, "x.mov"),
+    ("default_replace", {"x.mov": "origXmov\n", "x": "origX\n"}, "x.mov"),
+]:
+    steps = [("write", k, v) for k, v in files.items()]
+    steps += [("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC), ("sh", f'"{sys.executable}" two_runs.py {name}')]
+    CASES.append(("two compress runs: " + name.replace("_", " "), steps))
+CASES.append(("two compress runs: output of one is input of the other", [
+    ("write", "a.mov", "origA\n"),
+    ("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC),
+    ("sh", f'"{sys.executable}" two_runs.py chain'),
+]))
+CASES.append(("two compress runs: same input through a link", [
+    ("write", "in.mov", "origIn\n"),
+    ("write", "link.py", "import os\nos.symlink('in.mov', 'link.mov')\n"),
+    ("sh", f'"{sys.executable}" link.py'),
+    ("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC),
+    ("sh", f'"{sys.executable}" two_runs.py symlink'),
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []
@@ -680,12 +771,64 @@ def refuses_input(python, blood):
         and py[11] == bb[11] == fake_plain(QS_ARGS + ["in.mov", "new2.mov"]) \
         and py[12] == fake_json(QS_ARGS + ["in.mov", "in.mov"]) and bb[12] == same_input("in.mov")
 
+def result_of(files):
+    try:
+        return json.loads(files.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return {}
+
+def second_refused(role, expected):
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        pr, br = result_of(pf), result_of(bf)
+        if not ("first" in pr and "second" in pr and "first" in br and "second" in br):
+            return False
+        if not (pr["first"]["rc"] == 0 and pr["second"]["rc"] == 0):
+            return False
+        if br["first"] != {"rc": 0, "out": "ok: 1\n", "err": ""}:
+            return False
+        b2 = br["second"]
+        if not (b2["rc"] == 1 and b2["out"] == ""
+                and b2["err"].startswith("Error: Another compress is running on the ")
+                and b2["err"].endswith(". Wait for it to finish and try again.\n")):
+            return False
+        if f" on the {role} file: " not in b2["err"]:
+            return False
+        for key, val in expected.items():
+            if val is None:
+                if key in bf:
+                    return False
+            elif bf.get(key) != val:
+                return False
+        return not any(".lock" in k for k in bf)
+    return check
+
+def two_runs_given_plain(python, blood):
+    return second_refused("output", {"<WORK>/a.mov": "origA\n", "<WORK>/c.mov": "origC\n", "<WORK>/out.mov": "compressed:origA\n"})(python, blood)
+
+def two_runs_given_replace(python, blood):
+    return second_refused("output", {"<WORK>/a.mov": "compressed:origA\n", "<WORK>/c.mov": "origC\n", "<WORK>/tmp.mov": None, "<WORK>/a.mov.quietshrink_backup": None, "<WORK>/c.mov.quietshrink_backup": None})(python, blood)
+
+def two_runs_default_replace(python, blood):
+    return second_refused("output", {"<WORK>/x.mov": "compressed:origXmov\n", "<WORK>/x": "origX\n", "<WORK>/x.quietshrink.mov": None, "<WORK>/x.mov.quietshrink_backup": None})(python, blood)
+
+def two_runs_chain(python, blood):
+    return second_refused("input", {"<WORK>/a.mov": "origA\n", "<WORK>/b.mov": "compressed:origA\n", "<WORK>/c.mov": None})(python, blood)
+
+def two_runs_symlink(python, blood):
+    return second_refused("input", {"<WORK>/in.mov": "origIn\n", "<WORK>/out1.mov": "compressed:origIn\n", "<WORK>/out2.mov": None})(python, blood)
+
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python has no such option", answers_describe),
     "compress refuses an existing output": ("Blood refuses an existing output unless --overwrite is given, also with --replace", refuses_existing),
     "compress refuses an existing backup when --replace would use it": ("Blood refuses --replace when <input>.quietshrink_backup exists", refuses_backup),
     "compress refuses to write over its input": ("Blood refuses an output that is the input file itself", refuses_input),
     "two compress runs on the same input": ("Blood refuses a second compress on the same input while one is running", two_runs),
+    "two compress runs: given plain": ("Blood locks the output path and refuses the second run", two_runs_given_plain),
+    "two compress runs: given replace": ("Blood locks the output path and refuses the second run", two_runs_given_replace),
+    "two compress runs: default replace": ("Blood locks the default output path and refuses the second run", two_runs_default_replace),
+    "two compress runs: output of one is input of the other": ("Blood locks the shared path and refuses the second run", two_runs_chain),
+    "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
 }
 
 IO = {
