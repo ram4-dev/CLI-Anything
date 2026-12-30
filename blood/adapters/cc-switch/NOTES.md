@@ -11,13 +11,16 @@ this harness.
 
 | Command | Python | Blood |
 |---|---|---|
-| `providers set-current`, live config targets | — | writes the file whole with mode 0600 (atomic replace, following a symbolic link to its target) |
+| `providers set-current`, live config targets | — | writes the file whole with mode 0600 (atomic replace, following a symbolic link to its target); two-file apps prepare both temporaries before replacing either |
 | `providers set-current` over an existing read-only live config | — | refuses with `PermissionError`, leaves the file untouched and rolls the database back |
-| `providers set-current` over an existing live config whose bytes differ (openclaw, hermes, gemini settings, codex auth, opencode `config`, gemini `config` text) | — | refuses with a clear `RuntimeError` and leaves it untouched; an identical file is accepted |
-| `providers set-current` over an existing JSON file whose content is not an object, or an `env`/`provider` that is not an object | — | refuses instead of dropping those values; valid objects are merged keeping all other keys |
+| `providers set-current` replacing hand-written content (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text, and a non-object JSON or `env`/`provider` replaced like Python) | replaces it without keeping a copy | copies the old bytes first to the first free `ARCHIVO.bak`, `ARCHIVO.bak.1`, ... beside it with mode 0600, created exclusively without following links, and prints `Backed up existing live config to: <path>` on stderr; stdout and `--json` are unchanged |
+| `providers set-current` when that copy cannot be made | fails creating its temporary file | fails with `PermissionError` naming the `.bak` path, touching neither the live file nor the database |
+| `providers set-current` over merge targets (claude `settings.json` `env`, codex `config.toml`, gemini `.env`, opencode `settingsConfig`) | merges or rewrites | merges keeping the rest; no backup is needed because nothing else is lost |
+| `providers set-current` when a two-file app (gemini, codex) fails | the first file may already be written | both files are prepared first; a failure before replacing leaves both files and the database as they were, and a partial replace names the file already changed |
 | `providers set-current` over a self-referential link | — | fails with `OSError: [Errno 40] Too many levels of symbolic links` before touching it |
 | `providers set-current` over a dangling link | — | keeps the link and creates its target |
 | `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; overrides keys in place and appends new keys sorted |
+| `providers set-current` over an existing JSON file whose content is not an object, or an `env`/`provider` that is not an object | drops the value and writes the merged result | the same replacement, with a `.bak` copy of what was dropped |
 | `providers set-current` in a folder that accepts no new files | — | writes an existing writable file in place; a new file fails with `PermissionError` naming the target path |
 | `HOME` empty | — | refuses with a clear `RuntimeError` instead of using `/` or the current folder; a non-UTF-8 `HOME` or `CCSWITCH_HOME` is refused |
 | `--describe` | no such option: exit 2 with Click's usage error | prints Blood's own command description as JSON, exit 0 (checked in `ACCEPTED`) |
@@ -28,6 +31,7 @@ this harness.
 ### Error names
 
 - JSON flag: `json_mode` (`--json` before the command; after a command it is an unknown option, as in Python).
+- A backup made by `providers set-current` prints one stderr line after stdout: `Backed up existing live config to: <path>`. It never includes file contents, tokens or keys, and `--json` output is unchanged.
 - In JSON: there is no error envelope. Commands print their JSON arrays/objects (no trailing newline, like
   `json.dump`); failures are uncaught exceptions printed as Python tracebacks on stderr, exit 1. The harness's
   own `click` errors print `Error: ...` on stderr with exit 2 (`Invalid value: Invalid app: ...`, usage lines) or
@@ -47,8 +51,8 @@ this harness.
   `SELECT *` columns; tables print trailing spaces exactly like `_table`, and rows are sorted by SQL only.
 - `proxy config` prints JSON with a trailing newline in human mode and ignores `--json` after the command.
 - `settings set` echoes the masked value and stores the real value in SQLite.
-- `gemini` `set-current` writes `.gemini/.env` before `settings.json`; if the latter is refused, the `.env`
-  update has already been written and the database transaction is rolled back, as Python's sequencing does.
+- `gemini` `set-current` still lists `.gemini/.env` before `settings.json` in its stdout, but both files are
+  prepared before either is replaced, and a refusal leaves both untouched and rolls the database transaction back.
 - `usage logs` formats NULL token counts as `None`, `usage stats` turns NULL sums into `0`, and negative or zero
   limits/days are passed to SQLite unchanged.
 - Codex config merging replaces an existing `[model_providers.<id>]` block with the provider's keys and keeps the
@@ -84,9 +88,15 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 
 ## Tests
 
-Tested at commit `6a10453`: `blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites, store fuzz,
-`parity/cases/cc-switch.py` with 31 cases and 291 commands, and `io_test.py cc-switch` with 10 checks). The
-parity cases cover help, usage errors, empty/odd/old databases, masking, numbers and the 4300-digit limit,
-database paths including `#?%`, symlinks, `:memory:`, `/dev/null`, environment variants non-UTF-8 included,
-merged Codex TOML variants, live config files, damaged JSON/TOML/UTF-8, read-only files/folders, links,
-overwrite refusals and empty HOME. The commit after `6a10453` only updates these notes.
+Tested at commit `461ed89`: `heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the
+shared suites, store fuzz, `parity/cases/cc-switch.py` with 38 cases and 320 commands, and `io_test.py
+cc-switch` with 10 checks). The parity cases cover help, usage errors, empty/odd/old databases, masking,
+numbers and the 4300-digit limit, database paths including `#?%`, symlinks, `:memory:`, `/dev/null`,
+environment variants non-UTF-8 included, merged Codex TOML variants, live config files, damaged
+JSON/TOML/UTF-8, read-only files/folders, links, empty HOME, `set-current` A -> B -> A for all six apps with
+snapshots compared with Python after every step, hand-written replacements keeping `.bak` copies (first free
+name, 0600, no overwrite or following of links, stderr warning, unchanged `--json`, no secrets in stderr),
+backup failure leaving the file and database untouched, unreadable live configs, two-file read-only failures
+leaving both gemini and codex files and the database unchanged, and two concurrent `set-current` processes plus
+SIGKILL during a temp write (whole target and 0600 temporary files). The commit after `461ed89` only updates
+these notes.
