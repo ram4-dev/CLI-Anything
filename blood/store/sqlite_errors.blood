@@ -476,6 +476,9 @@ priv fn target_conflicts(mut db: Db, t: TableCols, assigns: Vec<Assign>, target:
 /// branch only constraints whose columns are set can start conflicting. If a constraint cannot be
 /// evaluated and the answer is not unique, returns the bare text instead of guessing.
 priv fn unique_error(mut db: Db, t: TableCols, first: str, assigns: Vec<Assign>, upsert_set: Vec<Assign>, upsert_target: Vec<str>, sql: str, toks: Vec<Tok>, params: Vec<kit.Value>) -> Error needs { std.sys.Fs } {
+    if has_unprobeable_unique(mut db, t.clone()) {
+        return Error { kind: "IntegrityError", message: "UNIQUE constraint failed" }
+    }
     let sets = unique_sets(mut db, t.clone())
     let insert_branch = if first == "INSERT" {
         if upsert_set.is_empty() {
