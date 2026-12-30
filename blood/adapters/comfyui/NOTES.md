@@ -91,6 +91,7 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 
 Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a reserved name: every command and
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
-responses and path data compared with the Python harness at commit
-`041e94bc5c171991bf85f323d0a61fb190e88498` (later commits here only update these notes). `blood/verify.sh comfyui` with
-`heavy-turn --mem 2G` ran on that commit.
+responses and path data compared with the Python harness; the code was last changed at commit
+`041e94bc5c171991bf85f323d0a61fb190e88498` (28/28 cases, 510 commands). `blood/verify.sh comfyui` with
+`heavy-turn --mem 2G` ended `ALL GREEN: comfyui` on commit `3314282efc6b57b921dc6ccc9f9d38fa66461a9e` (same code; later
+commits here only update these notes).
