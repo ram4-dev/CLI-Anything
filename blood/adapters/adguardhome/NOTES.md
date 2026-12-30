@@ -1,0 +1,42 @@
+# adguardhome
+
+## Different from Python on purpose
+
+| Command | Python | Blood |
+|---|---|---|
+| `config save` with a new file | creates it with the umask's default mode (usually 0644) | creates it 0600, because it holds the password; an existing file keeps its permissions |
+| `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place), and refuses a read-only file or a folder with the same error |
+| server unreachable | the last line is requests' `HTTPConnectionPool(...)` text | the last line is `net`'s detail (`Connection refused`, ...); the rest of the message, exit code 1 and the `--json` envelope are the same |
+| request times out | requests' `Read timed out` text | `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` |
+| `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
+| Ctrl-C while a request is in flight | Click prints `Aborted!` and exits 1 as soon as SIGINT arrives | prints `Aborted!` and exits 1 once the request finishes or hits the 10 s timeout, then closes the signal watcher |
+| interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
+| `--describe` | does not exist | Blood's own description |
+
+`--json` errors from `main` are Python's: `{"error": "..."}` on stdout with exit 1 (no `type` key), or the bare message on stderr without `--json`. Like Python, `main` decides JSON by looking for the exact argument `--json` anywhere in `argv`, even when Click took it as an option's value.
+
+## Error names
+
+- JSON flag: `as_json` (`--json`).
+- In JSON: only `{"error": ...}` from `main`'s `except (RuntimeError, RequestException)`; usage errors stay Click's plain text on stderr.
+- Unknown class in Blood: Python's traceback header and class on stderr (`Traceback (most recent call last):` + `Class: message`), matching Python's uncaught exceptions (`ValueError` from `AGH_PORT`, `TypeError` from a config file that isn't a dict, `UnicodeDecodeError` from a
+  non-UTF-8 config file, `PermissionError`/`IsADirectoryError` from `config save`, `UnicodeEncodeError`...). `kit.Naming` has `traceback: true`.
+
+## Defects kept for compatibility
+
+- `config save` overwrites an existing config file, replacing unknown keys with the five it knows.
+- `--config` pointing to a link writes through it (the link stays and its target changes).
+- A config file that is not valid JSON or can't be opened is silently ignored and defaults apply; a non-UTF-8 config file crashes.
+- `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600 here).
+- `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
+- Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
+- No `Request.own_headers` are needed: the only credential header is Basic `Authorization`, which `net` already drops on a redirect to another server; cookies from `Set-Cookie` stay in the session.
+- The 10 s request timeout is Python's; timeout error text was matched to requests' for a read timeout but a slow surround was not run for 10 s in the parity cases.
+
+## Tried on the real thing
+
+AdGuardHome itself was not run here (no Docker or released binary was used). Every command, its `--json` form, its request
+method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error answers, config files (load/save, links,
+read-only, folders, bad types), environment overrides (including non-UTF-8 bytes and non-Latin-1 passwords), connection
+refused, Ctrl-C during a delayed request and the stand-in's hit log are covered against `parity/fake_adguardhome.py` in
+`parity/cases/adguardhome.py`. `config save` was also checked for file modes (new 0600, existing 0600 kept).

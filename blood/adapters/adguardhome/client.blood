@@ -1,0 +1,106 @@
+/// The HTTP client and output helpers of cli-anything-adguardhome.
+namespace adguardhome
+
+/// One HTTP client: the base URL of `AdGuardHomeClient` and its session.
+struct Client { base_url: str, host: str, port: str, session: net.Session }
+
+fn is_port(port: kit.Value, n: i64) -> bool { kit.equal(port, kit.int(n)) }
+
+fn make_client(s: Settings) -> Client needs { std.sys.Random } fails { kit.Fail } {
+    let host = py_str(s.host)
+    let port = py_str(s.port)
+    let scheme = if s.use_https.truthy() || is_port(s.port, 443) { "https" } else { "http" }
+    let base_url = if is_port(s.port, 80) || is_port(s.port, 443) { "$scheme://$host/control" } else { "$scheme://$host:$port/control" }
+    let session = net.Session.new() catch { e => fail kit.Fail { kind: "OSError", message: kit.os_error(e) } }
+    session.set_header("Content-Type", "application/json")
+    if s.username.truthy() || s.password.truthy() {
+        session.set_auth(.Basic { username: py_str(s.username), password: py_str(s.password) })
+    }
+    Client { base_url: base_url.clone(), host, port, session }
+}
+
+fn connection_error(c: Client, detail: str) -> kit.Fail {
+    kit.runtime_error("Cannot connect to AdGuardHome at ${c.base_url}.\nEnsure AdGuardHome is running and accessible.\nInstall: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\nOr Docker: docker run --name adguardhome -p ${c.port}:3000 adguard/adguardhome\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: $detail")
+}
+
+fn trim_slash(path: str) -> str {
+    let at: u64 = 0
+    while at < path.len() && path.byte(at) == '/' { at += 1 }
+    if at == 0 { path.clone() } else { path[at..path.len()].clone() }
+}
+
+/// `AdGuardHomeClient.get` / `.post` with the response handling of `_handle_response`.
+fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let req = net.Request {
+        method: method.clone(), url: "${c.base_url}/${trim_slash(path)}", params: params.clone(),
+        json: if send_json { body.clone() } else { .Null }, timeout_ms: 10_000,
+    }
+    let reply = c.session.send(req) catch {
+        net.Error.Connect { detail } => fail connection_error(c, detail),
+        net.Error.Timeout => fail kit.runtime_error("HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+    if !reply.ok() {
+        // requests' raise_for_status: HTTPError, caught by main like RuntimeError.
+        reply.raise_for_status() catch { kit.Fail { kind, message } => fail kit.Fail { kind, message } }
+    }
+    if reply.body.is_empty() { return kit.dict([]) }
+    let parsed: Option<kit.Value> = try kit.loads(reply.text)
+    match parsed { .Some(v) => v, .None => kit.text(reply.text.clone()) }
+}
+
+fn get(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api(mut c, "GET", path, .Null, .Null, false)?
+}
+fn get_with(mut c: Client, path: str, params: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api(mut c, "GET", path, params, .Null, false)?
+}
+fn post(mut c: Client, path: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api(mut c, "POST", path, .Null, body, true)?
+}
+fn post_empty(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api(mut c, "POST", path, .Null, .Null, false)?
+}
+
+/// The harness's `output(data, as_json)`.
+fn output(data: kit.Value, as_json: bool) -> str {
+    if as_json { return "${kit.dumps(data, .{ indent: 2 })}\n" }
+    match data {
+        .Dict(d) => {
+            let out = ""
+            for k in d.keys { out.push("$k: ${py_str(data.at(k.clone()))}\n") }
+            out
+        },
+        .List(_) => {
+            let out = ""
+            for i in 0..data.len() {
+                let item = data.item(i)
+                if item is .Dict(_) { out.push(kit.dumps(item)) } else { out.push(py_str(item)) }
+                out.push("\n")
+            }
+            out
+        },
+        _ => "${py_str(data)}\n",
+    }
+}
+
+/// `data or fallback`: Python's `or` returns the fallback for any falsy value.
+fn or_fallback(data: kit.Value, fallback: kit.Value) -> kit.Value { if data.truthy() { data.clone() } else { fallback.clone() } }
+
+fn bool_val(b: bool) -> kit.Value { kit.boolean(b) }
+
+/// A field of a dict with `.get(key, default)`, failing like Python on non-dicts.
+fn dget(v: kit.Value, key: str, fallback: kit.Value) -> kit.Value fails { kit.Fail } { kit.get(v, key, fallback)? }
+
+/// `len(v)` as an integer Value.
+fn length(v: kit.Value) -> i64 fails { kit.Fail } { kit.size(v)?.to_i64() }
+
+/// `{base..., **data}` for the result of `config test`.
+fn spread(base: kit.Value, data: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(data is .Dict(_)) {
+        fail kit.Fail { kind: "TypeError", message: "'${kit.type_name(data)}' object is not a mapping" }
+    }
+    let out = base.clone()
+    if data is .Dict(d) { for k in d.keys { out.set(k.clone(), data.at(k.clone())) } }
+    out
+}

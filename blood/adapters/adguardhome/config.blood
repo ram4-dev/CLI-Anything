@@ -1,0 +1,115 @@
+/// Configuration and settings for cli-anything-adguardhome.
+namespace adguardhome
+
+const DEFAULT_HOST: str = "localhost"
+const DEFAULT_PORT: i64 = 3000
+
+/// A value from the configuration dict (a config file holds JSON of any type) as Python's `str()` shows it.
+fn py_str(v: kit.Value) -> str { kit.show(v) }
+
+/// The default path, `Path.home() / ".config" / "cli-anything-adguardhome.json"`.
+fn default_config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/.config/cli-anything-adguardhome.json"
+}
+
+/// `str(Path(given))`: drops empty segments and "." (but a lone "." stays), keeping "..".
+fn path_str(given: str) -> str {
+    if given.is_empty() { return "" }
+    let whole = given.starts_with("/")
+    let parts: Vec<str> = []
+    for p in given.split("/") {
+        if p.is_empty() || p == "." { continue }
+        parts.push(p.clone())
+    }
+    let tail = std.text.join(parts, "/")
+    if whole { "/$tail" } else if tail.is_empty() { "." } else { tail }
+}
+
+/// A value read from an environment variable, in bytes; `None` only when unset or empty.
+fn env_bytes(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => if b.view_of().len() == 0 { .None } else { .Some(b) },
+        .None => .None,
+    }
+}
+
+/// `load_config`: defaults, then the config file, then the environment (in bytes).
+fn load_config(config_path: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = match config_path { .Some(p) => p.clone(), .None => default_config_path() }
+    let config = kit.dict([
+        ("host", kit.text(DEFAULT_HOST)), ("port", kit.int(DEFAULT_PORT)),
+        ("username", kit.text("")), ("password", kit.text("")), ("https", kit.boolean(false)),
+    ])
+    if kit.exists(path) {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return config }
+        let text = kit.decode_text(bytes)?
+        let file_config = kit.loads(text) catch { kit.BadJson { .. } => return config }
+        for key in ["host", "port", "username", "password", "https"] {
+            if kit.contains(file_config, key)? { config.set(key, kit.member(file_config, key)?) }
+        }
+    }
+    if env_bytes("AGH_HOST") is .Some(b) { config.set("host", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    if env_bytes("AGH_PORT") is .Some(b) {
+        let port_text = std.text.from_utf8_lossy(b.view_of())
+        config.set("port", kit.to_int(kit.text(port_text))?)
+    }
+    if env_bytes("AGH_USERNAME") is .Some(b) { config.set("username", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    if env_bytes("AGH_PASSWORD") is .Some(b) { config.set("password", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    config
+}
+
+/// What the root callback holds.
+struct Settings {
+    host: kit.Value, port: kit.Value, username: kit.Value, password: kit.Value, use_https: kit.Value,
+    as_json: bool, config_path: Option<str>,
+}
+
+fn save_config(s: Settings, path: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = match path { .Some(p) => p.clone(), .None => path_str(default_config_path()) }
+    let data = kit.dict([
+        ("host", s.host.clone()), ("port", s.port.clone()), ("username", s.username.clone()),
+        ("password", s.password.clone()), ("https", s.use_https.clone()),
+    ])
+    let body = kit.dumps(data, .{ indent: 2 })
+    write_person_file(shown, body)?
+    shown
+}
+
+/// Writes the config whole where it can, keeping its permissions and link (like Python, which writes through a link),
+/// refusing a read-only file and a folder. A new file is 0600 (it may hold a password). Errors name the path given.
+fn atomic_write(full: str, body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } {
+    let new = std.sys.AtomicFile.create(full, mode) catch { std.sys.IoError { .. } => return false }
+    std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move new); return false } }
+    if exists {
+        let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+        let _ = try std.sys.set_file_mode(fd, mode)
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_os(temporary); return false } }
+    } else {
+        std.sys.AtomicFile.commit(move new) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+fn write_person_file(shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = if shown.is_empty() { "." } else { shown.clone() }
+    let parent = kit.parent(path)
+    if !parent.is_empty() {
+        kit.make_dirs(parent) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, parent)) }
+    }
+    let full = kit.resolve(path)
+    if kit.is_dir(full) { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
+    let exists = kit.exists(full)
+    if exists {
+        let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let old: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
+    let mode: u32 = if old is .Some(st) { st.mode.to_u32() & 0o777 } else if exists { 0o666 } else { 0o600 }
+    if atomic_write(full, body, mode, exists) { return }
+    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+}
+

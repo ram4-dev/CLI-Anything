@@ -4,221 +4,8 @@
 /// a non-empty value is never taken as absent. Passwords never appear in outputs or errors.
 namespace adguardhome
 
-const DEFAULT_HOST: str = "localhost"
-const DEFAULT_PORT: i64 = 3000
-
-/// A value from the configuration dict (a config file holds JSON of any type) as Python's `str()` shows it.
-fn py_str(v: kit.Value) -> str { kit.show(v) }
-
-/// The default path, `Path.home() / ".config" / "cli-anything-adguardhome.json"`.
-fn default_config_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    "$home/.config/cli-anything-adguardhome.json"
-}
-
-/// `str(Path(given))`: drops empty segments and "." (but a lone "." stays), keeping "..".
-fn path_str(given: str) -> str {
-    if given.is_empty() { return "" }
-    let whole = given.starts_with("/")
-    let parts: Vec<str> = []
-    for p in given.split("/") {
-        if p.is_empty() || p == "." { continue }
-        parts.push(p.clone())
-    }
-    let tail = std.text.join(parts, "/")
-    if whole { "/$tail" } else if tail.is_empty() { "." } else { tail }
-}
-
-/// A value read from an environment variable, in bytes; `None` only when unset or empty.
-fn env_bytes(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
-    match std.sys.Env.var_bytes(name) {
-        .Some(b) => if b.view_of().len() == 0 { .None } else { .Some(b) },
-        .None => .None,
-    }
-}
-
-/// `load_config`: defaults, then the config file, then the environment (in bytes).
-fn load_config(config_path: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = match config_path { .Some(p) => p.clone(), .None => default_config_path() }
-    let config = kit.dict([
-        ("host", kit.text(DEFAULT_HOST)), ("port", kit.int(DEFAULT_PORT)),
-        ("username", kit.text("")), ("password", kit.text("")), ("https", kit.boolean(false)),
-    ])
-    if kit.exists(path) {
-        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return config }
-        let text = kit.decode_text(bytes)?
-        let file_config = kit.loads(text) catch { kit.BadJson { .. } => return config }
-        for key in ["host", "port", "username", "password", "https"] {
-            if kit.contains(file_config, key)? { config.set(key, kit.member(file_config, key)?) }
-        }
-    }
-    if env_bytes("AGH_HOST") is .Some(b) { config.set("host", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
-    if env_bytes("AGH_PORT") is .Some(b) {
-        let port_text = std.text.from_utf8_lossy(b.view_of())
-        config.set("port", kit.to_int(kit.text(port_text))?)
-    }
-    if env_bytes("AGH_USERNAME") is .Some(b) { config.set("username", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
-    if env_bytes("AGH_PASSWORD") is .Some(b) { config.set("password", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
-    config
-}
-
-/// What the root callback holds.
-struct Settings {
-    host: kit.Value, port: kit.Value, username: kit.Value, password: kit.Value, use_https: kit.Value,
-    as_json: bool, config_path: Option<str>,
-}
-
-/// One HTTP client: the base URL of `AdGuardHomeClient` and its session.
-struct Client { base_url: str, host: str, port: str, session: net.Session }
-
-fn is_port(port: kit.Value, n: i64) -> bool { kit.equal(port, kit.int(n)) }
-
-fn make_client(s: Settings) -> Client needs { std.sys.Random } fails { kit.Fail } {
-    let host = py_str(s.host)
-    let port = py_str(s.port)
-    let scheme = if s.use_https.truthy() || is_port(s.port, 443) { "https" } else { "http" }
-    let base_url = if is_port(s.port, 80) || is_port(s.port, 443) { "$scheme://$host/control" } else { "$scheme://$host:$port/control" }
-    let session = net.Session.new() catch { e => fail kit.Fail { kind: "OSError", message: kit.os_error(e) } }
-    session.set_header("Content-Type", "application/json")
-    if s.username.truthy() || s.password.truthy() {
-        session.set_auth(.Basic { username: py_str(s.username), password: py_str(s.password) })
-    }
-    Client { base_url: base_url.clone(), host, port, session }
-}
-
-fn connection_error(c: Client, detail: str) -> kit.Fail {
-    kit.runtime_error("Cannot connect to AdGuardHome at ${c.base_url}.\nEnsure AdGuardHome is running and accessible.\nInstall: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\nOr Docker: docker run --name adguardhome -p ${c.port}:3000 adguard/adguardhome\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: $detail")
-}
-
-fn trim_slash(path: str) -> str {
-    let at: u64 = 0
-    while at < path.len() && path.byte(at) == '/' { at += 1 }
-    if at == 0 { path.clone() } else { path[at..path.len()].clone() }
-}
-
-/// `AdGuardHomeClient.get` / `.post` with the response handling of `_handle_response`.
-fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    let req = net.Request {
-        method: method.clone(), url: "${c.base_url}/${trim_slash(path)}", params: params.clone(),
-        json: if send_json { body.clone() } else { .Null }, timeout_ms: 10_000,
-    }
-    let reply = c.session.send(req) catch {
-        net.Error.Connect { detail } => fail connection_error(c, detail),
-        net.Error.Timeout => fail kit.runtime_error("HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"),
-        net.Error.Other { detail } => fail kit.runtime_error(detail),
-    }
-    if !reply.ok() {
-        // requests' raise_for_status: HTTPError, caught by main like RuntimeError.
-        reply.raise_for_status() catch { kit.Fail { kind, message } => fail kit.Fail { kind, message } }
-    }
-    if reply.body.is_empty() { return kit.dict([]) }
-    let parsed: Option<kit.Value> = try kit.loads(reply.text)
-    match parsed { .Some(v) => v, .None => kit.text(reply.text.clone()) }
-}
-
-fn get(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    api(mut c, "GET", path, .Null, .Null, false)?
-}
-fn get_with(mut c: Client, path: str, params: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    api(mut c, "GET", path, params, .Null, false)?
-}
-fn post(mut c: Client, path: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    api(mut c, "POST", path, .Null, body, true)?
-}
-fn post_empty(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
-    api(mut c, "POST", path, .Null, .Null, false)?
-}
-
-/// The harness's `output(data, as_json)`.
-fn output(data: kit.Value, as_json: bool) -> str {
-    if as_json { return "${kit.dumps(data, .{ indent: 2 })}\n" }
-    match data {
-        .Dict(d) => {
-            let out = ""
-            for k in d.keys { out.push("$k: ${py_str(data.at(k.clone()))}\n") }
-            out
-        },
-        .List(_) => {
-            let out = ""
-            for i in 0..data.len() {
-                let item = data.item(i)
-                if item is .Dict(_) { out.push(kit.dumps(item)) } else { out.push(py_str(item)) }
-                out.push("\n")
-            }
-            out
-        },
-        _ => "${py_str(data)}\n",
-    }
-}
-
-/// `data or fallback`: Python's `or` returns the fallback for any falsy value.
-fn or_fallback(data: kit.Value, fallback: kit.Value) -> kit.Value { if data.truthy() { data.clone() } else { fallback.clone() } }
-
-fn bool_val(b: bool) -> kit.Value { kit.boolean(b) }
-
-/// A field of a dict with `.get(key, default)`, failing like Python on non-dicts.
-fn dget(v: kit.Value, key: str, fallback: kit.Value) -> kit.Value fails { kit.Fail } { kit.get(v, key, fallback)? }
-
-/// `len(v)` as an integer Value.
-fn length(v: kit.Value) -> i64 fails { kit.Fail } { kit.size(v)?.to_i64() }
-
-/// `{base..., **data}` for the result of `config test`.
-fn spread(base: kit.Value, data: kit.Value) -> kit.Value fails { kit.Fail } {
-    if !(data is .Dict(_)) {
-        fail kit.Fail { kind: "TypeError", message: "'${kit.type_name(data)}' object is not a mapping" }
-    }
-    let out = base.clone()
-    if data is .Dict(d) { for k in d.keys { out.set(k.clone(), data.at(k.clone())) } }
-    out
-}
-
-fn save_config(s: Settings, path: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let shown = match path { .Some(p) => p.clone(), .None => path_str(default_config_path()) }
-    let data = kit.dict([
-        ("host", s.host.clone()), ("port", s.port.clone()), ("username", s.username.clone()),
-        ("password", s.password.clone()), ("https", s.use_https.clone()),
-    ])
-    let body = kit.dumps(data, .{ indent: 2 })
-    write_person_file(shown, body)?
-    shown
-}
-
-/// Writes the config whole where it can, keeping its permissions and link (like Python, which writes through a link),
-/// refusing a read-only file and a folder. A new file is 0600 (it may hold a password). Errors name the path given.
-fn atomic_write(full: str, body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } {
-    let new = std.sys.AtomicFile.create(full, mode) catch { std.sys.IoError { .. } => return false }
-    std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move new); return false } }
-    if exists {
-        let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
-        let _ = try std.sys.set_file_mode(fd, mode)
-        std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_os(temporary); return false } }
-    } else {
-        std.sys.AtomicFile.commit(move new) catch { std.sys.IoError { .. } => return false }
-    }
-    true
-}
-
-fn write_person_file(shown: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = if shown.is_empty() { "." } else { shown.clone() }
-    let parent = kit.parent(path)
-    if !parent.is_empty() {
-        kit.make_dirs(parent) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, parent)) }
-    }
-    let full = kit.resolve(path)
-    if kit.is_dir(full) { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
-    let exists = kit.exists(full)
-    if exists {
-        let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        std.sys.Fs.close_quiet(move fd)
-    }
-    let old: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
-    let mode: u32 = if old is .Some(st) { st.mode.to_u32() & 0o777 } else if exists { 0o666 } else { 0o600 }
-    if atomic_write(full, body, mode, exists) { return }
-    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-    defer { std.sys.Fs.close_quiet(move fd) }
-    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-}
+/// The commands, the common startup and main of cli-anything-adguardhome.
+namespace adguardhome
 
 fn run(inv: kit.Invocation, st: Settings) -> str needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
     let js = st.as_json
@@ -416,9 +203,13 @@ fn reported(message: str, raw_json: bool) -> kit.Outcome {
     else { kit.Outcome.Done { err: "$message\n", code: 1 } }
 }
 
-fn raise_fail(kind: str, message: str) -> kit.Fail { kit.Fail { kind: kind.clone(), message } }
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
+fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+    got is .Some(.Int)
+}
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     let raw_json = json_in_argv()
     let given_config = inv.root.at("config_path")
     let config_path: Option<str> = if given_config is .Str(given) { if given.is_empty() { .None } else { .Some(path_str(given.clone())) } } else { .None }
@@ -438,7 +229,8 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         password: kit.or_value(inv.root.at("password"), cfg.at("password")),
         use_https, as_json: js, config_path,
     }
-    try {
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let outcome: Result<kit.Outcome, kit.Fail> = try {
         .Ok(kit.Outcome.Done { out: run(inv, st)? })
     } catch {
         kit.Fail { kind, message } => {
@@ -450,6 +242,10 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
     }
+    let cut = interrupted(watch)
+    close_watch(move watch)
+    if cut { return .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }) }
+    outcome
 }
 
 pub fn main() -> u8 {
