@@ -22,10 +22,14 @@ decompressing both sides and comparing the JSON state (commit 694829d). A projec
 counts as no open project, as in Python, in every command and with or without `--json` (parity case `null
 project is not open`).
 
-URL redaction: after trimming leading and trailing whitespace (including U+00A0), the port removes userinfo
-(everything through the last `@` of the authority) after any `//`, whatever the scheme or even when the scheme is
-missing or malformed; a base without `//`, such as `mailto:me@x` or `foo@bar/x`, is printed unchanged (parity
-cases `non-url bases are not redacted` and `credentials in every URL form`, commit 14ecf28). A renderer URL with
+URL redaction: after trimming leading and trailing whitespace the way Python's `str.strip()` does (U+00A0 and
+other Unicode whitespace included), the port removes the userinfo (everything through the last `@` of the
+authority) after the first `//`, whatever the scheme or even when the scheme is missing or malformed. The
+authority ends at the first `/`, `?` or `#`: a `/`, `?`, `#` or a second `//` before the `@` means those
+characters are not userinfo and the URL is printed unchanged, in `export share` and `export render` alike (for
+example `http://alice:s3/cret@host`, `http:///alice:s3cret@host` or a second `//` in the path); a base without
+`//`, such as `mailto:me@x` or `foo@bar/x`, is also printed unchanged (parity cases `non-url bases are not
+redacted` and `credentials in every URL form`, commit 14ecf28). A renderer URL with
 userinfo is never dialed and no output or saved file of the port carries the user and password; an HTTP renderer
 URL with userinfo reports `<urlopen error [Errno -2] Name or service not known>` (case `credentials in URLs`,
 commit 7635cad). The URL-form case tries malformed schemes, missing or invalid schemes, uppercase, surrounding
