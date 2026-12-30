@@ -395,10 +395,24 @@ fn flock_dir_within(raw: i32, budget_ns: u64) -> bool needs { std.os.Libc, std.s
     false
 }
 
+/// Follows links as far as the path exists, without expanding a leading `~` (the script never expands it).
+fn resolve_plain(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = kit.abspath(path.clone())
+    let head = full.clone()
+    let tail = ""
+    while true {
+        let found: Option<str> = try std.sys.Fs.resolve(head)
+        if found is .Some(real) { return if tail.is_empty() { real.clone() } else if real == "/" { tail } else { "$real$tail" } }
+        if head == "/" { return full }
+        tail = "/${kit.basename(head)}$tail"
+        head = kit.parent(head)
+    }
+    full
+}
+
 /// The path the kernel resolves, following links before `..`; falls back to the text form only if resolving fails.
 fn lock_key(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let expanded = if path == "~" || path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? "~"}${path[1..path.len()]}" } else { path.clone() }
-    std.path.resolve(expanded) catch { _ => kit.resolve(path) }
+    std.path.resolve(path.clone()) catch { _ => resolve_plain(path) }
 }
 
 fn lock_file_path(dir: str, key: str) -> str {

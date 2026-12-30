@@ -1030,7 +1030,11 @@ SCENARIOS = {
     "chain": (["compress", "a.mov", "b.mov"], ["compress", "b.mov", "c.mov"]),
     "symlink": (["compress", "in.mov", "out1.mov"], ["compress", "link.mov", "out2.mov"]),
 }
-a1, a2 = SCENARIOS[sys.argv[1]]
+if sys.argv[1] == "tilde":
+    a1 = ["compress", "a.mov", "~/o.mov"]
+    a2 = ["compress", "c.mov", os.path.join(os.getcwd(), "~", "o.mov")]
+else:
+    a1, a2 = SCENARIOS[sys.argv[1]]
 slow = pathlib.Path("slow"); (slow / "quietshrink").chmod(0o755)
 env = dict(os.environ); env["PATH"] = f"{slow.resolve()}:" + env["PATH"]
 env["WRITER_MARKER"] = "started"; env["WRITER_SLEEP"] = "0.8"
@@ -1060,6 +1064,11 @@ for name, files, first_arg in [
     steps = [("write", k, v) for k, v in files.items()]
     steps += [("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC), ("sh", f'"{sys.executable}" two_runs.py {name}')]
     CASES.append(("two compress runs: " + name.replace("_", " "), steps))
+CASES.append(("two compress runs: tilde is a folder, not home", [
+    ("write", "a.mov", "orig\n"), ("write", "c.mov", "orig\n"), ("write", "~/.keep", ""),
+    ("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC),
+    ("sh", f'"{sys.executable}" two_runs.py tilde'),
+]))
 CASES.append(("two compress runs: output of one is input of the other", [
     ("write", "a.mov", "origA\n"),
     ("write", "slow/quietshrink", WRITER_SRC), ("write", "two_runs.py", TWO_RUNS_SRC),
@@ -1369,6 +1378,9 @@ def two_runs_chain(python, blood):
 def two_runs_symlink(python, blood):
     return second_refused("input", {"<WORK>/in.mov": "origIn\n", "<WORK>/out1.mov": "compressed:origIn\n", "<WORK>/out2.mov": None})(python, blood)
 
+def two_runs_tilde(python, blood):
+    return second_refused("output", {"<WORK>/a.mov": "orig\n", "<WORK>/c.mov": "orig\n", "<WORK>/~/o.mov": "compressed:orig\n"})(python, blood)
+
 
 def signal_lock_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -1492,6 +1504,7 @@ ACCEPTED = {
     "two compress runs: default replace": ("Blood locks the default output path and refuses the second run", two_runs_default_replace),
     "two compress runs: output of one is input of the other": ("Blood locks the shared path and refuses the second run", two_runs_chain),
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
+    "two compress runs: tilde is a folder, not home": ("Blood does not expand ~ when keying locks", two_runs_tilde),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
