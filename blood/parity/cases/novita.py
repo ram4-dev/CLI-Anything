@@ -821,6 +821,11 @@ CASES = [
         ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
         ("env", {"NOVITA_API_BASE": BASE}),
     ]),
+    ("httpx base with nan in stream", [
+        ("env", {"NOVITA_API_BASE": "httpx://127.0.0.1:1/openai"}),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+    ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),
 ]

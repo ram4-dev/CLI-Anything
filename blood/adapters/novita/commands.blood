@@ -270,7 +270,13 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     let base = api_base()?
     let url = "$base/chat/completions"
     let trimmed = url.trim()
-    if !trimmed.contains(":") || std.text.ascii_lower_str(trimmed).starts_with("http") {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let at = lower.find(":") ?? lower.len
+    let check_url = if at >= lower.len { true } else {
+        let scheme = lower[0..at].clone()
+        scheme == "http" || scheme == "https"
+    }
+    if check_url {
         let _ = net.parse_normalized(url) catch { e => fail stream_error(e) }
     }
     if first_non_finite(body) is .Some(x) {
