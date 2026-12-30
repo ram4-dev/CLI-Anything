@@ -5,21 +5,23 @@ namespace adguardhome
 
 const SIGINT: i32 = 2
 
-/// Whether SIGINT was ignored when this process started, read from the current disposition with
+/// Whether `sig` was ignored when this process started, read from the current disposition with
 /// `sigaction` and not by setting SIG_IGN (which would drop a signal already pending).
-fn sigint_was_ignored() -> bool needs { std.sys.ProcSys } {
+fn sig_was_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
     if std.os.linux() {
         let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
-        std.sys.ProcSys.linux_sigaction(SIGINT, Option.None, mut old) catch { _ => return false }
+        std.sys.ProcSys.linux_sigaction(sig, Option.None, mut old) catch { _ => return false }
         return old.handler == std.sys.SIG_IGN
     }
     if std.os.macos() {
         let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
-        std.sys.ProcSys.darwin_sigaction(SIGINT, Option.None, mut old) catch { _ => return false }
+        std.sys.ProcSys.darwin_sigaction(sig, Option.None, mut old) catch { _ => return false }
         return old.handler == std.sys.SIG_IGN
     }
     false
 }
+
+fn sigint_was_ignored() -> bool needs { std.sys.ProcSys } { sig_was_ignored(SIGINT) }
 
 /// The run's SIGINT watcher. `ignored` means SIGINT was already ignored at start and is not watched;
 /// `seen` latches a signal that was read (or noticed by any check).
@@ -73,4 +75,35 @@ fn ctrl_wait(c: CtrlC, ns: u64) -> bool needs { std.sys.Signals } {
         }
     }
     false
+}
+
+/// A SIGTERM watcher used only while a temporary config file exists, so a termination can remove it.
+struct TermWatch { ignored: bool, watch: Option<std.sys.SignalWatcher> }
+
+fn term_start() -> TermWatch needs { std.sys.Signals, std.sys.ProcSys } {
+    let ignored = sig_was_ignored(std.os.SIGTERM)
+    let watch: Option<std.sys.SignalWatcher> = if ignored { Option.None } else {
+        try { Option.Some(std.sys.Signals.open([.Term])?) } catch { _ => Option.None }
+    }
+    TermWatch { ignored, watch }
+}
+
+fn term_seen(t: TermWatch) -> bool needs { std.sys.Signals } {
+    if t.ignored { return false }
+    if t.watch is .Some(w) {
+        return (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+    }
+    false
+}
+
+fn term_close(move t: TermWatch) needs { std.sys.Signals } {
+    let TermWatch { ignored: _, watch } = move t
+    match watch { .Some(w) => { let _ = try std.sys.Signals.close(w) }, .None => {} }
+}
+
+fn die_by_sigterm() needs { std.sys.ProcSys, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
+    try { std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)?; () } catch { _ => {} }
+    std.sys.Process.exit(143)
 }
