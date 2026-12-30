@@ -506,10 +506,21 @@ fn confirm_direct(mut r: std.io.StdinLineReader) -> Confirm needs { std.sys.Stdi
     .No
 }
 
-fn wait_confirmation_line(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, w: std.sys.SignalWatcher) -> LineWait needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+/// Waits for one line without blocking: reads only bytes poll says are available and checks Ctrl-C on
+/// every turn and again after each read. Bytes after the line stay in `pending` for the next prompt.
+fn wait_confirmation_line(mut p: std.sys.Poller, w: std.sys.SignalWatcher, mut pending: std.bytes.Bytes) -> LineWait needs { std.sys.Fs, std.sys.Poll, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let limit: u64 = 1u64 << 20
     while true {
         if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+        let nl = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
+        if nl < pending.len() {
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            let line = std.text.from_utf8_lossy(pending.view_range(0, nl))
+            pending.consume(nl + 1)
+            return .Line { s: line }
+        }
+        if pending.len() >= limit { pending.clear(); return .Eof }
         let ready = false
         let _ = (std.sys.Poll.wait(mut p, mut events, .Some(10_000_000)) catch { _ => 0 })
         for i in 0..events.len() {
@@ -517,17 +528,29 @@ fn wait_confirmation_line(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, 
             if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { ready = true }
         }
         if ready {
-            let bytes = (r.next_line_bytes() catch { _ => return .Eof }) ?? return .Eof
-            return .Line { s: std.text.from_utf8_lossy(bytes.view_of()) }
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let fd = std.os.from_raw(0)
+            let n: u64 = std.sys.Fs.read_some(fd, mut chunk) catch { _ => { std.os.into_raw(fd); return .Eof } }
+            std.os.into_raw(fd)
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            if n == 0 {
+                if pending.is_empty() { return .Eof }
+                let line = std.text.from_utf8_lossy(pending.view_of())
+                pending.clear()
+                return .Line { s: line }
+            }
+            pending.push_bytes(chunk.view_range(0, n))
         }
     }
     .Eof
 }
 
-fn confirm_watched(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, w: std.sys.SignalWatcher) -> Confirm needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+fn confirm_watched(mut p: std.sys.Poller, w: std.sys.SignalWatcher) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    let pending = std.bytes.Bytes.new()
     while true {
         if !write_prompt(SHUTDOWN_PROMPT) { return .Aborted }
-        match wait_confirmation_line(mut r, mut p, w) {
+        match wait_confirmation_line(mut p, w, mut pending) {
             .Aborted => return .Aborted,
             .Eof => return .No,
             .Line { s } => match confirm_line(s) {
@@ -541,7 +564,7 @@ fn confirm_watched(mut r: std.io.StdinLineReader, mut p: std.sys.Poller, w: std.
 
 /// Click's option prompt (`confirmation_option`): the prompt is shown before reading; a line at a time;
 /// EOF or no aborts; bad input is asked again; Ctrl-C aborts without waiting for a line.
-fn confirm_shutdown() -> Confirm needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+fn confirm_shutdown() -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
     let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 20, buffer_bytes: 1 })
     if sigint_ignored() { return confirm_direct(mut r) }
     let w = std.sys.Signals.open([.Int]) catch { _ => return confirm_direct(mut r) }
@@ -562,10 +585,12 @@ fn confirm_shutdown() -> Confirm needs { std.sys.Stdio, std.sys.Poll, std.sys.Si
         let _ = try std.sys.Signals.close(move w)
         return confirm_direct(mut r)
     }
-    let result = confirm_watched(mut r, mut p, w)
+    let result = confirm_watched(mut p, w)
+    let pending = (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+    let final = if pending { Confirm.Aborted } else { result }
     let _ = try std.sys.Poll.close(mut p)
     let _ = try std.sys.Signals.close(move w)
-    result
+    final
 }
 
 fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
@@ -593,7 +618,7 @@ fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.
     }
 }
 
-fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals, std.sys.Poll, std.sys.Fs } fails { kit.Fail } {
     if !inv.flag("yes") {
         match confirm_shutdown() {
             .Yes => (),

@@ -386,6 +386,82 @@ with open(outfile, "w", encoding="utf-8") as f:
     f.write(json.dumps(res, ensure_ascii=True, indent=1))
 '''
 
+SHUTDOWN_INTERRUPT = r"""import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time, urllib.request
+mode, outfile, blood, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+cmd = [sys.executable, "-c", "import sys; from cli_anything.wiremock.wiremock_cli import cli; cli()"] if os.environ.get("PYTHONPATH") else [blood]
+base = ["--host", "127.0.0.1", "--port", port]; PROMPT = b"Shutdown the WireMock server? [y/N]: "; env = dict(os.environ, COLUMNS="80", TERM="dumb")
+def dfl(): signal.signal(signal.SIGINT, signal.SIG_DFL)
+urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/__admin/reset", data=b"{}", method="POST", headers={"Content-Type": "application/json"}), timeout=5).read()
+def hits():
+    try: return len(json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/__hits", timeout=2))["hits"])
+    except Exception: return -1
+def drained(fd, end):
+    while time.time() < end:
+        try: n = struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+        except Exception: return
+        if n == 0: return
+        select.select([], [], [], 0.01)
+def pump(fd, buf, timeout):
+    r, _, _ = select.select([fd], [], [], timeout)
+    if not r: return b""
+    try: c = os.read(fd, 4096)
+    except OSError: return b""
+    buf.append(c); return c
+def prompts(p, buf, end):
+    while time.time() < end and PROMPT not in b"".join(buf):
+        if not pump(p.stdout.fileno(), buf, 0.05) and p.poll() is not None: break
+def finish(p, before=b""):
+    try: rest, err = p.communicate(timeout=8); code = p.returncode
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
+        rest, err = p.communicate(); code = "timeout"
+    return code, (before + rest).decode("utf-8", "replace"), err.decode("utf-8", "replace")
+def wait_read(pid, end):
+    if not os.path.exists("/proc"): time.sleep(.2); return
+    while time.time() < end:
+        try:
+            if open(f"/proc/{pid}/syscall").read().split(" ", 1)[0] == "0": return
+        except OSError: pass
+        select.select([], [], [], 0.01)
+if mode in ("partial-pipe", "complete-after"):
+    p = subprocess.Popen(cmd + base + ["shutdown"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True, env=env, preexec_fn=dfl)
+    buf = []; prompts(p, buf, time.time() + 8); before = b"".join(buf)
+    p.stdin.write(b"y"); p.stdin.flush(); drained(p.stdin.fileno(), time.time() + 4); os.killpg(p.pid, signal.SIGINT)
+    if mode == "complete-after":
+        try: p.stdin.write(b"\n"); p.stdin.flush()
+        except OSError: pass
+    code, out, err = finish(p, before)
+elif mode == "fifo-open":
+    path = os.path.abspath("shutdown.fifo"); os.mkfifo(path)
+    r = os.open(path, os.O_RDONLY | os.O_NONBLOCK); w = os.open(path, os.O_WRONLY); fcntl.fcntl(r, fcntl.F_SETFL, 0)
+    p = subprocess.Popen(cmd + base + ["shutdown"], stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True, env=env, preexec_fn=dfl); os.close(r)
+    buf = []; prompts(p, buf, time.time() + 8); before = b"".join(buf)
+    os.write(w, b"y"); drained(w, time.time() + 4); os.killpg(p.pid, signal.SIGINT)
+    code, out, err = finish(p, before); os.close(w); os.unlink(path)
+else:
+    master, slave = pty.openpty(); fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    attrs = termios.tcgetattr(slave); attrs[3] &= ~termios.ECHO; termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    def pre(): signal.signal(signal.SIGINT, signal.SIG_DFL); os.setsid(); fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    p = subprocess.Popen(cmd + base + ["shutdown"], stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=pre, close_fds=True, pass_fds=(slave,))
+    os.close(slave); buf = []
+    def til(cond, end, t=0.05):
+        while time.time() < end and not cond(): pump(master, buf, t)
+    til(lambda: PROMPT in b"".join(buf), time.time() + 8)
+    os.write(master, b"y\x04"); wait_read(p.pid, time.time() + 0.5)
+    try: os.write(master, b"\x03")
+    except OSError: pass
+    til(lambda: p.poll() is not None, time.time() + 0.5, 0.02)
+    if p.poll() is None:
+        try: os.write(master, b"\x03"); pump(master, buf, 0.05); os.write(master, b"\x04")
+        except OSError: pass
+    til(lambda: p.poll() is not None, time.time() + 8)
+    while pump(master, buf, 0.05): pass
+    code = "timeout" if p.poll() is None else p.returncode
+    if code == "timeout": os.killpg(p.pid, signal.SIGKILL); p.wait()
+    os.close(master); out = b"".join(buf).decode("utf-8", "replace"); err = ""
+with open(outfile, "w", encoding="utf-8") as f: f.write(json.dumps({"code": code, "out": out, "stderr": err, "hits": hits()}, ensure_ascii=True, indent=1))
+"""
 def hits_empty(files):
     for k, v in files.items():
         if k.endswith("/hits.txt"):
@@ -477,6 +553,7 @@ CASES += [
     ]),
 ]
 
+
 CASES += [
     ("shutdown prompt", [RESET, ("write", "shut_run.py", SHUTDOWN_RUN),
         sh(f'"{sys.executable}" shut_run.py pty res-pty.json "{BLOOD}" {PORT}'),
@@ -485,6 +562,12 @@ CASES += [
         sh(f'"{sys.executable}" shut_run.py yespipe res-yespipe.json "{BLOOD}" {PORT}'),
         sh(f'"{sys.executable}" shut_run.py nonewline res-nonewline.json "{BLOOD}" {PORT}'),
     ]),
+]
+
+CASES += [
+    ("shutdown prompt interrupted", [("write", "shut_int.py", SHUTDOWN_INTERRUPT),
+        sh(f'"{sys.executable}" shut_int.py partial-pipe res-partial.json "{BLOOD}" {PORT}'), sh(f'"{sys.executable}" shut_int.py complete-after res-after.json "{BLOOD}" {PORT}'),
+        sh(f'"{sys.executable}" shut_int.py fifo-open res-fifo.json "{BLOOD}" {PORT}'), sh(f'"{sys.executable}" shut_int.py pty-y-d-ctrlc res-ptyd.json "{BLOOD}" {PORT}')]),
 ]
 
 
