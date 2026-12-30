@@ -406,6 +406,24 @@ CASES.append(("ctrl-c during large two-step and output responses", [RESET,
     ("sh", shlex.quote(sys.executable) + " big-ctrl.py 'log config --disabled' " + shlex.quote(json.dumps(H + ["log", "config", "--disabled"])) + " two big-log.txt"),
     ("sh", shlex.quote(sys.executable) + " big-ctrl.py 'filter list' " + shlex.quote(json.dumps(H + ["filter", "list"])) + " one big-list.txt")]))
 
+RAW = chr(0xdcff)
+raw_cfg = "c" + RAW + ".json"
+raw_new = "n" + RAW + ".json"
+raw_home = "h" + RAW
+CASES.append(("non-UTF-8 --config names the same file", [RESET, PLAIN,
+    ("write", raw_cfg, json.dumps({"host": "rawhost", "port": PORT, "username": "u", "password": "p"})),
+    *both("--config", raw_cfg, "config", "show"),
+    *both("--config", raw_cfg, "config", "save"),
+    *both("--config=" + raw_cfg, "config", "show"),
+    *both("--config", raw_new, "config", "save"),
+]))
+CASES.append(("non-UTF-8 HOME names the same folder", [RESET, PLAIN,
+    ("env", {"HOME": raw_home}),
+    ("write", raw_home + "/.config/cli-anything-adguardhome.json", json.dumps({"host": "fromrawhome", "port": PORT, "username": "u", "password": "p"})),
+    *both("config", "show"),
+    *both("config", "save"),
+]))
+
 # New config files are created 0600.
 def config_mode(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -496,6 +514,85 @@ CASES.append(("server resets the connection", [RESET, mode(raw="reset"),
     *aboth("server", "status")]))
 CASES.append(("body times out at 10 s", [RESET, mode(raw="hang_body", seconds="12"),
     *aboth("server", "status")]))
+
+def home_unset_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    def load(files):
+        for k, v in files.items():
+            if k.endswith("/home-unset.json"):
+                return json.loads(v)
+        return None
+    pr, br = load(pf), load(bf)
+    if pr is None or br is None: return False
+    nl = chr(10)
+    if pr["show"] != {"rc": 0, "out": "host: fakepasswd" + nl + "port: 3000" + nl + "username: " + nl + "password: " + nl, "err": ""}: return False
+    if pr["save"]["rc"] != 0 or pr["save"]["err"] != "" or not pr["save"]["out"].startswith("saved: <BOX>/fake-passwd-home/.config/cli-anything-adguardhome.json" + nl): return False
+    if pr["savejson"]["rc"] != 0 or pr["savejson"]["err"] != "" or '"saved": "<BOX>/fake-passwd-home/.config/cli-anything-adguardhome.json"' not in pr["savejson"]["out"]: return False
+    if '"host": "h"' not in pr["fake_config"]: return False
+    if br["show"] != {"rc": 0, "out": "host: localhost" + nl + "port: 3000" + nl + "username: " + nl + "password: " + nl, "err": ""}: return False
+    if br["save"] != {"rc": 1, "out": "", "err": "HOME is not set and no home directory is available" + nl}: return False
+    if br["savejson"]["rc"] != 1 or br["savejson"]["err"] != "" or json.loads(br["savejson"]["out"]) != {"error": "HOME is not set and no home directory is available"}: return False
+    if br["fake_config"] != '{"host": "fakepasswd", "port": 3000}': return False
+    if br["work_files"] != pr["work_files"] or br["fake_files"] != pr["fake_files"]: return False
+    return True
+
+def bytes_save_crash(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
+    if pf != bf: return False
+    marker = "UnicodeEncodeError: 'utf-8' codec can't encode character '" + chr(92) + "udcff'"
+    plain_saves = 0
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if args[-2:] == ["config", "save"] and "--json" not in args:
+            plain_saves += 1
+            if pcode != 1 or pout != "" or bcode != 0 or berr != "": return False
+            if marker not in perr: return False
+            if not bout.startswith("saved: "): return False
+        elif (pcode, pout, perr) != (bcode, bout, berr):
+            return False
+    return plain_saves > 0
+
+UNSET_HOME_SRC = r'''import json, os, pathlib, shutil, subprocess, sys
+from pathlib import Path
+work = Path.cwd()
+fake = Path(os.environ["TMPDIR"]) / "fake-passwd-home"
+if fake.exists(): shutil.rmtree(fake)
+(fake / ".config").mkdir(parents=True)
+(fake / ".config" / "cli-anything-adguardhome.json").write_text('{"host": "fakepasswd", "port": 3000}')
+env = dict(os.environ)
+env.pop("HOME", None)
+res = {}
+commands = [("show", ["config", "show"]), ("save", ["--host", "h", "config", "save"]), ("savejson", ["--json", "--host", "h", "config", "save"])]
+for label, args in commands:
+    if os.environ.get("PYTHONPATH"):
+        code = chr(10).join([
+            "import os, pwd, sys",
+            "fake = os.environ.pop('FAKE_PASSWD_HOME')",
+            "import pwd as _pwd",
+            "def getpwuid(uid):",
+            "    return _pwd.struct_passwd(('u','x',uid,uid,'',fake,'/bin/sh'))",
+            "pwd.getpwuid = getpwuid",
+            "sys.argv = ['cli-anything-adguardhome'] + sys.argv[1:]",
+            "from cli_anything.adguardhome.adguardhome_cli import main",
+            "main()",
+        ])
+        e = dict(env)
+        e["FAKE_PASSWD_HOME"] = str(fake)
+        cmd = [sys.executable, "-c", code, *args]
+    else:
+        e = env
+        cmd = [__RUN__, *args]
+    p = subprocess.run(cmd, cwd=work, env=e, capture_output=True)
+    res[label] = {"rc": p.returncode, "out": p.stdout.decode("utf8", "replace"), "err": p.stderr.decode("utf8", "replace")}
+res["work_files"] = sorted(str(x.relative_to(work)) for x in work.rglob("*"))
+res["fake_files"] = sorted(str(x.relative_to(fake)) for x in fake.rglob("*"))
+res["fake_config"] = (fake / ".config" / "cli-anything-adguardhome.json").read_text()
+Path("home-unset.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+'''
+CASES.append(("HOME unset fails clearly on save", [
+    ("write", "unset_home.py", UNSET_HOME_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " unset_home.py"),
+]))
 
 def nonutf8_host(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -595,6 +692,9 @@ ACCEPTED = {
     "server answers something that is not HTTP": ("Python reports requests' BadStatusLine detail; Blood reports net's detail inside the same message", connection_failure("BadStatusLine", "malformed response: bad reply at byte 0")),
     "server resets the connection": ("Python reports requests' ConnectionResetError detail; Blood reports net's detail inside the same message", connection_failure("ConnectionResetError", "connection lost: Connection reset by peer")),
     "body times out at 10 s": ("Python reports requests' read timeout detail; Blood reports its read timeout detail inside the same message", connection_failure("Read timed out.", "HTTPConnectionPool(host='127.0.0.1', port=" + str(PORT) + "): Read timed out. (read timeout=10)")),
+    "HOME unset fails clearly on save": ("Python uses the system user's home (faked in the case); Blood refuses without touching another folder", home_unset_check),
+    "non-UTF-8 --config names the same file": ("Both touch the exact raw file; Python's plain save crashes printing the surrogate where Blood prints the lossy path; JSON matches", bytes_save_crash),
+    "non-UTF-8 HOME names the same folder": ("Both touch the exact raw folder; Python's plain save crashes printing the surrogate where Blood prints the lossy path; JSON matches", bytes_save_crash),
     "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
     "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
