@@ -120,14 +120,123 @@ pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-/// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
-/// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
-/// A failed write to stdout or stderr never leaves with 0: see `write_code`.
-pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
-    let js = inv.root.at(naming.json_flag).truthy()
-    match body(inv, js) {
-        .Ok(o) => write_done(o),
-        .Err(e) => report(naming, e, js),
+fn write_echo_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+    if text.is_empty() { return .Ok }
+    let shown = if std.sys.Stdio.is_tty(fd) { text.clone() } else { strip_ansi(text.clone()) }
+    write_watched(fd, shown, ctrl_fd)
+}
+
+fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+    match write_echo_watched(1, e.out, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
     }
+    match write_echo_watched(2, e.err, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+    e.code
+}
+
+fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+    match o {
+        .Done { out, raw, err, code } => {
+            match write_echo_watched(1, out, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code } => return code,
+            }
+            match write_watched(1, raw, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code } => return code,
+            }
+            match write_echo_watched(2, err, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code } => return code,
+            }
+            if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+            code
+        },
+        .Leave { exit } => write_exit_watched(exit, ctrl_fd),
+    }
+}
+
+fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+    let (out, err) = error_lines(n, e, js)
+    match write_echo_watched(1, out, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match write_echo_watched(2, err, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+    1
+}
+
+/// Runs a harness: opens the run's one SIGINT watcher, parses the arguments, `--describe`, a bad command line, the
+/// JSON flag, then the adapter's function, and writes the output while the same watcher stays open. A failure the
+/// body returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`. Ctrl-C
+/// prints `\nAborted!\n` and leaves 1, before any request or output it already saw, until the last byte is written.
+pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Poll } {
+    let ignored = sigint_ignored()
+    let watch: Option<std.sys.SignalWatcher> = if ignored { .None } else {
+        try { .Some(std.sys.Signals.open([.Int])?) } catch { _ => .None }
+    }
+    let ctrl_fd = if watch is .Some(w) {
+        match std.sys.Signals.poll_fd(w) {
+            .Some(f) => std.os.BorrowedFd.raw_fd(f),
+            .None => -1i32,
+        }
+    } else { -1i32 }
+    let before = if ctrl_fd >= 0 {
+        ctrl_ready(ctrl_fd, .Some(0u64))
+    } else if watch is .Some(w) {
+        (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+    } else { false }
+    let code: u8 = if before {
+        write_aborted()
+    } else {
+        let parsed: Result<Invocation, Exit> = try parse(spec, std.os.args())
+        match parsed {
+            .Err(exit) => write_exit_watched(exit, ctrl_fd),
+            .Ok(inv) => {
+                inv.ctrl_fd = ctrl_fd
+                let js = inv.root.at(naming.json_flag).truthy()
+                let result = body(inv, js)
+                let after_body = if ctrl_fd >= 0 {
+                    ctrl_ready(ctrl_fd, .Some(0u64))
+                } else if watch is .Some(w) {
+                    (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+                } else { false }
+                if after_body {
+                    write_aborted()
+                } else {
+                    let out_code = match result {
+                        .Ok(o) => write_done_watched(o, ctrl_fd),
+                        .Err(e) => write_fail_watched(naming, e, js, ctrl_fd),
+                    }
+                    let after_out = if ctrl_fd >= 0 {
+                        false
+                    } else if watch is .Some(w) {
+                        (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+                    } else { false }
+                    if after_out { write_aborted() } else { out_code }
+                }
+            },
+        }
+    }
+    match watch {
+        .Some(w) => { let _ = std.sys.Signals.close(move w) catch { _ => () } },
+        .None => {},
+    }
+    code
 }

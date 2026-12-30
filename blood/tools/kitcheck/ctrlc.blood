@@ -1,0 +1,105 @@
+/// A small program for checking kit's Ctrl-C contract from outside: a signal arrives when a marker or a full pipe
+/// says the program reached the point, not after a fixed wait. The negative form is the same binary with SIGINT
+/// ignored before it starts (tools/ctrlc_ignored.sh).
+namespace kitcheck
+
+const SPEC_TEMPLATE: str = r####"{"prog":"ctrlc-probe","nodes":[{"path":"","group":true,"hidden":false,"help":"","help_text":"@@HELP@@","usage":"@@USAGE@@","no_args":false,"alone":true,"loose":false,"extra":false,"help_opts":["--help"],"params":[{"name":"version","kind":"option","opts":["--version"],"off":[],"flag":"version","ty":"Bool","required":false,"default":null,"multiple":false,"nargs":1,"is_flag":true,"count":false,"hint":"","missing":"","choices":[],"case_sensitive":true}]},{"path":"wait","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe wait","usage":"Usage: ctrlc-probe wait","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"check","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe check","usage":"Usage: ctrlc-probe check","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"save","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe save","usage":"Usage: ctrlc-probe save","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"input","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe input","usage":"Usage: ctrlc-probe input","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"fifo","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe fifo","usage":"Usage: ctrlc-probe fifo","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"big","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe big","usage":"Usage: ctrlc-probe big","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"hold","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe hold","usage":"Usage: ctrlc-probe hold","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"normal","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe normal","usage":"Usage: ctrlc-probe normal","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]}]}"####
+
+fn ctrlc_spec() -> str {
+    SPEC_TEMPLATE.replace("@@HELP@@", std.text.repeat("h", 300000u64)).replace("@@USAGE@@", "Usage: ctrlc-probe ${std.text.repeat("u", 100000u64)}")
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) => v.clone(), .None => fallback.clone() }
+}
+
+fn touch(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str("1")) catch { _ => () }
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone())) catch { _ => () }
+}
+
+fn wait_cut(inv: kit.Invocation) needs { std.sys.Clock, std.sys.Poll } {
+    while !inv.interrupted() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+fn big_text() -> str needs { std.sys.Env } {
+    let raw = env_or("CTRLC_SIZE", "2000000")
+    let n: u64 = std.text.parse_u64(raw) ?? 2000000u64
+    let whole = (n / 10u64) * 10u64
+    std.text.repeat("0123456789", whole / 10u64)
+}
+
+fn run_cmd(inv: kit.Invocation, _js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    let marker = env_or("CTRLC_MARKER", "")
+    let hit = env_or("CTRLC_HIT", "")
+    let path = env_or("CTRLC_PATH", "")
+    let go = env_or("CTRLC_GO", "")
+    if inv.root.at("version").truthy() {
+        return kit.Outcome.Done { out: "${std.text.repeat("v", 300000u64)}\n" }
+    }
+    match inv.path {
+        "wait" => {
+            touch(marker)
+            let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<(), kit.Fail> => {
+                let _ = tok
+                try { std.tasks.sleep(std.time.Duration { ns: 30_000_000_000 })?; .Ok(()) } catch { _ => .Err(kit.aborted()) }
+            } })
+            match r {
+                .Ok(_) => { touch(hit); kit.Outcome.Done { out: "done\n" } },
+                .Err(e) => fail e,
+            }
+        },
+        "check" => {
+            touch(marker)
+            wait_cut(inv)
+            if inv.interrupted() { fail kit.aborted() }
+            touch(hit)
+            kit.Outcome.Done { out: "sent\n" }
+        },
+        "save" => {
+            touch(marker)
+            wait_cut(inv)
+            write_file(path, "saved\n")
+            fail kit.aborted()
+        },
+        "input" => {
+            touch(marker)
+            match inv.read_line()? {
+                .Some(line) => kit.Outcome.Done { out: "line:$line\n" },
+                .None => kit.Outcome.Done { out: "eof\n" },
+            }
+        },
+        "fifo" => {
+            touch(marker)
+            let text = inv.read_text(path)?
+            kit.Outcome.Done { out: text }
+        },
+        "big" => {
+            touch(marker)
+            kit.Outcome.Done { out: big_text() }
+        },
+        "hold" => {
+            touch(marker)
+            while !kit.exists(go.clone()) { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+            kit.Outcome.Done { out: "ok\n" }
+        },
+        "normal" => kit.Outcome.Done { out: "ok\n" },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try { .Ok(run_cmd(inv, js)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
+}
+
+pub fn ctrlc_probe_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } {
+    let spec = ctrlc_spec()
+    kit.start(spec, kit.Naming { json_flag: "" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+}

@@ -1,0 +1,59 @@
+namespace kit
+
+const TINY_SPEC: str = r#"{"prog": "p", "nodes": [
+  {"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+
+fn watchers() -> u64 needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.open_count() }
+fn watching_int() -> bool needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.is_watching(.Int) }
+fn fire_int() needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.inject(.Int) }
+
+test "one SIGINT watcher spans the body and closes at the end" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let seen = false
+        let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            seen = watchers() == 1u64 && watching_int()
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        assert code == 0 && seen
+        assert watchers() == 0u64
+        assert std.sys.Stdio.Capture.stdout_text()? == "body\n"
+    }
+}
+
+test "an injected Ctrl-C during the body prints Aborted and drops the outcome" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            fire_int()
+            .Ok(Outcome.Done { out: "never printed\n", code: 3 })
+        } })
+        assert watchers() == 0u64
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "\nAborted!\n"
+    }
+}
+
+test "help opens one watcher and closes it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let fired = false
+        let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            fired = true
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        // no signal: ordinary startup opens and closes one watcher each run
+        assert fired && code == 0 && watchers() == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("--help")
+        let hcode = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            assert false
+            .Ok(Outcome.Done {})
+        } })
+        std.sys.Env.Test.clear_args()
+        assert hcode == 0 && watchers() == 0u64
+    }
+}

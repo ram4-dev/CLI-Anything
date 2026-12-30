@@ -66,16 +66,19 @@ fn answer(line: str) -> str needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } {
-    try {
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.len() == 1 { std.sys.Stdio.write_out("${kit.now_iso()} ${kit.now_utc()} ${kit.resolve(args[0])} ${kit.abspath(args[0])}\n")?; return 0 }
-        let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?.view_of())
-        let out = ""
-        for line in input.split("\n") { if !line.is_empty() { out.push(answer(line)); out.push("\n") } }
-        std.sys.Stdio.write_out(out)?
-        0
-    } catch { std.sys.IoError { .. } => 1 }
+        if std.sys.Env.var("KITCHECK_CTRLC_PROBE") is .Some(v) { if v == "1" { return ctrlc_probe_main() } }
+        try {
+            if args.len() == 1 { std.sys.Stdio.write_out("${kit.now_iso()} ${kit.now_utc()} ${kit.resolve(args[0])} ${kit.abspath(args[0])}\n")?; return 0 }
+            let input = std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?.view_of())
+            let out = ""
+            for line in input.split("\n") { if !line.is_empty() { out.push(answer(line)); out.push("\n") } }
+            std.sys.Stdio.write_out(out)?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
 }
 
 fn ok_word() -> kit.Value { kit.list([kit.text("ok"), kit.text("hashable")]) }

@@ -1,0 +1,376 @@
+/// Ctrl-C for a whole run and output that never blocks it: one SIGINT watcher from kit.start until the last
+/// byte is written, checks before requests, cancellation of an operation in progress, and reads that stop too.
+namespace kit
+
+/// What writing one stream left: done, cut by Ctrl-C, or the exit code of a failed write.
+pub enum Written { Ok, Aborted, Failed { code: u8 } }
+
+/// The failure a command reports when Ctrl-C cut it; kit.start prints it as Click's `\nAborted!\n` and exit 1.
+pub fn aborted() -> Fail { Fail { kind: "Aborted", message: "" } }
+
+/// Whether SIGINT was ignored when the process started, read once without changing the disposition.
+/// On Linux it reads `/proc/self/status`; on macOS it asks `ps`. A blocked SIGINT is not ignored.
+fn ignored_proc() -> Option<bool> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return .None }
+    for line in text.split("\n") {
+        if line.starts_with("SigIgn:") {
+            let rest = line[7..].trim()
+            let hex = if rest.starts_with("0x") || rest.starts_with("0X") { rest[2..].clone() } else { rest.clone() }
+            if hex.is_empty() { return .Some(false) }
+            let c = hex.byte(hex.len() - 1)
+            let v: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 97 && c <= 102 { (c - 97 + 10).to_u64() } else if c >= 65 && c <= 70 { (c - 65 + 10).to_u64() } else { return .Some(false) }
+            return .Some((v & 2u64) != 0u64)
+        }
+    }
+    .None
+}
+
+fn hex_ignores_int(s: str) -> bool {
+    if s.is_empty() { return false }
+    let hex = if s.starts_with("0x") || s.starts_with("0X") { s[2..].clone() } else { s.clone() }
+    if hex.is_empty() { return false }
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
+    }
+    let c = hex.byte(hex.len() - 1)
+    let v: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 97 && c <= 102 { (c - 97 + 10).to_u64() } else { (c - 65 + 10).to_u64() }
+    (v & 2u64) != 0u64
+}
+
+fn ps_ignored_int(out: str) -> bool {
+    let s = out.trim()
+    if s.is_empty() { return false }
+    if hex_ignores_int(s) { return true }
+    for tok in s.split(",") {
+        let t = tok.trim()
+        if t == "INT" || t == "int" || t == "SIGINT" || t == "sigint" { return true }
+    }
+    false
+}
+
+fn ignored_ps() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !exists("/bin/ps") { return false }
+    let cmd = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "sigignore=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    match out.status {
+        std.sys.Exit.Code { code } => if code != 0 { return false },
+        _ => return false,
+    }
+    ps_ignored_int(out.stdout.clone())
+}
+
+pub fn sigint_ignored() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() {
+        match ignored_proc() { .Some(ignored) => return ignored, .None => return false }
+    }
+    if std.os.macos() { return ignored_ps() }
+    false
+}
+
+/// Whether the watcher descriptor `fd` has a signal waiting, waiting up to `timeout_ns` when asked.
+pub fn ctrl_ready(fd: i32, timeout_ns: Option<u64>) -> bool needs { std.sys.Poll } {
+    if fd < 0 { return false }
+    let p = std.sys.Poll.open() catch { _ => return false }
+    defer std.sys.Poll.close(mut p) ?? ()
+    let reg: bool = try {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !reg { return false }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    let n = std.sys.Poll.wait(mut p, mut evs, timeout_ns) catch { _ => return false }
+    if n == 0 { return false }
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { return true }
+    }
+    false
+}
+
+/// True once Ctrl-C arrived for this run (or was pending when it started); it stays true.
+pub fn Invocation.interrupted(inv: Invocation) -> bool needs { std.sys.Poll } {
+    ctrl_ready(inv.ctrl_fd, .Some(0u64))
+}
+
+fn write_chunk(fd: i32, bytes: [u8]) -> Option<u8> needs { std.sys.Stdio } {
+    let failed: Option<std.sys.IoError> = try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bytes)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+        .None
+    } catch { e => .Some(e) }
+    match failed {
+        .Some(e) => .Some(write_code(e.kind, fd != 1)),
+        .None => .None,
+    }
+}
+
+/// Writes `text` to `fd`, watching Ctrl-C through the run's watcher descriptor. A blocked pipe or terminal does
+/// not hold the signal: the wait watches both descriptors and stops before the next chunk.
+pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+    if text.is_empty() { return .Ok }
+    if ctrl_fd < 0 {
+        return match write_chunk(fd, text) { .Some(code) => .Failed { code }, .None => .Ok }
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+    let p = std.sys.Poll.open() catch { _ => return .Failed { code: 120 } }
+    defer std.sys.Poll.close(mut p) ?? ()
+    let ctrl_ok: bool = try {
+        std.sys.Poll.register(mut p, ctrl_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !ctrl_ok { return write_unpolled(fd, text, ctrl_fd) }
+    let out_ok: bool = try {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { _ => false }
+    let bs: [u8] = text
+    let at: u64 = 0u64
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let step: u64 = 512u64
+    if !out_ok {
+        while at < bs.len {
+            evs.clear()
+            let n = std.sys.Poll.wait(mut p, mut evs, .Some(0u64)) catch { _ => 0u64 }
+            for i in 0..evs.len() {
+                let ev = evs[i]
+                if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { return .Aborted }
+            }
+            let _ = n
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            match write_chunk(fd, bs[at..end]) {
+                .Some(code) => return .Failed { code },
+                .None => { at = end },
+            }
+        }
+        if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+        return .Ok
+    }
+    while at < bs.len {
+        evs.clear()
+        let n = std.sys.Poll.wait(mut p, mut evs, .None) catch { _ => {
+            if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+            return .Failed { code: 120 }
+        } }
+        let _ = n
+        let writable = false
+        let cut = false
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { cut = true }
+            if ev.token.raw == 2u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
+        }
+        if cut { return .Aborted }
+        if writable {
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            match write_chunk(fd, bs[at..end]) {
+                .Some(code) => return .Failed { code },
+                .None => { at = end },
+            }
+        }
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+    .Ok
+}
+
+/// For a descriptor that can't be polled for writing (a regular file or a closed pipe): write small chunks and
+/// check the watcher between them.
+fn write_unpolled(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+    let bs: [u8] = text
+    let at: u64 = 0u64
+    let step: u64 = 512u64
+    while at < bs.len {
+        if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+        let end = if at + step < bs.len { at + step } else { bs.len }
+        match write_chunk(fd, bs[at..end]) {
+            .Some(code) => return .Failed { code },
+            .None => { at = end },
+        }
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
+    .Ok
+}
+
+/// Writes `\nAborted!\n` on stderr like Click and returns its exit status.
+pub fn write_aborted() -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_err_bytes_no_sigpipe("\nAborted!\n") catch { _ => () }
+    1
+}
+
+/// Opens a blocking operation in the run's task scope and cancels its token when Ctrl-C arrives. When the process
+/// started with SIGINT ignored it just runs `f`. A cut leaves `aborted()`.
+pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> Result<T, Fail>) -> Result<T, Fail> needs { std.tasks.Tasks, std.sys.Poll } {
+    if inv.ctrl_fd < 0 {
+        return scope {
+            let tok = std.tasks.scope_token()
+            f(tok)
+        }
+    }
+    if inv.interrupted() { return .Err(aborted()) }
+    let result: Result<T, Fail> = scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            watch_cancel(inv.ctrl_fd, tok)
+        }
+        let outcome = f(tok)
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+        outcome
+    }
+    if inv.interrupted() { return .Err(aborted()) }
+    result
+}
+
+fn watch_cancel(fd: i32, tok: std.tasks.CancelToken) -> () needs { std.tasks.Tasks, std.sys.Poll } {
+    let p = std.sys.Poll.open() catch { _ => return }
+    defer std.sys.Poll.close(mut p) ?? ()
+    let reg: bool = try {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !reg { return }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    while !tok.is_cancelled() {
+        evs.clear()
+        let n = std.sys.Poll.wait(mut p, mut evs, .Some(2_000_000u64)) catch { _ => 0u64 }
+        if n == 0u64 { continue }
+        let hit = false
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { hit = true }
+        }
+        if hit && !tok.is_cancelled() {
+            tok.cancel()
+            return
+        }
+    }
+}
+
+/// Waits for one descriptor to be readable or Ctrl-C to arrive. Returns 0 on timeout/none, 1 for the descriptor,
+/// 2 for Ctrl-C.
+fn wait_read(fd: i32, ctrl_fd: i32, timeout_ns: Option<u64>) -> u8 needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() catch { _ => return 0u8 }
+    defer std.sys.Poll.close(mut p) ?? ()
+    if ctrl_fd >= 0 {
+        let ok: bool = try { std.sys.Poll.register(mut p, ctrl_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+        if !ok { return 0u8 }
+    }
+    let fok: bool = try { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    if !fok { return 0u8 }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let n = std.sys.Poll.wait(mut p, mut evs, timeout_ns) catch { _ => return 0u8 }
+    if n == 0u64 { return 0u8 }
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { return 2u8 }
+        if ev.token.raw == 2u64 && (ev.readable || ev.hangup || ev.error) { return 1u8 }
+    }
+    0u8
+}
+
+/// Reads one line from stdin, without its line ending, stopping on Ctrl-C (fails `Aborted`) and returning None at
+/// EOF. Reads one byte at a time after poll says it is ready, so nothing beyond the line is lost.
+pub fn Invocation.read_line(inv: Invocation) -> Option<str> needs { std.sys.Fs, std.sys.Poll } fails { Fail } {
+    if inv.ctrl_fd >= 0 && inv.interrupted() { fail aborted() }
+    let line = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    let w = std.os.from_raw(0)
+    defer std.os.into_raw(move w)
+    while true {
+        if inv.ctrl_fd >= 0 {
+            if inv.interrupted() { fail aborted() }
+            let got = wait_read(0, inv.ctrl_fd, .None)
+            if got == 2u8 { fail aborted() }
+            if got == 0u8 {
+                // Descriptor not pollable (a regular file): read directly.
+                one.clear()
+                let n = std.sys.Fs.read_some(w, mut one) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
+                if n == 0u64 { break }
+                line.push_bytes(one.view_range(0, n))
+            } else {
+                one.clear()
+                let n = std.sys.Fs.read_some(w, mut one) catch { e => {
+                    if e.kind is .WouldBlock { continue }
+                    fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() })
+                } }
+                if n == 0u64 { break }
+                line.push_bytes(one.view_range(0, n))
+            }
+        } else {
+            one.clear()
+            let n = std.sys.Fs.read_some(w, mut one) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
+            if n == 0u64 { break }
+            line.push_bytes(one.view_range(0, n))
+        }
+        let view = line.view_of()
+        if std.bytes.find_byte(view, 0, line.len(), 10u8) < line.len() { break }
+        if line.len() > (1u64 << 20) { break }
+    }
+    if line.is_empty() { return .None }
+    let raw = std.text.from_utf8_lossy(line.view_of())
+    let s = if raw.ends_with("\n") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    let s = if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+    .Some(s)
+}
+
+/// `kit.read_text(path)` while watching Ctrl-C, including a FIFO with no writer yet.
+pub fn Invocation.read_text(inv: Invocation, path: str) -> str needs { std.sys.Fs, std.sys.Poll } fails { Fail } {
+    if inv.ctrl_fd < 0 { return read_text(path)? }
+    if inv.interrupted() { fail aborted() }
+    let os = std.path.OsPath.from_str(path.clone())
+    let st = std.sys.Fs.stat_follow_os(os) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    if st.kind is .File {
+        let bytes = std.sys.Fs.read(path) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        if inv.interrupted() { fail aborted() }
+        return decode_text(bytes)?
+    }
+    let fd = std.sys.Fs.open(path.clone(), .ReadNonBlock) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let p = std.sys.Poll.open() catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    defer std.sys.Poll.close(mut p) ?? ()
+    let cfd = inv.ctrl_fd
+    let cok: bool = try { std.sys.Poll.register(mut p, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    let fok: bool = try { std.sys.Poll.register_fd(mut p, std.os.Fd.borrow(fd), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    if !cok || !fok { fail os_fail(std.sys.IoError { kind: .Invalid, path: path.clone() }) }
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let saw_readable = false
+    let done = false
+    while !done {
+        if inv.interrupted() { fail aborted() }
+        evs.clear()
+        std.sys.Poll.wait(mut p, mut evs, .None) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        let cut = false
+        let readable = false
+        let hangup = false
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { cut = true }
+            if ev.token.raw == 2u64 {
+                if ev.readable { readable = true }
+                if ev.hangup || ev.error { hangup = true }
+            }
+        }
+        if cut { fail aborted() }
+        if readable { saw_readable = true }
+        if readable || (hangup && saw_readable) {
+            chunk.clear()
+            let read_failed: Option<std.sys.IoError> = try {
+                let n = std.sys.Fs.read_some(fd, mut chunk)?
+                if n > 0u64 {
+                    out.push_bytes(chunk.view_range(0, n))
+                } else if saw_readable {
+                    done = true
+                }
+                .None
+            } catch { e => if e.kind is .WouldBlock { .None } else { .Some(e) } }
+            if read_failed is .Some(e) { fail os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+            if inv.interrupted() { fail aborted() }
+        }
+    }
+    decode_text(out.into_vec())?
+}
