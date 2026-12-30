@@ -52,6 +52,25 @@ pub fn Invocation.interrupted(inv: Invocation) -> bool needs { std.sys.Poll } {
     ctrl_ready(inv.ctrl_fd, .Some(0u64))
 }
 
+/// How many bytes to write before checking Ctrl-C again: a terminal and a pipe only take an atomic write
+/// (512 on a terminal, PIPE_BUF on a pipe, 512 on macOS pipes), so they stay small; a file or a device such
+/// as /dev/null takes a large chunk so a big answer is not written in thousands of tiny syscalls.
+pub fn write_step(fd: i32) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(fd) { return 512u64 }
+    let raw = std.os.from_raw(fd)
+    let st = std.sys.Fs.stat_fd(raw) catch { _ => {
+        let _ = std.os.into_raw(move raw)
+        return 512u64
+    } }
+    let _ = std.os.into_raw(move raw)
+    let kind = st.mode.to_u32() & 0o170000
+    if kind == 0o010000 || kind == 0o140000 {
+        if std.os.macos() { 512u64 } else { 4080u64 }
+    } else {
+        1u64 << 20
+    }
+}
+
 fn write_chunk(fd: i32, bytes: [u8]) -> Option<u8> needs { std.sys.Stdio } {
     let failed: Option<std.sys.IoError> = try {
         if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bytes)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
@@ -65,7 +84,7 @@ fn write_chunk(fd: i32, bytes: [u8]) -> Option<u8> needs { std.sys.Stdio } {
 
 /// Writes `text` to `fd`, watching Ctrl-C through the run's watcher descriptor. A blocked pipe or terminal does
 /// not hold the signal: the wait watches both descriptors and stops before the next chunk.
-pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if text.is_empty() { return .Ok }
     if ctrl_fd < 0 {
         return match write_chunk(fd, text) { .Some(code) => .Failed { code }, .None => .Ok }
@@ -85,7 +104,7 @@ pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sy
     let bs: [u8] = text
     let at: u64 = 0u64
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let step: u64 = 512u64
+    let step: u64 = write_step(fd)
     if !out_ok {
         while at < bs.len {
             evs.clear()
@@ -133,10 +152,10 @@ pub fn write_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sy
 
 /// For a descriptor that can't be polled for writing (a regular file or a closed pipe): write small chunks and
 /// check the watcher between them.
-fn write_unpolled(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+fn write_unpolled(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     let bs: [u8] = text
     let at: u64 = 0u64
-    let step: u64 = 512u64
+    let step: u64 = write_step(fd)
     while at < bs.len {
         if ctrl_ready(ctrl_fd, .Some(0u64)) { return .Aborted }
         let end = if at + step < bs.len { at + step } else { bs.len }

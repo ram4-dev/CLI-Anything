@@ -120,13 +120,13 @@ pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-fn write_echo_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll } {
+fn write_echo_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if text.is_empty() { return .Ok }
     if std.sys.Stdio.is_tty(fd) || !text.contains("\x1b[") { return write_watched(fd, text, ctrl_fd) }
     write_watched(fd, strip_ansi(text), ctrl_fd)
 }
 
-fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     match write_echo_watched(1, e.out, ctrl_fd) {
         .Ok => (),
         .Aborted => return write_aborted(),
@@ -141,7 +141,7 @@ fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sy
     e.code
 }
 
-fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     match o {
         .Done { out, raw, err, code } => {
             match write_echo_watched(1, out, ctrl_fd) {
@@ -166,7 +166,7 @@ fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std
     }
 }
 
-fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll } {
+fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     let (out, err) = error_lines(n, e, js)
     match write_echo_watched(1, out, ctrl_fd) {
         .Ok => (),
