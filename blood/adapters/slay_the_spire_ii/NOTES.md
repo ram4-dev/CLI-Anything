@@ -56,7 +56,8 @@ variables, so the other Python behaviors are copied and listed below.
   - Sending a request body over 1 MB to a server that closes without reading it is an uncaught
     `ConnectionResetError: [Errno 104] Connection reset by peer` or `BrokenPipeError: [Errno 32] Broken pipe`
     traceback in Blood; Python prints `Cannot connect`.
-  Parity case `connection cut phases` pins the exact text on both sides, including the three timeout cases.
+  Parity case `connection cut phases` pins the exact text on both sides for the TLS reset, the large body
+  send, the connect timeout and the TLS handshake timeout; the response timeout is in `timeouts`.
   `--timeout 0` fails as the connection error (non-blocking connect); a negative timeout inside CPython's
   range gives `Error: Timeout value out of range`; NaN gives `Error: Invalid value NaN (not a number)`; values
   too large for CPython's nanosecond timestamp (including ±inf; observed: `9223372036.854774` is accepted,
@@ -145,4 +146,4 @@ path, query, Content-Type and JSON body each command sends (the server echoes th
 and the signal cases were checked against the stand-in only; the URL, header, limit, depth and surrogate
 differences above were probed with ad-hoc local HTTP servers on loopback. `blood/verify.sh slay_the_spire_ii`
 (with `heavy-turn --mem 2G`) ended `ALL GREEN` on the tree of commits `c773d94`, `1866dbe`, `87dffb5`,
-`0c40da7`, `35883c0`, `89e4e84`, `86c817f`, `5391922`, `b78e600`, `f75915d`, `5d3dabd` plus this file.
+`0c40da7`, `35883c0`, `89e4e84`, `86c817f`, `5391922`, `b78e600`, `f75915d`, `5d3dabd`, `895980b` plus this file.
