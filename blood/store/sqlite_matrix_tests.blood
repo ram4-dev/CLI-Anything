@@ -54,8 +54,9 @@ reads = 0
 fails = 0
 positive = 0
 started_written = False
+deadline = time.time() + 120
 while True:
-    if os.path.exists(stop):
+    if os.path.exists(stop) or time.time() >= deadline:
         break
     try:
         c = sqlite3.connect(path, timeout=30)
@@ -85,8 +86,12 @@ def put(name, text):
     tmp = name + ".tmp"
     with open(tmp, "w") as f: f.write(text)
     os.replace(tmp, name)
-while not os.path.exists(locked):
+deadline = time.time() + 30
+while not os.path.exists(locked) and time.time() < deadline:
     time.sleep(0.005)
+if not os.path.exists(locked):
+    put(out, "error timeout waiting for locked")
+    sys.exit(0)
 try:
     c = sqlite3.connect(path, isolation_level=None, timeout=0)
     v = c.execute("SELECT v FROM c WHERE id = 1").fetchone()[0]
