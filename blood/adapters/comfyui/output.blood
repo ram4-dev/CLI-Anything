@@ -105,27 +105,6 @@ fn json_push_bytes(mut out: str, raw: [u8]) {
     out.push("\"")
 }
 
-/// JSON string from a message string that may hold the noncharacter marker for surrogates.
-fn json_push_markers(mut out: str, s: str) {
-    let raw: [u8] = s
-    out.push("\"")
-    let at: u64 = 0
-    while at < raw.len {
-        if marker_at(raw, at) is .Some(pair) {
-            let (b, width) = pair
-            json_surrogate(mut out, b)
-            at += width
-            continue
-        }
-        let n = utf8_len_at(raw, at)
-        if n == 0 { json_surrogate(mut out, raw[at]); at += 1; continue }
-        let c = decode_utf8_at(raw, at, n)
-        json_cp(mut out, c)
-        at += n
-    }
-    out.push("\"")
-}
-
 fn json_newline(mut out: str, depth: u64) {
     out.push("\n")
     out.push(std.text.repeat("  ", depth))
@@ -265,18 +244,6 @@ fn pv_human_bytes(v: PV) -> std.bytes.Bytes {
 
 // ── Plain stdout: a line with a surrogate fails Python's UTF-8 encoding ─────
 
-fn first_bad_byte(line: [u8]) -> Option<(u8, u64)> {
-    let at: u64 = 0
-    let pos: u64 = 0
-    while at < line.len {
-        let n = utf8_len_at(line, at)
-        if n == 0 { return .Some((line[at], pos)) }
-        at += n
-        pos += 1
-    }
-    .None
-}
-
 fn plain_bytes_outcome(raw: std.bytes.Bytes, extra_err: str) -> kit.Outcome {
     let bs = raw.view_of()
     let line_start: u64 = 0
@@ -323,11 +290,11 @@ fn done_render(v: kit.Value, message: str, js: bool) -> kit.Outcome {
     done_render_pv(pv_from_kit(v), bytes_of_str(message), js)
 }
 
-fn json_error_line(message: str, kind: str) -> str {
+fn json_error_line(message: [u8], kind: [u8]) -> str {
     let out = "{\"error\": "
-    json_push_markers(mut out, message)
+    json_push_bytes(mut out, message)
     out.push(", \"type\": ")
-    json_push_markers(mut out, kind)
+    json_push_bytes(mut out, kind)
     out.push("}\n")
     out
 }

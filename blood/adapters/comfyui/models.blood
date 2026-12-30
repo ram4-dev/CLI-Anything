@@ -27,33 +27,39 @@ fn parse_model_list(result: kit.Value, node: str, field: str, label: str) -> kit
     }
 }
 
-fn list_checkpoints(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_checkpoints(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
     parse_model_list(api_get(base, "/object_info/CheckpointLoaderSimple")?, "CheckpointLoaderSimple", "ckpt_name", "checkpoint")?
 }
 
-fn list_loras(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_loras(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
     parse_model_list(api_get(base, "/object_info/LoraLoader")?, "LoraLoader", "lora_name", "LoRA")?
 }
 
-fn list_vaes(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_vaes(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
     parse_model_list(api_get(base, "/object_info/VAELoader")?, "VAELoader", "vae_name", "VAE")?
 }
 
-fn list_controlnets(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_controlnets(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
     parse_model_list(api_get(base, "/object_info/ControlNetLoader")?, "ControlNetLoader", "control_net_name", "ControlNet")?
 }
 
-fn get_node_info(base: str, node_raw: Vec<u8>) -> PV needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    let node_class = raw_display(node_raw.view_of())
-    let shown = "/object_info/$node_class"
+fn get_node_info(base: Text, node_class: Text) -> PV needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let shown = text_wrap("/object_info/", node_class.clone(), "")
     let result = api_get_shown(base, "/object_info/${path_segment(node_class.clone())}", shown)?
-    if !kit.contains(result, node_class.clone())? {
-        fail kit.runtime_error("Node class '$node_class' not found. Check spelling or use 'models list-nodes' to see all classes.")
+    let key_opt = text_some_str(node_class.clone())
+    let key: str = match key_opt {
+        .Some(s) => s,
+        .None => {
+            fail raw_runtime(text_wrap("Node class '", node_class.clone(), "' not found. Check spelling or use 'models list-nodes' to see all classes."))
+        },
     }
-    let node = kit.member(result, node_class.clone())?
+    if !kit.contains(result, key.clone())? {
+        fail raw_runtime(text_wrap("Node class '", node_class.clone(), "' not found. Check spelling or use 'models list-nodes' to see all classes."))
+    }
+    let node = kit.member(result, key.clone())?
     pv_dict([
-        ("class_type", pv_raw(node_raw.view_of())),
-        ("display_name", pv_from_kit(dict_get(node.clone(), "display_name", kit.text(node_class.clone()))?)),
+        ("class_type", pv_raw(node_class.bytes.view_of())),
+        ("display_name", pv_from_kit(dict_get(node.clone(), "display_name", kit.text(key.clone()))?)),
         ("description", pv_from_kit(dict_get(node.clone(), "description", kit.text(""))?)),
         ("category", pv_from_kit(dict_get(node.clone(), "category", kit.text(""))?)),
         ("input", pv_from_kit(dict_get(node.clone(), "input", kit.dict([]))?)),
@@ -62,7 +68,7 @@ fn get_node_info(base: str, node_raw: Vec<u8>) -> PV needs { http.Client, std.sy
     ])
 }
 
-fn list_all_node_classes(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_all_node_classes(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
     let result = api_get(base, "/object_info")?
     if !(result is .Dict(_)) { fail kit.no_attribute(result, "keys") }
     let names: Vec<str> = []

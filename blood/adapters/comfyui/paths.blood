@@ -19,6 +19,58 @@ fn valid_str(bs: [u8]) -> str {
     }
 }
 
+// ── Text as bytes (Python str under surrogateescape) ─────────────────────────
+// Argument and path text may not be UTF-8; these helpers keep its bytes and never put a marker inside a string.
+// Valid UTF-8 (a server reply, a workflow or a valid argument) stays as its bytes and is never scanned.
+struct Text { bytes: Vec<u8> }
+
+fn text_of(raw: [u8]) -> Text { Text { bytes: raw.to_vec() } }
+fn text_of_str(s: str) -> Text { Text { bytes: bytes_of_str(s) } }
+
+fn text_push_lit(mut t: Text, s: str) {
+    t.bytes.push_bytes(bytes_of_str(s).view_of())
+}
+
+fn text_push(mut t: Text, o: Text) {
+    t.bytes.push_bytes(o.bytes.view_of())
+}
+
+fn text_wrap(a: str, t: Text, b: str) -> Text {
+    let o = text_of_str(a)
+    o.bytes.push_bytes(t.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(b).view_of())
+    o
+}
+
+fn text_wrap2(a: str, t: Text, b: str, u: Text, c: str) -> Text {
+    let o = text_of_str(a)
+    o.bytes.push_bytes(t.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(b).view_of())
+    o.bytes.push_bytes(u.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(c).view_of())
+    o
+}
+
+fn text_wrap3(a: str, t: Text, b: str, u: Text, c: str, w: Text, d: str) -> Text {
+    let o = text_of_str(a)
+    o.bytes.push_bytes(t.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(b).view_of())
+    o.bytes.push_bytes(u.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(c).view_of())
+    o.bytes.push_bytes(w.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(d).view_of())
+    o
+}
+
+fn text_some_str(t: Text) -> Option<str> { str_of_bytes(t.bytes.view_of()) }
+
+/// A failure whose message carries raw argument or path bytes.
+struct RawFail { kind: str, message: Text }
+
+fn raw_fail(kind: str, message: Text) -> RawFail { RawFail { kind: kind.clone(), message: message.clone() } }
+fn raw_runtime(message: Text) -> RawFail { RawFail { kind: "RuntimeError".clone(), message: message.clone() } }
+fn raw_value(message: Text) -> RawFail { RawFail { kind: "ValueError".clone(), message: message.clone() } }
+
 fn raw_eq_lit(raw: [u8], s: str) -> bool {
     let lit = bytes_of_str(s)
     if raw.len != lit.len() { return false }
@@ -372,39 +424,9 @@ fn raw_or(args: Vec<(str, Vec<u8>)>, name: str, lossy: str) -> Vec<u8> fails { k
     }
 }
 
-// ── Raw text in Python's surrogateescape, for messages, URLs and errors ─────
-// Blood's str cannot hold a lone surrogate. Error messages and URLs built from raw arguments keep one noncharacter
-// U+10FFFD followed by two hex digits for an invalid byte; paths never use it: they stay bytes in OsPath.
-// Text from the server is always text and is never scanned for this.
+// ── Raw text rendering, for URLs and errors ────────────────────────────────
 
-fn is_hex_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
-fn hex_value(b: u8) -> u8 { if b <= '9' { b - '0' } else { b - 'a' + 10u8 } }
 fn hex_low(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
-
-fn marker_byte(b: u8) -> str {
-    let s = ""
-    std.text.push_scalar(mut s, 0x10FFFDu32)
-    s.push_byte(hex_low(b >> 4u8))
-    s.push_byte(hex_low(b & 15u8))
-    s
-}
-
-fn marker_at(bs: [u8], at: u64) -> Option<(u8, u64)> {
-    if at + 6u64 <= bs.len && bs[at] == 0xF4u8 && bs[at + 1u64] == 0x8Fu8 && bs[at + 2u64] == 0xBFu8 && bs[at + 3u64] == 0xBDu8 && is_hex_digit(bs[at + 4u64]) && is_hex_digit(bs[at + 5u64]) {
-        return .Some((hex_value(bs[at + 4u64]) * 16u8 + hex_value(bs[at + 5u64]), 6u64))
-    }
-    .None
-}
-
-fn has_marker(s: str) -> bool {
-    let bs: [u8] = s
-    let at: u64 = 0
-    while at < bs.len {
-        if marker_at(bs, at) is .Some(_) { return true }
-        at += 1
-    }
-    false
-}
 
 fn utf8_len_at(raw: [u8], at: u64) -> u64 {
     if at >= raw.len { return 0 }
@@ -428,54 +450,50 @@ fn decode_utf8_at(raw: [u8], at: u64, n: u64) -> u32 {
     ((raw[at] & 7u8).to_u32() << 18u32) | ((raw[at + 1u64] & 63u8).to_u32() << 12u32) | ((raw[at + 2u64] & 63u8).to_u32() << 6u32) | (raw[at + 3u64] & 63u8).to_u32()
 }
 
-/// Raw argument bytes as Python's surrogateescape string, with the noncharacter marker for invalid bytes.
-fn raw_display(raw: [u8]) -> str {
-    let whole = str_of_bytes(raw)
-    if whole is .Some(s) { return s.clone() }
+/// The first invalid byte of raw bytes and its character position, as Python's UnicodeEncodeError reports it.
+fn first_bad_byte(line: [u8]) -> Option<(u8, u64)> {
+    let at: u64 = 0
+    let pos: u64 = 0
+    while at < line.len {
+        let n = utf8_len_at(line, at)
+        if n == 0 { return .Some((line[at], pos)) }
+        at += n
+        pos += 1
+    }
+    .None
+}
+
+/// Error text on stderr: invalid bytes become Python's backslash escape \udcXX; valid UTF-8 passes through.
+fn plain_err_bytes(raw: [u8]) -> str {
     let out = ""
     let at: u64 = 0
     while at < raw.len {
         let n = utf8_len_at(raw, at)
-        if n > 1u64 {
-            let piece = str_of_bytes(raw[at..at + n])
-            if piece is .Some(t) { out.push(t); at += n; continue }
-        } else if n == 1u64 {
-            out.push_byte(raw[at])
+        if n == 0 {
+            out.push("\\udc")
+            out.push_byte(hex_low(raw[at] >> 4u8))
+            out.push_byte(hex_low(raw[at] & 15u8))
             at += 1
             continue
         }
-        out.push(marker_byte(raw[at]))
-        at += 1
+        let piece = str_of_bytes(raw[at..at + n])
+        if piece is .Some(t) { out.push(t) }
+        at += n
     }
     out
 }
 
-/// The first invalid byte of raw bytes as Python's UnicodeEncodeError.
-fn encode_error_raw(raw: [u8]) -> kit.Fail {
-    let s = raw_display(raw)
-    encode_error(s)
-}
-
-fn encode_error(s: str) -> kit.Fail {
-    let bs: [u8] = s
-    let pos: u64 = 0
-    let at: u64 = 0
+/// Raw argument text as Python's UnicodeEncodeError when it is not UTF-8.
+fn encode_error_bytes(raw: [u8]) -> kit.Fail {
     let bad: u8 = 0
-    while at < bs.len {
-        if marker_at(bs, at) is .Some(pair) {
-            let (b, _) = pair
-            bad = b
-            break
-        }
-        let n = utf8_len_at(bs, at)
-        if n == 0 { at += 1; pos += 1; continue }
-        at += n
-        pos += 1
+    let pos: u64 = 0
+    let found = first_bad_byte(raw)
+    if found is .Some(pair) {
+        let (b, p) = pair
+        bad = b
+        pos = p
     }
-    let ch = "\\udc"
-    ch.push_byte(hex_low(bad >> 4u8))
-    ch.push_byte(hex_low(bad & 15u8))
-    kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $pos: surrogates not allowed" }
+    encode_error_at(bad, pos)
 }
 
 fn encode_error_at(bad: u8, pos: u64) -> kit.Fail {
@@ -485,51 +503,30 @@ fn encode_error_at(bad: u8, pos: u64) -> kit.Fail {
     kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $pos: surrogates not allowed" }
 }
 
-fn convert_plain_err(s: str) -> str {
-    let bs: [u8] = s
-    let out = ""
-    let at: u64 = 0
-    while at < bs.len {
-        if marker_at(bs, at) is .Some(pair) {
-            let (b, width) = pair
-            out.push("\\udc")
-            out.push_byte(hex_low(b >> 4u8))
-            out.push_byte(hex_low(b & 15u8))
-            at += width
-            continue
-        }
-        let n = utf8_len_at(bs, at)
-        if n == 0 { out.push_byte(bs[at]); at += 1; continue }
-        out.push(s[at..at + n].clone())
-        at += n
-    }
-    out
-}
-
 fn pct_byte(mut out: str, b: u8) {
     out.push_byte('%')
     out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
     out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
 }
 
-/// A URL as requests sends it: a surrogate goes out as its WTF-8 bytes, percent-encoded.
-fn request_text(s: str) -> str {
-    let bs: [u8] = s
+/// A URL as requests sends it: valid UTF-8 stays text, an invalid byte goes out as its WTF-8 bytes, percent-encoded.
+fn url_text(t: Text) -> str {
+    let bs = t.bytes.view_of()
     let out = ""
     let at: u64 = 0
     while at < bs.len {
-        if marker_at(bs, at) is .Some(pair) {
-            let (b, width) = pair
+        let n = utf8_len_at(bs, at)
+        if n == 0 {
+            let b = bs[at]
             let code = 0xDC00u32 + b.to_u32()
             pct_byte(mut out, (0xE0u32 | (code >> 12u32)).to_u8())
             pct_byte(mut out, (0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
             pct_byte(mut out, (0x80u32 | (code & 0x3Fu32)).to_u8())
-            at += width
+            at += 1
             continue
         }
-        let n = utf8_len_at(bs, at)
-        if n == 0 { at += 1; out.push_byte(bs[at - 1u64]); continue }
-        out.push(s[at..at + n].clone())
+        let piece = str_of_bytes(bs[at..at + n])
+        if piece is .Some(x) { out.push(x) }
         at += n
     }
     out

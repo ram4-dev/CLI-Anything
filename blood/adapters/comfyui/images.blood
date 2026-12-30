@@ -13,32 +13,36 @@ fn write_bytes_file(path: std.path.OsPath, data: Vec<u8>, overwrite: bool) needs
     std.sys.Fs.close_quiet(move fd)
 }
 
-fn list_output_images(base: str, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn list_output_images(base: Text, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, RawFail } {
     let history = get_prompt_history(base, prompt_raw.clone())?
     let outputs = dict_get(history, "outputs", kit.list([]))?
     if !outputs.truthy() {
         let status = dict_get(history, "status", kit.text("unknown"))?
         let completed = dict_get(history, "completed", kit.boolean(false))?
         if !completed.truthy() {
-            let prompt_id = raw_display(prompt_raw.view_of())
-            fail kit.runtime_error("Prompt $prompt_id has not completed yet (status: ${kit.show(status)}). Wait for generation to finish before listing images.")
+            let m = text_wrap("Prompt ", text_of(prompt_raw.clone()), " has not completed yet (status: ")
+            text_push_lit(mut m, kit.show(status))
+            text_push_lit(mut m, "). Wait for generation to finish before listing images.")
+            fail raw_runtime(m)
         }
         return kit.list([])
     }
     outputs
 }
 
-fn download_image(base: str, filename_raw: Vec<u8>, output_raw: Vec<u8>, subfolder_raw: Vec<u8>, image_type: kit.Value, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    let dest = py_path(output_raw.view_of())
-    let shown = raw_display(output_raw.view_of())
+fn download_image(base: Text, filename_raw: Text, output_raw: Text, subfolder_raw: Text, image_type: kit.Value, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, RawFail } {
+    let dest = py_path(output_raw.bytes.view_of())
     if path_exists(dest) && !overwrite {
-        fail kit.runtime_error("Output file already exists: $shown. Use overwrite=True to replace it.")
+        fail raw_runtime(text_wrap("Output file already exists: ", output_raw.clone(), ". Use overwrite=True to replace it."))
     }
-    let filename_text = raw_display(filename_raw.view_of())
-    if has_marker(filename_text.clone()) { fail encode_error(filename_text) }
-    let subfolder_text = raw_display(subfolder_raw.view_of())
-    if has_marker(subfolder_text.clone()) { fail encode_error(subfolder_text) }
-    let filename = filename_text
+    let filename = match text_some_str(filename_raw.clone()) {
+        .Some(s) => s,
+        .None => fail encode_error_bytes(filename_raw.bytes.view_of()),
+    }
+    let subfolder_text = match text_some_str(subfolder_raw.clone()) {
+        .Some(s) => s,
+        .None => fail encode_error_bytes(subfolder_raw.bytes.view_of()),
+    }
     let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
     if !subfolder_text.is_empty() { params.set("subfolder", kit.text(subfolder_text)) }
     let image_bytes = api_get_raw(base, "/view", params)?
@@ -390,11 +394,10 @@ fn leaf_exists(fd: i32, leaf: [u8]) -> bool needs { std.os.Libc } {
     st is .Ok(_)
 }
 
-fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8>, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, std.os.Libc } fails { kit.Fail } {
+fn download_prompt_images(base: Text, prompt_raw: Vec<u8>, output_dir: Text, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, RawFail } {
     let images = list_output_images(base, prompt_raw.clone())?
     if !images.truthy() {
-        let prompt_id = raw_display(prompt_raw.view_of())
-        fail kit.runtime_error("No output images found for prompt: $prompt_id")
+        fail raw_runtime(text_wrap("No output images found for prompt: ", text_of(prompt_raw.clone()), ""))
     }
     for img in kit.each(images.clone())? {
         let name_val = kit.member(img, "filename")?
@@ -404,11 +407,11 @@ fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8
             fail kit.runtime_error("Refusing image filename outside the output directory: $name")
         }
     }
-    let out_dir = py_path(output_dir_raw.view_of())
+    let out_dir = py_path(output_dir.bytes.view_of())
     path_make_dirs(out_dir)?
     let root_fd = match open_at_raw(std.os.AT_FDCWD, out_dir.view_of(), o_search_flag() | std.os.o_directory(), 0u32) {
         .Ok(v) => v,
-        .Err(e) => fail os_fail_code(e.code, output_dir_raw.view_of()),
+        .Err(e) => fail os_fail_code(e.code, output_dir.bytes.view_of()),
     }
     defer close_raw(root_fd)
     let root_real = root_real_path(out_dir, root_fd)
@@ -452,8 +455,7 @@ fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8
         if !is_dot && !safe_component(leaf.view_of()) { fail refusal_outside(filename) }
         if is_dot {
             if !overwrite {
-                let shown = raw_display(dest_raw.view_of())
-                fail kit.runtime_error("Output file already exists: $shown. Use overwrite=True to replace it.")
+                fail raw_runtime(text_wrap("Output file already exists: ", text_of(dest_raw.view_of()), ". Use overwrite=True to replace it."))
             }
         } else {
             let found = walk_dir(root_fd, parent_parts.clone(), false, root_real.clone(), dest_raw.view_of(), filename)?
@@ -461,8 +463,7 @@ fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8
                 let present = leaf_exists(w.fd, leaf.view_of())
                 close_walk(w)
                 if present && !overwrite {
-                    let shown = raw_display(dest_raw.view_of())
-                    fail kit.runtime_error("Output file already exists: $shown. Use overwrite=True to replace it.")
+                    fail raw_runtime(text_wrap("Output file already exists: ", text_of(dest_raw.view_of()), ". Use overwrite=True to replace it."))
                 }
             }
         }

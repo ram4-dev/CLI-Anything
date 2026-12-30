@@ -35,26 +35,27 @@ fn lower_ascii(raw: [u8]) -> Vec<u8> {
     out
 }
 
-fn load_workflow(path_raw: [u8]) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
-    let shown = raw_display(path_raw)
-    let path = py_path(path_raw)
-    if !path_exists(path) { fail kit.runtime_error("Workflow file not found: $shown") }
-    if !raw_eq_lit(lower_ascii(suffix_raw(path_raw)).view_of(), ".json") {
-        fail kit.runtime_error("Workflow file must be a .json file, got: $shown")
+fn load_workflow(path: Text) -> kit.Value needs { std.sys.Fs } fails { kit.Fail, RawFail } {
+    let raw = path.bytes.view_of()
+    let p = py_path(raw)
+    if !path_exists(p) { fail raw_runtime(text_wrap("Workflow file not found: ", path.clone(), "")) }
+    if !raw_eq_lit(lower_ascii(suffix_raw(raw)).view_of(), ".json") {
+        fail raw_runtime(text_wrap("Workflow file must be a .json file, got: ", path.clone(), ""))
     }
-    let text = path_read_text(path)?
-    let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $shown: $message") }
+    let text = path_read_text(p)?
+    let data = kit.loads(text) catch {
+        kit.BadJson { message } => fail raw_runtime(text_wrap2("Invalid JSON in workflow file ", path.clone(), ": ", text_of_str(message.clone()), "")),
+    }
     if !(data is .Dict(_)) {
         fail kit.runtime_error("Workflow file must contain a JSON object (node graph), got: ${kit.type_name(data)}")
     }
     data
 }
 
-fn list_workflows(directory_raw: [u8]) -> Vec<WfEntry> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail } {
-    let shown = raw_display(directory_raw)
-    let dir = py_path(directory_raw)
-    if !path_exists(dir) { fail kit.runtime_error("Workflow directory not found: $shown") }
-    if !path_is_dir(dir) { fail kit.runtime_error("Not a directory: $shown") }
+fn list_workflows(directory: Text) -> Vec<WfEntry> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail, RawFail } {
+    let dir = py_path(directory.bytes.view_of())
+    if !path_exists(dir) { fail raw_runtime(text_wrap("Workflow directory not found: ", directory.clone(), "")) }
+    if !path_is_dir(dir) { fail raw_runtime(text_wrap("Not a directory: ", directory.clone(), "")) }
     let entries = path_list(dir)?
     let names: Vec<Vec<u8>> = []
     for entry in entries {

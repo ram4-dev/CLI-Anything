@@ -185,6 +185,100 @@ srv.shutdown()
 Path(result).write_text(json.dumps({"runs": 40, "escaped": escaped, "ok": ok, "failed": failed}, indent=1))
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+NONCHAR = r"""import json, os, subprocess, sys, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+run, result = sys.argv[1], sys.argv[2]
+MARK = "N\U0010FFFD41"
+MARK2 = "s-N\U0010FFFDff"
+NULS = "Z\u000041"
+IMG = b"IMG"
+hits = []
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def reply(self, code, body, kind="application/json; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        raw = self.path
+        path, _, query = raw.partition("?")
+        if path.startswith("/object_info/"):
+            node = urllib.parse.unquote(path[len("/object_info/"):])
+            hits.append(["object_info", path])
+            self.reply(200, json.dumps({node: {"display_name": raw, "description": "D", "category": "", "input": {}, "output": [], "output_name": []}}).encode())
+            return
+        if path.startswith("/history/"):
+            pid = urllib.parse.unquote(path[len("/history/"):])
+            hits.append(["history", path])
+            if pid == "subnul":
+                img = {"filename": "ok.png", "subfolder": NULS, "type": "output"}
+            else:
+                img = {"filename": MARK + ".png", "subfolder": NULS, "type": "output"}
+            self.reply(200, json.dumps({pid: {"outputs": {"1": {"images": [img]}}, "status": {"status_str": "st " + MARK + " " + NULS, "completed": True}}}).encode())
+            return
+        if path.startswith("/e500/"):
+            self.reply(500, ("boom " + MARK + " " + NULS).encode(), "text/plain; charset=utf-8")
+            return
+        if path.startswith("/pre"):
+            hits.append(["url", raw])
+            self.reply(200, json.dumps({"path": raw}).encode())
+            return
+        if path == "/view":
+            hits.append(["view", query])
+            self.reply(200, IMG, "application/octet-stream")
+            return
+        hits.append(["get", raw])
+        self.reply(200, json.dumps({"path": raw}).encode())
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(n) if n else b""
+        hits.append(["post", self.path, body.hex()])
+        if b"REJECT" in body:
+            self.reply(200, json.dumps({"error": {"message": "rejected " + MARK + " " + NULS}}).encode())
+        else:
+            self.reply(200, json.dumps({"prompt_id": "pid", "number": 1, "node_errors": {}}).encode())
+    def do_DELETE(self):
+        self.reply(200, json.dumps({"ok": True}).encode())
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_address[1]}"
+WF = json.dumps({"1": {"class_type": MARK, "inputs": {"t": NULS}}})
+open("wf-MARK.json", "w", encoding="utf-8").write(WF)
+open("wf-reject.json", "w", encoding="utf-8").write(json.dumps({"1": {"class_type": "REJECT", "inputs": {}}}))
+open("wf-" + MARK + ".json", "w", encoding="utf-8").write(WF)
+os.makedirs("d-" + MARK, exist_ok=True)
+open("d-" + MARK + "/x-" + MARK + ".json", "w", encoding="utf-8").write(WF)
+open("old-" + MARK + ".png", "wb").write(b"old")
+results = []
+def run_cmd(args, base_url=base):
+    p = subprocess.run([run, "--url", base_url, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=10)
+    results.append({"args": args, "rc": p.returncode, "out": p.stdout.decode("utf-8", "surrogateescape"), "err": p.stderr.decode("utf-8", "surrogateescape")})
+for extra in ([], ["--json"]):
+    run_cmd(extra + ["models", "node-info", MARK])
+    run_cmd(extra + ["images", "list", "--prompt-id", MARK])
+    run_cmd(extra + ["queue", "prompt", "-w", "wf.json", "--client-id", MARK])
+    run_cmd(extra + ["queue", "prompt", "-w", "wf-reject.json", "--client-id", "x"])
+    run_cmd(extra + ["images", "download", "--filename", MARK + ".png", "--output", "out-" + MARK + ".png", "--subfolder", MARK2, "--overwrite"])
+    run_cmd(extra + ["images", "download", "--filename", "ok.png", "--output", "old-" + MARK + ".png"])
+    run_cmd(extra + ["images", "download-all", "--prompt-id", "subnul", "--output-dir", "d-out-" + MARK, "--overwrite"])
+    run_cmd(extra + ["workflow", "load", "wf-" + MARK + ".json"])
+    run_cmd(extra + ["workflow", "validate", "wf-" + MARK + ".json"])
+    run_cmd(extra + ["workflow", "list", "d-" + MARK])
+    run_cmd(extra + ["system", "stats"], base + "/e500")
+    run_cmd(extra + ["system", "stats"], base + "/pre" + MARK)
+files = []
+for root, dirs, names in os.walk("."):
+    for n in sorted(names):
+        rel = os.path.join(root, n)
+        if rel == "./nonchar.json" or rel.endswith("nonchar.py"): continue
+        files.append(rel)
+srv.shutdown()
+open(result, "w", encoding="utf-8").write(json.dumps({"results": results, "hits": hits, "files": sorted(files)}, ensure_ascii=True, indent=1))
+"""
+
 FULLERR = r"""import json, subprocess, sys
 run, base, result = sys.argv[1], sys.argv[2], sys.argv[3]
 with open("/dev/full", "wb") as full:
@@ -826,6 +920,10 @@ CASES = [
         ("sh", "mkdir -p real && ln -s real \"$(printf 'dir-\\376')\""),
         ["--url", BASE, "images", "download-all", "--prompt-id", "ok", "--output-dir", "dir-\udcfe", "--overwrite"],
         ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nested", "--output-dir", "dir-\udcfe", "--overwrite"],
+    ]),
+    ("noncharacter and NUL texts through every place", [
+        ("write", "nonchar.py", NONCHAR),
+        ("sh", f'"{sys.executable}" nonchar.py "{RUN}" nonchar.json'),
     ]),
     ("download-all ancestor swapped during /view", [
         ("write", "racedir.py", RACEDIR),

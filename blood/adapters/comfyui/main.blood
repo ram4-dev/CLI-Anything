@@ -160,16 +160,16 @@ fn msg3(a: str, raw: [u8], b: str) -> Vec<u8> {
     out
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit, RawFail } {
     inv.ready() catch { e => fail e }
     let rawmap = scan_raw_args()
     let base_raw = raw_or(rawmap.clone(), "url", inv.root.at("url").as_text())?
-    let base = raw_display(base_raw.view_of())
+    let base = text_of(base_raw.view_of())
     match inv.path {
         "" => fail kit.no_repl(inv.prog),
         "workflow list" => {
             let directory_raw = raw_or(rawmap.clone(), "directory", inv.text("directory"))?
-            let entries = list_workflows(directory_raw.view_of())?
+            let entries = list_workflows(text_of(directory_raw.view_of()))?
             let items: Vec<PV> = []
             for e in entries {
                 items.push(pv_dict([
@@ -183,12 +183,12 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         },
         "workflow load" => {
             let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
-            let wf = load_workflow(path_raw.view_of())?
+            let wf = load_workflow(text_of(path_raw.view_of()))?
             done_render_pv(pv_from_kit(wf), msg3("Workflow: ", path_raw.view_of(), ""), js)
         },
         "workflow validate" => {
             let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
-            let wf = load_workflow(path_raw.view_of())?
+            let wf = load_workflow(text_of(path_raw.view_of()))?
             let result = validate_workflow(wf)?
             let out_extra = ""
             let err_extra = ""
@@ -200,9 +200,9 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         },
         "queue prompt" => {
             let workflow_raw = raw_or(rawmap.clone(), "workflow", inv.text("workflow"))?
-            let wf = load_workflow(workflow_raw.view_of())?
-            let client_raw: Option<Vec<u8>> = match inv.opt_text("client_id") {
-                .Some(v) => .Some(raw_or(rawmap.clone(), "client_id", v)?),
+            let wf = load_workflow(text_of(workflow_raw.view_of()))?
+            let client_raw: Option<Text> = match inv.opt_text("client_id") {
+                .Some(v) => .Some(text_of(raw_or(rawmap.clone(), "client_id", v)?.view_of())),
                 .None => .None,
             }
             let result = queue_prompt(base, wf, client_raw)?
@@ -220,7 +220,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
                     .Bad { fail } => fail fail,
                     .WriteFailed { kind } => {
                         if js {
-                            let out = json_error_line(io_text(kind.clone()), io_class(kind.clone()))
+                            let out = json_error_line(bytes_of_str(io_text(kind.clone())).view_of(), bytes_of_str(io_class(kind.clone())).view_of())
                             return kit.Outcome.Done { out: out, code: 120 }
                         }
                         return kit.Outcome.Done { err: "Error: ${io_text(kind)}\n", code: 120 }
@@ -259,7 +259,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         },
         "models node-info" => {
             let node_raw = raw_or(rawmap.clone(), "node_class", inv.text("node_class"))?
-            let result = get_node_info(base, node_raw)?
+            let result = get_node_info(base, text_of(node_raw.view_of()))?
             let empty: Vec<u8> = []
             done_render_pv(result, empty, js)
         },
@@ -277,13 +277,13 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let output_raw = raw_or(rawmap.clone(), "output_path", inv.text("output_path"))?
             let filename_raw = raw_or(rawmap.clone(), "filename", inv.text("filename"))?
             let subfolder_raw = raw_or(rawmap.clone(), "subfolder", inv.text("subfolder"))?
-            let result = download_image(base, filename_raw, output_raw.clone(), subfolder_raw, kit.text(inv.text("image_type")), inv.flag("overwrite"))?
+            let result = download_image(base, text_of(filename_raw.view_of()), text_of(output_raw.view_of()), text_of(subfolder_raw.view_of()), kit.text(inv.text("image_type")), inv.flag("overwrite"))?
             done_render_pv(result, msg3("Downloaded: ", output_raw.view_of(), ""), js)
         },
         "images download-all" => {
             let output_dir_raw = raw_or(rawmap.clone(), "output_dir", inv.text("output_dir"))?
             let prompt_raw = raw_or(rawmap.clone(), "prompt_id", inv.text("prompt_id"))?
-            let result = download_prompt_images(base, prompt_raw, output_dir_raw.clone(), inv.flag("overwrite"))?
+            let result = download_prompt_images(base, prompt_raw, text_of(output_dir_raw.view_of()), inv.flag("overwrite"))?
             let count = pv_list_len(result.clone())
             let prefix = "Downloaded $count image(s) to "
             done_render_pv(result, msg3(prefix, output_dir_raw.view_of(), ""), js)
@@ -415,15 +415,23 @@ fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.
 
 /// The error envelope of handle_error: plain Error: on stderr (a closed pipe exits 1, a full disk 120),
 /// and with --json the two-key object on stdout.
-fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+fn report_fail_bytes(kind: str, message: [u8], js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     if js {
-        let line = json_error_line(e.message.clone(), e.kind.clone())
+        let line = json_error_line(message, bytes_of_str(kind.clone()).view_of())
         try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, false) } }
         return kit.Outcome.Done { code: 1 }
     }
-    let line = "Error: ${convert_plain_err(e.message)}\n"
+    let line = "Error: ${plain_err_bytes(message)}\n"
     try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: if kind is .BrokenPipe { 1u8 } else { 120u8 } } }
     kit.Outcome.Done { code: 1 }
+}
+
+fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    report_fail_bytes(e.kind.clone(), bytes_of_str(e.message.clone()).view_of(), js)
+}
+
+fn report_raw_fail(e: RawFail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    report_fail_bytes(e.kind.clone(), e.message.bytes.view_of(), js)
 }
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
@@ -436,6 +444,13 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
                 .Ok(kit.Outcome.Done { err: "\nAborted!\n".clone(), code: 1 })
             } else {
                 .Ok(report_fail(kit.Fail { kind, message }, js))
+            }
+        },
+        RawFail { kind, message } => {
+            if kind == "Aborted" {
+                .Ok(kit.Outcome.Done { err: "\nAborted!\n".clone(), code: 1 })
+            } else {
+                .Ok(report_raw_fail(RawFail { kind, message }, js))
             }
         },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
