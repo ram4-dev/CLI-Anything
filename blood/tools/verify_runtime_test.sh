@@ -120,8 +120,14 @@ esac
 EOF
 chmod +x "$blood/tools/py.sh"
 for name in zzhang zzok zzio zzold zztail blender; do
-  mkdir -p "$blood/adapters/$name"
-  printf 'spec\n' > "$blood/adapters/$name/spec.blood"
+  mkdir -p "$blood/adapters/$name" "$repo/$name/agent-harness"
+  cat > "$repo/$name/agent-harness/setup.py" <<PY
+from setuptools import setup
+setup(name="cli-anything-$name", version="0.1.0",
+      entry_points={"console_scripts": ["cli-anything-$name=cli_anything.x.x_cli:main"]})
+PY
+  printf 'namespace %s\n\npub const SPEC: str = r####"{\"prog\":\"cli-anything-%s\",\"nodes\":[]}"####\n' "$name" "$name" \
+    > "$blood/adapters/$name/spec.blood"
   printf '# %s\n' "$name" > "$blood/adapters/$name/NOTES.md"
 done
 : > "$blood/workspace.blood"; : > "$blood/package.lock"
