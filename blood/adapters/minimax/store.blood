@@ -1,0 +1,61 @@
+/// Session and config files, with Python's error handling and paths.
+namespace minimax
+
+fn home_dir() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    let end = h.len()
+    while end > 1 && h.byte(end - 1) == '/' { end -= 1 }
+    h[0..end].clone()
+}
+
+fn config_dir() -> str needs { std.sys.Env } { "${home_dir()}/.config/cli-anything-minimax" }
+fn config_path() -> str needs { std.sys.Env } { "${config_dir()}/config.json" }
+fn session_path() -> str needs { std.sys.Env } { "${home_dir()}/.cli-anything-minimax/session.json" }
+
+fn empty_session() -> kit.Value {
+    kit.dict([("messages", kit.list([])), ("history", kit.list([]))])
+}
+
+/// ChatSession.__init__: a missing, unreadable or broken session file is an empty one, but invalid UTF-8 is an error
+/// the harness reports.
+fn load_session() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()
+    if !kit.exists(path) { return empty_session() }
+    let text = kit.read_text(path) catch { f => { if f.kind == "UnicodeDecodeError" { fail f }; return empty_session() } }
+    let data = kit.loads(text) catch { kit.BadJson { .. } => return empty_session() }
+    let messages = kit.get(data, "messages", kit.list([]))?
+    let history = kit.get(data, "history", kit.list([]))?
+    kit.dict([("messages", messages), ("history", history)])
+}
+
+/// _locked_save_json: the JSON body with no trailing newline, saved whole.
+fn save_session(messages: kit.Value, history: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let data = kit.dict([("messages", messages.clone()), ("history", history.clone())])
+    let body = kit.dumps(data, .{ indent: 2 })
+    kit.save_project(session_path(), body) catch { e => fail kit.os_fail(e) }
+}
+
+/// `self.messages.append(item)`: fails with Python's AttributeError on a value that has no append.
+fn session_append(mut messages: kit.Value, move item: kit.Value) fails { kit.Fail } {
+    if !(messages is .List(_)) { fail kit.no_attribute(messages, "append") }
+    messages.push(item)
+}
+
+/// load_config: a missing, unreadable or broken file is `{}`; invalid UTF-8 is an error.
+fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = config_path()
+    if !kit.exists(path) { return kit.dict([]) }
+    let text = kit.read_text(path) catch { f => { if f.kind == "UnicodeDecodeError" { fail f }; return kit.dict([]) } }
+    kit.loads(text) catch { kit.BadJson { .. } => return kit.dict([]) }
+}
+
+/// save_config: makes the folder, writes `indent=2` JSON and restricts the file to the owner (`0600`).
+fn save_config(cfg: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    kit.make_dirs(config_dir()) catch { e => fail kit.os_fail(e) }
+    let body = kit.dumps(cfg, .{ indent: 2 })
+    kit.save_project(config_path(), body) catch { e => fail kit.os_fail(e) }
+    let path = config_path()
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) } }
+    std.sys.Fs.close_quiet(move fd)
+}

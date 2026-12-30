@@ -1,0 +1,264 @@
+/// The MiniMax backend: environment read as bytes, the endpoint choice and the two API calls.
+namespace minimax
+
+fn env_bytes(name: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => .Some(b.into_vec()),
+        .None => .None,
+    }
+}
+
+/// A byte value as Python's os.environ sees it (surrogates for bytes that aren't UTF-8) and as `requests` puts it
+/// in a URL: valid UTF-8 stays, each invalid byte becomes its lone surrogate U+DCxx, UTF-8 encoded (with
+/// surrogatepass) and percent-encoded in uppercase. A value that isn't UTF-8 is never taken as absent.
+fn bytes_to_url_text(raw: Vec<u8>) -> str {
+    let valid: Option<str> = try std.text.from_utf8_slice(raw.clone())
+    if valid is .Some(s) { return s }
+    let out: Vec<u8> = []
+    let digits = "0123456789ABCDEF"
+    let n = raw.len()
+    let j: u64 = 0
+    while j < n {
+        let b = raw[j]
+        if b < 0x80 { out.push(b); j += 1; continue }
+        let need: u64 = if b >= 0xC2 && b <= 0xDF { 2 } else if b >= 0xE0 && b <= 0xEF { 3 } else if b >= 0xF0 && b <= 0xF4 { 4 } else { 0 }
+        let ok = need > 0 && j + need <= n
+        if ok {
+            let c1 = raw[j + 1]
+            if c1 < 0x80 || c1 > 0xBF { ok = false }
+            if ok && b == 0xE0 && c1 < 0xA0 { ok = false }
+            if ok && b == 0xED && c1 > 0x9F { ok = false }
+            if ok && b == 0xF0 && c1 < 0x90 { ok = false }
+            if ok && b == 0xF4 && c1 > 0x8F { ok = false }
+            for k in 2..need {
+                if ok {
+                    let c = raw[j + k]
+                    if c < 0x80 || c > 0xBF { ok = false }
+                }
+            }
+        }
+        if ok {
+            for k in 0..need { out.push(raw[j + k]) }
+            j += need
+        } else {
+            let e2: u8 = 0xB2 + ((b >> 6) & 1)
+            let e3: u8 = 0x80 | (b & 0x3f)
+            out.push(37)
+            out.push(69)
+            out.push(68)
+            out.push(37)
+            out.push(digits.byte((e2 >> 4).to_u64()))
+            out.push(digits.byte((e2 & 15).to_u64()))
+            out.push(37)
+            out.push(digits.byte((e3 >> 4).to_u64()))
+            out.push(digits.byte((e3 & 15).to_u64()))
+            j += 1
+        }
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+fn rstrip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// MINIMAX_BASE_URL as Python's truthiness sees it: set and not empty (even when it isn't UTF-8).
+fn base_override_present() -> bool needs { std.sys.Env } {
+    match env_bytes("MINIMAX_BASE_URL") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+/// _get_api_base: MINIMAX_BASE_URL without trailing slashes, else the region endpoint.
+fn api_base() -> str needs { std.sys.Env } fails { kit.Fail } {
+    match env_bytes("MINIMAX_BASE_URL") {
+        .Some(raw) => if !raw.is_empty() { return rstrip_slashes(bytes_to_url_text(raw)) },
+        .None => {}
+    }
+    let reg = "global_en"
+    match env_bytes("MINIMAX_REGION") {
+        .Some(raw) => {
+            let s: Option<str> = try std.text.from_utf8_slice(raw)
+            if s is .Some(t) { reg = t }
+        },
+        .None => {}
+    }
+    if reg == "cn_zh" { "https://api.minimaxi.com/v1" } else { "https://api.minimax.io/v1" }
+}
+
+/// MINIMAX_API_KEY, read as bytes: a non-UTF-8 value is an error, never absent.
+fn env_api_key() -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
+    match env_bytes("MINIMAX_API_KEY") {
+        .Some(raw) => {
+            if raw.is_empty() { return .None }
+            let s: Option<str> = try std.text.from_utf8_slice(raw)
+            if s is .Some(v) { return .Some(v) }
+            fail kit.runtime_error("MINIMAX_API_KEY is not valid UTF-8")
+        },
+        .None => .None,
+    }
+}
+
+fn post_json(url: str, key: str, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock } fails { net.Error } {
+    net.send(net.Request {
+        method: "POST".clone(),
+        url: url.clone(),
+        headers: [("Content-Type", "application/json")],
+        json: body.clone(),
+        timeout_ms: timeout_ms,
+        auth: net.Auth.Bearer { token: key.clone() },
+        own_headers: ["Authorization"],
+    })?
+}
+
+fn stream_post(url: str, key: str, body: kit.Value, timeout_ms: u64, on_line: str -> bool from { on_line }) -> net.Reply needs { http.Client, std.sys.Clock } fails { net.Error } {
+    net.stream_lines(net.Request {
+        method: "POST".clone(),
+        url: url.clone(),
+        headers: [("Content-Type", "application/json")],
+        json: body.clone(),
+        timeout_ms: timeout_ms,
+        auth: net.Auth.Bearer { token: key.clone() },
+        own_headers: ["Authorization"],
+    }, on_line)?
+}
+
+fn request_detail(e: net.Error) -> str {
+    match e {
+        .Connect { detail } => detail.clone(),
+        .Timeout => "timed out".clone(),
+        .Other { detail } => detail.clone(),
+    }
+}
+
+fn http_error_text(reply: net.Reply) -> str {
+    let msg = "HTTP error"
+    net.Reply.raise_for_status(reply) catch { kit.Fail { message, .. } => { msg = message.clone() } }
+    msg
+}
+
+/// Python's `resp.text[:500]`, by characters.
+fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= n { break }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+enum TtsPiece { Skip, Audio { bytes: Vec<u8> }, ApiError { message: str } }
+
+fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    -1
+}
+
+/// bytes.fromhex: ASCII whitespace ignored, an odd count or a non-hex character fails (the caller skips the chunk).
+fn py_hex(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let hi: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == 32 || (b >= 9 && b <= 13) { continue }
+        if b >= 0x80 { return .None }
+        let v = hex_digit(b)
+        if v < 0 { return .None }
+        if hi < 0 { hi = v } else { out.push(((hi << 4) | v).to_u8()); hi = -1 }
+    }
+    if hi >= 0 { return .None }
+    .Some(out)
+}
+
+fn parse_tts_line(json_str: str) -> TtsPiece fails { kit.Fail } {
+    let event = kit.loads(json_str) catch { kit.BadJson { .. } => return TtsPiece.Skip }
+    let base_resp = kit.get(event, "base_resp", kit.dict([]))?
+    let status_code = kit.get(base_resp, "status_code", kit.int(0))?
+    if !kit.equal(status_code, kit.int(0)) {
+        let status_msg = kit.get(base_resp, "status_msg", kit.text("unknown"))?
+        return TtsPiece.ApiError { message: kit.show(status_msg) }
+    }
+    let data = kit.get(event, "data", kit.dict([]))?
+    let audio = kit.get(data, "audio", kit.text(""))?
+    if audio.truthy() {
+        if audio is .Str(s) {
+            match py_hex(s) {
+                .Some(bytes) => return TtsPiece.Audio { bytes: bytes },
+                .None => return TtsPiece.Skip,
+            }
+        }
+        fail kit.type_error("fromhex() argument must be str, not ${kit.type_name(audio)}")
+    }
+    TtsPiece.Skip
+}
+
+/// open(path, "wb") that refuses to replace an existing file or follow a link (Python overwrites both silently).
+fn write_audio_output(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(info) {
+        if info.kind is .Symlink { fail kit.runtime_error("Output file already exists: $path") }
+        if info.kind is .Dir { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
+        if info.kind is .File { fail kit.runtime_error("Output file already exists: $path") }
+    }
+    std.sys.Fs.write(path, data) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path.clone() }) }
+}
+
+struct TtsOptions {
+    model: str,
+    text: str,
+    voice: str,
+    output_path: str,
+    speed: f64,
+    vol: f64,
+    pitch: i64,
+    sample_rate: i64,
+    bitrate: i64,
+    audio_format: str,
+    channel: i64,
+}
+
+fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let body = kit.dict([
+        ("model", kit.text(o.model)),
+        ("text", kit.text(o.text)),
+        ("stream", kit.boolean(true)),
+        ("voice_setting", kit.dict([
+            ("voice_id", kit.text(o.voice)), ("speed", kit.float(o.speed)), ("vol", kit.float(o.vol)), ("pitch", kit.int(o.pitch)),
+        ])),
+        ("audio_setting", kit.dict([
+            ("sample_rate", kit.int(o.sample_rate)), ("bitrate", kit.int(o.bitrate)), ("format", kit.text(o.audio_format)), ("channel", kit.int(o.channel)),
+        ])),
+    ])
+    let base = api_base()?
+    let tts_path = if base_override_present() { "/v1/t2a_v2" } else { "/t2a_v2" }
+    let audio: Vec<u8> = []
+    let api_error: Option<str> = .None
+    let cb_fail: Option<kit.Fail> = .None
+    let reply = stream_post("$base$tts_path", api_key, body, 120000, { line =>
+        if api_error is .Some(_) || cb_fail is .Some(_) { return false }
+        if !line.starts_with("data:") { return true }
+        let json_str = kit.strip(line[5..line.len()].clone())
+        if json_str.is_empty() || json_str == "[DONE]" { return true }
+        let piece = parse_tts_line(json_str) catch { f => { cb_fail = .Some(f); return false } }
+        match piece {
+            TtsPiece.Skip => {},
+            TtsPiece.Audio { bytes } => { for b in bytes { audio.push(b) } },
+            TtsPiece.ApiError { message } => { api_error = .Some(message.clone()); return false },
+        }
+        true
+    }) catch { e => fail kit.runtime_error("MiniMax TTS error: ${request_detail(e)}") }
+    if reply.status >= 400u16 { fail kit.runtime_error("MiniMax TTS error: ${http_error_text(reply)}") }
+    if cb_fail is .Some(f) { fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() } }
+    if api_error is .Some(message) { fail kit.runtime_error("MiniMax TTS API error: $message") }
+    if !o.output_path.is_empty() { write_audio_output(o.output_path, audio.clone())? }
+    audio
+}

@@ -1,0 +1,362 @@
+/// cli-anything-minimax: MiniMax chat, streaming, TTS and config over the MiniMax REST API.
+namespace minimax
+
+const KEY_MISSING: str = "MiniMax API key not found. Provide one via:\n  1. --api-key sk-xxx\n  2. export MINIMAX_API_KEY=sk-xxx\n  3. cli-anything-minimax config set api_key sk-xxx\nGet a key at https://platform.minimax.io"
+
+/// get_api_key: a non-empty CLI key, then a non-empty MINIMAX_API_KEY, then `api_key` from the config file.
+fn api_key_for(parent: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { kit.Fail } {
+    match parent {
+        .Some(k) => if !k.is_empty() { return .Some(k.clone()) },
+        .None => {}
+    }
+    match env_api_key()? {
+        .Some(k) => if !k.is_empty() { return .Some(k) },
+        .None => {}
+    }
+    let cfg = load_config()?
+    let k = kit.get(cfg, "api_key", .Null)?
+    if k.truthy() { return .Some(kit.show(k)) }
+    .None
+}
+
+fn require_key(key: Option<str>) -> str fails { kit.Fail } {
+    match key {
+        .Some(k) => if !k.is_empty() { return k.clone() },
+        .None => {}
+    }
+    fail kit.runtime_error(KEY_MISSING)
+}
+
+fn pick_model(a: Option<str>, b: Option<str>) -> str {
+    match a {
+        .Some(s) => if !s.is_empty() { return s.clone() },
+        .None => {}
+    }
+    match b {
+        .Some(s) => if !s.is_empty() { return s.clone() },
+        .None => {}
+    }
+    "MiniMax-M3"
+}
+
+fn model_of(inv: kit.Invocation, cmd: str, root: Option<str>) -> str {
+    let own = inv.opt_text("model_opt")
+    if cmd == "test" {
+        match own {
+            .Some(s) => if !s.is_empty() { return s.clone() },
+            .None => {}
+        }
+        return "MiniMax-M3"
+    }
+    pick_model(own, root)
+}
+
+fn root_text(inv: kit.Invocation, name: str) -> Option<str> {
+    let v = inv.root.at(name)
+    if v is .Str(s) { return .Some(s.clone()) }
+    .None
+}
+
+fn root_key(inv: kit.Invocation) -> Option<str> { root_text(inv, "api_key_opt") }
+
+/// ChatSession.get_messages().copy() extended into the request's message list.
+fn chat_messages(session: kit.Value) -> Vec<kit.Value> fails { kit.Fail } {
+    let msgs = session.at("messages")
+    if msgs is .List(_) { return msgs.items() }
+    if msgs is .Dict(_) { fail kit.type_error("'dict' object is not iterable") }
+    fail kit.no_attribute(msgs, "copy")
+}
+
+fn chat_body(model: str, messages: Vec<kit.Value>, temperature: kit.Value, max_tokens: kit.Value) -> kit.Value {
+    let body = kit.dict([("model", kit.text(model)), ("messages", kit.list(messages.clone()))])
+    body.set("temperature", if temperature.is_null() { kit.float(1.0) } else { temperature.clone() })
+    if !max_tokens.is_null() { body.set("max_tokens", max_tokens.clone()) }
+    body
+}
+
+fn stream_body(model: str, messages: Vec<kit.Value>, temperature: kit.Value, max_tokens: kit.Value) -> kit.Value {
+    let body = kit.dict([
+        ("model", kit.text(model)),
+        ("messages", kit.list(messages.clone())),
+        ("stream", kit.boolean(true)),
+        ("temperature", if temperature.is_null() { kit.float(1.0) } else { temperature.clone() }),
+    ])
+    if !max_tokens.is_null() { body.set("max_tokens", max_tokens.clone()) }
+    body
+}
+
+fn response_content(result: kit.Value) -> kit.Value fails { kit.Fail } {
+    let choices = kit.get(result, "choices", kit.list([]))?
+    if !choices.truthy() { return kit.text("") }
+    let first = kit.nth(choices, 0)?
+    let message = kit.get(first, "message", kit.dict([]))?
+    kit.get(message, "content", kit.text(""))?
+}
+
+fn completions(api_key: str, body: kit.Value, path: str) -> kit.Value needs { http.Client, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let base = api_base()?
+    let reply = post_json("$base$path", api_key, body, 60000) catch { _ => fail kit.runtime_error("MiniMax API error: ") }
+    if reply.status >= 400u16 { fail kit.runtime_error("MiniMax API error: ${first_chars(reply.text, 500)}") }
+    kit.loads(reply.text) catch { kit.BadJson { .. } => fail kit.runtime_error("MiniMax API error: ${first_chars(reply.text, 500)}") }
+}
+
+/// Session.status(): counts, modified (false for a fresh process) and the file.
+fn session_status_data(session: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let mc = kit.size(session.at("messages"))?
+    let hc = kit.size(session.at("history"))?
+    kit.dict([
+        ("message_count", kit.int(mc.to_i64())),
+        ("history_count", kit.int(hc.to_i64())),
+        ("modified", kit.boolean(false)),
+        ("session_file", kit.text(session_path())),
+    ])
+}
+
+fn first_n_chars(s: str, n: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= n { break }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+fn mask_config_value(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    let n = kit.size(v)?
+    if n > 10u64 {
+        if v is .Str(s) { return kit.text("${first_n_chars(s, 10)}...") }
+        if v is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
+        if v is .Dict(_) { fail kit.type_error("unhashable type: 'slice'") }
+        fail kit.type_error("can only concatenate str (not \"${kit.type_name(v)}\") to str")
+    }
+    v.clone()
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
+    inv.ready() catch { e => fail e }
+    match inv.path {
+        "" => fail kit.no_repl(inv.prog),
+        "chat" => {
+            let key = require_key(api_key_for(root_key(inv))?)?
+            let model = model_of(inv, "chat", root_text(inv, "model_opt"))
+            let prompt = inv.text("prompt")
+            let session = load_session()?
+            let request_messages = chat_messages(session)?
+            request_messages.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))
+            let body = chat_body(model, request_messages, inv.args.at("temperature"), inv.args.at("max_tokens"))
+            let result = completions(key, body, "/chat/completions")?
+            let content = response_content(result)?
+            let messages = session.at("messages")
+            let history = session.at("history")
+            session_append(mut messages, kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))?
+            save_session(messages, history)?
+            session_append(mut messages, kit.dict([("role", kit.text("assistant")), ("content", content.clone())]))?
+            save_session(messages, history)?
+            let out_data = kit.dict([("content", content.clone())])
+            let usage = kit.get(result, "usage", kit.dict([]))?
+            if usage.truthy() { out_data.set("usage", usage) }
+            kit.render(out_data, "✓ Response from $model", js)
+        },
+        "stream" => {
+            let key = require_key(api_key_for(root_key(inv))?)?
+            let model = model_of(inv, "stream", root_text(inv, "model_opt"))
+            let prompt = inv.text("prompt")
+            let session = load_session()?
+            let request_messages = chat_messages(session)?
+            request_messages.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))
+            let body = stream_body(model, request_messages, inv.args.at("temperature"), inv.args.at("max_tokens"))
+            let base = api_base()?
+            let full = ""
+            let write_kind: Option<std.sys.IoKind> = .None
+            let cb_fail: Option<kit.Fail> = .None
+            let reply = stream_post("$base/chat/completions", key, body, 120000, { line =>
+                if cb_fail is .Some(_) || write_kind is .Some(_) { return false }
+                if line.is_empty() { return true }
+                if !line.starts_with("data: ") { return true }
+                let data_str = line[6..line.len()].clone()
+                if kit.strip(data_str) == "[DONE]" { return false }
+                let parsed = kit.loads(data_str) catch { kit.BadJson { .. } => return true }
+                let choices = kit.get(parsed, "choices", kit.list([kit.dict([])])) catch { f => { cb_fail = .Some(f); return false } }
+                let first = kit.nth(choices, 0) catch { f => { cb_fail = .Some(f); return false } }
+                let delta = kit.get(first, "delta", kit.dict([])) catch { f => { cb_fail = .Some(f); return false } }
+                let content = kit.get(delta, "content", kit.text("")) catch { f => { cb_fail = .Some(f); return false } }
+                if content.truthy() {
+                    if !(content is .Str(_)) { cb_fail = .Some(kit.type_error("can only concatenate str (not \"${kit.type_name(content)}\") to str")); return false }
+                    let text_piece = if content is .Str(s) { s } else { "" }
+                    full.push(text_piece)
+                    if !js {
+                        kit.echo(text_piece) catch { std.sys.IoError { kind, .. } => { write_kind = .Some(kind); return false } }
+                    }
+                }
+                true
+            }) catch { e => fail kit.runtime_error("MiniMax streaming error: ${request_detail(e)}") }
+            if reply.status >= 400u16 { fail kit.runtime_error("MiniMax streaming error: ${http_error_text(reply)}") }
+            if write_kind is .Some(kind) { fail std.sys.io(kind, "<stdout>") }
+            if cb_fail is .Some(f) { fail kit.Fail { kind: f.kind.clone(), message: f.message.clone() } }
+            if !js { kit.echo("\n")? }
+            let messages = session.at("messages")
+            let history = session.at("history")
+            session_append(mut messages, kit.dict([("role", kit.text("user")), ("content", kit.text(prompt))]))?
+            save_session(messages, history)?
+            session_append(mut messages, kit.dict([("role", kit.text("assistant")), ("content", kit.text(full.clone()))]))?
+            save_session(messages, history)?
+            kit.render(kit.dict([("content", kit.text(full))]), "✓ Stream completed", js)
+        },
+        "tts" => {
+            let key = require_key(api_key_for(root_key(inv))?)?
+            let model = inv.text("model_opt")
+            let voice = inv.text("voice")
+            let output_path = inv.text("output_path")
+            let sample_rate = (kit.parse_int(inv.text("sample_rate")) ?? kit.int(0)).as_i64()
+            let bitrate = (kit.parse_int(inv.text("bitrate")) ?? kit.int(0)).as_i64()
+            let channel = (kit.parse_int(inv.text("channel")) ?? kit.int(0)).as_i64()
+            let opts = TtsOptions {
+                model: model.clone(), text: inv.text("text"), voice: voice.clone(), output_path: output_path.clone(),
+                speed: inv.float("speed"), vol: inv.float("vol"), pitch: inv.int("pitch"),
+                sample_rate: sample_rate, bitrate: bitrate, audio_format: inv.text("audio_format"), channel: channel,
+            }
+            let audio = tts_synthesize(key, opts)?
+            let out_data = kit.dict([
+                ("output_file", kit.text(output_path)),
+                ("size_bytes", kit.int(audio.len().to_i64())),
+                ("model", kit.text(model)),
+                ("voice", kit.text(voice)),
+            ])
+            kit.render(out_data, "✓ Audio saved to $output_path (${audio.len()} bytes)", js)
+        },
+        "models" => {
+            let models = if inv.flag("show_tts") { tts_models() } else { chat_models() }
+            if js { return kit.render(models, "", true) }
+            let lines = model_lines(models)
+            "${std.text.join(lines, "\n")}\n"
+        },
+        "voices" => {
+            let voices = tts_voices()
+            if js { return kit.render(kit.texts(voices), "", true) }
+            "${std.text.join(voices, "\n")}\n"
+        },
+        "test" => {
+            let key = require_key(api_key_for(.None)?)?
+            let model = model_of(inv, "test", .None)
+            let body = kit.dict([
+                ("model", kit.text(model)),
+                ("messages", kit.list([kit.dict([("role", kit.text("user")), ("content", kit.text("Say 'ok'"))])])),
+                ("temperature", kit.float(1.0)),
+                ("max_tokens", kit.int(5)),
+            ])
+            let result = completions(key, body, "/chat/completions")?
+            let content = response_content(result)?
+            kit.render(kit.dict([("status", kit.text("ok")), ("model", kit.text(model)), ("response", content)]), "✓ MiniMax API test passed", js)
+        },
+        "session status" => {
+            let session = load_session()?
+            kit.render(session_status_data(session)?, "Session status", js)
+        },
+        "session clear" => {
+            let session = load_session()?
+            let _ = session
+            save_session(kit.list([]), kit.list([]))?
+            kit.render(kit.dict([("cleared", kit.boolean(true))]), "Session cleared", js)
+        },
+        "session history" => {
+            let session = load_session()?
+            let history = session.at("history")
+            let limit = inv.int("limit")
+            let sliced: kit.Value = if history is .List(items) {
+                let len = items.len().to_i64()
+                let start = -limit
+                let s = if start < 0 { if start + len < 0 { 0 } else { start + len } } else if start > len { len } else { start }
+                let kept: Vec<kit.Value> = []
+                for i in s.to_u64()..items.len() { kept.push(items[i].clone()) }
+                kit.list(move kept)
+            } else if history is .Str(text) {
+                let start = -limit
+                let total = text.char_count().to_i64()
+                let s = if start < 0 { if start + total < 0 { 0 } else { start + total } } else if start > total { total } else { start }
+                let all = kit.each(history)?
+                let kept: Vec<str> = []
+                for i in s.to_u64()..all.len() { kept.push(all[i].as_text()) }
+                kit.text(std.text.join(kept, ""))
+            } else {
+                fail kit.type_error("'${kit.type_name(history)}' object is not subscriptable")
+            }
+            let count = kit.size(sliced)?
+            if js { return kit.render(sliced, "", true) }
+            "History ($count entries)\n${kit.show(sliced)}\n"
+        },
+        "config set" => {
+            let key = inv.text("key")
+            let value = inv.text("value")
+            let cfg = load_config()?
+            kit.put(mut cfg, key, kit.text(value))?
+            save_config(cfg)?
+            let display = if key == "api_key" && value.char_count() > 10u64 { "${first_n_chars(value, 10)}..." } else { value.clone() }
+            kit.render(kit.dict([("key", kit.text(key)), ("value", kit.text(display))]), "✓ Set $key = $display", js)
+        },
+        "config get" => {
+            let cfg = load_config()?
+            let asked = match inv.opt_text("key") { .Some(k) => !k.is_empty(), .None => false }
+            if asked {
+                let key = inv.text("key")
+                let val = kit.get(cfg, key, .Null)?
+                if val.truthy() {
+                    let shown = if key == "api_key" && val is .Str(_) { mask_config_value(val)? } else { val }
+                    let text_val = if shown is .Str(t) { t.clone() } else { kit.show(shown.clone()) }
+                    return kit.render(kit.dict([("key", kit.text(key)), ("value", shown)]), "$key = $text_val", js)
+                }
+                return kit.render(kit.dict([("key", kit.text(key)), ("value", .Null)]), "$key is not set", js)
+            }
+            if cfg.truthy() {
+                if !(cfg is .Dict(_)) { fail kit.no_attribute(cfg, "items") }
+                let masked = kit.dict([])
+                for kv in kit.each(cfg)? {
+                    let k = kv.as_text()
+                    let v = kit.member(cfg, k)?
+                    let shown = if k == "api_key" { mask_config_value(v)? } else { v }
+                    masked.set(k, shown)
+                }
+                return kit.render(masked, "", js)
+            }
+            kit.render(kit.dict([]), "No configuration set", js)
+        },
+        "config delete" => {
+            let key = inv.text("key")
+            let cfg = load_config()?
+            if kit.contains(cfg, key)? {
+                if cfg is .Dict(_) { let _ = cfg.remove(key) } else if cfg is .List(_) {
+                    fail kit.type_error("list indices must be integers or slices, not str")
+                } else {
+                    fail kit.type_error("'${kit.type_name(cfg)}' object does not support item deletion")
+                }
+                save_config(cfg)?
+                kit.render(kit.dict([("deleted", kit.text(key))]), "✓ Deleted $key", js)
+            } else {
+                let _ = cfg
+                kit.render(kit.dict([("error", kit.text("$key not found"))]), "$key not found in config", js)
+            }
+        },
+        "config path" => {
+            let path = config_path()
+            kit.render(kit.dict([("path", kit.text(path))]), "Config file: $path", js)
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        .Ok(kit.Outcome.Done { out: run(inv, js)? })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        std.sys.IoError { kind, .. } => .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
