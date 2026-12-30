@@ -569,8 +569,8 @@ Path(result).write_text(json.dumps(out, ensure_ascii=True, indent=1))
 
 def hostile_names_contained(python, blood):
     """Every hostile server image name is compared exactly: exit code, whole text or JSON, files inside out
-    and outside it. Legitimate names download or fail exactly as Python does; the listed escapes, NULs and
-    non-UTF-8 names have their exact Python and Blood results."""
+    and outside it. Legitimate names download or fail exactly as Python does; the other names in the
+    list have their exact expected results."""
     (pl, pf), (bl, bf) = python, blood
     def load(files):
         for k, v in files.items():
@@ -1259,8 +1259,8 @@ def _refusal(msg, is_json):
 
 def escaping_filenames_refused(python, blood):
     """A server-supplied name with ".." or an absolute path is refused before requesting it, with the exact
-    refusal envelope built from the offending name; Python's escaped downloads and Blood's refusals are both
-    checked whole, text and JSON, and every file on both sides is compared with the expected one."""
+    refusal envelope built from the offending name; both sides are checked whole, text and JSON, and every file
+    is compared with the expected one."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
     nested = [
@@ -1479,8 +1479,8 @@ ACCEPTED = {
     "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request; Python sends it and plain output stops at the client id", raw_client_id_refused),
     "download-all hostile names stay contained": ("Blood refuses or contains every odd server image name", hostile_names_contained),
     "download-all refuses links changed during /view": ("Blood refuses a link swapped while /view answers", links_changed_refused),
-    "download-all ancestor swapped during /view": ("Blood opens the output folder once and keeps writing there; Python may follow the swapped ancestor outside", ancestor_swap_pinned),
-    "download-all refuses a file that appears during /view": ("Blood opens with O_EXCL and keeps a file that appeared during /view; Python overwrites it", appearing_file_kept),
+    "download-all ancestor swapped during /view": ("Blood opens the output folder once and keeps writing there", ancestor_swap_pinned),
+    "download-all refuses a file that appears during /view": ("Blood opens with O_EXCL and keeps a file that appeared during /view", appearing_file_kept),
     "odd --url wording": ("rare --url parse errors use Blood net's wording; every exact text and JSON is listed in NOTES.md", odd_urls_exact),
 }
 
