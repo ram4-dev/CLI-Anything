@@ -27,21 +27,37 @@ variables, so the other Python behaviors are copied and listed below.
   `int()` errors of `--kv` and its 4300-digit limit) are reported that way in both.
 - Unknown class in Blood: `Traceback (most recent call last):` and the class line on stderr with exit 1:
   `TypeError` for `--kv action=...` or `--kv self=...`, `OverflowError` for a `--timeout` outside CPython's
-  nanosecond timestamp range (including both infinities, `1e10` and `-1e300`), `TimeoutError` when the
-  server accepts the connection but does not answer in time, `http.client.InvalidURL` for control characters in
+  nanosecond timestamp range (including both infinities, `1e10` and `-1e300`), `TimeoutError` when the server
+  accepts the connection but does not answer in time, when the connect queue is full or when the TLS handshake
+  times out, `http.client.InvalidURL` for control characters in
   the URL or a non-numeric port, `AttributeError` from a non-object shop item in a state, and
-  `http.client.RemoteDisconnected`, `ConnectionResetError`, `http.client.BadStatusLine` and
-  `http.client.IncompleteRead` when the connection is cut after the request was sent.
+  `http.client.RemoteDisconnected`, `ConnectionResetError`, `BrokenPipeError`, `http.client.BadStatusLine` and
+  `http.client.IncompleteRead` when the connection is cut while sending or after the request was sent (including
+  a reset during the TLS handshake).
 - In Python: the same uncaught tracebacks; parity keeps only the last line of a traceback on both sides, so the
   class and message are compared exactly.
 
 ## Defects kept for compatibility
 
 - Every command prints JSON; there is no human-readable output and no `--json` flag.
-- A response timeout (server accepted the connection but did not answer within `--timeout`) is an uncaught
-  `TimeoutError: timed out` traceback with exit 1, not the friendly connection message; only connection/URLError
-  failures show `Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?`.
-  `--timeout 0` fails as that connection error (non-blocking connect); a negative timeout inside CPython's
+- The shared `net` client does not say in which phase a connection was cut or timed out. A cut whose phase is
+  unknown therefore reports its own error in Blood (`ConnectionResetError`, `BrokenPipeError`, `TimeoutError`),
+  never `Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?`, because
+  saying it could not connect invites repeating an action that may have reached the game. `Cannot connect` is
+  kept for what certainly did not arrive: refused connections, a name that does not resolve and an invalid
+  address.
+  - A response timeout (server accepted the connection but did not answer within `--timeout`) is an uncaught
+    `TimeoutError: timed out` traceback with exit 1 in both, not the friendly connection message.
+  - A connect timeout (full connect queue) and a TLS handshake timeout are also an uncaught `TimeoutError:
+    timed out` traceback in Blood; Python prints the `Cannot connect` message.
+  - A reset during the TLS handshake (`https` against a server that resets) is an uncaught
+    `ConnectionResetError: [Errno 104] Connection reset by peer` traceback in Blood; Python prints `Cannot
+    connect`.
+  - Sending a request body over 1 MB to a server that closes without reading it is an uncaught
+    `ConnectionResetError: [Errno 104] Connection reset by peer` or `BrokenPipeError: [Errno 32] Broken pipe`
+    traceback in Blood; Python prints `Cannot connect`.
+  Parity case `connection cut phases` pins the exact text on both sides, including the three timeout cases.
+  `--timeout 0` fails as the connection error (non-blocking connect); a negative timeout inside CPython's
   range gives `Error: Timeout value out of range`; NaN gives `Error: Invalid value NaN (not a number)`; values
   too large for CPython's nanosecond timestamp (including ±inf; observed: `9223372036.854774` is accepted,
   `9223372036.854776` and `-9223372036.854778` overflow, `-9223372036.854776` is out of range) give an

@@ -109,6 +109,97 @@ else:
 Path("print.txt").write_text(f"code={proc.returncode}\nprinted={printed}\nstderr={err.decode('utf-8', 'replace')!r}\n")
 '''.replace("__RUN__", repr(str(RUN))).replace("__BASE__", BASE)
 
+PHASE = r'''import json, os, signal, socket, struct, subprocess, sys, threading, time
+from pathlib import Path
+RUN = __RUN__
+CANNOT = "Error: Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?\n"
+def norm(err):
+    if "Traceback (most recent call last)" in err:
+        return "CRASH " + err.strip().splitlines()[-1] + "\n"
+    return err
+def call(args, timeout=30):
+    p = subprocess.run([RUN] + args, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return {"code": p.returncode, "out": p.stdout.decode("utf-8", "replace"), "err": norm(p.stderr.decode("utf-8", "replace"))}
+class Server:
+    def __init__(self, handler, listen=16):
+        self.s = socket.socket()
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(("127.0.0.1", 0)); self.s.listen(listen)
+        self.port = self.s.getsockname()[1]
+        self.stop = False; self.conns = []
+        threading.Thread(target=self.loop, args=(handler,), daemon=True).start()
+    def loop(self, handler):
+        while not self.stop:
+            try: c, _ = self.s.accept()
+            except OSError: break
+            self.conns.append(c)
+            threading.Thread(target=handler, args=(c,), daemon=True).start()
+    def close(self):
+        self.stop = True
+        try: self.s.close()
+        except OSError: pass
+        for c in self.conns:
+            try: c.close()
+            except OSError: pass
+def tls_reset():
+    def h(c):
+        try:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.close()
+        except OSError: pass
+    srv = Server(h)
+    try: return call(["--base-url", "https://127.0.0.1:" + str(srv.port), "end-turn"])
+    finally: srv.close()
+def tls_hang():
+    def h(c): time.sleep(3)
+    srv = Server(h)
+    try: return call(["--base-url", "https://127.0.0.1:" + str(srv.port), "--timeout", "0.2", "end-turn"])
+    finally: srv.close()
+def connect_full():
+    ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0)); ls.listen(0)
+    port = ls.getsockname()[1]
+    fillers = []
+    try:
+        for _ in range(20):
+            c = socket.socket(); c.setblocking(False)
+            try: c.connect(("127.0.0.1", port))
+            except BlockingIOError: pass
+            fillers.append(c)
+        time.sleep(0.1)
+        return call(["--base-url", "http://127.0.0.1:" + str(port), "--timeout", "0.2", "end-turn"])
+    finally:
+        for c in fillers:
+            try: c.close()
+            except OSError: pass
+        ls.close()
+def bigpost():
+    ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    ls.bind(("127.0.0.1", 0)); ls.listen(4)
+    port = ls.getsockname()[1]
+    sep = bytes([13, 10, 13, 10])
+    def srv():
+        try:
+            c, _ = ls.accept()
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            data = b""
+            while sep not in data:
+                b = c.recv(4096)
+                if not b: break
+                data += b
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.close()
+        except OSError: pass
+    threading.Thread(target=srv, daemon=True).start()
+    args = ["--base-url", "http://127.0.0.1:" + str(port), "action", "x"]
+    for i in range(5): args += ["--kv", "k" + str(i) + "=" + chr(0x1f600) * 30000]
+    try: return call(args)
+    finally: ls.close()
+results = {"tls_reset": tls_reset(), "tls_hang": tls_hang(), "connect_full": connect_full(), "bigpost": bigpost()}
+Path("phase.json").write_text(json.dumps(results, ensure_ascii=False, sort_keys=True) + "\n")
+'''.replace("__RUN__", repr(str(RUN)))
+
 HITS = r'''import urllib.request
 open("hits.txt", "w").write(urllib.request.urlopen("__BASE__/__hits").read().decode())
 '''.replace("__BASE__", BASE)
@@ -273,6 +364,9 @@ CASES = [
         at("/cut/info", "raw-state"), at("/cut/info", "end-turn"),
         ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
     ]),
+    ("connection cut phases", [
+        ("write", "phase.py", PHASE), ("sh", f'"{sys.executable}" phase.py'),
+    ]),
     ("ctrl-c while printing to a pipe", [
         ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py pipe'),
     ]),
@@ -354,6 +448,32 @@ def describe_check(python, blood):
     paths = [c.get("path") for c in answer.get("commands", [])]
     return paths == sorted(COMMANDS)
 
+def phase_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl or bl: return False
+    def get(files):
+        vals = [v for k, v in files.items() if k.endswith("phase.json")]
+        if len(vals) != 1: return None
+        try: return json.loads(vals[0])
+        except ValueError: return None
+    p = get(pf); b = get(bf)
+    if p is None or b is None: return False
+    cannot = "Error: Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?\n"
+    expected_python = {k: {"code": 1, "out": "", "err": cannot} for k in ("tls_reset", "tls_hang", "connect_full", "bigpost")}
+    if p != expected_python: return False
+    reset = "CRASH ConnectionResetError: [Errno 104] Connection reset by peer\n"
+    broken = "CRASH BrokenPipeError: [Errno 32] Broken pipe\n"
+    expected_blood = {
+        "tls_reset": {"code": 1, "out": "", "err": reset},
+        "tls_hang": {"code": 1, "out": "", "err": "CRASH TimeoutError: timed out\n"},
+        "connect_full": {"code": 1, "out": "", "err": "CRASH TimeoutError: timed out\n"},
+        "bigpost": {"code": 1, "out": "", "err": reset},
+    }
+    if b.get("bigpost", {}).get("err") == broken:
+        expected_blood["bigpost"]["err"] = broken
+    if b != expected_blood: return False
+    return all("Cannot connect" not in v["err"] for v in b.values())
+
 ACCEPTED = {
     "help everywhere": ("help names the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes its console script cli-anything-sts2", only_program_name),
     "usage errors": ("usage lines name the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes cli-anything-sts2", only_program_name),
@@ -361,6 +481,7 @@ ACCEPTED = {
     "interactive mode not ported": ("Python opens its REPL; Blood refuses", interactive_not_ported("cli-anything-slay_the_spire_ii")),
     "refused before request": ("the oversized-integer usage error names the Blood binary cli-anything-slay_the_spire_ii", refused_check),
     "post-send bad status and truncated": ("net does not keep the bad status line or the partial body length; Blood names Python's exception with its own neutral message", post_send_bad_check),
+    "connection cut phases": ("a cut whose phase net does not name reports its own error in Blood (ConnectionResetError, BrokenPipeError or TimeoutError), never Cannot connect; Python says Cannot connect during TLS, connect and a large body send", phase_check),
 }
 
 IO = {
