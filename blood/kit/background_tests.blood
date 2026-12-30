@@ -1,0 +1,297 @@
+namespace kit
+
+/// Keeps a child alive only while the test process lives, and at most five seconds: a failed assert can't leave it.
+const WATCH: str = r#"p=$1; i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.05; done"#
+
+fn quiet_stop(c: Child) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = Child.stop(c) catch { _ => false }
+}
+
+fn wait_ours(c: Child, ms: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if Child.is_ours(c) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
+    }
+    Child.is_ours(c)
+}
+
+fn bg_discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn watcher_args(extra: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["/bin/sh", "-c", WATCH, "kit-bg", "${std.sys.Process.pid()}"]
+    for a in extra { argv.push(a.clone()) }
+    argv
+}
+
+test "a background child is known as ours, and a different start with its number is left alone" {
+    provide { std.sys.Host } {
+        let child = launch(watcher_args([]), .Null, .Null)?
+        defer { let c = child.clone(); quiet_stop(c) }
+        let ready = wait_ours(child, 2000)
+        let alive = Child.alive(child)
+        let ours = Child.is_ours(child)
+        let different = Child { pid: child.pid, start: "another-process-start" }
+        let not_ours = !Child.is_ours(different)
+        let refused = !(Child.stop(different) catch { _ => true })
+        let still_there = Child.alive(child) && Child.is_ours(child)
+        let signalled = Child.stop(child) catch { _ => false }
+        let gone = Child.wait_gone(child, 2000)
+        let dead = if gone { true } else { quiet_stop(child); Child.wait_gone(child, 2000) }
+        assert ready && alive && ours
+        assert not_ours && refused && still_there
+        assert signalled && gone && dead
+    }
+}
+
+test "a program started through a #! script with exec is still ours" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-${uuid_hex()?}"
+        make_dirs(dir)?
+        defer bg_discard(dir)
+        let script = "$dir/cli-wrapper"
+        write_text(script, "#!/bin/sh\nexec /bin/sh -c 'p=$$1; i=0; while kill -0 \"$$p\" 2>/dev/null && [ $$i -lt 100 ]; do i=$$((i+1)); sleep 0.05; done' sh \"$$1\"\n")?
+        let fd = std.sys.Fs.open(script, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let child = launch([script, "${std.sys.Process.pid()}"], .Null, .Null)?
+        defer { let c = child.clone(); quiet_stop(c) }
+        let ready = wait_ours(child, 2000)
+        let ours = Child.is_ours(child)
+        let signalled = Child.stop(child) catch { _ => false }
+        let gone = Child.wait_gone(child, 2000)
+        let dead = if gone { true } else { quiet_stop(child); Child.wait_gone(child, 2000) }
+        bg_discard(dir)
+        assert ready && ours && signalled && gone && dead
+    }
+}
+
+test "a session record without process_start is not taken as ours" {
+    provide { std.sys.Host } {
+        let pid = int(std.sys.Process.pid().to_i64())
+        let no_start = child_of(dict([("pid", pid.clone()), ("command", texts(["/bin/sleep", "30"]))]))
+        let no_marker_pid = child_of(dict([("pid", pid.clone()), ("process_start", text("x"))]))
+        let wrong_start = child_of(dict([("pid", pid.clone()), ("process_start", text("not-this-start")), ("process_start_pid", pid)]))
+        let wrong_is_ours = if wrong_start is .Some(c) { c.is_ours() } else { true }
+        assert no_start.is_none() && no_marker_pid.is_none() && !wrong_is_ours
+    }
+}
+
+test "launching a missing program fails and starts nothing" {
+    provide { std.sys.Host } {
+        let failure = try { let _ = launch(["/no/such/program-for-kit"], .Null, .Null)?; "" } catch { Fail { kind, .. } => kind.clone() }
+        assert failure == "FileNotFoundError"
+    }
+}
+
+test "a command line naming this session is a poller; another folder or a similar text is not" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-${uuid_hex()?}"
+        make_dirs(dir)?
+        defer bg_discard(dir)
+        let mine = "$dir/mine"
+        let other = "$dir/other"
+        make_dirs(mine)?
+        make_dirs(other)?
+        let fake = "$dir/cli-anything-blender"
+        // The watch loop keeps the argv (the session folder stays its last argument) and dies with the test process.
+        write_text(fake, "#!/bin/sh\nexec /bin/sh -c '${WATCH}' sh \"${std.sys.Process.pid()}\" \"$$@\"\n")?
+        let fd = std.sys.Fs.open(fake, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let exact = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone()], .Null, .Null)?
+        defer { quiet_stop(exact) }
+        let sibling = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", other.clone()], .Null, .Null)?
+        defer { quiet_stop(sibling) }
+        let prefix = launch([fake.clone(), "monitor", "--session-dir", mine.clone()], .Null, .Null)?
+        defer { quiet_stop(prefix) }
+        let extra = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone(), "x"], .Null, .Null)?
+        defer { quiet_stop(extra) }
+        let empty_last = launch([fake.clone(), "preview", "live", "monitor", "--session-dir", mine.clone(), ""], .Null, .Null)?
+        defer { quiet_stop(empty_last) }
+        std.sys.Clock.sleep(std.time.millis(150))
+        let ours_when_ok = is_poller_for(exact.pid, mine)
+        let stale_exact = dict([("pid", uint(exact.pid)), ("process_start", text("old-start")), ("process_start_pid", uint(exact.pid)), ("command", texts(["old"]))])
+        let stale_prefix = dict([("pid", uint(prefix.pid)), ("process_start", text("old-start")), ("process_start_pid", uint(prefix.pid)), ("command", texts(["old"]))])
+        let reused_is_poller = process_state(stale_exact, mine) is .Ours
+        let reused_other = process_state(stale_exact, other) is .Reused
+        let reused_fewer_args = process_state(stale_prefix, mine) is .Reused
+        // On Linux a readable command line that names another folder proves the pid is another program's.
+        let other_program = dict([("pid", uint(sibling.pid)), ("running", boolean(true)), ("command", texts(["/bin/sleep", "30"]))])
+        let inherited = if std.os.linux() { process_state(other_program, mine) is .Reused } else { process_state(other_program, mine) is .Unmarked }
+        // A valid marker copied with the session folder belongs to the poller of the original folder, not this one.
+        let marked = dict([("pid", uint(exact.pid)), ("process_start", text(start_of(exact.pid) ?? "")), ("process_start_pid", uint(exact.pid))])
+        let marked_mine = process_state(marked, mine) is .Ours
+        let marked_copy = process_state(marked, other) is .Reused
+        let marked_no_dir = process_state(marked, "") is .Ours
+        let other_folder = is_poller_for(sibling.pid, mine)
+        let fewer_args = is_poller_for(prefix.pid, mine)
+        let extra_arg = is_poller_for(extra.pid, mine)
+        let empty_arg = is_poller_for(empty_last.pid, mine)
+        let only_prefix_text = is_poller_for(exact.pid, "$dir/min")
+        let stopped_other = stop_poller_for(sibling.pid, mine.clone())?
+        let stopped_extra = stop_poller_for(extra.pid, mine.clone())?
+        let stopped_empty = stop_poller_for(empty_last.pid, mine.clone())?
+        let stopped_prefix = stop_poller_for(prefix.pid, mine.clone())?
+        let other_alive = Child.alive(sibling) && Child.alive(empty_last)
+        let ours_stopped = stop_poller_for(exact.pid, mine.clone())?
+        let ours_gone = Child.wait_gone(exact, 2000)
+        assert ours_when_ok && reused_is_poller && reused_other && reused_fewer_args && inherited
+        assert marked_mine && marked_copy && marked_no_dir
+        assert !other_folder && !fewer_args && !extra_arg && !empty_arg && !only_prefix_text
+        assert !stopped_other && !stopped_extra && !stopped_empty && !stopped_prefix && other_alive
+        assert ours_stopped && ours_gone
+    }
+}
+
+test "a readable empty command line is a reused pid, not an unmarked one" {
+    provide { std.sys.Host } {
+        if std.os.linux() {
+            let found: Option<u64> = .None
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") ?? []
+            for e in entries {
+                let numeric = !e.name.is_empty()
+                for c in e.name.chars() { if !(c >= 48 && c <= 57) { numeric = false } }
+                if !numeric { continue }
+                let .Some(v) = parse_int(e.name) else { continue }
+                let pid = v.as_i64().to_u64()
+                if pid <= 1 { continue }
+                let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => continue }
+                if bytes.len() == 0 && alive(pid) { found = .Some(pid); break }
+            }
+            if found is .Some(pid) {
+                let record = dict([("pid", uint(pid)), ("process_start", text("old-start")), ("process_start_pid", texts([]))])
+                assert process_state(record, "/") is .Reused
+            }
+        }
+    }
+}
+
+test "a poller is recognized by its session folder resolved, or by its text when it can't be" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.temp_dir()}/kit-bg-dir-${uuid_hex()?}"
+        make_dirs("$dir/real/mine")?
+        make_dirs("$dir/real/sub")?
+        make_dirs("$dir/gone")?
+        defer bg_discard(dir)
+        std.sys.Fs.symlink("$dir/real/mine", "$dir/link") catch { e => fail std.sys.io(e.kind, e.path) }
+        let fake = "$dir/fake"
+        write_text(fake, "#!/bin/sh\ncd \"$$1\" || exit 1\nexec /bin/sh -c '${WATCH}' sh \"$$2\" preview live monitor --session-dir \"$$3\"\n")?
+        let fd = std.sys.Fs.open(fake, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.set_file_mode(fd, 0o755)?
+        let parent = "${std.sys.Process.pid()}"
+        let exact = launch([fake.clone(), "$dir", parent.clone(), "$dir/real/mine"], .Null, .Null)?
+        defer { let c = exact.clone(); quiet_stop(c) }
+        let linked = launch([fake.clone(), "$dir", parent.clone(), "$dir/link"], .Null, .Null)?
+        defer { let c = linked.clone(); quiet_stop(c) }
+        let dotted = launch([fake.clone(), "$dir", parent.clone(), "$dir/real/sub/../mine/"], .Null, .Null)?
+        defer { let c = dotted.clone(); quiet_stop(c) }
+        let relative = launch([fake.clone(), "$dir/real", parent.clone(), "mine"], .Null, .Null)?
+        defer { let c = relative.clone(); quiet_stop(c) }
+        let gone = launch([fake.clone(), "$dir", parent.clone(), "$dir/gone"], .Null, .Null)?
+        defer { let c = gone.clone(); quiet_stop(c) }
+        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Fs.remove("$dir/gone")?
+        let marked_exact = dict([("pid", uint(exact.pid)), ("process_start", text(start_of(exact.pid) ?? "")), ("process_start_pid", uint(exact.pid))])
+        let marked_link = process_state(marked_exact, "$dir/link") is .Ours
+        let marked_other = process_state(marked_exact, "$dir/real/other") is .Reused
+        assert is_poller_for(linked.pid, "$dir/real/mine")
+        assert is_poller_for(exact.pid, "$dir/link")
+        assert is_poller_for(relative.pid, "$dir/link")
+        assert is_poller_for(dotted.pid, "$dir/real/mine")
+        assert is_poller_for(exact.pid, "$dir/real/sub/../mine/")
+        assert !is_poller_for(exact.pid, "$dir/real/other")
+        assert marked_link && marked_other
+        assert is_poller_for(gone.pid, "$dir/gone")
+        assert !is_poller_for(gone.pid, "$dir/gone/")
+        let stopped = stop_poller_for(linked.pid, "$dir/real/mine")?
+        assert stopped && Child.wait_gone(linked, 2000)
+        for c in [exact.clone(), dotted.clone(), relative.clone(), gone.clone()] { quiet_stop(c) }
+    }
+}
+
+test "the poller text check matches the folder and refuses what it can't tell apart" {
+    provide { std.sys.Host } {
+        let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
+        let spaced = "Mis Proyectos"
+        let doubled = "Mis  Proyectos"
+        let broken = "Mis\nProyectos"
+        let quoted = "Mis \"Proyectos\""
+        let accented = "Mís Proyéctos"
+        assert is_poller_text("$base$spaced", spaced)
+        assert is_poller_text("$base$doubled", doubled)
+        assert !is_poller_text("$base$broken", broken)
+        assert is_poller_text("$base$quoted", quoted)
+        assert is_poller_text("$base$accented", accented)
+        // Another folder that starts or ends like this one, or a shorter command line, is not matched.
+        assert !is_poller_text("$base${spaced}x", spaced)
+        assert !is_poller_text("$base/x/$spaced", spaced)
+        assert !is_poller_text("$base$spaced x", spaced)
+        assert !is_poller_text("$base", spaced)
+        // Leading or trailing spaces can't be told apart from the joining spaces of `ps`.
+        assert !is_poller_text("$base $spaced", " $spaced")
+        assert !is_poller_text("$base$spaced ", "$spaced ")
+        assert !is_poller_text("$base", "")
+        assert is_poller_text("$base$broken", broken) == false
+    }
+}
+
+test "the poller text understands the escaped forms ps prints with strvis" {
+    provide { std.sys.Host } {
+        let base = "/usr/local/bin/cli-anything-blender preview live monitor --session-dir "
+        let marker = " preview live monitor --session-dir "
+        let tilde = "Mís Proyéctos"
+        let enye = "Diseño"
+        let emoji = "Emoji 😀 ok"
+        let tabbed = "Mis\tProyectos"
+        let broken = "Mis\nProyectos"
+        let spaced = "Mis Proyectos"
+        let doubled = "Mis  Proyectos"
+        let quoted = "Mis \"Pro'yectos\""
+        assert vis_escape_bytes(tilde) == "MM-CM--s ProyM-CM-)ctos"
+        assert vis_escape_bytes(enye) == "DiseM-CM-1o"
+        assert vis_escape_bytes(emoji) == "Emoji M-pM^_M^XM^@ ok"
+        assert vis_escape_bytes("trà") == "trM-C\\240"
+        assert vis_escape_utf8(tilde) == tilde
+        assert vis_escape_utf8(enye) == enye
+        assert vis_escape_utf8(emoji) == emoji
+        assert vis_escape_bytes(tabbed) == "Mis\\011Proyectos" && vis_escape_utf8(tabbed) == "Mis\\011Proyectos"
+        assert vis_escape_bytes(broken) == "Mis\\012Proyectos" && vis_escape_utf8(broken) == "Mis\\012Proyectos"
+        assert vis_escape_bytes(spaced) == spaced && vis_escape_utf8(doubled) == doubled
+        assert vis_escape_bytes(quoted) == quoted && vis_escape_utf8(quoted) == quoted
+        // Raw text and the escaped forms, including the short \t and \n spelling.
+        assert poller_text_matches("$base$spaced", spaced)
+        assert poller_text_matches("$base$doubled", doubled)
+        assert poller_text_matches("$base$quoted", quoted)
+        assert poller_text_matches("$base$tilde", tilde)
+        assert poller_text_matches("$base${vis_escape_bytes(tilde)}", tilde)
+        assert poller_text_matches("$base$enye", enye)
+        assert poller_text_matches("$base${vis_escape_bytes(enye)}", enye)
+        assert poller_text_matches("$base$emoji", emoji)
+        assert poller_text_matches("$base${vis_escape_bytes(emoji)}", emoji)
+        assert poller_text_matches("$base$tabbed", tabbed)
+        assert poller_text_matches("$base${vis_escape_utf8(tabbed)}", tabbed)
+        assert poller_text_matches("${base}Mis\\tProyectos", tabbed)
+        assert poller_text_matches("$base${vis_escape_utf8(broken)}", broken)
+        assert poller_text_matches("${base}Mis\\nProyectos", broken)
+        // Raw line breaks aren't printed by ps and aren't matched, as before.
+        assert !poller_text_matches("$base$broken", broken)
+        // Similar folders and shorter or longer texts don't match.
+        assert !poller_text_matches("$base${spaced}x", spaced)
+        assert !poller_text_matches("$base/x/$spaced", spaced)
+        assert !poller_text_matches("$base$spaced x", spaced)
+        assert !poller_text_matches("$base$tilde", enye)
+        assert !poller_text_matches("$base${vis_escape_bytes(tilde)}", enye)
+        assert !poller_text_matches("$base$tilde", spaced)
+        assert !poller_text_matches("$base", spaced)
+        assert !poller_text_matches("$base", "")
+        assert !poller_text_matches("$base $spaced", " $spaced")
+        assert !poller_text_matches("$base$spaced ", "$spaced ")
+        // is_poller_text sees the same table through the filesystem-aware entry point.
+        assert is_poller_text("$base${vis_escape_bytes(tilde)}", tilde)
+        assert is_poller_text("$base${vis_escape_utf8(broken)}", broken)
+        assert !is_poller_text("$base${vis_escape_bytes(tilde)}", enye)
+    }
+}

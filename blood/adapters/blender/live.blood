@@ -2,8 +2,6 @@
 /// poller that renders again when the project file changes.
 namespace blender
 
-const SIGTERM: i32 = 15
-
 fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     s.loaded()?
     let base = "${std.sys.Env.var("HOME") ?? ""}/.cli-anything/previews"
@@ -23,69 +21,17 @@ fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.F
     source.set("recipe", kit.text(recipe))
     "$base/blender/live/${kit.slug(name)}-${kit.fingerprint(source)[7..15]}-${kit.slug(recipe)}"
 }
-
-fn load_session(dir: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
-    if kit.is_file("$dir/session.json") { read_json("$dir/session.json")? } else { kit.dict([]) }
-}
-fn write_session(dir: str, v: kit.Value) needs { std.sys.Fs } fails { kit.Fail } {
-    // Whole or not at all: the poller, the viewer and the commands read it at any time.
-    std.sys.Fs.write_atomic("$dir/session.json", "${kit.dumps(v, .{ indent: 2, ascii: false })}\n") catch { e => fail kit.os_fail(e) }
-}
-/// Keeps other processes from changing the session between reading and writing it, until the result is closed. The
-/// Python harness doesn't, and a poller's heartbeat can undo what a command has just written.
-fn hold(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { kit.Fail } {
-    let fd = std.sys.Fs.open(dir, .Read) catch { e => fail kit.os_fail(e) }
-    // Where folders can't be locked it works as in Python.
-    let _ = try std.sys.Fs.lock(fd, .Exclusive)
-    fd
-}
 /// Adds the paths a caller needs, which aren't stored.
 fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } {
     let real = kit.resolve(dir)
     v.set("_session_dir", kit.text(real))
     v.set("_session_path", kit.text("$real/session.json"))
-    if kit.is_file(kit.trajectory_path(dir)) { v.set("_trajectory_path", kit.text(kit.trajectory_path(dir))) }
+    if kit.has_owned(kit.trajectory_path(dir)) { v.set("_trajectory_path", kit.text(kit.trajectory_path(dir))) }
     v
 }
-/// The trajectory. A broken one is an error: the next step would otherwise replace it.
-fn trajectory(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = kit.trajectory_path(dir)
-    if kit.is_file(path) { read_json(path)? } else { kit.dict([]) }
-}
-
-fn merge(mut into: kit.Value, more: kit.Value) {
-    if more is .Dict(d) {
-        for i in 0..d.len() {
-            if d.values[i] is .Dict(_) && into.at(d.keys[i]) is .Dict(_) { let inner = into.at(d.keys[i]); merge(mut inner, d.values[i]); into.set(d.keys[i], move inner) }
-            else { into.set(d.keys[i], d.values[i].clone()) }
-        }
-    }
-}
-/// Merges `updates` into the session and writes it, while the caller already holds `dir`.
-fn write_updates(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
-    let v = load_session(dir)?
-    if !v.truthy() { fail kit.not_found("Live preview session not found: $dir") }
-    merge(mut v, updates)
-    v.set("updated_at", kit.text(kit.now_utc()))
-    write_session(dir, v)?
-}
-fn update_session(dir: str, updates: kit.Value) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
-    if !kit.is_dir(dir) { fail kit.not_found("Live preview session not found: $dir") }
-    let held = hold(dir)?
-    defer std.sys.Fs.close_quiet(move held)
-    write_updates(dir, updates)?
-}
-
-/// The process id in `v`, when it can be one.
-fn process_id(v: kit.Value) -> Option<u64> {
-    let n: Option<kit.Value> = try kit.to_int(v)
-    if n is .Some(x) { if x.as_i64() > 0 && x.as_i64() <= 2147483647 { return .Some(x.as_i64().to_u64()) } }
-    .None
-}
-fn is_running(v: kit.Value) -> bool needs { std.sys.Process } {
-    let .Some(pid) = process_id(v) else { return false }
-    try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
-}
+fn poller_running(poller: kit.Value, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller, dir) is .Ours }
+/// Busy means ours, or alive without an own marker and not a poller of this session. A reused pid is nothing.
+fn poller_busy(poller: kit.Value, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } { kit.process_state(poller, dir) is .Ours | .Unmarked }
 fn poll_ms(v: kit.Value) -> i64 { std.num.max(250, (kit.to_int(kit.or_value(v, kit.int(500))) ?? kit.int(500)).as_i64()) }
 
 /// Points `current` at the bundle.
@@ -116,16 +62,20 @@ struct Live { recipe: str, root: Option<str>, force: bool, refresh: kit.Value, m
 fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { kit.Fail } {
     let dir = live_dir(s, live.recipe, live.root)?
     kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
-    let held = hold(dir)?
+    let held = kit.lock_folder(dir)?
     defer std.sys.Fs.close_quiet(move held)
+    let old = kit.load_session(dir)?
+    // A poller that finishes after the user stopped the session must not bring it back to active.
+    if live.reason == "auto-poll" && (old.at("status").as_text() != "active" || old.at("live_mode").as_text() != "poll") {
+        fail kit.Fail { kind: "RuntimeError", message: "Live preview session is no longer active" }
+    }
     link_current(dir, m.at("_bundle_dir").as_text())?
-    let old = load_session(dir)?
     let now = kit.text(kit.now_utc())
     let name = if s.file() is .Some(f) { kit.text(kit.basename(f)) } else { kit.get(s.project, "name", kit.text("Untitled"))? }
-    let _ = trajectory(dir)?
+    let _ = kit.load_trajectory(dir)?
     let info = kit.SessionInfo { software: "blender", recipe: live.recipe.clone(), project_path: kit.opt_text(s.path), project_name: name.clone(), session_name: kit.text(kit.basename(dir)) }
     let step = kit.Step { reason: kit.text(live.reason), command: kit.text(live.command), started_at: now.clone(), finished_at: now.clone() }
-    let path = kit.append_trajectory(dir, info, m, move step) catch { e => fail kit.os_fail(e) }
+    let path = kit.append_trajectory(dir, info, m, move step)?
     let latest = path.at("latest_step")
     let history: Vec<kit.Value> = [latest.clone()]
     for item in kit.each(kit.get(old, "history", kit.list([]))?)? {
@@ -136,7 +86,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     let project_flag = if s.file() is .Some(f) { " --project $f" } else { "" }
     let root_flag = if live.root is .Some(r) { " --root-dir $r" } else { "" }
     let poller = kit.or_value(old.at("poller"), kit.dict([]))
-    poller.set("running", kit.boolean(is_running(poller.at("pid"))))
+    poller.set("running", kit.boolean(poller_running(poller, kit.resolve(dir))))
     let state = kit.or_value(old.at("source_state"), kit.dict([]))
     if s.file() is .Some(f) { state.set("source_type", kit.text("project-file")); state.set("project_path", kit.text(f)) }
     state.set("project_name", kit.get(s.project, "name")?)
@@ -162,7 +112,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
         ("start_command", kit.text("cli-anything-blender$project_flag preview live start --recipe ${live.recipe} --mode ${live.mode} --source-poll-ms $poll$root_flag")),
         ("monitor_command", kit.text("cli-anything-blender preview live monitor --session-dir $dir")),
     ])
-    write_session(dir, v)?
+    kit.write_session(dir, v)?
     with_refs(dir, move v)
 }
 fn file_fingerprint(path: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
@@ -183,38 +133,55 @@ fn live_start(s: Session, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.E
 fn live_push(s: Session, move live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
     // Without a session yet, a push starts a manual one.
     let old = live_status(s, live.recipe, live.root) catch { e => { if e.kind != "FileNotFoundError" { fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() } }; kit.dict([]) } }
+    // Python's push reads live_status, which summarizes the trajectory: a broken trajectory fails it here even
+    // though status and stop tolerate the same file.
+    let dir = live_dir(s, live.recipe, live.root)?
+    let trajectory = kit.load_trajectory(dir)?
+    if trajectory.truthy() { let _ = kit.summarize_trajectory(trajectory)? }
     let mode = kit.or_value(old.at("live_mode"), kit.text("manual"))
     live.mode = kit.show(mode)
     live.poll = kit.to_int(kit.or_value(old.at("source_poll_ms"), kit.int(500)))?
     live_start(s, live)?
 }
 
-fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
+fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
     let dir = live_dir(s, recipe, root)?
-    if !kit.is_file("$dir/session.json") { fail kit.not_found("No Blender live preview session found") }
-    let v = read_json("$dir/session.json")?
+    let .Some(v) = kit.load_session_found(dir)? else { fail kit.not_found("No Blender live preview session found") }
     let poller = kit.get(v, "poller")?
     if poller.truthy() {
-        kit.put(mut poller, "running", kit.boolean(is_running(poller.at("pid"))))?
+        let running = poller_running(poller, kit.resolve(dir))
+        kit.put(mut poller, "running", kit.boolean(running))?
         v.set("poller", move poller)
     }
-    let t = trajectory(dir)?
-    if t.truthy() { v.set("trajectory_summary", kit.summarize_trajectory(t)) }
+    let t = kit.load_trajectory(dir) catch { kit.Fail { .. } => kit.dict([]) }
+    if t.truthy() {
+        let summary = kit.summarize_trajectory(t) catch { kit.Fail { .. } => kit.Value.Null }
+        if !summary.is_null() { v.set("trajectory_summary", move summary) }
+    }
     with_refs(dir, move v)
 }
 
 fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
-    let place = live_dir(s, recipe, root)?
+    let place = live_dir(s, recipe, root.clone())?
     if !kit.is_dir(place) { fail kit.not_found("No Blender live preview session found") }
-    let held = hold(place)?
+    let held = kit.lock_folder(place)?
     defer std.sys.Fs.close_quiet(move held)
     let v = live_status(s, recipe, root)?
     let now = kit.text(kit.now_utc())
     let poller = kit.or_value(v.at("poller"), kit.dict([]))
-    let ended = false
-    if process_id(poller.at("pid")) is .Some(pid) {
-        ended = try { std.sys.Process.kill(pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail kit.Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
-    }
+    let real = kit.resolve(place)
+    let state = kit.process_state(poller, real)
+    let ended = if state is .Ours {
+        let marked = if kit.child_of(poller) is .Some(c) { c.is_ours() } else { false }
+        if marked {
+            if kit.child_of(poller) is .Some(c) { c.stop()? } else { false }
+        } else {
+            // Ours by its command line (Python, an older binary, or a reused pid with a stale marker): stop it, reading
+            // the line again before the signal.
+            if kit.process_id(poller.at("pid")) is .Some(pid) { kit.stop_poller_for(pid, real)? } else { false }
+        }
+    } else { false }
+    let left_unverified = state is .Unmarked
     poller.set("running", kit.boolean(false))
     poller.set("stopped_at", now.clone())
     poller.set("last_exit_reason", kit.text("manual-stop"))
@@ -225,71 +192,79 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let dir = v.at("_session_dir").as_text()
     let kept = kit.dict([])
     if v is .Dict(d) { for i in 0..d.len() { if !d.keys[i].starts_with("_") { kept.set(d.keys[i], d.values[i].clone()) } } }
-    write_session(dir, kept)?
+    kit.write_session(dir, kept)?
+    if left_unverified {
+        let pid = kit.show(v.at("poller").at("pid"))
+        v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: it has no process_start marker and its command line doesn't name this session."))
+    }
     with_refs(dir, move v)
 }
 
 // ── The poller and the viewer ────────────────────────────────────────────────
 
-/// Starts a program that outlives this one and returns its process id.
-fn launch(argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> u32 needs { std.sys.Process } fails { kit.Fail } {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail kit.os_fail(e) }
-    match move child.detach() {
-        .Ok(pid) => pid,
-        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail kit.os_fail(error) },
-    }
-}
-
 fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
     let real = kit.resolve(dir)
     // Held across the launch, so the poller's first heartbeat waits until its spawn details are in the file and their
     // order in the poller record is Python's.
-    let held = hold(real)?
+    let held = kit.lock_folder(real)?
     defer std.sys.Fs.close_quiet(move held)
     let me = kit.which("cli-anything-blender") ?? (std.sys.Process.self_path() catch { e => fail kit.os_fail(e) })
-    let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", dir.clone()]
-    let log = "$dir/poller.log"
-    let pid = kit.int(launch(argv, .File { path: log.clone(), append: true }, .MergeStdout)?.to_i64())
-    let command = kit.texts(argv)
-    write_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log))]))]))?
+    let argv: Vec<str> = [me, "preview", "live", "monitor", "--session-dir", real.clone()]
+    let log = "$real/poller.log"
+    let command = kit.texts(argv.clone())
+    let current = kit.load_session(real)?
+    let existing = current.at("poller")
+    if poller_busy(existing, real) {
+        let pid = existing.at("pid")
+        let old_command = if existing.at("command").truthy() { existing.at("command") } else { command.clone() }
+        let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }
+        return kit.dict([("launched", kit.boolean(false)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
+    }
+    let log_fd = kit.open_owned(log.clone()) catch { e => fail kit.os_fail(e) }
+    let log_open = "/dev/fd/${log_fd.borrow().raw_fd()}"
+    let child = kit.launch(argv, .File { path: log_open, append: true }, .MergeStdout) catch { e => { std.sys.Fs.close_quiet(move log_fd); fail e } }
+    std.sys.Fs.close_quiet(move log_fd)
+    let pid = kit.int(child.pid.to_i64())
+    kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone())), ("process_start_pid", kit.int(child.pid.to_i64()))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])
 }
 fn spawn_viewer(dir: str, refresh: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     let hub = kit.which("cli-hub")
     let argv: Vec<str> = [hub.clone() ?? "cli-hub", "previews", "watch", dir.clone(), "--open", "--poll-ms", kit.show(refresh)]
     if hub.is_none() { return kit.dict([("launched", kit.boolean(false)), ("command", kit.texts(argv)), ("reason", kit.text("cli-hub not found on PATH"))]) }
-    let pid = launch(argv, .Null, .Null)?
-    kit.dict([("launched", kit.boolean(true)), ("pid", kit.int(pid.to_i64())), ("command", kit.texts(argv))])
+    let child = kit.launch(argv.clone(), .Null, .Null)?
+    kit.dict([("launched", kit.boolean(true)), ("pid", kit.int(child.pid.to_i64())), ("command", kit.texts(argv))])
 }
 
 /// One round of the poller: renders if the project file changed since the last time.
 fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } fails { kit.Fail } {
-    let v = load_session(dir)?
+    let v = kit.load_session(dir)?
     let now = kit.text(kit.now_utc())
     if !v.truthy() { return kit.lit(r#"{"action": "exit", "reason": "missing-session"}"#) }
-    let beat = kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("last_heartbeat", now.clone())])
+    let my_pid = std.sys.Process.pid().to_u64()
+    let beat = kit.dict([("pid", kit.uint(my_pid)), ("running", kit.boolean(true)), ("last_heartbeat", now.clone()), ("process_start", kit.text(kit.self_start())), ("process_start_pid", kit.uint(my_pid))])
     for rule in [("status", "active", "session-status", "status"), ("live_mode", "poll", "live-mode", "mode")] {
         let found = kit.get(v, rule.0)?
         if found == kit.text(rule.1) { continue }
         beat.set("running", kit.boolean(false))
         beat.set("last_exit_reason", kit.text("${rule.2}:${kit.show(found)}"))
-        update_session(dir, kit.dict([("poller", move beat)]))?
+        kit.update_session(dir, kit.dict([("poller", move beat)]))?
         return kit.dict([("action", kit.text("exit")), ("reason", kit.text("${rule.3}:${kit.show(found)}"))])
     }
+    // The heartbeat lands before any render so the record always has this poller's pid and start together.
+    kit.update_session(dir, kit.dict([("poller", beat.clone())]))?
     let project = v.at("project_path")
     let seen = file_fingerprint(project)?
     let state = kit.dict([("source_type", kit.text("project-file")), ("project_path", project.clone())])
     if seen.is_null() {
         state.set("last_error", kit.text("Project path unavailable: ${if project.truthy() { kit.show(project) } else { "(none)" }}"))
         state.set("last_error_at", move now)
-        update_session(dir, kit.dict([("poller", move beat), ("source_state", move state)]))?
+        kit.update_session(dir, kit.dict([("poller", move beat), ("source_state", move state)]))?
         return kit.dict([("action", kit.text("idle")), ("reason", kit.text("missing-project")), ("project_path", move project)])
     }
     state.set("last_seen_fingerprint", seen.clone())
     if v.at("source_state").at("last_rendered_fingerprint") == seen {
-        update_session(dir, kit.dict([("poller", move beat), ("source_state", move state)]))?
+        kit.update_session(dir, kit.dict([("poller", move beat), ("source_state", move state)]))?
         return kit.dict([("action", kit.text("idle")), ("fingerprint", move seen)])
     }
     let made: Result<kit.Value, kit.Fail> = try render_change(dir, v, project.as_text())
@@ -303,7 +278,7 @@ fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             after.set("last_rendered_at", move then)
             after.set("last_error", .Null)
             after.set("last_error_at", .Null)
-            update_session(dir, kit.dict([("poller", move beat), ("source_state", move after)]))?
+            kit.update_session(dir, kit.dict([("poller", move beat), ("source_state", move after)]))?
             kit.dict([("action", kit.text("captured")), ("bundle_id", live.at("current_bundle_id")), ("fingerprint", move seen)])
         },
         .Err(e) => {
@@ -313,7 +288,7 @@ fn poll_once(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             beat.set("last_capture_error_at", then.clone())
             after.set("last_error", kit.text(message))
             after.set("last_error_at", move then)
-            update_session(dir, kit.dict([("poller", move beat), ("source_state", move after)]))?
+            kit.update_session(dir, kit.dict([("poller", move beat), ("source_state", move after)]))?
             kit.dict([("action", kit.text("error")), ("error", kit.text(message)), ("fingerprint", move seen)])
         },
     }
@@ -333,7 +308,7 @@ fn monitor(given: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     while true {
         let r = poll_once(dir)?
         if r.at("action").as_text() == "exit" { return r }
-        std.sys.Clock.sleep(std.time.millis(poll_ms(load_session(dir)?.at("source_poll_ms"))))
+        std.sys.Clock.sleep(std.time.millis(poll_ms(kit.load_session(dir)?.at("source_poll_ms"))))
     }
     .Null
 }

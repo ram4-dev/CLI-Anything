@@ -44,15 +44,20 @@ fn Session.save(mut s: Session, to: str) -> str needs { std.sys.Fs, std.sys.Env 
     let target = if to.is_empty() { s.path.clone() ?? "" } else { to.clone() }
     if target.is_empty() { fail kit.runtime_error("No save path specified and project has no path") }
     let full = kit.abspath(target)
-    write(full, kit.dumps(s.data, .{ indent: 2 }))?
+    write(full, kit.dumps(s.data, .{ indent: 2 }), false)?
     s.path = .Some(full.clone())
     full
 }
-fn write(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn write(path: str, body: str, owned: bool) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     // This harness opens the file before it makes folders, so a file in the place of a folder is blamed on the whole path.
     let below_file = try { let _ = std.sys.Fs.stat(path)?; false } catch { std.sys.IoError { kind, .. } => kind is .NotDir }
     if below_file { fail kit.os_fail(std.sys.io(.NotDir, path)) }
-    kit.save_project(path, body) catch { std.sys.IoError { kind, path: at } => fail kit.os_fail(std.sys.IoError { kind, path: at.clone() }) }
+    if owned {
+        kit.make_dirs(kit.parent(path)) catch { e => fail kit.os_fail(e) }
+        kit.write_owned(path, body, 0o666) catch { e => fail kit.os_fail(e) }
+    } else {
+        kit.save_project(path, body) catch { std.sys.IoError { kind, path: at } => fail kit.os_fail(std.sys.IoError { kind, path: at.clone() }) }
+    }
 }
 
 fn Session.status(s: Session) -> kit.Value fails { kit.Fail } {
@@ -84,7 +89,7 @@ fn Session.record(s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     let path = "/${std.text.join(parts, "/")}"
     let now = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
     let state = kit.dict([("session_id", kit.text(s.id)), ("project_path", s.path_value()), ("modified", kit.boolean(false)), ("undo_depth", kit.int(0)), ("redo_depth", kit.int(0)), ("metadata", kit.dict([])), ("timestamp", kit.float(now))])
-    write(path, kit.dumps(state, .{ indent: 2, sort_keys: true }))?
+    write(path, kit.dumps(state, .{ indent: 2, sort_keys: true }), true)?
     path
 }
 /// The saved sessions, newest first. What can't be read or isn't JSON is skipped.
@@ -94,8 +99,9 @@ fn list_sessions() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fa
     let found: Vec<kit.Value> = []
     for e in entries {
         if !e.name.ends_with(".json") { continue }
-        let body = kit.read_text("$dir/${e.name}") catch { kit.Fail { kind, message } => { if kind == "UnicodeDecodeError" { fail kit.Fail { kind: kind.clone(), message: message.clone() } }; continue } }
-        let state: Option<kit.Value> = try kit.loads(body)
+        let body = kit.read_owned("$dir/${e.name}") catch { kit.Fail { kind, message } => { if kind == "UnicodeDecodeError" { fail kit.Fail { kind: kind.clone(), message: message.clone() } }; continue } }
+        let .Some(text) = body else { continue }
+        let state: Option<kit.Value> = try kit.loads(text)
         if state is .Some(v) { found.push(v.clone()) }
     }
     // Sorted backwards and turned round, as sort(reverse=True) does, so equal times keep their order.

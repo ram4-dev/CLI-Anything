@@ -1,0 +1,412 @@
+/// Programs that outlive the process that started them, identified by process id and the time they started: a process
+/// that later inherits the same number has another start time.
+namespace kit
+
+const SIGTERM: i32 = 15
+
+/// A program started in the background. `start` is the process start marker taken when it launched: field 22 of
+/// `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere. Empty means its identity couldn't be read, so it isn't ours.
+pub struct Child { pid: u64, start: str }
+
+/// The four states of a session's poller record, decided in one place (`process_state`):
+/// - `Ours`: the record's pid is alive and its full command line ends in `preview live monitor --session-dir` followed
+///   by this session's folder. When no folder is given, its own marker (`process_start_pid` = pid, `process_start` =
+///   current start) decides.
+/// - `Unmarked`: the record's pid is alive without a matching own marker and its command line can't be shown to be
+///   something else (unreadable on Linux, or not checked on macOS): busy, not signalled, warned on stop.
+/// - `Reused`: the record has our marker for its pid, or on Linux its readable command line doesn't name this
+///   session, so the process at that pid isn't this folder's poller (another start time, or a session folder copied):
+///   nothing; an inherited pid number is never signalled.
+/// - `Dead`: the record's pid isn't alive: nothing.
+pub enum ProcessState { Ours, Unmarked, Reused, Dead }
+
+/// The process id in `v`, when it can be one.
+pub fn process_id(v: Value) -> Option<u64> {
+    let n: Option<Value> = try to_int(v)
+    if n is .Some(x) { if x.as_i64() > 0 && x.as_i64() <= 2147483647 { return .Some(x.as_i64().to_u64()) } }
+    .None
+}
+
+/// State (not zombie) and start marker from `/proc/<pid>/stat`.
+fn linux_state(pid: u64) -> Option<(bool, str)> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => return .None }
+    let close = stat.rfind(")") catch { _ => return .None }
+    let rest = stat[close + 1..stat.len()].trim()
+    let parts: Vec<str> = []
+    for p in rest.split(" ") { if !p.is_empty() { parts.push(p.clone()) } }
+    if parts.len() < 20 { return .None }
+    let state = parts[0].clone()
+    let running = !(state == "Z" || state == "X")
+    .Some((running, parts[19].clone()))
+}
+
+/// The start marker of `pid`: field 22 of `/proc/<pid>/stat` on Linux, `ps -o lstart=` elsewhere.
+pub fn start_of(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.linux() {
+        if linux_state(pid) is .Some((_, start)) { return .Some(start) }
+        return .None
+    }
+    if std.os.windows() { return .None }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "lstart="], 5, ["TZ=UTC0", "LC_ALL=C", "LANG=C"]) catch { _ => return .None }
+    if ran.code != 0 { return .None }
+    let line = ran.stdout.trim()
+    if line.is_empty() { .None } else { .Some(line.clone()) }
+}
+
+/// The start marker of this process, to be written together with its pid by a heartbeat.
+pub fn self_start() -> str needs { std.sys.Fs, std.sys.Process } {
+    start_of(std.sys.Process.pid().to_u64()) ?? ""
+}
+
+/// `kill(pid, 0)`: whether some process has this number and hasn't exited. Permission denied still means it is there.
+pub fn alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let there = try { std.sys.Process.kill(pid, 0)?; true } catch { e => e.code == std.os.EPERM }
+    if !there { return false }
+    if std.os.linux() {
+        if linux_state(pid) is .Some((running, _)) { return running }
+        return true
+    }
+    if !std.os.windows() {
+        let state = run(["/bin/ps", "-p", "$pid", "-o", "stat="], 5) catch { _ => return true }
+        if state.code == 0 {
+            let s = state.stdout.trim()
+            if s.starts_with("Z") || s.starts_with("X") { return false }
+        }
+    }
+    true
+}
+
+/// Whether `pid` is alive and still has the start marker `start`. A missing marker is never ours.
+fn still_ours(pid: u64, start: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if start.is_empty() { return false }
+    if std.os.linux() {
+        match linux_state(pid) {
+            .Some((running, current)) => running && current == start,
+            .None => false,
+        }
+    } else if std.os.windows() {
+        false
+    } else {
+        if !alive(pid) { return false }
+        match start_of(pid) {
+            .Some(current) => current == start,
+            .None => false,
+        }
+    }
+}
+
+/// Whether the record names a process that is alive, even when its start marker is missing or unverified.
+pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !(record is .Dict(_)) { return false }
+    if process_id(record.at("pid")) is .Some(pid) { return alive(pid) }
+    false
+}
+
+/// The full command line of `pid` from `/proc/<pid>/cmdline`, split into arguments at the NUL bytes. Null elsewhere
+/// or when it can't be read. An empty list is a process with no arguments (a kernel thread), which is readable and
+/// can't be a poller.
+fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
+    let line = std.text.from_utf8_lossy(bytes.view_of())
+    // `/proc/<pid>/cmdline` ends in a NUL after the last argument: drop one trailing empty piece, no more.
+    let pieces = line.split("\x00")
+    let n = pieces.len()
+    let args: Vec<str> = []
+    for i in 0..n {
+        if i == n - 1 && pieces[i].is_empty() { continue }
+        args.push(pieces[i].clone())
+    }
+    .Some(args)
+}
+
+/// Whether `pid`'s session folder argument `actual` is the folder `dir`: both resolved whole (links, `.`, `..`,
+/// trailing slash; a relative argument against `/proc/<pid>/cwd`). When either can't be resolved (for example a
+/// deleted folder), the exact text decides.
+fn same_session_dir(pid: u64, dir: str, actual: str) -> bool needs { std.sys.Fs } {
+    let base = ""
+    if !actual.starts_with("/") {
+        if !std.os.linux() { return dir == actual }
+        let cwd: Option<str> = try std.sys.Fs.read_link("/proc/$pid/cwd")
+        if cwd is .Some(where) { base = where.clone() } else { return dir == actual }
+    }
+    let full = if actual.starts_with("/") { actual.clone() } else if base == "/" { "/$actual" } else { "$base/$actual" }
+    if exists(dir) && exists(full) {
+        let mine: Option<str> = try std.sys.Fs.resolve(dir)
+        let theirs: Option<str> = try std.sys.Fs.resolve(full)
+        match mine {
+            .Some(a) => match theirs { .Some(b) => return a == b, .None => {} },
+            .None => {},
+        }
+    }
+    dir == actual
+}
+
+/// Adds the three octal digits of `c` after a backslash, as `strvis` prints a tab or a newline.
+fn push_octal(mut out: str, c: u32) {
+    out.push("\\")
+    out.push(std.text.from_scalar(0x30 + ((c >> 6) & 3)))
+    out.push(std.text.from_scalar(0x30 + ((c >> 3) & 7)))
+    out.push(std.text.from_scalar(0x30 + (c & 7)))
+}
+
+/// Adds `^X`, or `^?` for DEL.
+fn push_control(mut out: str, c: u32) {
+    out.push("^")
+    if c == 0x7f { out.push("?") } else { out.push(std.text.from_scalar(c + 0x40)) }
+}
+
+fn vis_escape_bytes_mode(s: str, short: bool) -> str {
+    let out = ""
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i).to_u32()
+        if c == 9 || c == 10 {
+            if short { out.push(if c == 9 { "\\t" } else { "\\n" }) } else { push_octal(mut out, c) }
+        } else if c == 0x20 || (c >= 0x21 && c <= 0x7e) {
+            out.push(std.text.from_scalar(c))
+        } else if c >= 0x80 {
+            let low = c & 0x7f
+            if low == 0x20 {
+                push_octal(mut out, c)
+            } else {
+                out.push("M")
+                if low < 0x20 || low == 0x7f { push_control(mut out, low) } else { out.push("-"); out.push(std.text.from_scalar(low)) }
+            }
+        } else {
+            push_control(mut out, c)
+        }
+    }
+    out
+}
+
+fn vis_escape_utf8_mode(s: str, short: bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 9 || c == 10 {
+            if short { out.push(if c == 9 { "\\t" } else { "\\n" }) } else { push_octal(mut out, c) }
+        } else if c < 0x20 || c == 0x7f {
+            push_control(mut out, c)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with the C locale: Apple's `ps` prints its `command=` column this
+/// way when the locale isn't UTF-8. Printable ASCII (space and backslash included) stays as is, a tab and a newline
+/// become `\011` and `\012`, another control byte becomes `^X` (or `^?` for DEL), and every non-ASCII byte is
+/// shown as `M-` followed by its low seven bits (`M-C`, `M^_` for a control byte), except 0xA0, which is `\240`.
+pub fn vis_escape_bytes(s: str) -> str { vis_escape_bytes_mode(s, false) }
+
+/// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with a UTF-8 locale: printable non-ASCII characters stay as they
+/// are; a tab and a newline still become `\011` and `\012`, and an ASCII control byte becomes `^X` or `^?`.
+pub fn vis_escape_utf8(s: str) -> str { vis_escape_utf8_mode(s, false) }
+
+/// The same text with tab and newline as the two-character sequences `\t` and `\n` (a form some `strvis` builds
+/// produce); only the check for a poller accepts it besides the octal form, it isn't what Apple's `ps` prints.
+fn vis_escape_short(s: str, utf8: bool) -> str {
+    if utf8 { vis_escape_utf8_mode(s, true) } else { vis_escape_bytes_mode(s, true) }
+}
+
+/// Whether `line` ends in `preview live monitor --session-dir` followed by `shown`, with a command before it and no
+/// leading or trailing space in the folder (spaces can't be told apart from the joins `ps` makes). A folder with a
+/// line break or carriage return isn't matched as raw text: `ps` never prints those unescaped.
+fn poller_tail_matches(line: str, dir: str, shown: str) -> bool {
+    if dir.is_empty() { return false }
+    if dir.starts_with(" ") || dir.ends_with(" ") { return false }
+    if shown.contains("\n") || shown.contains("\r") { return false }
+    let marker = " preview live monitor --session-dir "
+    let tail = "$marker$shown"
+    if !line.ends_with(tail) { return false }
+    let head = line[0..line.len() - tail.len()].clone()
+    !head.is_empty() && !head.ends_with(" ")
+}
+
+/// Pure check of a `ps` command line against the session folder: the raw folder, or its `strvis` form with a UTF-8
+/// locale or the C locale, or the short `\t`/`\n` spelling. `is_poller_text` adds the resolved-path check and
+/// refuses an escaped match when the literal escaped text is itself another existing folder.
+pub fn poller_text_matches(line: str, dir: str) -> bool {
+    if poller_tail_matches(line, dir, dir) { return true }
+    for shown in [vis_escape_utf8(dir), vis_escape_bytes(dir), vis_escape_short(dir, true), vis_escape_short(dir, false)] {
+        if shown != dir && poller_tail_matches(line, dir, shown) { return true }
+    }
+    false
+}
+
+/// Whether a command line read from `ps` (macOS joins its arguments with spaces) ends in
+/// `preview live monitor --session-dir <dir>`. `ps` prints the command with `strvis(VIS_TAB|VIS_NL|VIS_NOSLASH)`:
+/// the folder is compared as its raw text and as the escaped forms (`M-C`, `\011`, `\012`, and the short `\t`/`\n`),
+/// so a folder with non-ASCII letters, a tab or a line break is matched when only its true name exists. A folder that
+/// begins or ends with a space, or whose escaped text is also an existing folder that resolves elsewhere, can't be
+/// told apart and gets no signal. A folder that is another spelling of `dir` (a link, `.`, `..`, a trailing slash) is
+/// matched when both resolve; the working folder of the process isn't in `ps`, so a relative folder is only matched
+/// by its exact text.
+pub fn is_poller_text(line: str, dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    if poller_tail_matches(line, dir, dir) { return true }
+    let shown: Vec<str> = [vis_escape_utf8(dir), vis_escape_bytes(dir), vis_escape_short(dir, true), vis_escape_short(dir, false)]
+    for candidate in shown {
+        if candidate != dir && poller_tail_matches(line, dir, candidate) {
+            if exists(candidate) {
+                if !exists(dir) { return false }
+                let mine: Option<str> = try std.sys.Fs.resolve(dir)
+                let theirs: Option<str> = try std.sys.Fs.resolve(candidate)
+                let same = match mine { .Some(a) => match theirs { .Some(b) => a == b, .None => false }, .None => false }
+                if !same { return false }
+            }
+            return true
+        }
+    }
+    let marker = " preview live monitor --session-dir "
+    let at = line.rfind(marker) catch { _ => return false }
+    let head = line[0..at].clone()
+    if head.is_empty() || head.ends_with(" ") { return false }
+    let arg = line[at + marker.len()..line.len()].clone()
+    if !arg.starts_with("/") || arg.contains("\n") || arg.contains("\r") || arg.starts_with(" ") || arg.ends_with(" ") { return false }
+    if !exists(dir) || !exists(arg) { return false }
+    let mine: Option<str> = try std.sys.Fs.resolve(dir)
+    let theirs: Option<str> = try std.sys.Fs.resolve(arg)
+    match mine {
+        .Some(a) => match theirs { .Some(b) => a == b, .None => false },
+        .None => false,
+    }
+}
+
+/// Whether `args` (split from `/proc/<pid>/cmdline`) end in `preview live monitor --session-dir <dir>` for the
+/// process `pid` (whose working folder a relative last argument is resolved against).
+fn poller_args_for(pid: u64, args: Vec<str>, dir: str) -> bool needs { std.sys.Fs } {
+    let n = args.len()
+    if n < 5 { return false }
+    if !(args[n - 5] == "preview" && args[n - 4] == "live" && args[n - 3] == "monitor" && args[n - 2] == "--session-dir") { return false }
+    same_session_dir(pid, dir, args[n - 1])
+}
+
+/// Whether `pid`'s full command line ends, argument by argument, in `preview live monitor --session-dir <dir>`. On
+/// Linux the arguments come from `/proc/<pid>/cmdline` (NUL separated), whatever characters the folder has; the last
+/// argument is compared as a folder (`same_session_dir`). On macOS `ps` joins them with spaces and the trailing text
+/// is matched by `is_poller_text`.
+pub fn is_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if dir.is_empty() { return false }
+    if std.os.linux() {
+        let .Some(args) = command_line(pid) else { return false }
+        return poller_args_for(pid, args, dir)
+    }
+    if std.os.windows() { return false }
+    let ran = run_with_env(["/bin/ps", "-ww", "-p", "$pid", "-o", "command="], 5, ["TZ=UTC0", "LC_ALL=en_US.UTF-8", "LANG=en_US.UTF-8"]) catch { _ => return false }
+    if ran.code != 0 { return false }
+    let line = ran.stdout.trim()
+    if line.is_empty() { return false }
+    is_poller_text(line, dir)
+}
+
+/// Classifies a session's poller record into the four states above. `dir` is the session folder whose poller an
+/// unmarked process may be. The marker belongs to `process_start_pid`; a marker for another pid is no own marker.
+pub fn process_state(record: Value, dir: str = "") -> ProcessState needs { std.sys.Process, std.sys.Fs } {
+    if !(record is .Dict(_)) { return .Dead }
+    let .Some(pid) = process_id(record.at("pid")) else { return .Dead }
+    if !alive(pid) { return .Dead }
+    let stored = record.at("process_start")
+    let marked = false
+    let reused = false
+    if stored is .Str(_) {
+        let start = stored.as_text()
+        if !start.is_empty() && process_id(record.at("process_start_pid")) is .Some(marker_pid) && marker_pid == pid {
+            match start_of(pid) {
+                .Some(current) => if current == start { marked = true } else { reused = true },
+                .None => {},
+            }
+        }
+    }
+    // A valid marker copied with the session folder points at another session's poller, so the command line of this
+    // session's poller decides when the folder is known; a marker alone isn't ours. On Linux a readable command line
+    // that doesn't name this session proves the pid now belongs to another program: a reused number, not a busy pid.
+    if !dir.is_empty() {
+        if std.os.linux() {
+            if command_line(pid) is .Some(args) {
+                if poller_args_for(pid, args, dir) { return .Ours }
+                return .Reused
+            }
+        } else if is_poller_for(pid, dir) { return .Ours }
+        if marked || reused { return .Reused }
+        return .Unmarked
+    }
+    if marked { return .Ours }
+    if reused { .Reused } else { .Unmarked }
+}
+
+/// The child described by a session record with `pid` and its own `process_start`/`process_start_pid`, or Null when it
+/// doesn't carry them.
+pub fn child_of(record: Value) -> Option<Child> {
+    if !(record is .Dict(_)) { return .None }
+    let .Some(pid) = process_id(record.at("pid")) else { return .None }
+    let stored = record.at("process_start")
+    if !(stored is .Str(_)) { return .None }
+    let start = stored.as_text()
+    if start.is_empty() { return .None }
+    let .Some(marker_pid) = process_id(record.at("process_start_pid")) else { return .None }
+    if marker_pid != pid { return .None }
+    .Some(Child { pid, start })
+}
+
+/// Starts `argv` detached from this process, with the given output streams. The process keeps its own session.
+pub fn launch(move argv: Vec<str>, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> Child needs { std.sys.Process, std.sys.Fs } fails { Fail } {
+    if argv.is_empty() { fail runtime_error("no program to launch") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr, own_group: false, reset_sigpipe: true, detached: true }) catch { e => fail os_fail(e) }
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let taken = start_of(pid) ?? ""
+    let detached = match move child.detach() {
+        .Ok(p) => p,
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; child.abort(); fail os_fail(error) },
+    }
+    let start = if !taken.is_empty() { taken } else { start_of(detached.to_u64()) ?? "" }
+    Child { pid: detached.to_u64(), start }
+}
+
+/// Whether the process is still there, whether it is still the one launched, and both at once.
+pub fn Child.alive(c: Child) -> bool needs { std.sys.Process, std.sys.Fs } { alive(c.pid) }
+pub fn Child.is_ours(c: Child) -> bool needs { std.sys.Fs, std.sys.Process } { still_ours(c.pid, c.start) }
+pub fn Child.running(c: Child) -> bool needs { std.sys.Fs, std.sys.Process } { still_ours(c.pid, c.start) }
+
+/// Sends SIGTERM to the process only when it is still the one launched, waits for it to leave and kills it if it stays.
+/// False when it was already gone or isn't ours; a foreign process is never signalled.
+pub fn Child.stop(c: Child) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Fail } {
+    if !c.is_ours() { return false }
+    let sent = try { std.sys.Process.kill(c.pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+    if !sent { return false }
+    if c.wait_gone(2000) { return true }
+    if c.is_ours() {
+        let _ = try { std.sys.Process.kill(c.pid, std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = c.wait_gone(1000)
+    }
+    true
+}
+
+/// Waits up to `ms` for the process to leave; True when it is gone.
+pub fn Child.wait_gone(c: Child, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } { wait_pid_gone(c.pid, ms) }
+fn wait_pid_gone(pid: u64, ms: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0
+    while waited <= ms {
+        if !alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
+    }
+    !alive(pid)
+}
+
+/// Stops a poller without a start marker whose command line names this session folder. The command line is read
+/// again right before each signal; if it doesn't match, no signal is sent. False when it was gone or not this poller.
+pub fn stop_poller_for(pid: u64, dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Fail } {
+    if !is_poller_for(pid, dir) { return false }
+    let sent = try { std.sys.Process.kill(pid, SIGTERM)?; true } catch { e => { if e.code == std.os.EPERM { fail Fail { kind: "PermissionError", message: "[Errno 1] Operation not permitted" } }; false } }
+    if !sent { return false }
+    if wait_pid_gone(pid, 2000) { return true }
+    if is_poller_for(pid, dir) {
+        let _ = try { std.sys.Process.kill(pid, std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = wait_pid_gone(pid, 1000)
+    }
+    true
+}
