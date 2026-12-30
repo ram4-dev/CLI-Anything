@@ -5,6 +5,8 @@
 | Command | Python | Blood |
 |---|---|---|
 | API key with non-ASCII characters or CR/LF | — | refuses before any request with a clear error that never includes the key |
+| `MINIMAX_BASE_URL` containing `user:pass@` | — | sends the API key as Bearer to that server and ignores the URL's userinfo |
+| `chat`/`stream` prompt or `config set` value with non-UTF-8 bytes | — | kit decodes argv lossily, so the stored/sent text contains U+FFFD; only `tts --output` checks the raw argv bytes |
 | `tts --output` with a non-UTF-8 filename | — | refuses before any request with a clear error instead of writing under another name |
 | `HOME` unset, empty or not UTF-8 | uses the account folder when `HOME` is unset, and `/` when it is empty or not UTF-8 | refuses before any request or path with a clear error (std offers no account folder lookup without FFI); never uses `/` |
 | an existing `config.json` or `session.json` that can't be read or parsed | — | refuses with a clear error naming the file, before any request or save, and leaves it untouched |
@@ -61,6 +63,10 @@ which Blood's unaudited TLS does not have. No real MiniMax endpoint was contacte
   appended by any command (`save_history` is unused); `session history` only shows entries already in the file.
 - `session history` slices `history[-limit:]` with Python's negative/zero rules (e.g. `--limit 0` shows all,
   `--limit -1` drops the first entry) and, without `--json`, prints `str(data)` (Python repr) after the message.
+- `session history` accepts a JSON list or string; any other JSON value fails with
+  `TypeError: '<type>' object is not subscriptable` (a dict `history` fails before slicing).
+- `chat`/`stream` with a `messages` value that isn't a list or string fail before any request: a dict gives
+  `TypeError: 'dict' object is not iterable`; other values give `AttributeError` on `copy`.
 - An invalid UTF-8 session or config file propagates `UnicodeDecodeError`. A JSON value that isn't an object raises
   `AttributeError` on `.get`. A missing session file is still an empty session.
 - Non-finite `--temperature`, `--speed` or `--vol` values are refused before any request with Python's messages
@@ -84,8 +90,9 @@ Not tried against the real MiniMax API: that needs a real account and key, which
 above was checked against local stand-ins (`parity/fake_minimax.py`) and the parity/io suites. The TLS 1.2
 limitation of `api.minimaxi.com` comes from the issue/brief, not from a connection to it; `cn_zh` refusal was not
 exercised in parity (the Python side would reach the real host), only its default global endpoint is covered as
-the fallback name.
+the fallback name. A `MINIMAX_BASE_URL` server that only speaks TLS 1.2 is not exercised in parity (stand-ins use
+HTTP); on that failure `chat` prints only `MiniMax API error: ` with empty detail, while `stream` and `tts` include
+`net`'s connection detail, and the clear refusal message exists only for `MINIMAX_REGION=cn_zh` without an override.
 
-Parity (`blood/parity/run.sh minimax`, 33 cases) and `io_test.py minimax` (22 checks) passed in
-`blood/verify.sh minimax` on commit `ae19c3fe940e530e00a2cb623da8e1f3f75ea457`; the commit after it only updates
-this paragraph.
+Parity (`blood/parity/run.sh minimax`, 47 cases) and `io_test.py minimax` (22 checks) are run by
+`blood/verify.sh minimax`.
