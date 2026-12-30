@@ -1,17 +1,25 @@
 /// The configuration and chat session files of novita, under the home folder, as Python keeps them.
 namespace novita
 
-fn home_dir() -> str needs { std.sys.Env } {
-    let raw = match std.sys.Env.var("HOME") {
-        .Some(v) => v,
+/// HOME from its raw bytes: a value that is not UTF-8 is an error, never another folder.
+fn home_from(move raw: Option<std.bytes.Bytes>) -> str needs { std.sys.Env } fails { kit.Fail } {
+    let raw = match move raw {
+        .Some(bytes) => bytes.to_str() catch { _ => fail kit.runtime_error("HOME is not valid UTF-8") },
         .None => match std.sys.home_dir() { .Some(h) => h, .None => "".clone() },
     }
     let trimmed = raw
     while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1u64].clone() }
     trimmed
 }
-fn config_path() -> str needs { std.sys.Env } { "${home_dir()}/.config/cli-anything-novita/config.json" }
-fn session_path() -> str needs { std.sys.Env } { "${home_dir()}/.cli-anything-novita/session.json" }
+fn home_dir() -> str needs { std.sys.Env } fails { kit.Fail } { home_from(std.sys.Env.var_bytes("HOME"))? }
+fn config_path() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let home = home_dir()?
+    "$home/.config/cli-anything-novita/config.json"
+}
+fn session_path() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let home = home_dir()?
+    "$home/.cli-anything-novita/session.json"
+}
 
 fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
     kit.os_fail(std.sys.io(kind, path))
@@ -20,7 +28,7 @@ fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
 /// `load_config`: a missing, unreadable or broken file is `{}`; a file that isn't UTF-8 is Python's
 /// `UnicodeDecodeError`, which its `except` does not catch.
 fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = config_path()
+    let path = config_path()?
     if !kit.exists(path) { return kit.dict([]) }
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return kit.dict([]) }
     let text = kit.decode_text(bytes)?
@@ -30,7 +38,7 @@ fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail
 /// `save_config`: JSON with indent 2, following links and refusing a read-only file. The config file is written
 /// whole (atomic replace, a reader never sees half) and is 0600 from creation.
 fn save_config(cfg: kit.Value, gate: std.sync.Mutex<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    gate.with { _ => save_private(config_path(), kit.dumps(cfg, .{ indent: 2 }))? }
+    gate.with { _ => save_private(config_path()?, kit.dumps(cfg, .{ indent: 2 }))? }
 }
 
 /// Writes `path` whole with mode 0600, respecting links (the link stays and its target is written),
@@ -66,7 +74,7 @@ fn save_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { 
 /// `ChatSession.__init__`: a missing, unreadable or broken file is an empty session; a valid JSON that isn't
 /// an object raises Python's `AttributeError` when it asks for `messages`.
 fn load_session() -> (kit.Value, kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = session_path()
+    let path = session_path()?
     if !kit.exists(path) { return (kit.list([]), kit.list([])) }
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return (kit.list([]), kit.list([])) }
     let text = kit.decode_text(bytes)?
@@ -80,7 +88,7 @@ fn load_session() -> (kit.Value, kit.Value) needs { std.sys.Fs, std.sys.Env } fa
 /// reader sees the old or the new one, never half), keeping Python's refusal of a read-only file and its
 /// handling of links.
 fn save_session(messages: kit.Value, history: kit.Value, gate: std.sync.Mutex<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let path = session_path()
+    let path = session_path()?
     let body = kit.dumps(kit.dict([("messages", messages.clone()), ("history", history.clone())]), .{ indent: 2 })
     gate.with { _ =>
         // An existing session file must be readable as well as writable before it is replaced.

@@ -149,18 +149,19 @@ fn do_config_delete(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> 
     }
 }
 
-fn do_config_path(js: bool) -> str needs { std.sys.Env } {
-    let path = config_path()
+fn do_config_path(js: bool) -> str needs { std.sys.Env } fails { kit.Fail } {
+    let path = config_path()?
     render(kit.dict([("path", kit.text(path.clone()))]), "Config file: $path", js)
 }
 
 fn do_session_status(js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let (messages, history) = load_session()?
+    let session_file = session_path()?
     let data = kit.dict([
         ("message_count", kit.int(kit.size(messages)?.to_i64())),
         ("history_count", kit.int(kit.size(history)?.to_i64())),
         ("modified", kit.boolean(false)),
-        ("session_file", kit.text(session_path())),
+        ("session_file", kit.text(session_file)),
     ])
     render(data, "Session status", js)
 }
@@ -236,7 +237,8 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     if first_non_finite(body) is .Some(x) {
         fail kit.runtime_error("Streaming Novita API error: Out of range float values are not JSON compliant: ${kit.float_repr(x)}")
     }
-    let url = "${api_base()}/chat/completions"
+    let base = api_base()?
+    let url = "$base/chat/completions"
     let full = ""
     let stream_fail: Option<kit.Fail> = .None
     let write_kind: Option<std.sys.IoKind> = .None
@@ -298,7 +300,7 @@ fn run(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { h
         "config set" => do_config_set(inv, js, gate)?,
         "config get" => do_config_get(inv, js)?,
         "config delete" => do_config_delete(inv, js, gate)?,
-        "config path" => do_config_path(js),
+        "config path" => do_config_path(js)?,
         _ => fail kit.no_repl(inv.prog),
     }
 }

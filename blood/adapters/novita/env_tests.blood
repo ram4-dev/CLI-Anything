@@ -1,0 +1,52 @@
+namespace novita
+
+/// Selecting NOVITA_API_BASE from its raw bytes never falls back to the public default when the variable exists.
+test "api_base reads NOVITA_API_BASE as bytes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("NOVITA_API_BASE")
+            assert api_base()? == "https://api.novita.ai/openai"
+
+            std.sys.Env.Test.set("NOVITA_API_BASE", "http://127.0.0.1:9/openai///")
+            assert api_base()? == "http://127.0.0.1:9/openai"
+
+            std.sys.Env.Test.set("NOVITA_API_BASE", "")
+            assert api_base()? == ""
+
+            std.sys.Env.Test.set_bytes("NOVITA_API_BASE", [104, 116, 116, 112, 58, 47, 47, 49, 50, 55, 46, 48, 46, 48, 46, 49, 47, 0xff])?
+            let refused = try { let _ = api_base()?; false } catch { _ => true }
+            assert refused
+        }
+    }
+}
+
+/// NOVITA_API_KEY that is not UTF-8 is an error, never a reason to use the key in the config file.
+test "api_key refuses a non-UTF-8 NOVITA_API_KEY instead of using the config" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("novita-env-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = std.test.TempDir.path(dir)
+        let cfg_dir = "$home/.config/cli-anything-novita"
+        std.sys.Fs.create_dir_mode(cfg_dir.clone(), 0o755) catch { _ => () }
+        std.sys.write_text("$cfg_dir/config.json", "{\"api_key\": \"from-config\"}") catch { _ => () }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set_bytes("NOVITA_API_KEY", [115, 107, 45, 0xff])?
+            let refused = try { let _ = api_key(kit.Value.Null)?; false } catch { _ => true }
+            assert refused
+        }
+    }
+}
+
+/// HOME that is not UTF-8 is an error, never another folder.
+test "home_dir refuses a non-UTF-8 HOME" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set_bytes("HOME", [47, 120, 0xff])?
+            let refused = try { let _ = home_dir()?; false } catch { _ => true }
+            assert refused
+            let path_refused = try { let _ = config_path()?; false } catch { _ => true }
+            assert path_refused
+        }
+    }
+}

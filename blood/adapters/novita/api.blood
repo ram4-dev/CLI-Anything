@@ -4,18 +4,39 @@ namespace novita
 const DEFAULT_MODEL: str = "deepseek/deepseek-v3.2"
 const API_KEY_HELP: str = "Novita API key not found. Provide one via:\n  1. --api-key sk-xxx\n  2. export NOVITA_API_KEY=sk-xxx\n  3. cli-anything-novita config set api_key sk-xxx\nGet a key at https://novita.ai/settings/api-keys"
 
-/// NOVITA_API_BASE, read at start, with Python's `rstrip("/")`.
-fn api_base() -> str needs { std.sys.Env } {
-    let base = match std.sys.Env.var("NOVITA_API_BASE") { .Some(v) => v, .None => "https://api.novita.ai/openai".clone() }
-    while base.ends_with("/") { base = base[0..base.len() - 1u64].clone() }
-    base
+const DEFAULT_API_BASE: str = "https://api.novita.ai/openai"
+
+/// NOVITA_API_BASE from its raw bytes, with Python's `rstrip("/")`. The default is used only when the
+/// variable is absent; a value that is not UTF-8 is an error, never another server.
+fn base_from(move raw: Option<std.bytes.Bytes>) -> str fails { kit.Fail } {
+    let base = match move raw {
+        .Some(bytes) => bytes.to_str() catch { _ => fail kit.runtime_error("NOVITA_API_BASE is not valid UTF-8") },
+        .None => DEFAULT_API_BASE.clone(),
+    }
+    let trimmed = base
+    while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1u64].clone() }
+    trimmed
+}
+fn api_base() -> str needs { std.sys.Env } fails { kit.Fail } { base_from(std.sys.Env.var_bytes("NOVITA_API_BASE"))? }
+
+/// NOVITA_API_KEY from its raw bytes: empty or absent falls through; not UTF-8 is an error, so it is
+/// never silently replaced by the key in the config file.
+fn env_key(move raw: Option<std.bytes.Bytes>) -> Option<str> fails { kit.Fail } {
+    match move raw {
+        .None => .None,
+        .Some(bytes) => {
+            if bytes.is_empty() { return .None }
+            let s = bytes.to_str() catch { _ => fail kit.runtime_error("NOVITA_API_KEY is not valid UTF-8") }
+            if s.is_empty() { .None } else { .Some(s) }
+        },
+    }
 }
 
 /// `get_api_key`: the root `--api-key` when truthy, else a non-empty NOVITA_API_KEY, else the file's
 /// `api_key` (the config is only read when the first two are missing).
 fn api_key(root_key: kit.Value) -> Option<kit.Value> needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     if root_key is .Str(s) && !s.is_empty() { return .Some(kit.text(s)) }
-    if std.sys.Env.var("NOVITA_API_KEY") is .Some(s) && !s.is_empty() { return .Some(kit.text(s)) }
+    if env_key(std.sys.Env.var_bytes("NOVITA_API_KEY"))? is .Some(s) { return .Some(kit.text(s)) }
     let cfg = load_config()?
     let v = kit.get(cfg, "api_key", kit.Value.Null)?
     if v is .Null { .None } else { .Some(v) }
@@ -59,8 +80,9 @@ fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temp
     }
     if max_tokens is .Some(n) { body.set("max_tokens", n.clone()) }
     if first_non_finite(body) is .Some(_) { fail kit.runtime_error("Novita API error: ") }
+    let base = api_base()?
     let reply = net.send(net.Request {
-        method: "POST".clone(), url: "${api_base()}/chat/completions",
+        method: "POST".clone(), url: "$base/chat/completions",
         headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
     }) catch { _ => fail kit.runtime_error("Novita API error: ") }
     if !reply.ok() {
@@ -72,8 +94,9 @@ fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temp
 /// `list_models`: the `data` list. An HTTP error is requests' `N Client Error: ... for url: ...`.
 fn list_models(key: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
     let k = require_key(key)?
+    let base = api_base()?
     let reply = net.send(net.Request {
-        method: "GET".clone(), url: "${api_base()}/models",
+        method: "GET".clone(), url: "$base/models",
         headers: [("Authorization", "Bearer $k")], timeout_ms: 30_000,
     }) catch { e => fail kit.runtime_error("Failed to list models: ${net.Error.message(e)}") }
     if !reply.ok() {
