@@ -9,6 +9,8 @@ fn valid_apps() -> Vec<str> { managed_apps() }
 /// The command inside the common startup: what to print, or the failure the harness reports.
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if check_raw_int_limit(inv) is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
+    if check_int_limit(inv) is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
     try {
         .Ok(kit.Outcome.Done { out: run(inv, js)? })
     } catch {

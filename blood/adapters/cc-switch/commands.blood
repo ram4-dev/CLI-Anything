@@ -93,7 +93,10 @@ fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> 
         .None => out.push("N/A"),
     }
     out.push("\n  Current: ${if field(row, "is_current")?.truthy() { "True" } else { "False" }}\n  Settings:\n")
-    if !(settings is .Dict(_)) { fail kit.no_attribute(settings, "items") }
+    if !(settings is .Dict(_)) {
+        let (_, err) = kit.crash_lines(kit.no_attribute(settings, "items"))
+        fail kit.Exit { code: 1, out: out, err: err.clone() }
+    }
     let keys: Vec<str> = if settings is .Dict(sd) { sd.keys.clone() } else { Vec<str>.new() }
     keys.sort()
     for k in keys {

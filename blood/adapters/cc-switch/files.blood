@@ -34,7 +34,7 @@ fn write_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails {
     refuse_link_loop(path)?
     let full = kit.resolve(path)
     let shown = kit.abspath(path)
-    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
+    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(e) }
     if kit.is_dir(full) { fail io_fail(.IsDir, shown.clone()) }
     if !kit.exists(full) || kit.is_file(full) {
         if kit.exists(full) {
@@ -71,7 +71,7 @@ fn json_config_body(config: kit.Value) -> str {
 }
 
 /// `_write_json_config`: the file is replaced whole; an existing file is only allowed when it already holds the
-/// same bytes, because Python overwrites it without asking and would lose whatever else was in it.
+/// same bytes, so an existing file with different contents is never replaced.
 fn write_json_config(path: str, config: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let body = json_config_body(config)
     if kit.exists(path) {
@@ -87,7 +87,7 @@ fn refuse_overwrite(path: str) -> kit.Fail {
     kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite existing file $path: it has different contents and would be lost" }
 }
 
-/// `_write_text_config` for files the Python harness replaces without reading.
+/// `_write_text_config` for a whole-file config: an existing file is only allowed when its bytes already match.
 fn write_text_if_unchanged(path: str, content: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let body = content.clone()
     if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
@@ -390,9 +390,9 @@ fn render_entries(entries: Vec<(str, str)>) -> Vec<str> {
 
 /// Merges the provider's TOML fields into the existing config without deleting other settings.
 fn merge_codex_provider_toml(target: str, provider_config: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
-    let existing_text = match read_file_opt(target)? {
-        .Some(t) => t.clone(),
-        .None => "".clone(),
+    let existing_text = match (try read_file_opt(target)) {
+        .Ok(v) => match v { .Some(t) => t.clone(), .None => "".clone() },
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
     }
     let existing_doc: kit.Value = match try_parse_toml(existing_text.clone()) {
         .Ok(v) => v,
@@ -477,6 +477,64 @@ fn replace_root_with_scalar(text: str, key: str, raw: str) -> str {
     return insert_root_key(join_blocks(kept), key, raw)
 }
 
+
+/// Splits the inside of a TOML inline table at top-level commas (outside strings and braces).
+fn split_inline_items(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote = 0u8
+    let depth: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if quote != 0 {
+            if b == quote && (i == 0 || inner.byte(i - 1) != '\\') { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == '{' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ']' {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            out.push(kit.strip(inner[start..i].clone()))
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = kit.strip(inner[start..inner.len()].clone())
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+fn unquote_key(k: str) -> str {
+    let t = kit.strip(k.clone())
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+/// Raw `key = value` pairs of a provider's root inline `model_providers = {...}`, keyed by name.
+fn inline_provider_raw(provider_text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let root = toml_blocks(provider_text)[0]
+    for line in root.lines {
+        if line_key(line.clone()) == .Some("model_providers".clone()) {
+            let t = kit.strip(line.clone())
+            let p = t.split_once("=") catch { _ => continue }
+            let (value, _c) = split_comment(p.after.clone())
+            if value.starts_with("{") && value.ends_with("}") {
+                let inner = value[1..value.len() - 1].clone()
+                for item in split_inline_items(inner) {
+                    let pair = item.split_once("=") catch { _ => continue }
+                    out.push((unquote_key(pair.before.clone()), kit.strip(pair.after.clone())))
+                }
+            }
+        }
+    }
+    out
+}
+
 fn merge_model_providers(text: str, provider_text: str, provider_doc: kit.Value, pdict: kit.Dict) -> str fails { kit.Fail } {
     let blocks = toml_blocks(text)
     // Provider styles: sections `[model_providers.id]`, or an inline table on the root `model_providers = {...}`.
@@ -492,27 +550,58 @@ fn merge_model_providers(text: str, provider_text: str, provider_doc: kit.Value,
         }
         if target_idx is .Some(i) {
             let lines = current_blocks[i].lines.clone()
+            let raw_inline = inline_provider_raw(provider_text.clone())
             for j in 0..pdict.len() {
                 let pk = pdict.keys[j].clone()
-                lines.push("${toml_key(pk)} = ${toml_value(pdict.values[j].clone())}")
+                let mut_raw: Option<str> = .None
+                for pair in raw_inline.clone() { if pair.0 == pk { mut_raw = .Some(pair.1.clone()) } }
+                let raw = match mut_raw { .Some(v) => v, .None => toml_value(pdict.values[j].clone()) }
+                lines.push("${toml_key(pk)} = $raw")
             }
             current_blocks[i].lines = lines
             out = join_blocks(current_blocks)
         } else {
             // Add a new `[model_providers]` table at the end (or after root keys).
-            let lines = current_blocks[0].lines.clone()
-            let section: Vec<str> = ["[model_providers]"]
+            let raw_inline = inline_provider_raw(provider_text.clone())
+            let section: Vec<str> = ["[model_providers]".clone()]
             for j in 0..pdict.len() {
                 let pk = pdict.keys[j].clone()
-                section.push("${toml_key(pk)} = ${toml_value(pdict.values[j].clone())}")
+                let mut_raw: Option<str> = .None
+                for pair in raw_inline.clone() { if pair.0 == pk { mut_raw = .Some(pair.1.clone()) } }
+                let raw = match mut_raw { .Some(v) => v, .None => toml_value(pdict.values[j].clone()) }
+                section.push("${toml_key(pk)} = $raw")
             }
             let new_blocks = current_blocks.clone()
+            if new_blocks.len() > 0 {
+                let prev = new_blocks.len() - 1
+                if !new_blocks[prev].lines.is_empty() && !kit.strip(new_blocks[prev].lines[new_blocks[prev].lines.len() - 1].clone()).is_empty() {
+                    new_blocks[prev].lines.push("".clone())
+                }
+            }
             new_blocks.push(Block { header: .Some("[model_providers]".clone()), header_path: ["model_providers"].to_vec(), lines: section })
             out = join_blocks(new_blocks)
         }
         return out
     }
     let work = current.clone()
+    // Removing a root scalar `model_providers = ...`: Python replaces it with the provider's table.
+    if !work.is_empty() && work[0].header.is_none() {
+        let kept: Vec<str> = []
+        for line in work[0].lines.clone() {
+            if line_key(line.clone()) == .Some("model_providers".clone()) {
+                let t = kit.strip(line.clone())
+                let p = t.split_once("=") catch { _ => continue }
+                let (value, _c) = split_comment(p.after.clone())
+                if value.starts_with("{") && value.ends_with("}") {
+                    // Existing inline table: Python's tomlkit refuses to put a table inside it.
+                    fail kit.Fail { kind: "ValueError", message: "Inline tables cannot contain a table" }
+                }
+                continue
+            }
+            kept.push(line.clone())
+        }
+        work[0].lines = kept
+    }
     for j in 0..pdict.len() {
         let pk = pdict.keys[j].clone()
         let entries = provider_entries(provider_text.clone(), provider_doc.clone(), pk.clone())
