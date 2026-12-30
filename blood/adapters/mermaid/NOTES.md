@@ -18,7 +18,9 @@ leaves another project alone` (commit 5f7ac94). With an existing `diagram.mermai
 and writes nothing with no `--project`, with `-o ""` or with `--dry-run --project`, leaving the file untouched,
 as Python does (parity case `project new with an existing default project`). Environment values are read raw as
 bytes and tested in `main_tests.blood` (commit 7885443). The pako difference is checked in parity by
-decompressing both sides and comparing the JSON state (commit 694829d).
+decompressing both sides and comparing the JSON state (commit 694829d). A project file containing `null`
+counts as no open project, as in Python, in every command and with or without `--json` (parity case `null
+project is not open`).
 
 A renderer URL with userinfo is never dialed and its userinfo is not printed: Blood reports
 `<urlopen error [Errno -2] Name or service not known>` with or without a port. Without a port the Python client

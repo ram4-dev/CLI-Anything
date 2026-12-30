@@ -75,6 +75,25 @@ CASES = [
         + both("project", "new", "--theme", "ñ 🗺 \"x\"") + [["project", "new", "-o", "a.json"], ["--json", "project", "new", "-o", "sub/dir/b.json"],
         ["project", "new", "-o", "c.json", "--sample", "sequence"], ["--json", "project", "new", "-o", ""], ["--project", "a.json", "project", "info"],
         ["--dry-run", "--project", "a.json", "project", "info"]]),
+    ("null project is not open", [
+        ("write", "n.json", "null"),
+        ("write", "old.svg", "viejo"),
+        ("sh", "cp n.json n.before; cp old.svg old.before"),
+        *pr("n.json", "session", "status"),
+        *pr("n.json", "project", "info"),
+        *pr("n.json", "diagram", "show"),
+        *pr("n.json", "diagram", "set", "--text", "x"),
+        *pr("n.json", "project", "save"),
+        *pr("n.json", "project", "save", "o.json"),
+        *pr("n.json", "export", "share"),
+        *pr("n.json", "export", "render", "o.svg"),
+        *pr("n.json", "export", "render", "old.svg", "--overwrite"),
+        *pr("n.json", "session", "undo"),
+        *pr("n.json", "session", "redo"),
+        *both("project", "open", "n.json"),
+        *pr("n.json", "project", "open", "n.json"),
+        ("sh", "cmp -s n.json n.before; cmp -s old.svg old.before"),
+    ]),
     ("project open and save", [["project", "new", "-o", "d.json"]] + both("project", "open", "d.json") + both("project", "open", "nada.json")
         + pr("d.json", "project", "info") + pr("d.json", "project", "save") + pr("d.json", "project", "save", "copia/otro.json")
         + ["--json", "--project", "copia/otro.json", "project", "info"]

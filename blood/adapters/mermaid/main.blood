@@ -80,7 +80,7 @@ fn Session.open_project(mut s: Session, path: str) needs { std.sys.Fs, std.sys.E
     if !kit.exists(path) { fail kit.not_found("Project not found: $path") }
     let text = kit.read_text(path)?
     let parsed = kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
-    s.state = .Some(move parsed)
+    if parsed is .Null { s.state = .None } else { s.state = .Some(move parsed) }
     s.path = .Some(kit.abspath(path))
     s.modified = false
     s.undo.clear()
@@ -312,7 +312,10 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
         "project open" => {
             let path = inv.text("path")
             s.open_project(path)?
-            let code = state_of(s.state, "code")?
+            let code = match s.state.clone() {
+                .Some(st) => kit.member(st, "code")?,
+                .None => fail kit.Fail { kind: "TypeError", message: "'NoneType' object is not subscriptable" },
+            }
             let result = kit.dict([("action", kit.text("open_project")), ("path", kit.opt_text(s.path)), ("line_count", kit.int(lines_of(code)?))])
             emit(result, "Opened Mermaid project", js)
         },
