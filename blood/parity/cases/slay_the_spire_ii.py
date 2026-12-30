@@ -74,6 +74,20 @@ else:
     Path("ctrl.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 '''.replace("__RUN__", repr(str(RUN))).replace("__PORT__", str(PORT))
 
+PRINT = r'''import os, signal, subprocess, sys, time
+from pathlib import Path
+proc = subprocess.Popen([__RUN__, "--base-url", "__BASE__/big", "raw-state"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+time.sleep(0.4)
+if proc.poll() is None:
+    os.kill(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=5)
+except subprocess.TimeoutExpired:
+    os.kill(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+Path("print.txt").write_text(f"code={proc.returncode}\nprinted={len(out) > 0}\nstderr={err.decode('utf-8', 'replace')!r}\n")
+'''.replace("__RUN__", repr(str(RUN))).replace("__BASE__", BASE)
+
 HITS = r'''import urllib.request
 open("hits.txt", "w").write(urllib.request.urlopen("__BASE__/__hits").read().decode())
 '''.replace("__BASE__", BASE)
@@ -217,6 +231,9 @@ CASES = [
         ("call", reset),
         at("/cut/info", "raw-state"), at("/cut/info", "end-turn"),
         ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
+    ]),
+    ("ctrl-c while printing", [
+        ("write", "print.py", PRINT), ("sh", f'"{sys.executable}" print.py'),
     ]),
     ("empty url makes no request", [
         ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],

@@ -188,6 +188,8 @@ class H(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if prefix == "/big":
+            return self.out(200, json.dumps({"state_type": "unknown", "message": "x" * 200000}).encode("utf-8"))
         if prefix.startswith("/bytes/"):
             name = prefix[len("/bytes/"):]
             body = BODIES.get(name, b"{}")

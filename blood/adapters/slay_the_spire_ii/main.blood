@@ -91,21 +91,141 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+enum Emit { Ok, Aborted, Failed { code: u8 } }
+
+fn write_aborted() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("\nAborted!\n")?
+    } catch { _ => () }
+    1
+}
+
+fn emit_direct(fd: i32, text: str) -> Emit needs { std.sys.Stdio } {
+    if text.is_empty() { return .Ok }
+    try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(text)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+        .Ok
+    } catch { std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind, fd != 1) } }
+}
+
+/// Writes one stream in chunks when poll says it is writable, watching Ctrl-C so a full pipe still aborts.
+fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    if text.is_empty() { return .Ok }
+    if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
+    let p = match p_opt {
+        .None => return emit_direct(fd, text),
+        .Some(v) => v,
+    }
+    let reg = try {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        let _ = try std.sys.Poll.close(mut p)
+        return emit_direct(fd, text)
+    }
+    let bs: [u8] = text
+    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
+    let at: u64 = 0u64
+    let outcome: Emit = .Ok
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while at < bs.len {
+        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { outcome = .Aborted; break }
+        let writable = false
+        let _ = (std.sys.Poll.wait(mut p, mut events, .Some(5_000_000)) catch { _ => 0 })
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
+        }
+        if writable {
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            let wr: Option<std.sys.IoError> = try {
+                if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bs[at..end])? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bs[at..end])? }
+                Option.None
+            } catch { e => Option.Some(e) }
+            match wr {
+                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind, fd != 1) }; break },
+                .None => { at = end },
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+    outcome
+}
+
+fn emit_with_watch(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    match emit_watched(1, out, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(1, raw, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(2, err, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    code
+}
+
+/// Prints an Outcome the way kit.write_done does, but watching Ctrl-C while writing.
+fn emit_outcome(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
+    let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
+    if sigint_ignored() { return emit_direct_all(out_text, raw, err_text, code) }
+    let w = std.sys.Signals.open([.Int]) catch { _ => return emit_direct_all(out_text, raw, err_text, code) }
+    let result = emit_with_watch(out_text, raw, err_text, code, w)
+    let _ = try std.sys.Signals.close(move w)
+    result
+}
+
+fn emit_direct_all(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    match emit_direct(1, out) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(1, raw) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(2, err) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    code
+}
+
+fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    match o {
+        .Done { out, raw, err, code } => kit.Outcome.Done { code: emit_outcome(out, raw, err, code) },
+        .Leave { exit } => kit.Outcome.Done { code: emit_outcome(exit.out, "", exit.err, exit.code) },
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks } {
     let base = inv.root.at("base_url").as_text()
     let timeout = inv.root.at("timeout").as_f64()
-    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    try {
+    inv.ready() catch { e => return .Ok(render_outcome(kit.Outcome.Leave { exit: e })) }
+    let o: kit.Outcome = try {
         let value = run(inv, base, timeout)?
-        .Ok(kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}\n" })
+        kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}\n" }
     } catch {
         kit.Fail { kind, message } => if kind == "__aborted" {
-            .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 })
+            kit.Outcome.Done { err: "\nAborted!\n", code: 1 }
         } else {
-            .Err(kit.Fail { kind, message })
+            return .Err(kit.Fail { kind, message })
         },
-        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        kit.Exit { code, out, err } => kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } },
     }
+    .Ok(render_outcome(o))
 }
 
 pub fn main() -> u8 {
