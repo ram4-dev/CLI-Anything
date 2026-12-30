@@ -1435,6 +1435,49 @@ CODEX_MULTILINE_PROVS = {
 CASES.append(("codex multiline values and inline model_providers", codex_matrix_steps(CODEX_MULTILINE_FILES, CODEX_MULTILINE_PROVS, "m")))
 ACCEPTED["codex multiline values and inline model_providers"] = ("Multi-line strings and dotted providers merge to Python's tomllib data; Blood may format differently and copies hand-edited files", codex_matrix_ok)
 
+# ── Codex comments above replaced or deleted model_providers tables stay ───────────────────────
+
+COMMENT_PROVS = {
+    "old": '[model_providers.a]\nbase_url = "http://old"\n',
+    "new": 'model = "new"\n[model_providers.a]\nbase_url = "http://new"\n',
+    "scalar": 'model_providers = "scalar"\n',
+}
+COMMENT_REPLACE = '# above a\n[model_providers.a]\nbase_url = "http://old"\n\n[other]\nk = 1\n'
+COMMENT_DELETE = '# above mp\n[model_providers.a]\nbase_url = "http://old"\n\n[other]\nk = 1\n'
+CASES.append(("codex comments above replaced table", [
+    ("write", "seed.py", SEED),
+    ("write", "cprov.py", codex_matrix_seed(COMMENT_PROVS)),
+    sh_in(SEED_IN + ' && python3 cprov.py "$HOME/.cc-switch/cc-switch.db"'),
+    ("write", "snap_codex.py", CODEX_SNAP_PY),
+    *put_in("c_replace.toml", COMMENT_REPLACE, ".codex/config.toml"),
+    ["providers", "set-current", "m_new", "-a", "codex"],
+    sh_in('python3 snap_codex.py "$HOME/.codex/config.toml" snap_replace.json'),
+    *put_in("c_delete.toml", COMMENT_DELETE, ".codex/config.toml"),
+    ["providers", "set-current", "m_scalar", "-a", "codex"],
+    sh_in('python3 snap_codex.py "$HOME/.codex/config.toml" snap_delete.json'),
+    sh_in('ls -1 "$HOME/.codex" | sort > codex_files.txt'),
+]))
+
+def comment_above_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo or pe != "" or be != "": return False
+    for key in set(pf) | set(bf):
+        if ".bak" in key: return False
+    for snap, want in (("snap_replace.json", "# above a"), ("snap_delete.json", "# above mp")):
+        k = "<WORK>/" + snap
+        if pf.get(k) != bf.get(k): return False
+        try:
+            data = json.loads(bf.get(k) or "{}")
+        except ValueError:
+            return False
+        if want not in data.get("comments", []): return False
+    if pf.get("<WORK>/codex_files.txt") != bf.get("<WORK>/codex_files.txt"): return False
+    return True
+
+ACCEPTED["codex comments above replaced table"] = ("Comments directly above a model_providers table that is replaced or deleted stay, with no copy needed when the old values match a saved provider", comment_above_ok)
+
 
 # ── minors: scientific float formatting, non-UTF-8 live files, protected folders ────────────────
 

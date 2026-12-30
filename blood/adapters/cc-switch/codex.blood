@@ -320,12 +320,75 @@ fn set_toml_path(text: str, path: Vec<str>, raw: str) -> str fails { kit.Fail } 
     }
 }
 
+/// The comment blocks directly above `[table]` headers whose path is `path` or below it, when deleting
+/// that path would take the comments with the tables.
+fn header_leading_comment(text: str, path: Vec<str>) -> Option<(u64, str)> {
+    let n = text.len()
+    let i = 0
+    let first_start: u64 = 0
+    let any = false
+    let saved = ""
+    while i < n {
+        let ls = i
+        while i < n && text.byte(i) != '\n' { i += 1 }
+        let le = i
+        let lend = if le > ls && text.byte(le - 1) == '\r' { le - 1 } else { le }
+        let line = kit.strip(text[ls..lend].clone())
+        if line.starts_with("[") {
+            match toml_header_parts(line.clone()) {
+                .Some(parts) => {
+                    let matches = parts.len() >= path.len()
+                    if matches {
+                        for k in 0..path.len() { if parts[k] != path[k] { matches = false } }
+                    }
+                    if matches {
+                        let block_start = ls
+                        let pos = ls
+                        while pos > 0 {
+                            let nl = pos - 1
+                            if text.byte(nl) != '\n' { break }
+                            let pend = if nl > 0 && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                            let pstart = pend
+                            while pstart > 0 && text.byte(pstart - 1) != '\n' { pstart -= 1 }
+                            let pline = kit.strip(text[pstart..pend].clone())
+                            if pline.starts_with("#") { block_start = pstart; pos = pstart } else { break }
+                        }
+                        if block_start < ls {
+                            if !any { first_start = block_start; any = true }
+                            saved.push(text[block_start..ls].clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if i < n && text.byte(i) == '\n' { i += 1 }
+    }
+    if !any { return .None }
+    .Some((first_start, saved))
+}
+
 fn delete_toml_path_if_present(text: str, path: Vec<str>) -> str fails { kit.Fail } {
     let doc = doc_parse(text.clone())?
     if doc_value_at(doc, path.clone()) is .None { return text.clone() }
-    match (try store.toml.delete_path(text.clone(), toml_path(path))) {
+    let kept = header_leading_comment(text.clone(), path.clone())
+    let deleted = match (try store.toml.delete_path(text.clone(), toml_path(path))) {
         .Ok(t) => t,
         .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+    match kept {
+        .Some(pair) => {
+            let saved = pair.1
+            if deleted.clone().contains(saved.clone()) { return deleted }
+            let mut_at = pair.0
+            if mut_at > deleted.len() { mut_at = deleted.len() }
+            let out = ""
+            out.push(deleted[0..mut_at].clone())
+            out.push(saved)
+            out.push(deleted[mut_at..deleted.len()].clone())
+            out
+        },
+        .None => deleted,
     }
 }
 
