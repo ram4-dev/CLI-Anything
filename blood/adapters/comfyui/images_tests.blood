@@ -9,27 +9,40 @@ test "a destination component is one safe name" {
     assert !safe_component(bytes_of_str("a\x00b").view_of())
 }
 
-test "secure_write checks the leaf just before opening it" {
+test "walk keeps every component under the pinned folder" {
     provide { std.sys.Host, std.os.Libc } {
-        let dir = std.test.TempDir.with_prefix("comfyui-sec-")?
+        let dir = std.test.TempDir.with_prefix("comfyui-walk-")?
         defer std.test.TempDir.close_quiet(move dir)
         let base = std.test.TempDir.path(dir)
         let root_raw = bytes_of_str("$base/out")
-        let root = py_path(root_raw.view_of())
-        path_make_dirs(root) catch { _ => () }
-        let data = bytes_of_str("x")
-        let dest_raw = bytes_of_str("$base/out/../escaped.png")
+        let root_dir = py_path(root_raw.view_of())
+        path_make_dirs(root_dir) catch { _ => () }
+        let root_fd = open_at_raw(std.os.AT_FDCWD, root_raw.view_of(), o_search_flag() | std.os.o_directory(), 0u32) catch { _ => -1 }
+        assert root_fd >= 0
+        defer close_raw(root_fd)
+        let outside = std.test.TempDir.path(dir).clone()
+        let outside_raw = bytes_of_str("$outside/escaped")
+        let dest_raw = bytes_of_str("$base/out/../escaped/ok.png")
+        let parent: Vec<Vec<u8>> = [bytes_of_str(".."), bytes_of_str("escaped")]
         let bad = try {
-            secure_write(root, root, bytes_of_str("../escaped.png"), data, dest_raw.view_of(), "x".clone(), true)?
-            false
+            let w_opt = walk_dir(root_fd, parent, true, .None, dest_raw.view_of(), "x".clone())?
+            match w_opt {
+                .Some(w) => { close_walk(move w); false },
+                .None => false,
+            }
         } catch { _ => true }
         assert bad
-        let escaped = py_path(bytes_of_str("$base/escaped.png").view_of())
+        let escaped = py_path(outside_raw.view_of())
         assert !path_exists(escaped)
+        let good_parts: Vec<Vec<u8>> = [bytes_of_str("a"), bytes_of_str("b")]
         let good = try {
-            secure_write(root, root, bytes_of_str("ok.png"), bytes_of_str("x"), bytes_of_str("$base/out/ok.png").view_of(), "ok.png".clone(), true)?
-            true
+            let w_opt = walk_dir(root_fd, good_parts, true, .None, dest_raw.view_of(), "x".clone())?
+            match w_opt {
+                .Some(w) => { close_walk(move w); true },
+                .None => false,
+            }
         } catch { _ => false }
         assert good
+        assert path_exists(py_path(bytes_of_str("$base/out/a/b").view_of()))
     }
 }

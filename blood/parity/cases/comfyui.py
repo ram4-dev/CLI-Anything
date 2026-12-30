@@ -87,6 +87,104 @@ open(result, "w", encoding="utf-8").write(json.dumps({
 }, ensure_ascii=True, indent=1))
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+RACEDIR = r"""import json, os, shutil, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+run, result = sys.argv[1], sys.argv[2]
+IMG = b"IMG"
+started = threading.Event()
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def send_json(self, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/history/"):
+            pid = path[len("/history/"):]
+            self.send_json({pid: {"outputs": {"1": {"images": [{"filename": "slow", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}}})
+            return
+        if path == "/view":
+            started.set()
+            time.sleep(0.08)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(IMG)))
+            self.end_headers()
+            self.wfile.write(IMG)
+            return
+        self.send_json({})
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_address[1]}"
+root = Path.cwd()
+def toggler(started, stop):
+    if not started.wait(timeout=5): return
+    work = root / "_race"
+    a = work / "a"
+    real = work / "a.real"
+    while not stop.is_set():
+        if a.is_dir() and not a.is_symlink():
+            try:
+                os.rename(a, real)
+                os.symlink("x", a)
+            except OSError: pass
+        elif a.is_symlink():
+            try:
+                os.unlink(a)
+                os.rename(real, a)
+            except OSError: pass
+        else:
+            try:
+                if real.is_dir(): os.rename(real, a)
+            except OSError: pass
+        time.sleep(0.0002)
+escaped = 0
+ok = 0
+failed = 0
+for i in range(40):
+    work = root / "_race"
+    if work.exists():
+        shutil.rmtree(work, ignore_errors=True)
+    (work / "a" / "out").mkdir(parents=True)
+    (work / "x" / "out").mkdir(parents=True)
+    (work / "x" / "out" / "keep.txt").write_text("keep")
+    started.clear()
+    stop = threading.Event()
+    t = threading.Thread(target=toggler, args=(started, stop), daemon=True)
+    t.start()
+    p = subprocess.run([run, "--url", base, "images", "download-all", "--prompt-id", "slow", "--output-dir", "a/out", "--overwrite"], cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    stop.set()
+    started.set()
+    t.join(timeout=2)
+    # Put the real folder back in place before inspecting.
+    for _ in range(1000):
+        a = work / "a"
+        real = work / "a.real"
+        try:
+            if a.is_symlink():
+                os.unlink(a)
+            if not a.exists() and real.is_dir():
+                os.rename(real, a)
+        except OSError: pass
+        if a.is_dir() and not a.is_symlink(): break
+        time.sleep(0.001)
+    if (work / "x" / "out" / "slow").exists(): escaped += 1
+    got = work / "a" / "out" / "slow"
+    if p.returncode == 0 and got.exists() and got.read_bytes() == IMG:
+        ok += 1
+    else:
+        failed += 1
+shutil.rmtree(root / "_race", ignore_errors=True)
+srv.shutdown()
+Path(result).write_text(json.dumps({"runs": 40, "escaped": escaped, "ok": ok, "failed": failed}, indent=1))
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
 FULLERR = r"""import json, subprocess, sys
 run, base, result = sys.argv[1], sys.argv[2], sys.argv[3]
 with open("/dev/full", "wb") as full:
@@ -718,6 +816,21 @@ CASES = [
         ("sh", f'"{sys.executable}" rawclient.py "{RUN}" r-plain.json plain'),
         ("sh", f'"{sys.executable}" rawclient.py "{RUN}" r-json.json json'),
     ]),
+    ("download-all output-dir with .. and a link", [
+        ("sh", "mkdir -p releases/v2 outputs && ln -s releases/v2 current && printf precious > outputs/ok.png"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "ok", "--output-dir", "current/../outputs"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "ok", "--output-dir", "current/../outputs"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "ok", "--output-dir", "current/../outputs", "--overwrite"],
+    ]),
+    ("download-all output-dir non-UTF-8 link", [
+        ("sh", "mkdir -p real && ln -s real \"$(printf 'dir-\\376')\""),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "ok", "--output-dir", "dir-\udcfe", "--overwrite"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nested", "--output-dir", "dir-\udcfe", "--overwrite"],
+    ]),
+    ("download-all ancestor swapped during /view", [
+        ("write", "racedir.py", RACEDIR),
+        ("sh", f'"{sys.executable}" racedir.py "{RUN}" race.json'),
+    ]),
     ("download-all linked output folder and internal link", [
         ("sh", "mkdir -p real outi/real && ln -s real outlink && ln -s real outi/sub"),
         ["--url", BASE, "images", "download-all", "--prompt-id", "done", "--output-dir", "outlink"],
@@ -878,6 +991,19 @@ def api_paths_stay_one_segment(python, blood):
             differ += 1
     return differ == 17
 
+def ancestor_swap_pinned(python, blood):
+    """While /view answers, a folder above the output directory is swapped with a link to another folder:
+    Blood opened the output folder once and writes there, never into the other folder, every run."""
+    (pl, pf), (bl, bf) = python, blood
+    def load(files):
+        for k, v in files.items():
+            if k.endswith("/race.json"): return json.loads(v)
+        return None
+    pr, br = load(pf), load(bf)
+    if pr is None or br is None: return False
+    if br != {"runs": 40, "escaped": 0, "ok": 40, "failed": 0}: return False
+    return pr["runs"] == 40
+
 def _image_bytes():
     return b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")
 
@@ -1026,9 +1152,9 @@ def links_escaping_refused(python, blood):
     return pf == want_python and bf == want_blood
 
 def links_changed_refused(python, blood):
-    """A link swapped during /view (a folder inside the output directory, the requested folder itself, or the last
-    part) is refused: the second check catches the folder and root swaps, and the no-follow open catches the leaf.
-    Both sides' whole text or JSON and every file are compared exactly."""
+    """A link swapped during /view is refused for a folder inside the output directory and for the last part; the
+    requested folder itself is opened once before the requests, so swapping it writes into the folder it named
+    then. Both sides' whole text or JSON and every file are compared exactly."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 3 or len(bl) != 3: return False
     img = _image_bytes()
@@ -1037,15 +1163,15 @@ def links_changed_refused(python, blood):
         (0, _json_dl([("<WORK>/outsideB/ok.png", "ok.png", 281)]), ""),
         (0, _plain_dl("outC", [("<WORK>/outsideC/target.png", "ok.png", 281)]), ""),
     ]
-    blood_msgs = [
-        "Refusing image filename outside the output directory: sub/inner.png",
-        "Refusing image filename outside the output directory: ok.png",
-        "Refusing to write image through a link: ok.png",
+    blood_expected = [
+        _refusal("Refusing image filename outside the output directory: sub/inner.png", False),
+        (0, _json_dl([("<WORK>/rootA/ok.png", "ok.png", 281)]), ""),
+        _refusal("Refusing to write image through a link: ok.png", False),
     ]
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
         if pa != ba: return False
         if (pc, po, pe) != py_expected[i]: return False
-        if (bc, bo, be) != _refusal(blood_msgs[i], "--json" in pa): return False
+        if (bc, bo, be) != blood_expected[i]: return False
     want_python = {
         "<WORK>/outA/sub": "-> <WORK>/outsideA",
         "<WORK>/outC/ok.png": "-> <WORK>/outsideC/target.png",
@@ -1062,6 +1188,7 @@ def links_changed_refused(python, blood):
         "<WORK>/outsideA/target.png": "keep",
         "<WORK>/outsideB/target.png": "keep",
         "<WORK>/outsideC/target.png": "keep",
+        "<WORK>/rootA/ok.png": img,
         "<WORK>/rootlink": "-> <WORK>/outsideB",
     }
     return pf == want_python and bf == want_blood
@@ -1123,6 +1250,7 @@ ACCEPTED = {
     "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request instead of changing the bytes", raw_client_id_refused),
     "download-all hostile names stay contained": ("Blood refuses or contains every hostile server image name; Python writes outside for some", hostile_names_contained),
     "download-all refuses links changed during /view": ("Blood refuses a link swapped while /view answers; Python follows it outside", links_changed_refused),
+    "download-all ancestor swapped during /view": ("Blood opens the output folder once and keeps writing there; Python may follow the swapped ancestor outside", ancestor_swap_pinned),
     "download-all refuses a file that appears during /view": ("Blood opens with O_EXCL and keeps a file that appeared during /view; Python overwrites it", appearing_file_kept),
     "odd --url wording": ("rare --url parse errors use Blood net's wording; every exact text and JSON is listed in NOTES.md", odd_urls_exact),
 }
