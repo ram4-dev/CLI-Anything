@@ -35,8 +35,20 @@
 
 ## Tried on the real thing
 
-AdGuardHome itself was not run here (no Docker or released binary was used). Every command, its `--json` form, its request
-method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error answers, config files (load/save, links,
-read-only, folders, bad types), environment overrides (including non-UTF-8 bytes and non-Latin-1 passwords), connection
-refused, Ctrl-C during a delayed request and the stand-in's hit log are covered against `parity/fake_adguardhome.py` in
-`parity/cases/adguardhome.py`. `config save` was also checked for file modes (new 0600, existing 0600 kept).
+Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
+answers, config files (load/save, links, read-only, folders, bad types), environment overrides (including non-UTF-8 bytes
+and non-Latin-1 passwords), connection refused, Ctrl-C during a delayed request and the stand-in's hit log are covered
+against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
+(new 0600, existing 0600 kept).
+
+Also tried with the official AdGuardHome v1.0.3 Linux amd64 binary in a temporary folder on 127.0.0.1 (high web and DNS
+ports, configured through its install wizard, test credentials): both versions gave the same stdout, stderr and exit
+code for `config show`, `server status`, `server version`, `tls status`, `filter status/list/toggle on/off`,
+`blocking parental/safebrowsing/safesearch status`, `blocked-services list/set/list`, `clients show`,
+`stats config` (get and `--interval`), `log config` (get, `--disabled`, `--enabled`), `log show/clear`, `rewrite add/list/
+remove/list`, `dhcp status/leases` and `stats reset`, each plain and `--json`. `clients list` includes live ARP neighbours that
+changed between runs; with the real server's `"clients": null`, `clients show` raises the same `TypeError` in both. The
+`clients add`/`remove` runs shared one live server, so the second version's identical call was answered 400 by the server;
+that case is covered against the stand-in instead. Not tried against the real program: `server restart`,
+`filter add/remove/enable/disable/refresh` (they fetch remote URLs), `dhcp add-static`/`remove-static` (DHCP off), and the
+10 s timeout.
