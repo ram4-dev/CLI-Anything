@@ -85,6 +85,13 @@ fn target_of(url: str) -> Target fails { net.Error } {
     Target { scheme: scheme, host: host, port: port, host_header: host_header, path_query: path_query, full_url: net.requote_parts(parts) }
 }
 
+/// Header value bytes valid for RFC 9110 (no CR/LF/NUL/controls); wider bytes are allowed.
+fn check_auth(auth: Vec<u8>) fails { net.Error } {
+    http.validate_header_value("Authorization", auth.view_of()) catch {
+        _ => fail net.Error.Other { detail: "invalid header" },
+    }
+}
+
 fn request_bytes(method: http.Method, t: Target, auth: Vec<u8>, json_body: Option<str>) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity_u8(512u64)
     out.push_str("${method_name(method)} ${t.path_query} HTTP/1.1\r\n")

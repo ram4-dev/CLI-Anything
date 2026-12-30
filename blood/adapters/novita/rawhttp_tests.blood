@@ -7,3 +7,12 @@ test "raw auth header bytes" {
         assert auth[13] == 0xf1u8
     }
 }
+
+test "raw Authorization rejects control bytes" {
+    let auth = bearer_latin1("clave-ñ\r\nX: 1")?
+    let refused = try { check_auth(auth)?; false } catch { _ => true }
+    assert refused
+    let ok = bearer_latin1("clave-ñ")?
+    let accepted = try { check_auth(ok)?; true } catch { _ => false }
+    assert accepted
+}

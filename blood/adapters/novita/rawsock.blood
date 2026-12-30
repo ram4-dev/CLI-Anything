@@ -72,6 +72,7 @@ fn connect_socket(t: Target, timeout_ms: u64, move fd: std.os.Fd) -> http.Socket
 /// One raw HTTP/1.1 exchange, buffered or line-streamed. The non-ASCII key path uses it.
 fn raw_exchange(method: http.Method, url: str, auth: Vec<u8>, json_body: Option<str>, timeout_ms: u64, stream: bool, on_line: str -> bool from { on_line }) -> net.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { net.Error } {
     let t = target_of(url)?
+    check_auth(auth.clone())?
     let bytes = request_bytes(method, t.clone(), auth, json_body)
     let addrs = resolve_addrs(t.host.clone(), t.port)?
     let fd = connect_addrs(addrs, timeout_ms)?

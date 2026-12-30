@@ -26,12 +26,17 @@
 - A stream cut off mid-way leaves the chunks that already arrived on stdout, with Blood's own
   `Streaming Novita API error: ...` text instead of requests' error text.
 - `HTTP(S)_PROXY` is ignored by `net`: behind a proxy Python reaches the server and Blood does not.
-- An API key with characters outside latin-1: Blood sends it (UTF-8); Python fails with `'latin-1' codec can't
-  encode ...`. A `` in the key: Blood refuses it with `invalid header` (`Failed to list models: invalid header`
-  in `models`, `Streaming Novita API error: invalid header` in `stream`, and the generic `Novita API error: ` in
+- An API key with Latin-1 characters is sent byte for byte as latin-1, the same bytes Python sends (parity case
+  `latin-1 api key`, over plain HTTP; the HTTPS branch of the same client was not tried against a TLS server).
+  A key with characters outside latin-1 raises `UnicodeEncodeError` (`'latin-1' codec can't encode ...`). A `\x01`
+  in the key: Blood refuses it with `invalid header` (`Failed to list models: invalid header` in `models`,
+  `Streaming Novita API error: invalid header` in `stream`, and the generic `Novita API error: ` in
   `chat`/`test`), while Python sends it. A CRLF in the key is refused by both, with `invalid header` in Blood and
   requests' long `Invalid leading whitespace, reserved character(s), or return character(s) in header value: ...`
   sentence in Python.
+- An API key with non-ASCII characters goes through a small HTTP/1.1 client in the adapter (so the Latin-1
+  header bytes reach the wire): it follows no redirects, sends no `Accept-Encoding` (so no gzip/deflate decoding)
+  and reports connection or TLS failures as `connection lost` or `tls handshake failed`.
 - `NOVITA_API_BASE` empty or without an http/https scheme, in `stream` and `models`: Blood says `invalid URL` (or
   `invalid URL: only http and https`), while Python prints requests' sentence (`Invalid URL '...': No scheme
   supplied...` or `No connection adapters were found for '...'`). In `chat` and `test` both report
@@ -39,6 +44,14 @@
 
 ### Known differences not fixed here
 
+- A `HOME`, `NOVITA_API_BASE` or `NOVITA_API_KEY` value that is not UTF-8 stops the port with `HOME is not valid
+  UTF-8`, `NOVITA_API_BASE is not valid UTF-8` or `NOVITA_API_KEY is not valid UTF-8` (for the config commands,
+  an uncaught `RuntimeError` traceback), instead of using another folder, the default base or the config key.
+- If SIGINT is blocked in the signal mask inherited at start, Blood still prints `Aborted!` and exits 1.
+- A `kill -9` or SIGTERM in the middle of saving leaves a 0600 `.config.json.blood-tmp-*` (partial JSON, possibly
+  containing the key so far) or `.session.json.blood-tmp-*` beside the intact original file.
+- An argument that is not UTF-8 (for example `-p $'a\377b'`) is sent and saved with U+FFFD in place of each
+  invalid byte.
 - With `HOME` unset, Blood uses `/.config/...` and `/.cli-anything-novita/...` instead of the account's home
   directory (it does not look it up in passwd), so it does not find the key there and `config set` can fail with
   `PermissionError`. A trailing slash in `HOME` is normalized as Python does (parity case `home trailing slash`),
@@ -114,10 +127,13 @@ no temporary file is left, then `Aborted!` and exit 1), `session clear` over `[1
 touching the file, and a saved `1e400` message refused before any request.
 
 The streamed body is read in chunks of up to 64 KiB and the SIGINT watcher waits in 10 ms slices (`Poll.wait`),
-checked on Linux.
+checked on Linux. Parity also covers a Latin-1 key (sent with Python's bytes), a config or session file that is a
+link to itself (`OSError` `[Errno 40]`, file left as the link), Ctrl-C while printing a large answer or a long
+session history (`Aborted!`, exit 1), and the environment variables read as bytes (unit tests in
+`env_tests.blood` and `rawhttp_tests.blood`).
 
 Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
-novita` (42 cases, all green; `--describe`, the interactive mode and the two Ctrl-C-during-save cases under
+novita` (46 cases, all green; `--describe`, the interactive mode and the two Ctrl-C-during-save cases under
 `ACCEPTED`).
 
 Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
@@ -126,5 +142,5 @@ stopped earlier in `store`'s tests because macOS has no `setsid` (#94), as expec
 `io_test.py` ran the closed-pipe checks only. This revision was not re-run on macOS.
 
 Not tested: the 60-second request timeout (parity can't wait a minute per case); TLS to the real host (Blood's TLS
-is unaudited and TLS 1.3 only); redirects (the stand-in returns none); `HOME` unset (the known difference
-above).
+is unaudited and TLS 1.3 only), including the HTTPS branch of the non-ASCII-key client; redirects (the stand-in
+returns none); `HOME` unset (the known difference above).
