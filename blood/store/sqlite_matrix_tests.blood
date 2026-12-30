@@ -93,7 +93,34 @@ try:
     c.close()
     put(out, "ok %d" % v)
 except sqlite3.OperationalError as e:
-    put(out, "locked %s" % e)
+    if str(e) == "database is locked":
+        put(out, "locked database is locked")
+    else:
+        put(out, "error %s" % e)
+except Exception as e:
+    put(out, "error %s: %s" % (type(e).__name__, e))
+"#
+}
+
+/// A CPython reader with a 30 s busy timeout that signals `at_read` before its SELECT and writes
+/// `ok <v>` (or `error <class>: <message>`) atomically before exiting.
+fn wait_reader_script() -> str {
+    r#"
+import os, sqlite3, sys
+path, at_read, out, done = sys.argv[1:5]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
+try:
+    c = sqlite3.connect(path, timeout=30)
+    put(at_read, "1")
+    v = c.execute("SELECT v FROM c WHERE id = 1").fetchone()[0]
+    c.close()
+    put(out, "ok %d" % v)
+except Exception as e:
+    put(out, "error %s: %s" % (type(e).__name__, e))
+put(done, "1")
 "#
 }
 
@@ -345,8 +372,10 @@ test "a Blood write transaction lets CPython readers run in WAL and holds them i
             db.commit()?
         }
         kit.write_text("$dir/reader.py", locked_reader_script())?
+        kit.write_text("$dir/wait_reader.py", wait_reader_script())?
         kit.write_text("$dir/py_writer.py", py_hold_writer_script())?
         kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        kit.write_text("$dir/waited.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=30)\nv = c.execute('SELECT v FROM c WHERE id = 1').fetchone()[0]\nc.close()\nprint('ok %d' % v)\n")?
         for mode in ["delete", "wal"] {
             if mode == "wal" { assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0 }
             // CPython's own writer holds its transaction while the reader tries: readers read in both modes.
@@ -368,6 +397,14 @@ test "a Blood write transaction lets CPython readers run in WAL and holds them i
             // Blood holds its write transaction while the reader tries; release only after it answered.
             let bl_locked = "$dir/bl_locked_${mode}"
             let bl_read = "$dir/bl_read_${mode}"
+            let bl_wait_read = "$dir/wait_read_${mode}"
+            let bl_wait_out = "$dir/wait_out_${mode}"
+            let bl_wait_done = "$dir/wait_done_${mode}"
+            let body = ""
+            let body_ok = false
+            let wait_launch_ok = false
+            let wait_started = false
+            let wait_pending = false
             {
                 let db = open_rw(path.clone())?
                 defer Db.close(move db)
@@ -375,17 +412,40 @@ test "a Blood write transaction lets CPython readers run in WAL and holds them i
                 let _ = db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])?
                 kit.write_text(bl_locked.clone(), "1")?
                 let br = kit.run(["python3", "$dir/reader.py", path.clone(), bl_locked.clone(), bl_read.clone()], 20)?
-                assert br.code == 0
-                let body = std.sys.Fs.read_text(bl_read.clone()) catch { _ => "missing".clone() }
-                std.sys.Stdio.eprintln("${mode}: reader in Blood write transaction: ${body}")
-                if mode == "wal" {
-                    assert body.starts_with("ok ")
-                } else {
-                    // Rollback-journal mode: the writer excludes every reader for the whole transaction.
-                    assert body.starts_with("locked ")
+                if br.code == 0 {
+                    body = std.sys.Fs.read_text(bl_read.clone()) catch { _ => "missing".clone() }
+                    if mode == "wal" {
+                        body_ok = body.starts_with("ok ")
+                    } else {
+                        // Rollback-journal mode: the writer excludes every reader for the whole transaction.
+                        body_ok = body == "locked database is locked"
+                    }
+                }
+                if mode == "delete" {
+                    // A CPython reader with a busy timeout waits while the transaction is held and
+                    // reads the committed value only after the rollback.
+                    let shw = "python3 \"$dir/wait_reader.py\" \"$path\" \"$bl_wait_read\" \"$bl_wait_out\" \"$bl_wait_done\" >/dev/null 2>&1 & echo ok"
+                    let lr = kit.run(["/bin/sh", "-c", shw], 10) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
+                    wait_launch_ok = lr.code == 0
+                    if wait_launch_ok {
+                        wait_started = wait_for(bl_wait_read.clone(), 10_000)
+                        wait_pending = wait_started && !kit.exists(bl_wait_done.clone())
+                    }
                 }
                 db.rollback()?
             }
+            std.sys.Stdio.eprintln("${mode}: reader in Blood write transaction: ${body}")
+            if mode == "delete" {
+                let wait_finished = wait_for(bl_wait_done.clone(), 10_000)
+                let wait_body = std.sys.Fs.read_text(bl_wait_out.clone()) catch { _ => "missing".clone() }
+                assert wait_launch_ok && wait_started && wait_pending
+                assert wait_finished && wait_body == "ok 1"
+            }
+            // A read with a busy timeout after the transaction ends succeeds in both modes.
+            let waited = kit.run(["python3", "$dir/waited.py", path.clone()], 20)?
+            let expected = if mode == "wal" { "ok 2" } else { "ok 1" }
+            assert waited.code == 0 && waited.stdout.trim() == expected
+            assert body_ok
         }
     }
 }
