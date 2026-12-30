@@ -115,7 +115,7 @@ fn serve(inv: kit.Invocation, json: bool) -> Result<kit.Outcome, kit.Fail> needs
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys } {
         kit.start(SPEC, naming(), { (inv: kit.Invocation, json: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, json) })
     }
 }

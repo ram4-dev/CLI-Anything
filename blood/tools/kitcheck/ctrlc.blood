@@ -99,7 +99,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     try { .Ok(run_cmd(inv, js)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
 }
 
-pub fn ctrlc_probe_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } {
+pub fn ctrlc_probe_main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
     let spec = ctrlc_spec()
     kit.start(spec, kit.Naming { json_flag: "" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
 }

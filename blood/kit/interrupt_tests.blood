@@ -8,7 +8,7 @@ fn watching_int() -> bool needs { std.sys.Signals.TestControl } { std.sys.Signal
 fn fire_int() needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.inject(.Int) }
 
 test "one SIGINT watcher spans the body and closes at the end" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
         let seen = false
         let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
             let _ = inv; let _ = js
@@ -22,7 +22,7 @@ test "one SIGINT watcher spans the body and closes at the end" {
 }
 
 test "an injected Ctrl-C during the body prints Aborted and drops the outcome" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
         let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
             let _ = inv; let _ = js
             fire_int()
@@ -36,7 +36,7 @@ test "an injected Ctrl-C during the body prints Aborted and drops the outcome" {
 }
 
 test "help opens one watcher and closes it" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
         let fired = false
         let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
             let _ = inv; let _ = js
@@ -55,5 +55,27 @@ test "help opens one watcher and closes it" {
         } })
         std.sys.Env.Test.clear_args()
         assert hcode == 0 && watchers() == 0u64
+    }
+}
+
+fn set_sigint(handler: u64) needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let _ = std.sys.ProcSys.linux_sigaction(2, Option.Some(act), mut old) catch { _ => 0 }
+    } else if std.os.macos() {
+        let act = std.os.DarwinSigaction { handler, mask: 0, flags: 0 }
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let _ = std.sys.ProcSys.darwin_sigaction(2, Option.Some(act), mut old) catch { _ => 0 }
+    }
+}
+
+test "sigint_ignored reads the disposition with sigaction, without /proc or ps" {
+    provide { std.sys.MemFs, std.sys.ProcSys } {
+        set_sigint(std.sys.SIG_IGN)
+        defer set_sigint(0u64)
+        assert sigint_ignored()
+        set_sigint(0u64)
+        assert !sigint_ignored()
     }
 }

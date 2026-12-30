@@ -2,8 +2,9 @@ Package {
     name: "browser"
     version: "1.0.0"
     entry: "browser.main"
+    ffi: Ffi {}
     deps: [
-        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "kit", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "mcp", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
     ]
 }

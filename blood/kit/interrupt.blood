@@ -8,69 +8,24 @@ pub enum Written { Ok, Aborted, Failed { code: u8 } }
 /// The failure a command reports when Ctrl-C cut it; kit.start prints it as Click's `\nAborted!\n` and exit 1.
 pub fn aborted() -> Fail { Fail { kind: "Aborted", message: "" } }
 
-/// Whether SIGINT was ignored when the process started, read once without changing the disposition.
-/// On Linux it reads `/proc/self/status`; on macOS it asks `ps`. A blocked SIGINT is not ignored.
-fn ignored_proc() -> Option<bool> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return .None }
-    for line in text.split("\n") {
-        if line.starts_with("SigIgn:") {
-            let rest = line[7..].trim()
-            let hex = if rest.starts_with("0x") || rest.starts_with("0X") { rest[2..].clone() } else { rest.clone() }
-            if hex.is_empty() { return .Some(false) }
-            let c = hex.byte(hex.len() - 1)
-            let v: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 97 && c <= 102 { (c - 97 + 10).to_u64() } else if c >= 65 && c <= 70 { (c - 65 + 10).to_u64() } else { return .Some(false) }
-            return .Some((v & 2u64) != 0u64)
-        }
-    }
-    .None
-}
-
-fn hex_ignores_int(s: str) -> bool {
-    if s.is_empty() { return false }
-    let hex = if s.starts_with("0x") || s.starts_with("0X") { s[2..].clone() } else { s.clone() }
-    if hex.is_empty() { return false }
-    for i in 0..hex.len() {
-        let c = hex.byte(i)
-        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
-    }
-    let c = hex.byte(hex.len() - 1)
-    let v: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() } else if c >= 97 && c <= 102 { (c - 97 + 10).to_u64() } else { (c - 65 + 10).to_u64() }
-    (v & 2u64) != 0u64
-}
-
-fn ps_ignored_int(out: str) -> bool {
-    let s = out.trim()
-    if s.is_empty() { return false }
-    if hex_ignores_int(s) { return true }
-    for tok in s.split(",") {
-        let t = tok.trim()
-        if t == "INT" || t == "int" || t == "SIGINT" || t == "sigint" { return true }
-    }
-    false
-}
-
-fn ignored_ps() -> bool needs { std.sys.Fs, std.sys.Process } {
-    if !exists("/bin/ps") { return false }
-    let cmd = std.sys.command("/bin/ps")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, "sigignore=")
-    std.sys.arg(mut cmd, "-p")
-    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
-    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
-    match out.status {
-        std.sys.Exit.Code { code } => if code != 0 { return false },
-        _ => return false,
-    }
-    ps_ignored_int(out.stdout.clone())
-}
-
-pub fn sigint_ignored() -> bool needs { std.sys.Fs, std.sys.Process } {
+/// Whether `sig` was ignored when this process started, read from the current disposition with `sigaction`
+/// and not by setting SIG_IGN (which would drop a signal already pending).
+fn sig_was_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
     if std.os.linux() {
-        match ignored_proc() { .Some(ignored) => return ignored, .None => return false }
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        std.sys.ProcSys.linux_sigaction(sig, Option.None, mut old) catch { _ => return false }
+        return old.handler == std.sys.SIG_IGN
     }
-    if std.os.macos() { return ignored_ps() }
+    if std.os.macos() {
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        std.sys.ProcSys.darwin_sigaction(sig, Option.None, mut old) catch { _ => return false }
+        return old.handler == std.sys.SIG_IGN
+    }
     false
 }
+
+/// Whether SIGINT was ignored when the process started, read once without changing the disposition.
+pub fn sigint_ignored() -> bool needs { std.sys.ProcSys } { sig_was_ignored(2) }
 
 /// Whether the watcher descriptor `fd` has a signal waiting, waiting up to `timeout_ns` when asked.
 pub fn ctrl_ready(fd: i32, timeout_ns: Option<u64>) -> bool needs { std.sys.Poll } {
