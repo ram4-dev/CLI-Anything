@@ -1,10 +1,6 @@
 /// Configuration and settings for cli-anything-adguardhome.
 namespace adguardhome
 
-extern service FileOwner {
-    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
-}
-
 const DEFAULT_HOST: str = "localhost"
 const DEFAULT_PORT: i64 = 3000
 
@@ -220,6 +216,26 @@ fn default_values() -> kit.Value {
     ])
 }
 
+fn follow_stat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw))
+    st
+}
+fn stat_follow_checked(raw: [u8], shown: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw)) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
+    .Some(st)
+}
+
+fn stat_lstat_checked(raw: [u8], shown: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(raw)) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
+    .Some(st)
+}
+
 enum ConfigRead { Data { bytes: Vec<u8> }, Failed, Aborted }
 
 /// Reads a config file while checking the run's Ctrl-C watcher, including a FIFO with no writer yet.
@@ -353,7 +369,7 @@ struct Settings {
 
 struct SavedPath { raw: std.bytes.Bytes, shown: str }
 
-fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, adguardhome.FileOwner, std.sys.ProcSys, std.sys.Process } fails { kit.Fail } {
+fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } fails { kit.Fail } {
     let out = json_body(s)
     if path is .Some(cp) {
         write_person_file_bytes(cp.raw.view_of(), cp.shown.clone(), out, ctrl)?
@@ -419,108 +435,10 @@ fn json_body(s: Settings) -> str {
     kit.dumps(data, .{ indent: 2 })
 }
 
-/// Writes the config whole and replaces the destination in its folder; returns false when the folder refuses the
-/// temporary file or its owner or group cannot be restored, so the caller writes in place. The temporary is 0600
-/// until its owner and group are set. A new file is 0600.
-fn atomic_write(full: [u8], shown: str, body: str, mode: u32, uid: u32, gid: u32, exists: bool) -> bool needs { std.sys.Fs, std.os.Libc, adguardhome.FileOwner, std.sys.Signals, std.sys.ProcSys, std.sys.Process } fails { kit.Fail } {
-    let term = term_start()
-    defer { term_close(move term) }
-    if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-    let path = std.path.OsPath.from_bytes(full)
-    let new = std.sys.AtomicFile.create_os(path, 0o600) catch { e => {
-        if e.kind is .Denied || e.kind is .NotPermitted { return false }
-        fail kit.os_fail(std.sys.io(e.kind, shown))
-    } }
-    if term_seen(term) {
-        std.sys.AtomicFile.abort(move new)
-        die_by_sigterm()
-        fail kit.Fail { kind: "__terminated", message: "" }
-    }
-    std.sys.AtomicFile.write_all(new, body) catch { e => {
-        std.sys.AtomicFile.abort(move new)
-        if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-        fail kit.os_fail(std.sys.io(e.kind, shown))
-    } }
-    if term_seen(term) {
-        std.sys.AtomicFile.abort(move new)
-        die_by_sigterm()
-        fail kit.Fail { kind: "__terminated", message: "" }
-    }
-    let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
-    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
-    if exists {
-        let owner_failed = false
-        try { let _ = FileOwner.fchown(raw_fd, uid, gid)?; () } catch { _ => { owner_failed = true } }
-        if term_seen(term) {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = try std.sys.Fs.remove_os(temporary)
-            die_by_sigterm()
-            fail kit.Fail { kind: "__terminated", message: "" }
-        }
-        if owner_failed {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = try std.sys.Fs.remove_os(temporary)
-            return false
-        }
-        std.sys.set_file_mode(fd, mode) catch { e => {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = try std.sys.Fs.remove_os(temporary)
-            if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-            fail kit.os_fail(std.sys.io(e.kind, shown))
-        } }
-        if term_seen(term) {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = try std.sys.Fs.remove_os(temporary)
-            die_by_sigterm()
-            fail kit.Fail { kind: "__terminated", message: "" }
-        }
-    }
-    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = try std.sys.Fs.remove_os(temporary)
-        if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-        fail kit.os_fail(std.sys.io_of(e.code, shown))
-    } }
-    if term_seen(term) {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = try std.sys.Fs.remove_os(temporary)
-        die_by_sigterm()
-        fail kit.Fail { kind: "__terminated", message: "" }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if term_seen(term) {
-        let _ = try std.sys.Fs.remove_os(temporary)
-        die_by_sigterm()
-        fail kit.Fail { kind: "__terminated", message: "" }
-    }
-    std.sys.Fs.rename_os(temporary, std.path.OsPath.from_bytes(full)) catch { e => {
-        let _ = try std.sys.Fs.remove_os(temporary)
-        if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-        fail kit.os_fail(std.sys.io(e.kind, shown))
-    } }
-    if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
-    true
-}
-
-fn owner_mode_raw(raw: [u8], shown: str) -> (u32, u32, u32) needs { std.os.Libc } fails { kit.Fail } {
-    let st = std.os.stat_bytes(raw) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
-    (std.sys.stat_uid(st), std.sys.stat_gid(st), std.sys.stat_mode(st).to_u32() & 0o7777)
-}
-
-fn lstat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_os(std.path.OsPath.from_bytes(raw))
-    st
-}
-
-fn follow_stat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw))
-    st
-}
-
-/// Rewrites a regular file in place without ever truncating its old bytes first: with an exclusive lock, grows it to
-/// the new length with spaces, writes the new body padded with spaces in one call from the start, then truncates to
-/// the new length. Any cut before the write leaves the old JSON plus trailing spaces, and any cut after it leaves the
-/// new JSON plus trailing spaces until the truncate.
+/// Rewrites a regular file in place without ever truncating its old bytes first: under an exclusive lock it grows the
+/// file to the new length with spaces, writes the new body padded with spaces in one call from the start, then
+/// truncates to the new length. A failed grow or write returns the file to its old length, so a cut leaves the old or
+/// the new JSON with trailing spaces at most for a file of one page, and a failed write keeps the old length.
 fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
     let os = std.path.OsPath.from_bytes(raw)
     let fd = std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
@@ -529,7 +447,7 @@ fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os
     let old_len = std.sys.Fs.size(fd) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     let body_bytes = bytes_from_str(body)
     let new_len = body_bytes.view_of().len
-    if new_len > old_len {
+    if new_len > old_len && old_len > 0 {
         let grow = new_len - old_len
         let pad = std.bytes.Bytes.with_capacity(grow)
         let i: u64 = 0
@@ -549,11 +467,20 @@ fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os
     let padded = std.bytes.Bytes.with_capacity(total)
     padded.push_bytes(body_bytes.view_of())
     while padded.len() < total { padded.push_byte(32u8) }
-    std.os.Fd.lseek(fd, 0, 0) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+    std.os.Fd.lseek(fd, 0, 0) catch { e => {
+        let _ = try std.sys.Fs.truncate(fd, old_len)
+        fail kit.os_fail(std.sys.io_of(e.code, shown))
+    } }
     let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
     let data = padded.view_of()
-    let n = std.os.Libc.write(raw_fd, data) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
-    if n < 0 || n.to_u64() != data.len { fail kit.os_fail(std.sys.io(.Other { code: 5 }, shown)) }
+    let n = std.os.Libc.write(raw_fd, data) catch { e => {
+        let _ = try std.sys.Fs.truncate(fd, old_len)
+        fail kit.os_fail(std.sys.io_of(e.code, shown))
+    } }
+    if n < 0 || n.to_u64() != data.len {
+        let _ = try std.sys.Fs.truncate(fd, old_len)
+        fail kit.os_fail(std.sys.io(.Other { code: 5 }, shown))
+    }
     if new_len < total {
         std.sys.Fs.truncate(fd, new_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     }
@@ -686,75 +613,54 @@ fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs }
 }
 
 /// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
-fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals, adguardhome.FileOwner, std.sys.ProcSys, std.sys.Process } fails { kit.Fail } {
+/// An existing regular file is rewritten in place under `flock`, keeping its owner, group, mode, ACLs, attributes,
+/// links and inode; a new file is created 0600 with `O_EXCL`.
+fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
     let parent = parent_bytes(raw)
     if !parent.is_empty() {
         make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
     }
-    let is_link = match lstat_raw(raw) { .Some(st) => st.kind is .Symlink, .None => false }
-    let dest = bytes_from_slice(raw)
-    if is_link {
-        if resolve_dest_bytes(raw) is .Some(resolved) { dest = resolved }
-    }
-    let dest_stat = lstat_raw(dest.view_of())
-    let dest_is_link = match dest_stat { .Some(st) => st.kind is .Symlink, .None => false }
-    let follow = follow_stat_raw(dest.view_of())
-    if follow is .Some(st) && st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
-    if follow is .Some(st) && st.kind is .File && !dest_is_link {
-        let probe = std.path.OsPath.from_bytes(raw)
-        let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        std.sys.Fs.close_quiet(move fd)
-        let _ = st
-        let (uid, gid, mode) = owner_mode_raw(dest.view_of(), shown)?
-        let linked = match dest_stat { .Some(ds) => ds.nlink > 1u64, .None => true }
-        if !linked {
-            let written = atomic_write(dest.view_of(), shown, body, mode, uid, gid, true)?
-            if written {
-                if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-                return
-            }
+    let os = std.path.OsPath.from_bytes(raw)
+    let follow = stat_follow_checked(raw, shown)?
+    if follow is .Some(st) {
+        if st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
+        if st.kind is .File {
             rewrite_in_place(raw, shown, body)?
             if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
             return
         }
-        rewrite_in_place(raw, shown, body)?
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-        return
-    }
-    if follow is .Some(st) && st.kind is .File {
-        // An unresolved link keeps its inode.
-        let probe = std.path.OsPath.from_bytes(raw)
-        let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        std.sys.Fs.close_quiet(move fd)
-        rewrite_in_place(raw, shown, body)?
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-        return
-    }
-    if follow is .Some(_) {
-        // A FIFO, a device or a link to one.
         write_special_interruptible(raw, shown, body, ctrl)?
         return
     }
-    if dest_is_link {
-        // A link that could not be resolved is created through the link, failing as the system does.
-        let probe = std.path.OsPath.from_bytes(raw)
-        let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
-        defer { std.sys.Fs.close_quiet(move fd) }
-        std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-        return
+    let raw_st = stat_lstat_checked(raw, shown)?
+    let target = bytes_from_slice(raw)
+    if raw_st is .Some(st) && st.kind is .Symlink {
+        match resolve_dest_bytes(raw) {
+            .Some(resolved) => { target = resolved },
+            .None => {
+                // A link that cannot be resolved is written through, failing as the system does.
+                let probe = std.path.OsPath.from_bytes(raw)
+                let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+                let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
+                defer { std.sys.Fs.close_quiet(move fd) }
+                std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+                if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+                return
+            },
+        }
     }
-    let written = atomic_write(dest.view_of(), shown, body, 0o600, 0u32, 0u32, false)?
-    if written {
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-        return
-    }
-    let probe = std.path.OsPath.from_bytes(raw)
-    let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-    let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(target.view_of()), .CreateNew, 0o600) catch { e => {
+        if e.kind is .Exists {
+            rewrite_in_place(target.view_of(), shown, body)?
+            return
+        }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
     defer { std.sys.Fs.close_quiet(move fd) }
+    let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
     std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
 }

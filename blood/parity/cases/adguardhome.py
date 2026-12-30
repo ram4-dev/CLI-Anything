@@ -955,7 +955,7 @@ class SyscallInfo(ctypes.Structure):
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 libc.ptrace.restype = ctypes.c_long
-TRACEME, CONT, SYSCALL, SETOPTIONS, GETINFO = 0, 7, 24, 0x4200, 0x420e
+TRACEME, SYSCALL, SETOPTIONS, GETINFO = 0, 24, 0x4200, 0x420e
 def read_cstr(pid, addr, n=512):
     try:
         fd = os.open("/proc/%d/mem" % pid, os.O_RDONLY)
@@ -1012,7 +1012,7 @@ def trace(args):
         os.killpg(p.pid, signal.SIGKILL); out, err = p.communicate()
     return p.returncode, events
 cfg = WORK / "cfg.json"
-cfg.write_text('{"old": "trace"}')
+cfg.write_text(json.dumps({"old": "x" * 500}))
 os.chmod(cfg, 0o664)
 st_before = os.stat(cfg)
 rc, events = trace(["--config", str(cfg), "--host", "new", "config", "save"])
@@ -1020,6 +1020,7 @@ st_after = os.stat(cfg)
 res = {"ran": True, "arch": ARCH, "rc": rc,
        "uid": st_before.st_uid, "gid": st_before.st_gid, "before_mode": format(st_before.st_mode & 0o7777, "o"),
        "after_mode": format(st_after.st_mode & 0o7777, "o"), "after_uid": st_after.st_uid, "after_gid": st_after.st_gid,
+       "same_inode": st_before.st_ino == st_after.st_ino,
        "content_ok": json.loads(cfg.read_text()) == {"host": "new", "port": 3000, "username": "", "password": "", "https": False},
        "events": events}
 Path("trace.json").write_text(json.dumps(res, indent=2, sort_keys=True))
@@ -1033,23 +1034,28 @@ def trace_save_check(python, blood):
         return False
     if not pr.get("ran") or not br.get("ran"): return False
     if br.get("rc") != 0 or not br.get("content_ok"): return False
+    if not br.get("same_inode"): return False
     if br.get("after_uid") != br.get("uid") or br.get("after_gid") != br.get("gid"): return False
     if br.get("after_mode") != "664" or br.get("before_mode") != "664": return False
     ev = br.get("events", [])
-    temps = [e for e in ev if e["name"] == "openat" and "blood-tmp" in e.get("path", "")]
-    if not temps or any(e.get("mode") != 0o600 for e in temps): return False
-    owns = [e for e in ev if e["name"] == "fchown" and "blood-tmp" in e.get("path", "")]
-    modes = [e for e in ev if e["name"] == "fchmod" and "blood-tmp" in e.get("path", "")]
-    renames = [e for e in ev if e["name"].startswith("rename") and "blood-tmp" in e.get("path", "") and e.get("path", "").endswith("cfg.json")]
-    syncs = [e for e in ev if e["name"] == "fsync" and "blood-tmp" in e.get("path", "")]
-    if len(owns) != 1 or len(modes) != 1 or len(renames) != 1 or len(syncs) != 1: return False
-    ow, mo, re, sy = owns[0], modes[0], renames[0], syncs[0]
-    if ow["uid"] != br["uid"] or ow["gid"] != br["gid"]: return False
-    if mo.get("mode") != 0o664: return False
-    if not (ow["i"] < mo["i"] < sy["i"] < re["i"]): return False
+    def on_cfg(e): return e.get("path") == "cfg.json"
+    if any("blood-tmp" in e.get("path", "") for e in ev): return False
+    if any(e["name"] in ("fchown", "fchmod", "rename", "renameat", "renameat2") for e in ev): return False
+    opens = [e for e in ev if e["name"] == "openat" and on_cfg(e) and (e.get("flags", 0) & 3) != 0]
+    if len(opens) != 1: return False
+    if opens[0].get("flags", 0) & 0o1000: return False
+    locks = [e for e in ev if e["name"] == "flock" and on_cfg(e)]
+    writes = [e for e in ev if e["name"] in ("write", "pwrite", "writev") and on_cfg(e)]
+    truncs = [e for e in ev if e["name"] == "ftruncate" and on_cfg(e)]
+    syncs = [e for e in ev if e["name"] == "fsync" and on_cfg(e)]
+    if len(locks) != 1 or len(writes) != 1 or len(truncs) != 1 or len(syncs) != 1: return False
+    if not (locks[0]["i"] < writes[0]["i"] < truncs[0]["i"] < syncs[0]["i"]): return False
+    pev = pr.get("events", [])
+    popens = [e for e in pev if e["name"] == "openat" and on_cfg(e) and (e.get("flags", 0) & 3) != 0]
+    if not popens or not all(e.get("flags", 0) & 0o1000 for e in popens): return False
     return True
 if sys.platform.startswith("linux"):
-    CASES.append(("config save creates the temporary 0600 and sets its owner before mode", [
+    CASES.append(("config save rewrites the file in place under flock", [
         ("write", "trace-save.py", TRACE_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
         ("sh", shlex.quote(sys.executable) + " trace-save.py"),
     ]))
@@ -1413,15 +1419,15 @@ def kill_sweep_check(python, blood):
         if not pr.get(key): return False
     return True
 
-TEMP_TERM_SRC = r"""import ctypes, json, os, resource, signal, subprocess, sys, time
+SIGTERM_SWEEP_SRC = r"""import ctypes, json, os, signal, subprocess, sys, time
 from pathlib import Path
 RUN = __RUN__
 WORK = Path.cwd()
 ARCH = os.uname().machine
 if ARCH == "x86_64":
-    NR = {"write": 1, "pwrite": 18, "writev": 20, "ftruncate": 77, "flock": 73, "fsync": 74, "fchmod": 91, "fchown": 93, "rename": 82, "renameat": 264, "renameat2": 316, "openat": 257}
+    NR = {"write": 1, "pwrite": 18, "writev": 20, "ftruncate": 77, "flock": 73, "fsync": 74, "openat": 257}
 elif ARCH in ("aarch64", "arm64"):
-    NR = {"write": 64, "pwrite": 68, "writev": 66, "ftruncate": 46, "flock": 32, "fsync": 82, "fchmod": 52, "fchown": 55, "renameat": 38, "renameat2": 276, "openat": 56}
+    NR = {"write": 64, "pwrite": 68, "writev": 66, "ftruncate": 46, "flock": 32, "fsync": 82, "openat": 56}
 else:
     NR = {}
 NAMES = {v: k for k, v in NR.items()}
@@ -1432,7 +1438,7 @@ class SyscallInfo(ctypes.Structure):
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 libc.ptrace.restype = ctypes.c_long
-TRACEME, CONT, SYSCALL, SETOPTIONS, GETINFO = 0, 7, 24, 0x4200, 0x420e
+TRACEME, DETACH, SYSCALL, SETOPTIONS, GETINFO = 0, 17, 24, 0x4200, 0x420e
 def read_cstr(pid, addr, n=512):
     try:
         fd = os.open("/proc/%d/mem" % pid, os.O_RDONLY)
@@ -1447,12 +1453,12 @@ def rel(p):
     except Exception: return p
 def relevant_path(p):
     r = rel(p)
-    return not r.startswith("/") and ("blood-tmp" in r or r.endswith(".json"))
+    return not r.startswith("/") and r.endswith(".json")
 def event_of(pid, info):
     name = NAMES.get(int(info.nr))
     if not name: return None
     a = info.args
-    if name in ("write", "pwrite", "writev", "ftruncate", "flock", "fsync", "fchmod", "fchown"):
+    if name in ("write", "pwrite", "writev", "ftruncate", "flock", "fsync"):
         try: path = os.readlink("/proc/%d/fd/%d" % (pid, int(a[0])))
         except OSError: return None
         if not relevant_path(path): return None
@@ -1461,11 +1467,6 @@ def event_of(pid, info):
         path = read_cstr(pid, int(a[1]))
         if not path or not relevant_path(path): return None
         return {"name": name, "path": rel(path), "flags": int(a[2]), "mode": int(a[3]) & 0o7777}
-    if name in ("rename", "renameat", "renameat2"):
-        if name == "rename": x, y = read_cstr(pid, int(a[0])), read_cstr(pid, int(a[1]))
-        else: x, y = read_cstr(pid, int(a[1])), read_cstr(pid, int(a[3]))
-        if not (x or y) or not (relevant_path(x) or relevant_path(y)): return None
-        return {"name": name, "path": rel(x) + " -> " + rel(y)}
     return None
 def wait_dead(pid, timeout=10):
     deadline = time.time() + timeout
@@ -1479,7 +1480,7 @@ def wait_dead(pid, timeout=10):
             if os.WIFEXITED(st): return os.WEXITSTATUS(st), False
         time.sleep(0.002)
     return None, True
-def run_trace(args, sig=None, kill_at=None):
+def run_trace(args, sig=None, at=None):
     def pre():
         if libc.ptrace(TRACEME, 0, None, None) != 0: os._exit(126)
     p = subprocess.Popen([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, start_new_session=True)
@@ -1505,14 +1506,14 @@ def run_trace(args, sig=None, kill_at=None):
             if info.op == 1:
                 ev = event_of(p.pid, info)
                 if ev is not None:
-                    if kill_at is None: events.append(ev)
+                    if at is None: events.append(ev)
                     prev_rel = rel_n
                     rel_n += 1
                 else:
                     prev_rel = -1
             elif info.op == 2:
-                if kill_at is not None and prev_rel == kill_at:
-                    libc.ptrace(17, p.pid, None, ctypes.c_void_p(int(sig)))
+                if at is not None and prev_rel == at:
+                    libc.ptrace(DETACH, p.pid, None, ctypes.c_void_p(int(sig)))
                     rc, timed = wait_dead(p.pid, 10)
                     if timed:
                         try: os.kill(p.pid, signal.SIGKILL)
@@ -1526,94 +1527,117 @@ def run_trace(args, sig=None, kill_at=None):
     if not fired and rc is None:
         try: os.kill(p.pid, signal.SIGKILL)
         except OSError: pass
-        try: libc.ptrace(CONT, p.pid, None, None)
+        try: libc.ptrace(SYSCALL, p.pid, None, None)
         except Exception: pass
         try: os.waitpid(p.pid, 0)
         except (ChildProcessError, OSError): pass
-    try: p.stdout.close(); p.stderr.close()
-    except Exception: pass
+    for stream in (p.stdout, p.stderr):
+        try: stream.close()
+        except Exception: pass
     return fired, events, rc
 def meta(path):
     st = os.stat(path)
-    return (st.st_uid, st.st_gid, format(st.st_mode & 0o7777, "o"), st.st_nlink)
-def temps(d):
-    out = []
-    for x in d.iterdir():
-        if "blood-tmp" in x.name:
-            st = os.stat(x)
-            out.append({"name": x.name[:24], "mode": format(st.st_mode & 0o7777, "o"), "size": st.st_size})
-    return out
-def clean_temps(d):
-    for x in list(d.iterdir()):
-        if "blood-tmp" in x.name: x.unlink()
-def sweep(d, target, old_obj, sig):
-    old_text = json.dumps(old_obj)
+    return (st.st_uid, st.st_gid, format(st.st_mode & 0o7777, "o"), st.st_nlink, st.st_ino)
+def reset(target, old_text, mode, hard):
+    target.write_text(old_text)
+    os.chmod(target, mode)
+    for h in hard:
+        if h.read_text() != old_text: h.write_text(old_text)
+        os.chmod(h, mode)
+def sweep(label, args, target, old_text, mode, d, expected_names, hard=(), symlinks=()):
+    old_obj = json.loads(old_text)
     expected = {"host": "new", "port": 3000, "username": "", "password": "", "https": False}
-    target.write_text(old_text); os.chmod(target, 0o664); clean_temps(d)
-    _, events, _ = run_trace(["--config", str(target), "--host", "new", "config", "save"])
-    target.write_text(old_text); os.chmod(target, 0o664); clean_temps(d)
+    reset(target, old_text, mode, hard)
+    _, events, _ = run_trace(args)
+    reset(target, old_text, mode, hard)
     before = meta(target)
     rows = []
     for idx in range(len(events)):
-        target.write_text(old_text); os.chmod(target, 0o664); clean_temps(d)
-        fired, _, rc = run_trace(["--config", str(target), "--host", "new", "config", "save"], sig=sig, kill_at=idx)
+        reset(target, old_text, mode, hard)
+        fired, _, rc = run_trace(args, sig=signal.SIGTERM, at=idx)
         content = target.read_text()
         why = []
         if not fired: why.append("not fired")
+        if rc != -15: why.append("rc=" + repr(rc))
         try:
             val = json.loads(content)
             if val not in (old_obj, expected): why.append("wrong json")
         except ValueError:
             why.append("invalid json")
         if meta(target) != before: why.append("meta")
-        left = temps(d)
-        if sig == signal.SIGTERM:
-            if left: why.append("temp left")
-            if rc not in (-15, 143): why.append("rc=" + repr(rc))
-        else:
-            if any(t["mode"] not in ("600", "664") for t in left): why.append("temp mode")
-        rows.append({"i": idx, "name": events[idx]["name"], "path": events[idx]["path"], "rc": rc, "temps": left, "why": ",".join(why)})
-    clean_temps(d)
+        for h in hard:
+            if h.read_text() != content: why.append("link differs")
+        for name, to in symlinks:
+            link = d / name
+            if not link.is_symlink() or os.readlink(link) != to: why.append("symlink changed")
+        extra = sorted(x.name for x in d.iterdir() if x.name not in expected_names)
+        if extra: why.append("extra=" + ",".join(extra))
+        rows.append({"i": idx, "name": events[idx]["name"], "path": events[idx]["path"], "rc": rc, "why": ",".join(why)})
     return rows
-res = {}
-d = WORK / "atomic"; d.mkdir()
-target = d / "cfg.json"
-old = {"old": "atomic"}
-target.write_text(json.dumps(old)); os.chmod(target, 0o664); clean_temps(d)
-p = subprocess.run([RUN, "--config", str(target), "--host", "new", "config", "save"], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-res["success"] = {"rc": p.returncode, "temps": temps(d), "content_ok": target.read_text() != json.dumps(old)}
-def limit():
-    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-target.write_text(json.dumps(old)); os.chmod(target, 0o664); clean_temps(d)
-p2 = subprocess.run([RUN, "--config", str(target), "--host", "new", "config", "save"], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=limit, timeout=10)
-res["error"] = {"rc": p2.returncode, "temps": temps(d), "old_kept": target.read_text() == json.dumps(old)}
-res["sigterm"] = sweep(d, target, old, signal.SIGTERM)
-res["sigkill"] = sweep(d, target, old, signal.SIGKILL)
-res["sigkill_leftovers"] = sum(1 for r in res["sigkill"] if r["temps"])
-Path("temp-term.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+out = {}
+NEW = {"old": True}
+BIG = {"old": "y" * 500}
+d = WORK / "plain_grow"; d.mkdir()
+t = d / "cfg.json"; t.write_text(json.dumps(NEW)); os.chmod(t, 0o664)
+out["plain_grow"] = sweep("plain_grow", ["--config", str(t), "--host", "new", "config", "save"], t, json.dumps(NEW), 0o664, d, ["cfg.json"])
+d = WORK / "plain_shrink"; d.mkdir()
+t = d / "cfg.json"; t.write_text(json.dumps(BIG)); os.chmod(t, 0o664)
+out["plain_shrink"] = sweep("plain_shrink", ["--config", str(t), "--host", "new", "config", "save"], t, json.dumps(BIG), 0o664, d, ["cfg.json"])
+for tag, old_obj in (("direct", NEW), ("chain", BIG)):
+    d = WORK / tag; d.mkdir()
+    real = d / "real.json"; real.write_text(json.dumps(old_obj)); os.chmod(real, 0o664)
+    if tag == "direct":
+        os.symlink("real.json", d / "link.json")
+        names = ["real.json", "link.json"]; links = [("link.json", "real.json")]
+    else:
+        os.symlink("real.json", d / "link2.json"); os.symlink("link2.json", d / "link1.json")
+        names = ["real.json", "link1.json", "link2.json"]; links = [("link1.json", "link2.json"), ("link2.json", "real.json")]
+    out[tag] = sweep(tag, ["--config", str(d / names[-1] if tag == "direct" else d / "link1.json"), "--host", "new", "config", "save"], real, json.dumps(old_obj), 0o664, d, names, symlinks=links)
+d = WORK / "hard"; d.mkdir()
+a = d / "hard1.json"; b = d / "hard2.json"
+a.write_text(json.dumps(NEW)); os.link(a, b); os.chmod(a, 0o664)
+out["hard"] = sweep("hard", ["--config", str(a), "--host", "new", "config", "save"], a, json.dumps(NEW), 0o664, d, ["hard1.json", "hard2.json"], hard=[b])
+d = WORK / "folder"; d.mkdir()
+a = d / "cfg.json"; a.write_text(json.dumps(NEW)); os.chmod(a, 0o640)
+os.chmod(d, 0o555)
+try:
+    out["folder"] = sweep("folder", ["--config", str(a), "--host", "new", "config", "save"], a, json.dumps(NEW), 0o640, d, ["cfg.json"])
+finally:
+    os.chmod(d, 0o755)
+blocked = {}
+bd = WORK / "blocked"; bd.mkdir()
+bt = bd / "cfg.json"
+def pre_blocked():
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    os.kill(os.getpid(), signal.SIGTERM)
+bt.write_text(json.dumps(NEW)); os.chmod(bt, 0o664)
+p = subprocess.run([RUN, "--config", str(bt), "--host", "new", "config", "save"], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre_blocked, timeout=10)
+blocked = {"rc": p.returncode, "content_ok": json.loads(bt.read_text()) == {"host": "new", "port": 3000, "username": "", "password": "", "https": False}}
+Path("sigterm-sweep.json").write_text(json.dumps({"sweeps": out, "blocked": blocked}, indent=2, sort_keys=True))
 """
 if sys.platform.startswith("linux"):
-    CASES.append(("config save cleans the temporary on SIGTERM and keeps none on success or error", [
-        ("write", "temp-term.py", TEMP_TERM_SRC.replace("__RUN__", repr(str(RUN)))),
-        ("sh", shlex.quote(sys.executable) + " temp-term.py"),
+    CASES.append(("config save dies by SIGTERM at every step leaving the old or new config", [
+        ("write", "sigterm-sweep.py", SIGTERM_SWEEP_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " sigterm-sweep.py"),
     ]))
-def temp_term_check(python, blood):
+def sigterm_sweep_check(python, blood):
     (pl, pf), (bl, bf) = python, blood
     try:
-        pr = json.loads(pf["<WORK>/temp-term.json"])
-        br = json.loads(bf["<WORK>/temp-term.json"])
+        pr = json.loads(pf["<WORK>/sigterm-sweep.json"])
+        br = json.loads(bf["<WORK>/sigterm-sweep.json"])
     except (KeyError, ValueError, TypeError):
         return False
-    su, er = br.get("success"), br.get("error")
-    if not su or su.get("rc") != 0 or su.get("temps") or not su.get("content_ok"): return False
-    if not er or er.get("rc") == 0 or er.get("temps") or not er.get("old_kept"): return False
-    st, sk = br.get("sigterm"), br.get("sigkill")
-    if not st or len(st) < 3 or any(r.get("why") for r in st): return False
-    if not sk or len(sk) < 3 or any(r.get("why") for r in sk): return False
-    names = {r.get("name") for r in st}
-    if "write" not in names or "rename" not in names and not any(n and n.startswith("rename") for n in names): return False
-    if not pr.get("success") or not pr.get("error") or not pr.get("sigterm"): return False
+    for k in ("plain_grow", "plain_shrink", "direct", "chain", "hard", "folder"):
+        rows = br.get("sweeps", {}).get(k)
+        if not rows or len(rows) < 3: return False
+        if any(r.get("why") for r in rows): return False
+        names = {r.get("name") for r in rows}
+        if "write" not in names: return False
+        if k.endswith("shrink") and "ftruncate" not in names: return False
+        if not pr.get("sweeps", {}).get(k): return False
+    for side in (pr, br):
+        if side.get("blocked", {}).get("rc") != 0 or not side.get("blocked", {}).get("content_ok"):
+            return False
     return True
 
 ATOMIC_SAVE_SRC = r"""import ctypes, json, os, resource, signal, subprocess, sys
@@ -1742,10 +1766,12 @@ def save_killed(args):
     return killed
 
 killed = save_killed(["--config", str(d / "link.json"), "--host", "new", "config", "save"])
-kept = (d / "real.json").read_text() == '{"old": "kill"}'
+try: killed_parsed = json.loads((d / "real.json").read_text())
+except ValueError: killed_parsed = None
+old_or_new = killed_parsed in ({"old": "kill"}, EXPECTED)
 for x in list(d.iterdir()):
     if x.name not in ("real.json", "link.json") and x.is_file(): x.unlink()
-res["sigkill"] = {"original_kept": kept, "killed": killed}
+res["sigkill"] = {"old_or_new": old_or_new, "killed": killed}
 Path("atomic.json").write_text(json.dumps(res, indent=2, sort_keys=True))
 """
 if sys.platform.startswith("linux"):
@@ -1762,17 +1788,177 @@ def atomic_save_check(python, blood):
     except (KeyError, ValueError, TypeError):
         return False
     d, c, f, k, ro = br["direct"], br["chain"], br["disk_full"], br["sigkill"], br["readonly_dir"]
-    if not (d["link_stays"] and d["content_ok"] and d["inode_changed"]): return False
-    if not (c["links_stay"] and c["content_ok"] and c["inode_changed"]): return False
+    if not (d["link_stays"] and d["content_ok"] and not d["inode_changed"]): return False
+    if not (c["links_stay"] and c["content_ok"] and not c["inode_changed"]): return False
     if not (f["original_kept"] and f["rc_nonzero"] and not f["content_ok"]): return False
-    if not (k["original_kept"] and k["killed"]): return False
+    if not (k["old_or_new"] and k["killed"]): return False
     if not ro["content_ok"]: return False
     pd, pc, pfull, pk, pro = pr["direct"], pr["chain"], pr["disk_full"], pr["sigkill"], pr["readonly_dir"]
     if not (pd["link_stays"] and pd["content_ok"] and not pd["inode_changed"]): return False
     if not (pc["links_stay"] and pc["content_ok"] and not pc["inode_changed"]): return False
     if not (not pfull["original_kept"] and pfull["rc_nonzero"]): return False
-    if not (not pk["original_kept"] and pk["killed"]): return False
+    if not (not pk["old_or_new"] and pk["killed"]): return False
     if not pro["content_ok"]: return False
+    return True
+
+ACL_SAVE_SRC = r"""import json, os, struct, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+def save(args):
+    p = subprocess.run([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    return p.returncode
+def acl(entries):
+    b = struct.pack("<I", 2)
+    for t, perm, i in entries: b += struct.pack("<HHI", t, perm, i)
+    return b
+def attrs(path):
+    out = {}
+    try: names = sorted(os.listxattr(path))
+    except OSError as e: return {"error": str(e)}
+    for n in names:
+        try: out[n] = os.getxattr(path, n).hex()
+        except OSError as e: out[n] = "error: " + str(e)
+    return out
+res = {}
+d = WORK / "acl"; d.mkdir()
+shared = d / "shared.json"
+plain = d / "plain.json"
+shared.write_text('{"old": "shared"}'); os.chmod(shared, 0o640)
+plain.write_text('{"old": "plain"}'); os.chmod(plain, 0o640)
+try:
+    os.setxattr(shared, "system.posix_acl_access", acl([(1,6,0xffffffff),(2,6,65534),(4,4,0xffffffff),(16,6,0xffffffff),(32,0,0xffffffff)]))
+    os.setxattr(shared, "user.note", b"keep me")
+    os.setxattr(d, "system.posix_acl_default", acl([(1,7,0xffffffff),(2,4,65534),(4,4,0xffffffff),(16,4,0xffffffff),(32,0,0xffffffff)]))
+except OSError as e:
+    res["skipped"] = str(e)
+else:
+    before_shared = attrs(shared)
+    before_plain = attrs(plain)
+    st0 = os.stat(shared)
+    res["shared_rc"] = save(["--config", str(shared), "--host", "new", "config", "save"])
+    res["plain_rc"] = save(["--config", str(plain), "--host", "new", "config", "save"])
+    st = os.stat(shared)
+    res["shared_attrs_same"] = attrs(shared) == before_shared
+    res["shared_attrs"] = attrs(shared)
+    res["shared_acl_has_nobody"] = "system.posix_acl_access" in attrs(shared)
+    res["plain_attrs_same"] = attrs(plain) == before_plain
+    res["plain_attrs"] = attrs(plain)
+    res["shared_mode"] = format(st.st_mode & 0o7777, "o")
+    res["plain_mode"] = format(os.stat(plain).st_mode & 0o7777, "o")
+    res["same_inode"] = st.st_ino == st0.st_ino
+    expected = {"host": "new", "port": 3000, "username": "", "password": "", "https": False}
+    res["content_ok"] = json.loads(shared.read_text()) == expected and json.loads(plain.read_text()) == expected
+Path("acl-save.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save keeps ACLs and attributes and ignores a default folder ACL", [
+    ("write", "acl-save.py", ACL_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " acl-save.py"),
+]))
+
+FAULT_SAVE_SRC = r"""import json, os, re, shutil, signal, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+EXPECTED = {"host": "new", "port": 3000, "username": "", "password": "", "https": False}
+if not sys.platform.startswith("linux") or not shutil.which("strace"):
+    Path("fault-save.json").write_text(json.dumps({"skipped": "no strace on Linux"}))
+    raise SystemExit(0)
+def canon(path):
+    p = Path(path)
+    if not p.is_absolute(): p = WORK / p
+    try: return str(p.resolve())
+    except OSError: return str(p)
+def trace(args, syscalls):
+    p = subprocess.run(["strace", "-f", "-y", "-e", "trace=" + syscalls, RUN, *args], cwd=WORK, env=dict(os.environ),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+    return p.stderr.decode("utf8", "replace").splitlines()
+def find_when(lines, target):
+    want = canon(target)
+    counts = {}
+    hits = []
+    for line in lines:
+        m = re.search(r'(?:^|\] )([a-z0-9_]+)\(', line)
+        if not m: continue
+        name = m.group(1)
+        if name not in ("newfstatat", "stat", "write"): continue
+        call = line[m.start(1):]
+        counts[name] = counts.get(name, 0) + 1
+        if name in ("newfstatat", "stat"):
+            if name == "newfstatat":
+                m2 = re.match(r'newfstatat\(AT_FDCWD(?:<[^>]*>)?, "([^"]*)"', call)
+                if not m2: continue
+                if "AT_SYMLINK_NOFOLLOW" in call.split(" = ", 1)[0]: continue
+            else:
+                m2 = re.match(r'stat\("([^"]*)"', call)
+                if not m2: continue
+            if canon(m2.group(1)) == want: hits.append((name, counts[name]))
+        else:
+            m2 = re.match(r'write\((\d+)(?:<([^>]*)>)?', call)
+            if not m2: continue
+            path = m2.group(2) or ""
+            if path and canon(path) == want: hits.append((name, counts[name]))
+    if not hits: return None
+    return hits[-1] if any(h[0] != "write" for h in hits) else hits[0]
+def inject(args, syscall, when):
+    p = subprocess.run(["strace", "-f", "-y", "-e", "trace=" + syscall, "-e",
+                        "inject=%s:error=EIO:when=%d" % (syscall, when), RUN, *args], cwd=WORK,
+                       env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
+    return p.returncode
+def scenario(name, syscall, old_text):
+    d = WORK / name; d.mkdir()
+    target = d / "hl.json"; other = d / "hl2.json"
+    target.write_text(old_text); os.chmod(target, 0o664); os.link(target, other)
+    st0 = os.stat(target)
+    args = ["--config", str(target), "--host", "new", "config", "save"]
+    traced = "newfstatat,stat" if syscall == "newfstatat" else syscall
+    hit = find_when(trace(args, traced), target)
+    target.write_text(old_text); os.chmod(target, 0o664)
+    if hit is None:
+        return {"skipped": "syscall not seen"}
+    rc = inject(args, hit[0], hit[1])
+    st = os.stat(target)
+    text = target.read_text()
+    try: new_ok = json.loads(text) == EXPECTED
+    except ValueError: new_ok = False
+    return {"rc": rc, "injected": hit[1], "syscall": hit[0], "before_len": len(old_text.encode()), "after_len": len(text.encode()),
+            "content_same": text == old_text, "content_ok_new": new_ok,
+            "same_inode": st.st_ino == st0.st_ino, "nlink": st.st_nlink,
+            "mode": format(st.st_mode & 0o7777, "o"), "uid": st.st_uid, "gid": st.st_gid,
+            "links_same": other.read_text() == text}
+OLD = json.dumps({"old": "x" * 60})
+res = {"stat": scenario("stat", "newfstatat", json.dumps({"old": True})),
+       "write": scenario("write", "write", OLD),
+       "empty": scenario("empty", "write", "")}
+Path("fault-save.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+if sys.platform.startswith("linux"):
+    CASES.append(("config save keeps the file when a stat or the main write fails with EIO", [
+        ("write", "fault-save.py", FAULT_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " fault-save.py"),
+    ]))
+def fault_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/fault-save.json"])
+        br = json.loads(bf["<WORK>/fault-save.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if br.get("skipped") or pr.get("skipped"):
+        return br.get("skipped") == pr.get("skipped")
+    for side in (pr, br):
+        st, wr, em = side.get("stat"), side.get("write"), side.get("empty")
+        if not st or st.get("skipped") or not wr or wr.get("skipped") or not em or em.get("skipped"): return False
+        if st.get("rc") == 0 or not st.get("content_same") or not st.get("links_same"): return False
+        if st.get("after_len") != st.get("before_len"): return False
+        if not st.get("same_inode") or st.get("nlink") != 2 or st.get("mode") != "664": return False
+        for w in (wr, em):
+            if w.get("rc") == 0 or not w.get("links_same"): return False
+            if not w.get("same_inode") or w.get("nlink") != 2 or w.get("mode") != "664": return False
+    for key in ("write", "empty"):
+        b = br[key]
+        if not b.get("content_same") or b.get("after_len") != b.get("before_len"): return False
+    if br["empty"].get("after_len") != 0: return False
     return True
 
 def nonutf8_host(python, blood):
@@ -1925,7 +2111,7 @@ ACCEPTED = {
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-adguardhome")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-adguardhome", CMDS)),
     "config save new file mode": ("Blood creates new config files 0600", config_mode),
-    "config save keeps the original when a save is interrupted or out of space": ("The port replaces the config atomically and keeps the original if the temporary write fails", atomic_save_check),
+    "config save keeps the original when a save is interrupted or out of space": ("The port rewrites the config in place under flock without truncating, so a failed write keeps the original and a kill leaves the old or new JSON; Python truncates first and loses it", atomic_save_check),
     "server down": ("Python reports requests' connection-error detail; Blood reports net's detail", server_down),
     "server closes without an answer": ("Python reports requests' RemoteDisconnected detail; Blood reports net's detail inside the same message", connection_failure("RemoteDisconnected", "connection closed before the response ended")),
     "server answers something that is not HTTP": ("Python reports requests' BadStatusLine detail; Blood reports net's detail inside the same message", connection_failure("BadStatusLine", "malformed response: bad reply at byte 0")),
@@ -1939,14 +2125,15 @@ ACCEPTED = {
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
     "credentials in --host stay out of outputs and errors": ("Credentials embedded in --host are left out of the port's output and errors", credentials_hidden),
     "http request timeout waiting for headers": ("The port reports an http header timeout inside the Cannot connect message with the HTTPConnectionPool detail", http_headers_timeout),
-    "config save creates the temporary 0600 and sets its owner before mode": ("The port replaces the config atomically and restores the owner and group before the mode on the temporary file", trace_save_check),
-    "config save in place keeps the original when the disk is full": ("The port rewrites a hard link or a protected folder in place without truncating, so a failed write keeps the original; Python truncates first and loses it", rewrite_disk_check),
+    "config save rewrites the file in place under flock": ("The port rewrites the config in place under flock without truncating and fsyncs it; Python truncates first", trace_save_check),
+    "config save keeps the file when a stat or the main write fails with EIO": ("The port reports an EIO on the path's stat or on the main write and restores the file to its old content and length; Python reports the stat error and retries its write", fault_save_check),
+    "config save in place keeps the original when the disk is full": ("The port rewrites the config in place without truncating, so a failed write keeps the original; Python truncates first and loses it", rewrite_disk_check),
     "config save from two processes on a hard link leaves one whole config": ("The port serializes in-place saves with a lock and writes whole; Python can interleave writes on the shared inode", race_save_check),
     "config save waits for the flock on a hard link": ("The port locks an in-place save with flock; Python writes without waiting for another holder of the lock", lock_save_check),
 
     "config save in place never leaves half a config when killed at any step": ("The port grows with spaces, writes once and truncates last under a lock, so a kill at any syscall leaves the old or new JSON; Python truncates first", kill_sweep_check),
 
-    "config save cleans the temporary on SIGTERM and keeps none on success or error": ("The port removes its temporary on SIGTERM and on error, and a SIGKILL before the rename can leave only a temporary with the file mode (0600 before the chmod); Python writes the target directly", temp_term_check),
+    "config save dies by SIGTERM at every step leaving the old or new config": ("The port rewrites the config in place and dies by SIGTERM with -15, so a cut leaves the old or new JSON with trailing spaces for a file of one page; Python truncates first", sigterm_sweep_check),
 }
 
 IO = {

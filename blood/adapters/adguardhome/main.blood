@@ -7,7 +7,7 @@ namespace adguardhome
 /// The commands, the common startup and main of cli-anything-adguardhome.
 namespace adguardhome
 
-fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Client, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll, std.tasks.Tasks, adguardhome.FileOwner, std.sys.ProcSys, std.sys.Process } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Client, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
     let js = st.as_json
     match inv.path {
         "config show" => {
@@ -218,7 +218,7 @@ fn reported(message: str, raw_json: bool) -> kit.Outcome {
     else { kit.Outcome.Done { err: "$message\n", code: 1 } }
 }
 
-fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, std.tasks.Tasks, adguardhome.FileOwner, std.sys.ProcSys, std.sys.Process } {
+fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, std.tasks.Tasks } {
     let raw_json = json_in_argv()
     let given_config = inv.root.at("config_path")
     let config_path: Option<ConfigPath> = if given_config is .Str(given) { if given.is_empty() { .None } else { .Some(given_config_path(given)) } } else { .None }
@@ -261,7 +261,7 @@ fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, adguardhome.FileOwner, std.sys.Process } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks } {
     let ctrl = ctrl_start()
     let out = serve_inner(inv, js, ctrl)
     ctrl_close(move ctrl)
@@ -269,7 +269,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, adguardhome.FileOwner, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

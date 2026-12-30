@@ -76,34 +76,3 @@ fn ctrl_wait(c: CtrlC, ns: u64) -> bool needs { std.sys.Signals } {
     }
     false
 }
-
-/// A SIGTERM watcher used only while a temporary config file exists, so a termination can remove it.
-struct TermWatch { ignored: bool, watch: Option<std.sys.SignalWatcher> }
-
-fn term_start() -> TermWatch needs { std.sys.Signals, std.sys.ProcSys } {
-    let ignored = sig_was_ignored(std.os.SIGTERM)
-    let watch: Option<std.sys.SignalWatcher> = if ignored { Option.None } else {
-        try { Option.Some(std.sys.Signals.open([.Term])?) } catch { _ => Option.None }
-    }
-    TermWatch { ignored, watch }
-}
-
-fn term_seen(t: TermWatch) -> bool needs { std.sys.Signals } {
-    if t.ignored { return false }
-    if t.watch is .Some(w) {
-        return (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
-    }
-    false
-}
-
-fn term_close(move t: TermWatch) needs { std.sys.Signals } {
-    let TermWatch { ignored: _, watch } = move t
-    match watch { .Some(w) => { let _ = try std.sys.Signals.close(w) }, .None => {} }
-}
-
-fn die_by_sigterm() needs { std.sys.ProcSys, std.sys.Process } {
-    let pid = std.sys.Process.pid()
-    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_DFL)
-    try { std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)?; () } catch { _ => {} }
-    std.sys.Process.exit(143)
-}
