@@ -547,7 +547,13 @@ def _bl_link_check(kind, py, bl):
     }
     local_keys = {f for f in (set(pf) | set(bf)) if '/root/blender/live/' in f and (f.endswith('/session.json') or f.endswith('/trajectory.json'))}
     known = set(local_keys)
+    expected_traj_link = {"direct": "<BOX>/home/fuera/trajectory.json", "chain": "<BOX>/home/fuera/trajectory-mid.json", "broken": "<BOX>/home/roto/trajectory.json"}[kind]
     ok = logs_ok and blood_log_clean
+    for f in local_keys:
+        if f.endswith('/session.json'):
+            ok = ok and _bl_norm_id(bf.get(f, "")) == BL_STOP_SESSION
+        elif f.endswith('/trajectory.json'):
+            ok = ok and bf.get(f) == "-> " + expected_traj_link
     for op, sp, tp in _bl_link_ops():
         for name in ("session", "trajectory"):
             tag = f"{op}-{name}.json"
