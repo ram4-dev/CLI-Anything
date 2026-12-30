@@ -554,6 +554,11 @@ CASES += [
     ]),
 ]
 
+LATIN_CREATE = "crear-\udce9.json"; LATIN_IMPORT = "import-\udce9.json"
+CASES += [
+    ("non-UTF-8 file paths", [RESET, ("write", LATIN_CREATE, '{"request":{"method":"GET","url":"/latin"},"response":{"status":200}}'), ("write", LATIN_IMPORT, '{"mappings":[{"request":{"method":"GET","url":"/latin2"},"response":{"status":201}}]}'),
+        *both("stub", "import", LATIN_IMPORT), *both("stub", "create", "@" + LATIN_CREATE)]),
+]
 
 CASES += [
     ("shutdown prompt", [RESET, ("write", "shut_run.py", SHUTDOWN_RUN),

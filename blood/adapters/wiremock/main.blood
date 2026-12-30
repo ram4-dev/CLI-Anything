@@ -276,10 +276,28 @@ fn stub_get(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { htt
     success_out("Stub $id $method $url", data)
 }
 
-fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+/// The first command-line argument whose bytes are not UTF-8 (already validated by `bad_argument`).
+fn raw_non_utf8_arg() -> Option<Vec<u8>> needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let s: Option<str> = try std.text.from_utf8_slice(a.view_of())
+        if s is .None { return .Some(a.into_vec()) }
+    }
+    .None
+}
+/// Reads a file whose raw argument bytes aren't UTF-8, as Python opens it with surrogateescape.
+fn read_raw_path(move raw: Vec<u8>, skip: u64) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let b = std.bytes.Bytes.from_vec(raw)
+    let os = std.path.OsPath.from_bytes(b.view_range(skip, b.len()))
+    let bytes = std.sys.Fs.read_os(os) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.IoError { kind, path: std.path.OsPath.display_safe(os) }) }
+    kit.decode_text(bytes)?
+}
+
+fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let mapping_json = inv.text("mapping_json")
     let mapping: kit.Value = if mapping_json.starts_with("@") {
-        let text = kit.read_text(mapping_json[1..mapping_json.len()])?
+        let text = if raw_non_utf8_arg() is .Some(b) { read_raw_path(b, 1u64)? } else { kit.read_text(mapping_json[1..mapping_json.len()])? }
         parse_json(text)?
     } else { parse_json(mapping_json)? }
     let data = send_json(c, "POST", "/mappings", .Null, mapping)?
@@ -307,9 +325,9 @@ fn stub_quick(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { h
     success_out("Created stub $id", data)
 }
 
-fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
+fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let path = inv.text("file_path")
-    let text = kit.read_text(path)?
+    let text = if raw_non_utf8_arg() is .Some(b) { read_raw_path(b, 0u64)? } else { kit.read_text(path.clone())? }
     let payload = parse_json(text)?
     let result = send_json(c, "POST", "/mappings/import", .Null, payload)?
     if js { return json_out(result) }
@@ -846,11 +864,32 @@ fn bad_argument() -> bool needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args_bytes()
     let bad = false
     let js = false
+    let command = ""
+    let skip_value = false
+    let positional_seen = false
     for i in 0..args.len() {
-        let s: Option<str> = try std.text.from_utf8_slice(args[i].view_of())
-        if s is .Some(v) {
-            if v == "--json" { js = true }
-        } else { bad = true }
+        let bytes = args[i].view_of()
+        let s: Option<str> = try std.text.from_utf8_slice(bytes)
+        if s is .None {
+            let starts_at = bytes.len() > 0 && bytes[0] == '@'
+            let allowed = !skip_value && !positional_seen && (command == "stub import" || (command == "stub create" && starts_at))
+            if !allowed { bad = true }
+            if !skip_value && (command == "stub import" || command == "stub create") { positional_seen = true }
+            continue
+        }
+        let v = s ?? ""
+        if skip_value { skip_value = false; continue }
+        if v == "--json" { js = true }
+        if v == "--host" || v == "--port" || v == "--scheme" || v == "--user" || v == "--password" {
+            if command.is_empty() { skip_value = true }
+            continue
+        }
+        if v.starts_with("--") { continue }
+        if command.is_empty() { command = v.clone() } else if command == "stub" {
+            command = "stub $v"
+        } else if !positional_seen && (command == "stub import" || command == "stub create") {
+            positional_seen = true
+        }
     }
     if env_text("WIREMOCK_JSON") is .Some(raw) {
         let low = kit.lower(kit.strip(raw))
