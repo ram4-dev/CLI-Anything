@@ -50,12 +50,12 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
             post_action(base, timeout, payload)?
         },
         "play-card" => {
-            let pairs: Vec<(str, kit.Value)> = [("card_index", kit.int(int_arg(inv, "card_index")?.as_i64()))]
+            let pairs: Vec<(str, kit.Value)> = [("card_index", int_arg(inv, "card_index")?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
             post_action(base, timeout, body_with_action(move pairs, "play_card"))?
         },
         "use-potion" => {
-            let pairs: Vec<(str, kit.Value)> = [("slot", kit.int(int_arg(inv, "slot")?.as_i64()))]
+            let pairs: Vec<(str, kit.Value)> = [("slot", int_arg(inv, "slot")?)]
             match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
             post_action(base, timeout, body_with_action(move pairs, "use_potion"))?
         },
@@ -66,27 +66,27 @@ fn run(inv: kit.Invocation, base: str, timeout: f64) -> kit.Value needs { http.C
         "start-game" => {
             let pairs: Vec<(str, kit.Value)> = [
                 ("character", kit.text(inv.text("character"))),
-                ("ascension", kit.int(int_arg(inv, "ascension")?.as_i64())),
+                ("ascension", int_arg(inv, "ascension")?),
             ]
             post_action(base, timeout, body_with_action(move pairs, "start_new_game"))?
         },
-        "choose-map" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "choose_map_node"))?,
-        "claim-reward" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "claim_reward"))?,
-        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", kit.int(int_arg(inv, "index")?.as_i64()))], "select_card_reward"))?,
+        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_map_node"))?,
+        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_reward"))?,
+        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index")?)], "select_card_reward"))?,
         "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"))?,
         "proceed" => post_action(base, timeout, body_with_action([], "proceed"))?,
-        "event" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "choose_event_option"))?,
+        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_event_option"))?,
         "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"))?,
-        "rest" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "choose_rest_option"))?,
-        "shop-buy" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "shop_purchase"))?,
-        "select-card" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "select_card"))?,
+        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_rest_option"))?,
+        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "shop_purchase"))?,
+        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_card"))?,
         "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"))?,
         "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"))?,
-        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", kit.int(int_arg(inv, "card_index")?.as_i64()))], "combat_select_card"))?,
+        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index")?)], "combat_select_card"))?,
         "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"))?,
-        "select-relic" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "select_relic"))?,
+        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_relic"))?,
         "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"))?,
-        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", kit.int(int_arg(inv, "index")?.as_i64()))], "claim_treasure_relic"))?,
+        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_treasure_relic"))?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
