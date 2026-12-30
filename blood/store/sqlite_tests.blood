@@ -1757,7 +1757,7 @@ c.close()
 fn open_wal_writer(path: str, go: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let msg = ""
     let deadline = std.sys.Clock.now() + 30_000_000_000
-    while !kit.exists(go.clone()) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+    while !kit.exists(go.clone()) && std.sys.Clock.now() < deadline { }
     match (try open_rw_with_timeout(path, 30_000)) {
         .Ok(db) => {
             defer Db.close(move db)
