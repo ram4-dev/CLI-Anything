@@ -1,0 +1,21 @@
+namespace mermaid
+
+test "base_of reads environment bytes: absent falls back, empty stays empty, undecodable fails" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("MERMAID_TEST_URL")
+        assert base_of("MERMAID_TEST_URL", "https://default")? == "https://default"
+        std.sys.Env.Test.set("MERMAID_TEST_URL", "")
+        assert base_of("MERMAID_TEST_URL", "https://default")? == ""
+        std.sys.Env.Test.set("MERMAID_TEST_URL", "  http://example///")
+        assert base_of("MERMAID_TEST_URL", "https://default")? == "  http://example"
+        std.sys.Env.Test.set("MERMAID_TEST_URL", "http://ñ.example///")
+        assert base_of("MERMAID_TEST_URL", "https://default")? == "http://ñ.example"
+        std.sys.Env.Test.set_bytes("MERMAID_TEST_URL", [0xff])?
+        let failed = try { let _ = base_of("MERMAID_TEST_URL", "https://default")?; false } catch { kit.Fail { .. } => true }
+        assert failed
+        // Every undecodable byte fails instead of falling back to the public server.
+        std.sys.Env.Test.set_bytes("MERMAID_LIVE_URL", [0x68, 0xff, 0x74, 0x74, 0x70])?
+        let failed_live = try { let _ = base_of("MERMAID_LIVE_URL", "https://mermaid.live")?; false } catch { kit.Fail { .. } => true }
+        assert failed_live
+    }
+}

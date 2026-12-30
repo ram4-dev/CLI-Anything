@@ -155,8 +155,17 @@ fn rstrip_slash(s: str) -> str {
     s[0u64..end].clone()
 }
 
-fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } {
-    let raw = match std.sys.Env.var(name) { .Some(v) => v.clone(), .None => fallback.clone() }
+fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } fails { kit.Fail } {
+    let raw = match std.sys.Env.var_bytes(name) {
+        .Some(b) => {
+            let text: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            match text {
+                .Some(v) => v,
+                .None => fail kit.Fail { kind: "UnicodeDecodeError", message: "environment variable $name is not valid UTF-8" },
+            }
+        },
+        .None => fallback.clone(),
+    }
     rstrip_slash(raw)
 }
 
@@ -325,7 +334,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let .Some(st) = s.state else { fail no_project() }
             if kit.exists(output) && !overwrite { fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $output" } }
             let serialized = serialize_state(st)?
-            let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)
+            let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)?
             let url = render_url(base, serialized, fmt.clone())?
             urlopen_check(url)?
             let fetched = fetch_get(url.clone())
@@ -359,7 +368,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let mode = inv.text("mode")
             let .Some(st) = s.state else { fail no_project() }
             let serialized = serialize_state(st)?
-            let base = base_of("MERMAID_LIVE_URL", LIVE_DEFAULT)
+            let base = base_of("MERMAID_LIVE_URL", LIVE_DEFAULT)?
             let url = live_url(base, serialized, mode)?
             let result = kit.dict([("action", kit.text("share")), ("mode", kit.text(mode)), ("url", kit.text(redact_url(url)))])
             emit(result, "Generated share URL", js)
