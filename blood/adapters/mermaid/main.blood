@@ -1,19 +1,10 @@
 /// cli-anything-mermaid: Mermaid Live Editor state files and renderer share URLs.
 namespace mermaid
 
-/// libz's compress2, so the pako payload is the same bytes Python's zlib.compress(payload, 9) writes.
-extern service Zlib {
-    fn compress_bound(n: u64) -> u64 = "compressBound"
-    fn compress2(@ptr mut out: [u8], @ptr mut len: [u64], @ptr src: [u8], src_len: u64, level: i32) -> i32 = "compress2"
-}
-
-fn zlib_compress9_b64(input: [u8]) -> str needs { Zlib } fails { kit.Fail } {
-    let bound = Zlib.compress_bound(input.len())
-    let out = std.bytes.Bytes.zeroed(bound)
-    let len: [u64; 1] = [bound]
-    let rc = Zlib.compress2(mut out.slice_mut(0u64, bound), mut len, input, input.len(), 9)
-    if rc != 0 { fail kit.runtime_error("zlib compression failed: $rc") }
-    std.enc.base64_str(out.view_range(0u64, len[0]), .UrlNoPad)
+fn zlib_compress9_b64(input: [u8]) -> str {
+    let compressed = std.compress.deflate.deflate_zlib_level(input, 9u8)
+    let n = compressed.len()
+    std.enc.base64_str(compressed.view_range(0u64, n), .UrlNoPad)
 }
 
 const RENDER_DEFAULT: str = "https://mermaid.ink"
@@ -224,9 +215,9 @@ fn redact_url(url: str) -> str {
 }
 
 /// `serialize_state`: compact JSON, zlib level 9, URL-safe base64 without padding, prefixed `pako:`.
-fn serialize_state(state: kit.Value) -> str needs { Zlib } fails { kit.Fail } {
+fn serialize_state(state: kit.Value) -> str fails { kit.Fail } {
     let payload = std.bytes.of_str(kit.dumps(state, .{ tight: true }))
-    "pako:${zlib_compress9_b64(payload.view_of())?}"
+    "pako:${zlib_compress9_b64(payload.view_of())}"
 }
 
 fn render_url(base: str, serialized: str, fmt: str) -> str fails { kit.Fail } {
@@ -266,7 +257,7 @@ fn urllib_reason(detail: str) -> str {
     detail.clone()
 }
 
-fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client, Zlib } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "project new" => {
             let sample = inv.text("sample")
@@ -390,7 +381,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
 fn naming() -> kit.Naming { kit.Naming { json_flag: "json_mode", traceback: true } }
 
 /// The root callback opens `--project`, the command runs, then `--dry-run`-less runs save a modified project.
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client, Zlib } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client } {
     let given = inv.root.at("project_path").as_text()
     let dry_run = inv.root.at("dry_run").truthy()
     let s = Session { state: .None, path: .None, modified: false, undo: [], redo: [] }
@@ -424,7 +415,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, Zlib, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

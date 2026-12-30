@@ -2,7 +2,7 @@ Package {
     name: "mermaid"
     version: "1.0.0"
     entry: "mermaid.main"
-    ffi: Ffi { symbols: ["compressBound", "compress2"], common: Link { libs: ["z"] } }
+    ffi: Ffi {}
     deps: [
         Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

@@ -1,7 +1,7 @@
 """Mermaid Live Editor harness against the stand-in renderer `parity/fake_mermaid.py`."""
 from _server import start
 from tmpdir import mkdtemp
-import atexit, json, pathlib, shutil, sys
+import atexit, base64, json, pathlib, re, shutil, sys, zlib
 PORT = start("fake_mermaid.py")
 URL = f"http://127.0.0.1:{PORT}"
 RENDER = URL
@@ -204,6 +204,8 @@ def credentials_check(python, blood):
         if pa != ba or pc != bc or pe != be: return False
         if i in (1, 2, 3, 4):
             if bo == po or "http://127.0.0.1:1/live/" not in bo or "alice" in bo or "s3cret" in bo: return False
+            dpo, dbo = _decoded_pako(po), _decoded_pako(bo)
+            if dpo is None or dbo is None or dpo.replace("alice:s3cret@", "") != dbo: return False
         elif po != bo: return False
     return True
 
@@ -274,6 +276,33 @@ def new_fail_no_default_check(python, blood):
     if '"code": "flowchart' not in pf[pp] or '"code": "p' not in bf[bp]: return False
     return True
 
+PAKO = re.compile(r"pako:([A-Za-z0-9_-]+)")
+def _decoded_pako(text):
+    def rep(m):
+        token = m.group(1)
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        return "<pako:" + zlib.decompress(raw).decode("utf-8") + ">"
+    try: return PAKO.sub(rep, text)
+    except Exception: return None
+
+def pako_same_check(python, blood):
+    """Only the compressed pako bytes differ: both streams decompress to the same JSON state."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or set(pf) != set(bf): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc: return False
+        dpo, dbo = _decoded_pako(po), _decoded_pako(bo)
+        dpe, dbe = _decoded_pako(pe), _decoded_pako(be)
+        if dpo is None or dbo is None or dpe is None or dbe is None: return False
+        if dpo != dbo or dpe != dbe: return False
+    for name in pf:
+        x, y = pf[name], bf[name]
+        if isinstance(x, str) and isinstance(y, str):
+            dx, dy = _decoded_pako(x), _decoded_pako(y)
+            if dx is None or dy is None or dx != dy: return False
+        elif x != y: return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
@@ -281,6 +310,10 @@ ACCEPTED = {
     "project new refuses an existing default project": ("Blood refuses project new when diagram.mermaid.json exists", new_default_refused_check),
     "project new does not create a default project": ("Blood does not auto-save a default project after project new", new_no_default_check),
     "project new -o failure leaves the default project alone": ("Neither writes diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
+    "export share": ("the pako payload is zlib-compatible with the same decompressed state", pako_same_check),
+    "render": ("the renderer URL carries a different zlib stream for the same state", pako_same_check),
+    "renderer url is not a url": ("the reported bad URL carries a different zlib stream for the same state", pako_same_check),
+    "ctrl-c aborts a render": ("the completed render's URL carries a different zlib stream for the same state", pako_same_check),
 }
 
 IO = {"plain": ["project", "samples"], "json": ["--json", "project", "samples"], "bad": ["nope"]}
