@@ -203,10 +203,16 @@ fn reported(message: str, raw_json: bool) -> kit.Outcome {
     else { kit.Outcome.Done { err: "$message\n", code: 1 } }
 }
 
-fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } {
+fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, std.tasks.Tasks } {
     let raw_json = json_in_argv()
     let given_config = inv.root.at("config_path")
     let config_path: Option<str> = if given_config is .Str(given) { if given.is_empty() { .None } else { .Some(path_str(given.clone())) } } else { .None }
+    if given_config is .Str(given) {
+        if !given.is_empty() && kit.exists(path_str(given.clone())) && !path_readable(given) {
+            let message = "Usage: ${inv.prog} [OPTIONS] COMMAND [ARGS]...\nTry '${inv.prog} --help' for help.\n\nError: Invalid value for '--config': Path ${kit.str_repr(given)} is not readable.\n"
+            return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 2, err: message } })
+        }
+    }
     // The root callback runs before Click checks the subcommand's options.
     let cfg = try { load_config(config_path.clone())? } catch {
         kit.Fail { kind, message } => {
@@ -239,7 +245,7 @@ fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome
     }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks } {
     let ctrl = ctrl_start()
     let out = serve_inner(inv, js, ctrl)
     ctrl_close(move ctrl)
@@ -247,7 +253,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

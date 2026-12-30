@@ -36,7 +36,7 @@ is not watched and the request runs to its answer.
 
 - `config save` overwrites an existing config file, replacing unknown keys with the five it knows.
 - `--config` pointing to a link writes through it (the link stays and its target changes).
-- A config file that is not valid JSON or can't be opened is silently ignored and defaults apply; a non-UTF-8 config file crashes.
+- A config file that is not valid JSON or cannot be opened (the default path, or a directory) is silently ignored and defaults apply; an existing unreadable file given to `--config` is refused with Click's usage error before any request; a non-UTF-8 config file crashes.
 - `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600).
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
@@ -46,7 +46,7 @@ is not watched and the request runs to its answer.
 ## Tried on the real thing
 
 Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
-answers, config files (load/save, links, read-only, folders, bad types), environment overrides (including non-UTF-8 bytes
+answers, config files (load/save, links, read-only, folders, bad types, an unreadable `--config` and default file), environment overrides (including non-UTF-8 bytes
 and non-Latin-1 passwords), connection refused, Ctrl-C during a delayed request and the stand-in's hit log are covered
 against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
 (new 0600, existing 0600 kept).

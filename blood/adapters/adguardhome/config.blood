@@ -26,6 +26,19 @@ fn path_str(given: str) -> str {
     if whole { "/$tail" } else if tail.is_empty() { "." } else { tail }
 }
 
+/// `click.Path(readable=True)` for a path that exists: whether the effective user may read it.
+fn path_readable(shown: str) -> bool needs { std.os.Libc } {
+    let path = path_str(shown)
+    let parent = kit.parent(path.clone())
+    let dir = if parent.is_empty() { ".".clone() } else { parent.clone() }
+    let name = kit.basename(path)
+    let d = std.os.DirFd.open_dir(dir) catch { _ => return false }
+    let rel: [u8] = name
+    let ok = d.access_bytes(rel, 4)
+    std.os.DirFd.close_quiet(move d)
+    ok
+}
+
 /// A value read from an environment variable, in bytes; `None` only when unset or empty.
 fn env_bytes(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
     match std.sys.Env.var_bytes(name) {
