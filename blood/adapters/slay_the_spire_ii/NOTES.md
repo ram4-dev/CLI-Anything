@@ -3,7 +3,8 @@
 All 27 commands and options are ported (the Python harness has 28 counting the interactive `repl` command, which is
 not ported). The harness has no `--json` flag: every successful command prints JSON, as Python does, and `--json` is
 refused as an unknown option with exit 2 like Python. The stand-in bridge server is
-`parity/fake_slay_the_spire_ii.py` and the comparison is `parity/cases/slay_the_spire_ii.py` (commits `1866dbe` and `87dffb5`).
+`parity/fake_slay_the_spire_ii.py` and the comparison is `parity/cases/slay_the_spire_ii.py` (initial cases in
+commits `1866dbe` and `87dffb5`, later cases in `0c40da7`, `35883c0`, `89e4e84` and `86c817f`).
 
 ## Different from Python on purpose
 
@@ -22,12 +23,15 @@ variables, so the other Python behaviors are copied and listed below.
 
 - JSON flag: none. `--json` is an unknown option (exit 2), as in Python.
 - In JSON: errors are not JSON. A caught failure prints `Error: <message>` on stderr with exit 1, like Python's
-  `click.ClickException`; `ApiError`/`RuntimeError` and `ValueError` (including `UnicodeDecodeError` and the
-  `int()` errors of `--kv`) are reported that way in both.
+  `click.ClickException`; `ApiError`/`RuntimeError` and `ValueError` (including `UnicodeDecodeError`, the
+  `int()` errors of `--kv` and its 4300-digit limit) are reported that way in both.
 - Unknown class in Blood: `Traceback (most recent call last):` and the class line on stderr with exit 1:
-  `TypeError` for `--kv action=...`, `OverflowError` for an infinite `--timeout`, `TimeoutError` when the
+  `TypeError` for `--kv action=...` or `--kv self=...`, `OverflowError` for a `--timeout` outside CPython's
+  nanosecond timestamp range (including both infinities, `1e10` and `-1e300`), `TimeoutError` when the
   server accepts the connection but does not answer in time, `http.client.InvalidURL` for control characters in
-  the URL or a non-numeric port, `AttributeError` from a non-object shop item in a state.
+  the URL or a non-numeric port, `AttributeError` from a non-object shop item in a state, and
+  `http.client.RemoteDisconnected`, `ConnectionResetError`, `http.client.BadStatusLine` and
+  `http.client.IncompleteRead` when the connection is cut after the request was sent.
 - In Python: the same uncaught tracebacks; parity keeps only the last line of a traceback on both sides, so the
   class and message are compared exactly.
 
@@ -37,9 +41,20 @@ variables, so the other Python behaviors are copied and listed below.
 - A response timeout (server accepted the connection but did not answer within `--timeout`) is an uncaught
   `TimeoutError: timed out` traceback with exit 1, not the friendly connection message; only connection/URLError
   failures show `Cannot connect to the game bridge API. Is the game running with the bridge mod enabled?`.
-  `--timeout 0` fails as that connection error (non-blocking connect); a negative timeout gives
-  `Error: Timeout value out of range`; NaN gives `Error: Invalid value NaN (not a number)`; ±inf gives an uncaught
-  `OverflowError` traceback.
+  `--timeout 0` fails as that connection error (non-blocking connect); a negative timeout inside CPython's
+  range gives `Error: Timeout value out of range`; NaN gives `Error: Invalid value NaN (not a number)`; values
+  too large for CPython's nanosecond timestamp (including ±inf; observed: `9223372036.854774` is accepted,
+  `9223372036.854776` and `-9223372036.854778` overflow, `-9223372036.854776` is out of range) give an
+  uncaught `OverflowError: timestamp out of range for platform time_t` traceback. All of these fail before any
+  request is sent.
+- After a request has been sent, a connection that ends without answering shows `http.client.RemoteDisconnected:
+  Remote end closed connection without response`, a reset shows `ConnectionResetError: [Errno 104] Connection reset
+  by peer`, a non-HTTP reply shows `http.client.BadStatusLine` with `net`'s `bad reply at byte 0` instead of
+  Python's status line, a cut response body shows `http.client.IncompleteRead` with the neutral
+  `unexpected EOF before response body completed` instead of Python's byte counts, and a 1xx reply shows
+  `Error: HTTP 101: ...`. None of these says "Cannot connect" and none resends the action; parity cases
+  `post-send connection cut`, `post-send bad status and truncated` and `post-send 1xx` cover GET and POST and
+  check that the stand-in received each request once.
 - HTTP errors use only the status code and the response body decoded as UTF-8 with replacement
   (`HTTP <code>: <text>`), ignoring the reason phrase; a 204/2xx with an empty body fails JSON parsing.
 - Redirects: 301/302/303 on POST become GET with no body and no Content-Type; 307/308 on POST are not followed and
@@ -50,15 +65,45 @@ variables, so the other Python behaviors are copied and listed below.
 - A non-object JSON response reports Python's type name (`Expected object response, got: list`); a non-JSON body
   reports the first 200 characters of the text (`Expected JSON response, got: ...`), and invalid UTF-8 reports
   CPython's `UnicodeDecodeError` message.
-- `action --kv` follows Python `str.isdigit()` and `int()`: decimal digits from all Unicode scripts (and the
-  Unicode digit blocks) become integers, including fullwidth and Arabic-Indic digits; superscripts, circled digits
-  and mixed invalid digit characters fail with `invalid literal for int() with base 10: ...`. `true`/`false`
-  are matched case-insensitively (ASCII); duplicate keys keep the first position and the last value; a key named
-  `action` crashes with Python's duplicate-keyword `TypeError` before any request; an invalid `--kv` error wins
-  over the request error.
+- `action --kv` follows Python `str.isdigit()` and `int()`: decimal digits from the Unicode decimal
+  blocks listed in `coerce.blood` (not all Unicode scripts; the mathematical digits U+1D7D8–U+1D7FF are not
+  recognized and are sent as text) become integers, including fullwidth and Arabic-Indic digits; superscripts,
+  circled digits and mixed invalid digit characters fail with `invalid literal for int() with base 10: ...`. More
+  than 4300 decimal digits in one value fail before any request with `Error: Exceeds the limit (4300 digits) for
+  integer string conversion: value has N digits; use sys.set_int_max_str_digits() to increase the limit`.
+  `true`/`false` are matched case-insensitively (ASCII); duplicate keys keep the first position and the last
+  value; a key named `action` or `self` crashes with Python's duplicate-keyword `TypeError` (in key order)
+  before any request; an invalid `--kv` error wins over the request error.
+- Integer arguments and options (`play-card`, `use-potion`, `--ascension`, every index option) are sent as the
+  exact integer, including values outside i64; more than 4300 decimal digits in an integer argument fail with
+  Click's usage error (exit 2) before any request. Parity case `refused before request` checks that the server
+  received nothing for the three pre-send failures, and `big integers exact` covers every integer command.
 - State normalization: an unknown/falsy `state_type` becomes `unknown` (non-string values through Python
   `str()`); wrong-typed nested fields are replaced by `{}`/`[]`; absent numeric fields default to 0/false but
   an explicit `null` stays null; a shop item that is not an object raises the same `AttributeError`.
+
+## Shared pieces and runtime differences
+
+- An argument that is not UTF-8 reaches the request body as U+FFFD (`\ufffd` in the JSON text); Python keeps it
+  as the surrogate escape `\udcff`.
+- A lone surrogate escape in a response is printed as U+FFFD; Python's JSON writer fails with
+  `'utf-8' codec can't encode character ... surrogates not allowed`.
+- HTTP uses the shared `net` client, which was not changed. Observed with local probes: paths are normalized
+  (`/x/../y` becomes `/y`, `%zz` becomes `%25zz`, `|{}` becomes `%7C%7B%7D`); the Host header lowercases the
+  name and strips leading zeros from the port (`LOCALHOST:046517` becomes `localhost:46517`); `user:pw@` is
+  accepted and sends Basic auth; `host.` and `host:port:` are accepted while `0x7f.1`, `2130706433` and
+  `data:` are refused; redirect `Location` values with a non-UTF-8 byte (0xF1 becomes the UTF-8 of U+FFFD) or a
+  backslash resolve differently, and space/other non-ASCII Location values can differ; requests send
+  `User-Agent: blood` and `Accept-Encoding: gzip, deflate`, and a gzip response is decoded (Python does not
+  decompress it); more than 100 response headers and header lines over 65536 bytes are accepted (Python raises
+  `HTTPException` / `LineTooLong`).
+- `kit.loads` (shared, not changed) has no depth limit: at about 10000 nesting levels Blood crashes with SIGSEGV
+  (shell exit 139) where Python reports `maximum recursion depth exceeded`; at 2000 levels Python fails and Blood
+  prints the whole response.
+- With stdout closed (`>&-`), Blood's runtime redirects stdout to `/dev/null` and exits 0 for `raw-state`;
+  Python exits 1. This is runtime behavior, not the adapter.
+- Ctrl-C while printing a large response to a full pipe prints `\nAborted!\n` and exits 1, as Click does in
+  Python (parity case `ctrl-c while printing`); the adapter watches SIGINT while writing in chunks.
 
 ## Tried on the real thing
 
@@ -67,7 +112,10 @@ to a real game or its default `localhost:15526` address. All testing is against 
 on a free loopback port (an empty `--base-url` fails before any request). The stand-in covers all 27 commands, every
 `normalize_state` branch (valid, missing and wrong-typed fields), HTTP statuses and redirects, malformed and
 invalid-UTF-8 bodies, URL edge cases (empty, no scheme, spaces, non-ASCII, fragments/queries, percent-encoding),
-timeouts, Ctrl-C during a request and with SIGINT already ignored, and the exact request method, path, query,
-Content-Type and JSON body each command sends (the server echoes them back for comparison). Ctrl-C and the signal
-cases were checked against the stand-in only. `blood/verify.sh slay_the_spire_ii` (with `heavy-turn --mem 2G`)
-ended `ALL GREEN` on the tree of commits `c773d94`, `1866dbe`, `87dffb5` plus this file.
+timeouts, Ctrl-C during a request and while printing and with SIGINT already ignored, pre-send refusals, exact big
+integers, post-send cut/reset/non-HTTP/truncated/1xx responses after GET and POST, and the exact request method,
+path, query, Content-Type and JSON body each command sends (the server echoes them back for comparison). Ctrl-C
+and the signal cases were checked against the stand-in only; the URL, header, limit, depth and surrogate
+differences above were probed with ad-hoc local HTTP servers on loopback. `blood/verify.sh slay_the_spire_ii`
+(with `heavy-turn --mem 2G`) ended `ALL GREEN` on the tree of commits `c773d94`, `1866dbe`, `87dffb5`,
+`0c40da7`, `35883c0`, `89e4e84`, `86c817f` plus this file.
