@@ -1,9 +1,9 @@
 /// Output images: listing from history and downloading through /view.
 namespace comfyui
 
-fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { kit.Fail } {
-    let os = std.path.OsPath.from_bytes(bytes_from_internal(path))
-    let fd = std.sys.Fs.open_mode_os(os, .Truncate, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+fn write_bytes_file(path: std.path.OsPath, data: Vec<u8>) needs { std.sys.Fs } fails { kit.Fail } {
+    let raw = path.view_of().to_vec()
+    let fd = std.sys.Fs.open_mode_os(path, .Truncate, 0o666) catch { e => fail os_fail_raw(e.kind, raw.clone()) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
@@ -11,13 +11,14 @@ fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails {
     std.sys.Fs.close_quiet(move fd)
 }
 
-fn list_output_images(base: str, prompt_id: str) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    let history = get_prompt_history(base, prompt_id)?
+fn list_output_images(base: str, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let history = get_prompt_history(base, prompt_raw.clone())?
     let outputs = dict_get(history, "outputs", kit.list([]))?
     if !outputs.truthy() {
         let status = dict_get(history, "status", kit.text("unknown"))?
         let completed = dict_get(history, "completed", kit.boolean(false))?
         if !completed.truthy() {
+            let prompt_id = raw_display(prompt_raw.view_of())
             fail kit.runtime_error("Prompt $prompt_id has not completed yet (status: ${kit.show(status)}). Wait for generation to finish before listing images.")
         }
         return kit.list([])
@@ -25,24 +26,29 @@ fn list_output_images(base: str, prompt_id: str) -> kit.Value needs { http.Clien
     outputs
 }
 
-fn download_image(base: str, filename: str, output_path: str, subfolder: kit.Value, image_type: kit.Value, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    let dest = py_path(output_path)
-    if path_exists(dest.clone()) && !overwrite {
-        fail kit.runtime_error("Output file already exists: $output_path. Use overwrite=True to replace it.")
+fn download_image(base: str, filename_raw: Vec<u8>, output_raw: Vec<u8>, subfolder_raw: Vec<u8>, image_type: kit.Value, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let dest = py_path(output_raw.view_of())
+    let shown = raw_display(output_raw.view_of())
+    if path_exists(dest) && !overwrite {
+        fail kit.runtime_error("Output file already exists: $shown. Use overwrite=True to replace it.")
     }
-    if has_marker(filename.clone()) { fail encode_error(filename.clone()) }
-    if subfolder is .Str(sub) { if has_marker(sub.clone()) { fail encode_error(sub.clone()) } }
+    let filename_text = raw_display(filename_raw.view_of())
+    if has_marker(filename_text.clone()) { fail encode_error(filename_text) }
+    let subfolder_text = raw_display(subfolder_raw.view_of())
+    if has_marker(subfolder_text.clone()) { fail encode_error(subfolder_text) }
+    let filename = filename_text
     let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
-    if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
+    if !subfolder_text.is_empty() { params.set("subfolder", kit.text(subfolder_text)) }
     let image_bytes = api_get_raw(base, "/view", params)?
-    let parent = py_parent(dest.clone())
+    let parent = py_parent(dest)
     path_make_dirs(parent)?
-    write_bytes_file(dest.clone(), image_bytes.clone())?
-    kit.dict([
-        ("status", kit.text("downloaded")),
-        ("path", kit.text(real_path(dest))),
-        ("filename", kit.text(filename)),
-        ("size_bytes", kit.int(image_bytes.len().to_i64())),
+    write_bytes_file(dest, image_bytes.clone())?
+    let real = real_path(dest)
+    pv_dict([
+        ("status", pv_str("downloaded")),
+        ("path", pv_raw(real.view_of())),
+        ("filename", pv_str(filename)),
+        ("size_bytes", pv_int(image_bytes.len().to_i64())),
     ])
 }
 
@@ -54,27 +60,64 @@ fn safe_image_name(filename: str) -> bool {
 }
 
 /// `Path(path).resolve()` even when the tail does not exist yet: existing links are followed.
-fn resolve_any(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let full = kit.abspath(path)
+fn resolve_any(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs, std.sys.Env } {
+    let full = raw_abspath(path.view_of())
     let head = full.clone()
-    let tail = ""
+    let tail = std.bytes.Bytes.new()
     while true {
-        let found: Option<str> = try std.sys.Fs.resolve(head)
-        if found is .Some(real) { return if tail.is_empty() { real.clone() } else if real == "/" { tail } else { "$real$tail" } }
-        if head == "/" { return full }
-        tail = "/${kit.basename(head)}$tail"
-        head = kit.parent(head)
+        let s_opt = str_of_bytes(head.view_of())
+        if s_opt is .Some(s) {
+            let found: Option<str> = try std.sys.Fs.resolve(s)
+            if found is .Some(real) {
+                if tail.is_empty() { return std.path.OsPath.from_bytes(bytes_of_str(real).view_of()) }
+                let tail_raw = tail.view_of().to_vec()
+                if real == "/" { return std.path.OsPath.from_bytes(tail_raw.view_of()) }
+                let out = std.bytes.Bytes.new()
+                out.push_bytes(bytes_of_str(real).view_of())
+                out.push_bytes(tail_raw.view_of())
+                return std.path.OsPath.from_bytes(out.view_of())
+            }
+        } else {
+            return std.path.OsPath.from_bytes(full.view_of())
+        }
+        if raw_eq_lit(head.view_of(), "/") { return std.path.OsPath.from_bytes(full.view_of()) }
+        let leaf = raw_basename(head.view_of())
+        let next_tail = std.bytes.Bytes.new()
+        next_tail.push_byte('/')
+        next_tail.push_bytes(leaf.view_of())
+        next_tail.push_bytes(tail.view_of())
+        tail.clear()
+        tail.push_bytes(next_tail.view_of())
+        head = parent_raw(head.view_of())
     }
-    full
+    std.path.OsPath.from_bytes(full.view_of())
 }
 
-fn is_within(path: str, root: str) -> bool {
-    if path == root { return true }
-    if root == "/" { return path.starts_with("/") }
-    path.starts_with("$root/")
+fn raw_basename(raw: [u8]) -> Vec<u8> {
+    let at: u64 = raw.len
+    while at > 0 {
+        at -= 1
+        if raw[at] == '/' { return raw[at + 1u64..raw.len].to_vec() }
+    }
+    raw.to_vec()
 }
 
-fn is_link(path: str) -> bool needs { std.sys.Fs } { path_is_link(path) }
+fn raw_prefix(path: [u8], prefix: [u8]) -> bool {
+    if path.len < prefix.len { return false }
+    for i in 0..prefix.len { if path[i] != prefix[i] { return false } }
+    true
+}
+
+fn is_within(path: std.path.OsPath, root: std.path.OsPath) -> bool {
+    let p = path.view_of()
+    let r = root.view_of()
+    if p.len == r.len && raw_prefix(p, r) { return true }
+    if raw_eq_lit(r, "/") { return p.len > 0 && p[0] == '/' }
+    let sep = std.bytes.Bytes.new()
+    sep.push_bytes(r)
+    sep.push_byte('/')
+    raw_prefix(p, sep.view_of())
+}
 
 fn refusal_link(filename: str) -> kit.Fail {
     kit.runtime_error("Refusing to write image through a link: $filename")
@@ -82,58 +125,68 @@ fn refusal_link(filename: str) -> kit.Fail {
 
 /// Walks from an already resolved output directory through its components without following links, creating
 /// missing folders; returns the open directory that holds the final file.
-fn open_under(move cur: std.os.DirFd, parts: Vec<str>, at: u64, shown: str) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
+fn open_under(move cur: std.os.DirFd, parts: Vec<Vec<u8>>, at: u64, raw_path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
     if at >= parts.len() { return cur }
-    let part_b = bytes_from_internal(parts[at].clone())
+    let part = parts[at].clone()
     let b = cur.borrow_dir()
-    let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow_bytes(part_b)
+    let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow_bytes(part.view_of())
     match child {
         .Ok(dir) => {
             std.os.DirFd.close_quiet(move cur)
-            open_under(move dir, parts, at + 1u64, shown)?
+            open_under(move dir, parts, at + 1u64, raw_path)?
         },
         .Err(e) => {
             if e.code != std.os.ENOENT {
                 std.os.DirFd.close_quiet(move cur)
-                fail kit.os_fail(std.sys.io_of(e.code, shown.clone()))
+                fail os_fail_code(e.code, raw_path)
             }
-            b.mkdir_at_bytes(part_b, 0o777) catch { e2 => {
+            b.mkdir_at_bytes(part.view_of(), 0o777) catch { e2 => {
                 std.os.DirFd.close_quiet(move cur)
-                fail kit.os_fail(std.sys.io_of(e2.code, shown.clone()))
+                fail os_fail_code(e2.code, raw_path)
             } }
-            let dir = b.open_dir_at_nofollow_bytes(part_b) catch { e2 => {
+            let dir = b.open_dir_at_nofollow_bytes(part.view_of()) catch { e2 => {
                 std.os.DirFd.close_quiet(move cur)
-                fail kit.os_fail(std.sys.io_of(e2.code, shown.clone()))
+                fail os_fail_code(e2.code, raw_path)
             } }
             std.os.DirFd.close_quiet(move cur)
-            open_under(move dir, parts, at + 1u64, shown)?
+            open_under(move dir, parts, at + 1u64, raw_path)?
         },
     }
 }
 
-fn relative_parts(parent_real: str, root_real: str) -> Vec<str> {
-    let rel = if parent_real == root_real { "" } else if root_real == "/" { parent_real[1..parent_real.len].clone() } else { parent_real[root_real.len() + 1u64..parent_real.len].clone() }
-    let parts: Vec<str> = []
-    if rel.is_empty() { return parts }
-    for p in rel.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+fn relative_parts(parent_real: std.path.OsPath, root_real: std.path.OsPath) -> Vec<Vec<u8>> {
+    let p = parent_real.view_of()
+    let r = root_real.view_of()
+    let rel: Vec<u8> = if p.len == r.len && raw_prefix(p, r) { Vec.new() }
+        else if raw_eq_lit(r, "/") { p[1..p.len].to_vec() }
+        else { p[r.len + 1u64..p.len].to_vec() }
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at <= rel.len() {
+        let start = at
+        while at < rel.len() && rel[at] != '/' { at += 1 }
+        if at > start { parts.push(rel[start..at].to_vec()) }
+        if at >= rel.len() { break }
+        at += 1
+    }
     parts
 }
 
 /// Opens the final path under the pinned directory without following a link, truncates and writes the bytes.
-fn secure_write(root_real: str, parent_real: str, leaf: str, data: Vec<u8>, output_path: str, filename: str) -> () needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
-    let root = std.os.DirFd.open_dir_bytes(bytes_from_internal(root_real)) catch { e => fail kit.os_fail(std.sys.io_of(e.code, output_path.clone())) }
-    let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, output_path.clone())?
+fn secure_write(root_real: std.path.OsPath, parent_real: std.path.OsPath, leaf: Vec<u8>, data: Vec<u8>, dest_raw: [u8], filename: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    let root = std.os.DirFd.open_dir_bytes(root_real.view_of()) catch { e => fail os_fail_code(e.code, dest_raw) }
+    let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, dest_raw)?
     let b = dir.borrow_dir()
     let flags = std.sys.open_flags(.ReadWriteCreateNoFollow)
-    let fd = b.open_at_bytes(bytes_from_internal(leaf), flags, 0o666) catch { e => {
+    let fd = b.open_at_bytes(leaf.view_of(), flags, 0o666) catch { e => {
         std.os.DirFd.close_quiet(move dir)
-        if e.code == std.os.ELOOP { fail refusal_link(filename.clone()) }
-        fail kit.os_fail(std.sys.io_of(e.code, output_path.clone()))
+        if e.code == std.os.ELOOP { fail refusal_link(filename) }
+        fail os_fail_code(e.code, dest_raw)
     } }
     std.os.DirFd.close_quiet(move dir)
     std.sys.Fs.truncate(fd, 0u64) catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        fail kit.os_fail(std.sys.IoError { kind: e.kind, path: output_path.clone() })
+        fail os_fail_raw(e.kind, dest_raw)
     } }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
@@ -142,33 +195,38 @@ fn secure_write(root_real: str, parent_real: str, leaf: str, data: Vec<u8>, outp
     std.sys.Fs.close_quiet(move fd)
 }
 
-fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, std.os.Libc } fails { kit.Fail } {
-    let images = list_output_images(base, prompt_id)?
-    if !images.truthy() { fail kit.runtime_error("No output images found for prompt: $prompt_id") }
+fn download_prompt_images(base: str, prompt_raw: Vec<u8>, output_dir_raw: Vec<u8>, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, std.os.Libc } fails { kit.Fail } {
+    let images = list_output_images(base, prompt_raw.clone())?
+    if !images.truthy() {
+        let prompt_id = raw_display(prompt_raw.view_of())
+        fail kit.runtime_error("No output images found for prompt: $prompt_id")
+    }
     for img in kit.each(images.clone())? {
         let name_val = kit.member(img, "filename")?
         let .Str(name) = name_val else { continue }
+        if name.contains("\x00") { fail kit.value_error("embedded null byte") }
         if !safe_image_name(name) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $name")
         }
     }
-    let out_dir = py_path(output_dir)
-    path_make_dirs(out_dir.clone())?
-    let out_real = resolve_any(out_dir.clone())
+    let out_dir = py_path(output_dir_raw.view_of())
+    path_make_dirs(out_dir)?
+    let out_real = resolve_any(out_dir)
     // Check every destination before downloading the first image: its real folder must stay under the output folder
     // and its last part must not be a link.
     for img in kit.each(images.clone())? {
         let name_val = kit.member(img, "filename")?
         let .Str(filename) = name_val else { continue }
-        let dest = py_join(out_dir, filename)
-        if dest == out_dir { continue }
+        let name_bytes = bytes_of_str(filename.clone())
+        let dest = py_join(out_dir, name_bytes.view_of())
+        if dest.view_of().len == out_dir.view_of().len && raw_prefix(dest.view_of(), out_dir.view_of()) { continue }
         let parent_real = resolve_any(py_parent(dest))
         if !is_within(parent_real, out_real) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
         }
-        if is_link(dest) { fail refusal_link(filename) }
+        if path_is_link(dest) { fail refusal_link(filename) }
     }
-    let results: Vec<kit.Value> = []
+    let results: Vec<PV> = []
     for img in kit.each(images)? {
         let name_val = kit.member(img, "filename")?
         let .Str(filename) = name_val else {
@@ -176,34 +234,43 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
         }
         let subfolder = dict_get(img, "subfolder", kit.text(""))?
         let image_type = dict_get(img, "type", kit.text("output"))?
-        let dest = py_join(out_dir, filename)
-        if path_exists(dest.clone()) && !overwrite {
-            fail kit.runtime_error("Output file already exists: $dest. Use overwrite=True to replace it.")
+        let name_bytes = bytes_of_str(filename.clone())
+        let dest = py_join(out_dir, name_bytes.view_of())
+        let dest_raw = dest.view_of().to_vec()
+        if path_exists(dest) && !overwrite {
+            let shown = raw_display(dest_raw.view_of())
+            fail kit.runtime_error("Output file already exists: $shown. Use overwrite=True to replace it.")
         }
         let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
         if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
         let image_bytes = api_get_raw(base, "/view", params)?
-        let rel = py_path(filename)
-        if rel == "." {
-            fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: dest.clone() })
+        let rel = norm_raw(name_bytes.view_of())
+        if raw_eq_lit(rel.view_of(), ".") {
+            fail os_fail_raw(.IsDir, dest_raw.view_of())
         }
         let parent_real = resolve_any(py_parent(dest))
         if !is_within(parent_real, out_real) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
         }
-        let slash = rel.rfind("/") catch { std.NotFound { .. } => rel.len }
-        let leaf = if slash < rel.len { rel[slash + 1u64..rel.len].clone() } else { rel.clone() }
-        if slash < rel.len && slash == 0u64 { fail kit.runtime_error("Refusing image filename outside the output directory: $filename") }
-        if leaf.is_empty() || leaf == "." || leaf == ".." {
+        let slash: u64 = rel.len()
+        let k: u64 = 0
+        while k < rel.len() {
+            if rel[k] == '/' { slash = k }
+            k += 1
+        }
+        let leaf = if slash < rel.len() { rel[slash + 1u64..rel.len()].to_vec() } else { rel.clone() }
+        if slash < rel.len() && slash == 0u64 { fail kit.runtime_error("Refusing image filename outside the output directory: $filename") }
+        if leaf.len() == 0u64 || raw_eq_lit(leaf.view_of(), ".") || raw_eq_lit(leaf.view_of(), "..") {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
         }
-        secure_write(out_real.clone(), parent_real, leaf, image_bytes.clone(), dest.clone(), filename.clone())?
-        results.push(kit.dict([
-            ("status", kit.text("downloaded")),
-            ("path", kit.text(real_path(dest))),
-            ("filename", kit.text(filename)),
-            ("size_bytes", kit.int(image_bytes.len().to_i64())),
+        secure_write(out_real, parent_real, leaf, image_bytes.clone(), dest_raw.view_of(), filename)?
+        let real = real_path(dest)
+        results.push(pv_dict([
+            ("status", pv_str("downloaded")),
+            ("path", pv_raw(real.view_of())),
+            ("filename", pv_str(filename)),
+            ("size_bytes", pv_int(image_bytes.len().to_i64())),
         ]))
     }
-    kit.list(move results)
+    pv_list(move results)
 }

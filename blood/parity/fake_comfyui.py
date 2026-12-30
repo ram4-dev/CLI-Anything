@@ -44,6 +44,8 @@ HISTORY = {
     "oddnulls": {"outputs": {"1": {"images": [{"filename": "echo.png", "subfolder": None, "type": None}]}}, "status": {"status_str": "success", "completed": True}},
     "oddlist": {"outputs": {"1": {"images": [{"filename": "echo.png", "subfolder": ["s", None, "t"], "type": {"k": 1}}]}}, "status": {"status_str": "success", "completed": True}},
     "oddname": {"outputs": {"1": {"images": [{"filename": None, "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
+    "nultext": {"outputs": {"1": {"images": [{"filename": "a\u00002eb.png", "subfolder": "s\u00002f", "type": "output"}]}}, "status": {"status_str": "ok\u00002e", "completed": True}},
+    "nulpath": {"outputs": {"1": {"images": [{"filename": "\u00002e\u00002e\u00002fESCAPED.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
 }
 
 IMG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")

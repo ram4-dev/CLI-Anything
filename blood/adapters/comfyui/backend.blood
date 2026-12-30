@@ -31,12 +31,13 @@ fn path_segment(s: str) -> str {
     let bytes: [u8] = s
     let at: u64 = 0
     while at < bytes.len {
-        if marker_at(bytes, at) is .Some(sur) {
+        if marker_at(bytes, at) is .Some(pair) {
+            let (sur, width) = pair
             let code = 0xDC00u32 + sur.to_u32()
             pct_byte(mut out, (0xE0u32 | (code >> 12u32)).to_u8())
             pct_byte(mut out, (0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
             pct_byte(mut out, (0x80u32 | (code & 0x3Fu32)).to_u8())
-            at += 3
+            at += width
             continue
         }
         let b: u8 = bytes[at]

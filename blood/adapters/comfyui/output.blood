@@ -1,0 +1,333 @@
+/// Output values: Python's repr/str and json.dumps, but keeping raw argument paths as bytes instead of markers.
+namespace comfyui
+
+enum PV {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Big { digits: str },
+    Float { value: f64 },
+    Str { value: str },
+    Raw { bytes: Vec<u8> },
+    List { items: Vec<PV> },
+    Dict { pairs: Vec<(str, PV)> },
+}
+
+fn pv_bool(b: bool) -> PV { PV.Bool { value: b } }
+fn pv_int(n: i64) -> PV { PV.Int { value: n } }
+fn pv_str(s: str) -> PV { PV.Str { value: s.clone() } }
+fn pv_list(move items: Vec<PV>) -> PV { PV.List { items: items } }
+
+fn pv_raw(raw: [u8]) -> PV {
+    let s = str_of_bytes(raw)
+    if s is .Some(v) { return .Str { value: v.clone() } }
+    .Raw { bytes: raw.to_vec() }
+}
+
+fn pv_dict(move pairs: Vec<(str, PV)>) -> PV { .Dict { pairs: pairs } }
+
+fn pv_list_len(v: PV) -> u64 {
+    if v is .List(items) { return items.len() }
+    0u64
+}
+
+fn pv_from_kit(v: kit.Value) -> PV {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value: value },
+        .Int { value } => .Int { value: value },
+        .Float { value } => .Float { value: value },
+        .Big { digits } => .Big { digits: digits.clone() },
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<PV> = []
+            for item in items { out.push(pv_from_kit(item.clone())) }
+            .List { items: out }
+        },
+        .Dict { dict } => {
+            let out: Vec<(str, PV)> = []
+            for i in 0..dict.keys.len() { out.push((dict.keys[i].clone(), pv_from_kit(dict.values[i].clone()))) }
+            .Dict { pairs: out }
+        },
+    }
+}
+
+// ── JSON with Python's indentation and escaping ─────────────────────────────
+
+fn json_hex4(mut out: str, n: u32) {
+    let digits = "0123456789abcdef"
+    for i in 0..4u64 {
+        let d = ((n >> ((3u64 - i) * 4u64).to_u32()) & 15u32).to_u64()
+        out.push(digits[d..d + 1u64])
+    }
+}
+
+fn json_cp(mut out: str, c: u32) {
+    if c == 34u32 { out.push("\\\"") }
+    else if c == 92u32 { out.push("\\\\") }
+    else if c == 10u32 { out.push("\\n") }
+    else if c == 13u32 { out.push("\\r") }
+    else if c == 9u32 { out.push("\\t") }
+    else if c == 8u32 { out.push("\\b") }
+    else if c == 12u32 { out.push("\\f") }
+    else if c < 32u32 { out.push("\\u"); json_hex4(mut out, c) }
+    else if c > 126u32 && c < 0x10000u32 { out.push("\\u"); json_hex4(mut out, c) }
+    else if c >= 0x10000u32 {
+        let v = c - 0x10000u32
+        out.push("\\u")
+        json_hex4(mut out, 0xd800u32 + (v >> 10u32))
+        out.push("\\u")
+        json_hex4(mut out, 0xdc00u32 + (v & 0x3ffu32))
+    } else { std.text.push_scalar(mut out, c) }
+}
+
+fn json_surrogate(mut out: str, b: u8) {
+    out.push("\\udc")
+    out.push_byte(hex_low(b >> 4u8))
+    out.push_byte(hex_low(b & 15u8))
+}
+
+/// JSON string from surrogateescape bytes: invalid bytes are lone surrogates, as json.dumps writes them.
+fn json_push_bytes(mut out: str, raw: [u8]) {
+    out.push("\"")
+    let at: u64 = 0
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n == 0 {
+            json_surrogate(mut out, raw[at])
+            at += 1
+            continue
+        }
+        let c = decode_utf8_at(raw, at, n)
+        json_cp(mut out, c)
+        at += n
+    }
+    out.push("\"")
+}
+
+/// JSON string from a message string that may hold the noncharacter marker for surrogates.
+fn json_push_markers(mut out: str, s: str) {
+    let raw: [u8] = s
+    out.push("\"")
+    let at: u64 = 0
+    while at < raw.len {
+        if marker_at(raw, at) is .Some(pair) {
+            let (b, width) = pair
+            json_surrogate(mut out, b)
+            at += width
+            continue
+        }
+        let n = utf8_len_at(raw, at)
+        if n == 0 { json_surrogate(mut out, raw[at]); at += 1; continue }
+        let c = decode_utf8_at(raw, at, n)
+        json_cp(mut out, c)
+        at += n
+    }
+    out.push("\"")
+}
+
+fn json_newline(mut out: str, depth: u64) {
+    out.push("\n")
+    out.push(std.text.repeat("  ", depth))
+}
+
+fn pv_write_json(v: PV, depth: u64, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Int { value } => std.text.push_i64(mut out, value),
+        .Big { digits } => out.push(digits.clone()),
+        .Float { value } => out.push(if std.f64.is_nan(value) { "NaN".clone() } else if std.f64.is_infinite(value) { if value > 0.0 { "Infinity".clone() } else { "-Infinity".clone() } } else { kit.float_repr(value) }),
+        .Str { value } => json_push_bytes(mut out, bytes_of_str(value.clone()).view_of()),
+        .Raw { bytes } => json_push_bytes(mut out, bytes.view_of()),
+        .List { items } => {
+            if items.is_empty() { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                json_newline(mut out, depth + 1u64)
+                pv_write_json(items[i].clone(), depth + 1u64, mut out)
+            }
+            json_newline(mut out, depth)
+            out.push("]")
+        },
+        .Dict { pairs } => {
+            if pairs.is_empty() { out.push("{}"); return }
+            out.push("{")
+            for i in 0..pairs.len() {
+                if i > 0 { out.push(",") }
+                json_newline(mut out, depth + 1u64)
+                let (key, value) = pairs[i].clone()
+                json_push_bytes(mut out, bytes_of_str(key).view_of())
+                out.push(": ")
+                pv_write_json(value, depth + 1u64, mut out)
+            }
+            json_newline(mut out, depth)
+            out.push("}")
+        },
+    }
+}
+
+fn pv_json_doc(v: PV) -> str {
+    let out = ""
+    pv_write_json(v, 0u64, mut out)
+    out
+}
+
+// ── Python repr/str and the human listing ───────────────────────────────────
+
+fn pv_repr(v: PV) -> str {
+    match v {
+        .Null => "None".clone(),
+        .Bool { value } => if value { "True".clone() } else { "False".clone() },
+        .Int { value } => "$value",
+        .Big { digits } => digits.clone(),
+        .Float { value } => kit.float_repr(value),
+        .Str { value } => kit.str_repr(value.clone()),
+        .Raw { bytes } => py_repr_raw(bytes.view_of()),
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(pv_repr(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Dict { pairs } => {
+            let out = "{"
+            for i in 0..pairs.len() {
+                if i > 0 { out.push(", ") }
+                let (key, value) = pairs[i].clone()
+                out.push(kit.str_repr(key))
+                out.push(": ")
+                out.push(pv_repr(value))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+fn pv_push_show(mut out: std.bytes.Bytes, v: PV) {
+    match v {
+        .Null => out.push_str("None"),
+        .Bool { value } => out.push_str(if value { "True" } else { "False" }),
+        .Int { value } => { let s = "$value"; out.push_str(s) },
+        .Big { digits } => out.push_str(digits),
+        .Float { value } => out.push_str(kit.float_repr(value)),
+        .Str { value } => out.push_str(value),
+        .Raw { bytes } => out.push_bytes(bytes.view_of()),
+        .List { .. } => { let s = pv_repr(v); out.push_str(s) },
+        .Dict { .. } => { let s = pv_repr(v); out.push_str(s) },
+    }
+}
+
+fn pv_human_into(v: PV, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Dict { pairs } => {
+            for i in 0..pairs.len() {
+                out.push_str(std.text.repeat("  ", depth))
+                let (key, value) = pairs[i].clone()
+                out.push_str(key)
+                match value {
+                    .Dict { .. } => { out.push_str(":\n"); pv_human_into(value, depth + 1u64, mut out) },
+                    .List { .. } => { out.push_str(":\n"); pv_human_into(value, depth + 1u64, mut out) },
+                    _ => { out.push_str(": "); pv_push_show(mut out, value); out.push_byte('\n') },
+                }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push_str(std.text.repeat("  ", depth))
+                let item = items[i].clone()
+                if item is .Dict(_) {
+                    let tag = "[$i]"
+                    out.push_str(tag)
+                    out.push_byte('\n')
+                    pv_human_into(item, depth + 1u64, mut out)
+                } else {
+                    out.push_str("- ")
+                    pv_push_show(mut out, item)
+                    out.push_byte('\n')
+                }
+            }
+        },
+        _ => { pv_push_show(mut out, v); out.push_byte('\n') },
+    }
+}
+
+fn pv_human_bytes(v: PV) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pv_human_into(v, 0u64, mut out)
+    out
+}
+
+// ── Plain stdout: a line with a surrogate fails Python's UTF-8 encoding ─────
+
+fn first_bad_byte(line: [u8]) -> Option<(u8, u64)> {
+    let at: u64 = 0
+    let pos: u64 = 0
+    while at < line.len {
+        let n = utf8_len_at(line, at)
+        if n == 0 { return .Some((line[at], pos)) }
+        at += n
+        pos += 1
+    }
+    .None
+}
+
+fn plain_bytes_outcome(raw: std.bytes.Bytes, extra_err: str) -> kit.Outcome {
+    let bs = raw.view_of()
+    let line_start: u64 = 0
+    let at: u64 = 0
+    while at <= bs.len {
+        if at == bs.len || bs[at] == '\n' {
+            let line = bs[line_start..at]
+            if first_bad_byte(line) is .Some(pair) {
+                let (bad, pos) = pair
+                let prefix = valid_str(bs[0..line_start])
+                let fail = encode_error_at(bad, pos)
+                return kit.Outcome.Done { out: prefix, err: "Error: ${fail.message}\n", code: 1 }
+            }
+            if at == bs.len { break }
+            line_start = at + 1u64
+        }
+        at += 1
+    }
+    let whole = valid_str(bs)
+    kit.Outcome.Done { out: whole, err: extra_err.clone() }
+}
+
+fn done_render_pv_err(v: PV, msg: Vec<u8>, js: bool, out_extra: str, extra_err: str) -> kit.Outcome {
+    if js {
+        let out = "${pv_json_doc(v)}\n"
+        return kit.Outcome.Done { out: out }
+    }
+    let raw = std.bytes.Bytes.new()
+    if !msg.is_empty() {
+        raw.push_bytes(msg.view_of())
+        raw.push_byte('\n')
+    }
+    let body = pv_human_bytes(v)
+    raw.push_bytes(body.view_of())
+    if !out_extra.is_empty() { raw.push_bytes(bytes_of_str(out_extra).view_of()) }
+    plain_bytes_outcome(raw, extra_err)
+}
+
+fn done_render_pv(v: PV, msg: Vec<u8>, js: bool) -> kit.Outcome {
+    done_render_pv_err(v, msg, js, "".clone(), "".clone())
+}
+
+fn done_render(v: kit.Value, message: str, js: bool) -> kit.Outcome {
+    done_render_pv(pv_from_kit(v), bytes_of_str(message), js)
+}
+
+fn json_error_line(message: str, kind: str) -> str {
+    let out = "{\"error\": "
+    json_push_markers(mut out, message)
+    out.push(", \"type\": ")
+    json_push_markers(mut out, kind)
+    out.push("}\n")
+    out
+}

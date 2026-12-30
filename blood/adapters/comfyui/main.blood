@@ -1,23 +1,6 @@
 /// cli-anything-comfyui: workflows, queue, models and images over ComfyUI's REST API.
 namespace comfyui
 
-fn plain_checked(out: str, err: str) -> kit.Outcome {
-    match plain_surrogate_error(out.clone()) {
-        .Some(pair) => {
-            let (prefix, fail) = pair
-            kit.Outcome.Done { out: prefix, err: "Error: ${fail.message}\n", code: 1 }
-        },
-        .None => kit.Outcome.Done { out: out.clone(), err: err.clone() },
-    }
-}
-
-/// The plain or JSON payload `output(data, message)` prints.
-fn done_render(v: kit.Value, message: str, js: bool) -> kit.Outcome {
-    let out = kit.render(v, message, js)
-    if js { return kit.Outcome.Done { out: json_surrogates(out) } }
-    plain_checked(out, "")
-}
-
 enum Confirm { Yes, No, Aborted, WriteFailed { kind: std.sys.IoKind }, Bad { fail: kit.Fail } }
 enum LineWait { Line { s: str }, Bad { fail: kit.Fail }, Eof, Aborted }
 
@@ -42,19 +25,6 @@ fn write_question(js: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
 fn decode_confirmation(bytes: Vec<u8>) -> Result<str, kit.Fail> {
     let res: Result<str, kit.Fail> = try { .Ok(kit.decode_text(bytes)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
     res
-}
-
-fn io_class(kind: std.sys.IoKind) -> str {
-    match kind {
-        .Other(_) => "OSError".clone(),
-        .BrokenPipe => "BrokenPipeError".clone(),
-        .Denied | .NotPermitted => "PermissionError".clone(),
-        .NotFound => "FileNotFoundError".clone(),
-        .Exists => "FileExistsError".clone(),
-        .NotDir => "NotADirectoryError".clone(),
-        .IsDir => "IsADirectoryError".clone(),
-        _ => "OSError".clone(),
-    }
 }
 
 fn confirm_line(value: str) -> Option<Confirm> {
@@ -182,41 +152,62 @@ fn confirm_clear(js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys
     final
 }
 
+fn msg3(a: str, raw: [u8], b: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes_of_str(a).view_of())
+    out.push_bytes(raw)
+    out.push_bytes(bytes_of_str(b).view_of())
+    out
+}
+
 fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit } {
     inv.ready() catch { e => fail e }
-    let base = arg_text(inv.root.at("url").as_text())
+    let base_raw = arg_raw_or(inv.root.at("url").as_text())
+    let base = raw_display(base_raw.view_of())
     match inv.path {
         "" => fail kit.no_repl(inv.prog),
         "workflow list" => {
-            let directory = arg_text(inv.text("directory"))
-            done_render(list_workflows(directory.clone())?, "Workflows in $directory:", js)
+            let directory_raw = arg_raw_or(inv.text("directory"))
+            let entries = list_workflows(directory_raw.view_of())?
+            let items: Vec<PV> = []
+            for e in entries {
+                items.push(pv_dict([
+                    ("filename", pv_raw(e.filename.view_of())),
+                    ("path", pv_raw(e.path.view_of())),
+                    ("node_count", pv_int(e.node_count)),
+                    ("valid", pv_bool(e.valid)),
+                ]))
+            }
+            done_render_pv(pv_list(move items), msg3("Workflows in ", directory_raw.view_of(), ":"), js)
         },
         "workflow load" => {
-            let path = arg_text(inv.text("path"))
-            done_render(load_workflow(path.clone())?, "Workflow: $path", js)
+            let path_raw = arg_raw_or(inv.text("path"))
+            let wf = load_workflow(path_raw.view_of())?
+            done_render_pv(pv_from_kit(wf), msg3("Workflow: ", path_raw.view_of(), ""), js)
         },
         "workflow validate" => {
-            let path = arg_text(inv.text("path"))
-            let wf = load_workflow(path.clone())?
+            let path_raw = arg_raw_or(inv.text("path"))
+            let wf = load_workflow(path_raw.view_of())?
             let result = validate_workflow(wf)?
-            if js {
-                let out = "${kit.dumps(result, .{ indent: 2 })}\n"
-                return kit.Outcome.Done { out: json_surrogates(out) }
+            let out_extra = ""
+            let err_extra = ""
+            if result.at("valid").truthy() { out_extra = "  Workflow is valid.\n" } else {
+                let count = kit.size(result.at("errors"))?.to_i64()
+                err_extra = "  $count error(s) found.\n"
             }
-            let out = "Validation: $path\n${kit.human(result)}"
-            if result.at("valid").truthy() {
-                out.push("  Workflow is valid.\n")
-                return plain_checked(out, "")
-            }
-            let count = kit.size(result.at("errors"))?.to_i64()
-            plain_checked(out, "  $count error(s) found.\n")
+            done_render_pv_err(pv_from_kit(result), msg3("Validation: ", path_raw.view_of(), ""), js, out_extra, err_extra)
         },
         "queue prompt" => {
-            let workflow_path = arg_text(inv.text("workflow"))
-            let wf = load_workflow(workflow_path)?
-            let result = queue_prompt(base, wf, opt_arg_text(inv.opt_text("client_id")))? 
+            let workflow_raw = arg_raw_or(inv.text("workflow"))
+            let wf = load_workflow(workflow_raw.view_of())?
+            let client_raw: Option<Vec<u8>> = match inv.opt_text("client_id") {
+                .Some(v) => .Some(arg_raw_or(v)),
+                .None => .None,
+            }
+            let result = queue_prompt(base, wf, client_raw)?
             let prompt_id = result.at("prompt_id")
-            done_render(result, "Queued prompt: ${kit.show(prompt_id)}", js)
+            let shown = kit.show(prompt_id)
+            done_render_pv(pv_from_kit(result), msg3("Queued prompt: ", bytes_of_str(shown).view_of(), ""), js)
         },
         "queue status" => done_render(get_queue_status(base)?, "Queue status:", js),
         "queue clear" => {
@@ -228,8 +219,8 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
                     .Bad { fail } => fail fail,
                     .WriteFailed { kind } => {
                         if js {
-                            let line = "${kit.dumps(kit.dict([("error", kit.text(io_text(kind.clone()))), ("type", kit.text(io_class(kind.clone())))]))}\n"
-                            return kit.Outcome.Done { out: line, code: 120 }
+                            let out = json_error_line(io_text(kind.clone()), io_class(kind.clone()))
+                            return kit.Outcome.Done { out: out, code: 120 }
                         }
                         return kit.Outcome.Done { err: "Error: ${io_text(kind)}\n", code: 120 }
                     },
@@ -266,8 +257,10 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render(result, "ControlNets ($count):", js)
         },
         "models node-info" => {
-            let result = get_node_info(base, arg_text(inv.text("node_class")))?
-            done_render(result, "", js)
+            let node_raw = arg_raw_or(inv.text("node_class"))
+            let result = get_node_info(base, node_raw)?
+            let empty: Vec<u8> = []
+            done_render_pv(result, empty, js)
         },
         "models list-nodes" => {
             let result = list_all_node_classes(base)?
@@ -275,22 +268,24 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render(result, "Node classes ($count):", js)
         },
         "images list" => {
-            let prompt_id = arg_text(inv.text("prompt_id"))
-            done_render(list_output_images(base, prompt_id.clone())?, "Output images for $prompt_id:", js)
+            let prompt_raw = arg_raw_or(inv.text("prompt_id"))
+            let outputs = list_output_images(base, prompt_raw.clone())?
+            done_render_pv(pv_from_kit(outputs), msg3("Output images for ", prompt_raw.view_of(), ":"), js)
         },
         "images download" => {
-            let output_path = arg_text(inv.text("output_path"))
-            let filename = arg_text(inv.text("filename"))
-            let subfolder = arg_text(inv.text("subfolder"))
-            let result = download_image(base, filename, output_path.clone(), kit.text(subfolder), kit.text(inv.text("image_type")), inv.flag("overwrite"))?
-            done_render(result, "Downloaded: $output_path", js)
+            let output_raw = arg_raw_or(inv.text("output_path"))
+            let filename_raw = arg_raw_or(inv.text("filename"))
+            let subfolder_raw = arg_raw_or(inv.text("subfolder"))
+            let result = download_image(base, filename_raw, output_raw.clone(), subfolder_raw, kit.text(inv.text("image_type")), inv.flag("overwrite"))?
+            done_render_pv(result, msg3("Downloaded: ", output_raw.view_of(), ""), js)
         },
         "images download-all" => {
-            let output_dir = arg_text(inv.text("output_dir"))
-            let prompt_id = arg_text(inv.text("prompt_id"))
-            let result = download_prompt_images(base, prompt_id, output_dir.clone(), inv.flag("overwrite"))?
-            let count = kit.size(result)?.to_i64()
-            done_render(result, "Downloaded $count image(s) to $output_dir", js)
+            let output_dir_raw = arg_raw_or(inv.text("output_dir"))
+            let prompt_raw = arg_raw_or(inv.text("prompt_id"))
+            let result = download_prompt_images(base, prompt_raw, output_dir_raw.clone(), inv.flag("overwrite"))?
+            let count = pv_list_len(result.clone())
+            let prefix = "Downloaded $count image(s) to "
+            done_render_pv(result, msg3(prefix, output_dir_raw.view_of(), ""), js)
         },
         "system stats" => done_render(api_get(base, "/system_stats")?, "System stats:", js),
         "system info" => done_render(api_get(base, "/")?, "Server info:", js),
@@ -421,7 +416,7 @@ fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.
 /// and with --json the two-key object on stdout.
 fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     if js {
-        let line = json_surrogates("${kit.dumps(kit.dict([("error", kit.text(e.message.clone())), ("type", kit.text(e.kind))]))}\n")
+        let line = json_error_line(e.message.clone(), e.kind.clone())
         try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, false) } }
         return kit.Outcome.Done { code: 1 }
     }

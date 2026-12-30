@@ -25,9 +25,11 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 on stdout and exits 120.
 
 Non-UTF-8 arguments and paths are read as raw bytes with `std.os.args_bytes`; workflow files, directories and image
-output paths use the raw bytes. Output strings carry Python's surrogate escapes: plain `stderr` and JSON escape a
-byte as `\udcXX`, and plain `stdout` refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines
-already printed before it, as `workflow list` does). `queue prompt --client-id`, `images download --filename` and
+output paths stay raw bytes in `std.path.OsPath` from the argument to the filesystem call. Output text from the
+server or a workflow is always plain text (a NUL byte in it is printed as-is). Output strings built from raw
+arguments carry Python's surrogate escapes: plain `stderr` and JSON escape a byte as `\udcXX`, and plain `stdout`
+refuses a line containing one with Python's `UnicodeEncodeError` (keeping lines already printed before it, as
+`workflow list` does). `queue prompt --client-id`, `images download --filename` and
 `--subfolder` refuse non-UTF-8 values with `UnicodeEncodeError` before sending a request; path values in URLs
 (`models node-info`, `images list`, `/history` ids and the base path) percent-encode the surrogate's UTF-8 bytes as
 Python's request path does. New image files are created with mode `0666` less the umask; created directories use
@@ -43,6 +45,7 @@ Python's request path does. New image files are created with mode `0666` less th
 | `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
 | `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; every name is checked before the first download |
 | `images download-all` whose real destination folder resolves outside the requested folder | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; the requested folder itself may be a link, and a link inside that resolves to a folder inside works |
+| `images download-all` with a server image name containing NUL | creates the output folder, then raises `ValueError: embedded null byte` before `/view` | raises the same `ValueError` before creating the folder or requesting `/view` |
 | `images download-all` with a link in the last part of the destination | — | refuses with `RuntimeError` before requesting `/view`: `Refusing to write image through a link: <name>`, with or without `--overwrite`; the last part is opened without following links under the resolved folder |
 | `queue prompt` with a non-UTF-8 `--client-id`, `images download` with non-UTF-8 `--filename` or `--subfolder` | — | refuses before any request with `UnicodeEncodeError` |
 | connection dropped before headers vs. body cut mid-response | `ConnectionError` wording vs. `ChunkedEncodingError` with its `IncompleteRead` counts | the shared `net` reports both as one body-read detail, so both take the `Cannot connect to ComfyUI at ...` wording (`RuntimeError`) |

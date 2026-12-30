@@ -1,40 +1,72 @@
 /// Workflow files: load, validate and list JSON node graphs.
 namespace comfyui
 
-fn path_suffix(path: str) -> str {
-    let name = kit.basename(path)
-    let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
-    if at > 0u64 && at < name.len() - 1u64 { return name[at..name.len()].clone() }
-    ""
+struct WfEntry {
+    filename: Vec<u8>,
+    path: Vec<u8>,
+    node_count: i64,
+    valid: bool,
 }
 
-fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    if !path_exists(path.clone()) { fail kit.runtime_error("Workflow file not found: $path") }
-    if kit.lower(path_suffix(path.clone())) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
-    let text = path_read_text(path.clone())?
-    let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $path: $message") }
+fn suffix_raw(raw: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '/' { start = i + 1u64 }
+        i += 1
+    }
+    let name = raw[start..raw.len]
+    let dot: u64 = name.len
+    let j: u64 = 0
+    while j < name.len {
+        if name[j] == '.' { dot = j }
+        j += 1
+    }
+    if dot > 0u64 && dot < name.len - 1u64 { return name[dot..name.len].to_vec() }
+    Vec.new()
+}
+
+fn lower_ascii(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' { out.push(b - 'A' + 'a') } else { out.push(b) }
+    }
+    out
+}
+
+fn load_workflow(path_raw: [u8]) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    let shown = raw_display(path_raw)
+    let path = py_path(path_raw)
+    if !path_exists(path) { fail kit.runtime_error("Workflow file not found: $shown") }
+    if !raw_eq_lit(lower_ascii(suffix_raw(path_raw)).view_of(), ".json") {
+        fail kit.runtime_error("Workflow file must be a .json file, got: $shown")
+    }
+    let text = path_read_text(path)?
+    let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $shown: $message") }
     if !(data is .Dict(_)) {
         fail kit.runtime_error("Workflow file must contain a JSON object (node graph), got: ${kit.type_name(data)}")
     }
     data
 }
 
-fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail } {
-    let dir = py_path(directory)
-    if !path_exists(dir.clone()) { fail kit.runtime_error("Workflow directory not found: $directory") }
-    if !path_is_dir(dir.clone()) { fail kit.runtime_error("Not a directory: $directory") }
-    let entries = path_list(dir.clone())?
-    let names: Vec<str> = []
+fn list_workflows(directory_raw: [u8]) -> Vec<WfEntry> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail } {
+    let shown = raw_display(directory_raw)
+    let dir = py_path(directory_raw)
+    if !path_exists(dir) { fail kit.runtime_error("Workflow directory not found: $shown") }
+    if !path_is_dir(dir) { fail kit.runtime_error("Not a directory: $shown") }
+    let entries = path_list(dir)?
+    let names: Vec<Vec<u8>> = []
     for entry in entries {
-        if entry.ends_with(".json") { names.push(entry.clone()) }
+        if raw_ends_lit(entry.view_of(), ".json") { names.push(entry.clone()) }
     }
     let names = sorted_names(names)
-    let results: Vec<kit.Value> = []
+    let results: Vec<WfEntry> = []
     for name in names {
-        let path = py_join(dir.clone(), name.clone())
+        let path = py_join(dir, name.view_of())
         let valid = false
         let node_count: i64 = 0
-        let text: Option<str> = try { .Some(path_read_text(path.clone())?) } catch { _ => .None }
+        let text: Option<str> = try { .Some(path_read_text(path)?) } catch { _ => .None }
         if text is .Some(body) {
             let data: Option<kit.Value> = try { .Some(kit.loads(body)?) } catch { kit.BadJson { .. } => .None }
             if data is .Some(v) {
@@ -44,14 +76,15 @@ fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, 
                 }
             }
         }
-        results.push(kit.dict([
-            ("filename", kit.text(name)),
-            ("path", kit.text(real_path(path))),
-            ("node_count", kit.int(node_count)),
-            ("valid", kit.boolean(valid)),
-        ]))
+        let real = real_path(path)
+        results.push(WfEntry {
+            filename: name.clone(),
+            path: real.view_of().to_vec(),
+            node_count: node_count,
+            valid: valid,
+        })
     }
-    kit.list(move results)
+    results
 }
 
 fn validate_workflow(workflow: kit.Value) -> kit.Value fails { kit.Fail } {

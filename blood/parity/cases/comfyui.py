@@ -523,6 +523,19 @@ CASES = [
         ("write", "wf.json", WF), ("write", "nohome.py", NOHOME),
         ("sh", f'"{sys.executable}" nohome.py'),
     ]),
+    ("NUL + hex text from server and workflow", [
+        ("write", "nul.json", r'{"1": {"class_type": "N\u00002e", "inputs": {"t": "a\u00002eb\u00002f"}}}'),
+        *both("workflow", "load", "nul.json"), *both("workflow", "validate", "nul.json"),
+        *both("images", "list", "--prompt-id", "nultext"),
+        ("write", "wf.json", WF),
+        *both("queue", "prompt", "-w", "nul.json", "--client-id", "nul"),
+    ]),
+    ("download-all refuses NUL server names", [
+        ["--url", BASE, "images", "download-all", "--prompt-id", "nulpath", "--output-dir", "nul1"],
+        ("sh", "rmdir nul1 2>/dev/null || true"),
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nulpath", "--output-dir", "nul2", "--overwrite"],
+        ("sh", "rmdir nul2 2>/dev/null || true"),
+    ]),
     ("download-all safe names and refused escapes", [
         ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "n"],
         ("sh", "rm -rf n"),

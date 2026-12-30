@@ -21,16 +21,19 @@ fn first_nonfinite(v: kit.Value) -> Option<str> {
     }
 }
 
-fn queue_prompt(base: str, workflow: kit.Value, client_id: Option<str>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { kit.Fail } {
+fn queue_prompt(base: str, workflow: kit.Value, client_id: Option<Vec<u8>>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { kit.Fail } {
     if !workflow.truthy() { fail kit.runtime_error("Cannot queue an empty workflow.") }
     if first_nonfinite(workflow.clone()) is .Some(which) {
         fail kit.Fail { kind: "InvalidJSONError", message: "Out of range float values are not JSON compliant: $which" }
     }
     let cid: str = match client_id {
-        .Some(given) => given.clone(),
+        .Some(raw) => {
+            let given = raw_display(raw.clone())
+            if has_marker(given.clone()) { fail encode_error(given) }
+            given
+        },
         .None => new_client_id()?,
     }
-    if has_marker(cid.clone()) { fail encode_error(cid.clone()) }
     let body = kit.dict([("prompt", workflow.clone()), ("client_id", kit.text(cid.clone()))])
     let result = api_post(base, "/prompt", body)?
     if kit.contains(result, "error")? {
@@ -121,11 +124,12 @@ fn get_history(base: str, max_items: Option<kit.Value>) -> kit.Value needs { htt
     kit.dict([("history", kit.Value.Dict { dict: formatted }), ("total", kit.int(total))])
 }
 
-fn get_prompt_history(base: str, prompt_id: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn get_prompt_history(base: str, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let prompt_id = raw_display(prompt_raw.view_of())
     let shown = "/history/$prompt_id"
-    let result = api_get_shown(base, "/history/${path_segment(prompt_id)}", shown)?
+    let result = api_get_shown(base, "/history/${path_segment(prompt_id.clone())}", shown)?
     if !result.truthy() { fail kit.runtime_error("Prompt ID not found in history: $prompt_id") }
-    let entry = dict_get(result, prompt_id, result.clone())?
+    let entry = dict_get(result, prompt_id.clone(), result.clone())?
     let outputs = dict_get(entry, "outputs", kit.dict([]))?
     let status = dict_get(entry, "status", kit.dict([]))?
     let status_str = dict_get(status, "status_str", kit.text("unknown"))?
