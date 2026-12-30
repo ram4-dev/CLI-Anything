@@ -29,16 +29,24 @@ fn path_segment(s: str) -> str {
     let out = ""
     let dots = s == "." || s == ".."
     let bytes: [u8] = s
-    for i in 0..bytes.len {
-        let b: u8 = bytes[i]
+    let at: u64 = 0
+    while at < bytes.len {
+        if marker_at(bytes, at) is .Some(sur) {
+            let code = 0xDC00u32 + sur.to_u32()
+            pct_byte(mut out, (0xE0u32 | (code >> 12u32)).to_u8())
+            pct_byte(mut out, (0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+            pct_byte(mut out, (0x80u32 | (code & 0x3Fu32)).to_u8())
+            at += 3
+            continue
+        }
+        let b: u8 = bytes[at]
         let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '~' || (b == '.' && !dots)
         if plain {
             out.push_byte(b)
         } else {
-            out.push_byte('%')
-            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
-            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+            pct_byte(mut out, b)
         }
+        at += 1
     }
     out
 }
@@ -152,7 +160,7 @@ fn send_once(req: net.Request, base: str, method: str, shown: str) -> Result<net
 fn call(base: str, method: str, url_endpoint: str, shown: str, params: kit.Value, json_body: kit.Value, timeout_ms: u64) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     let req = net.Request {
         method: method.clone(),
-        url: "${rstrip_slash(base)}$url_endpoint",
+        url: "${request_text(rstrip_slash(base.clone()))}$url_endpoint",
         params: params.clone(),
         json: json_body.clone(),
         timeout_ms: timeout_ms,

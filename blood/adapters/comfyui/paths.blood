@@ -41,11 +41,403 @@ fn py_join(base: str, name: str) -> str {
 /// `str(Path(path).resolve())`: follows links, without expanding "~".
 fn real_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let normalized = py_path(path)
+    if has_marker(normalized.clone()) { return kit.abspath(normalized) }
     let found = std.sys.Fs.resolve(normalized) catch { _ => return kit.abspath(normalized) }
     found
 }
 
-/// An I/O error's "[Errno N] message" text as Python prints it.
+// ── Raw arguments, paths and surrogate escapes ──────────────────────────────
+// A non-UTF-8 byte in an argument is kept as Python's surrogate U+DCxx: in our strings it is the NUL byte
+// followed by two lowercase hex digits (a NUL cannot appear in an argument or a file name).
+
+fn is_hex_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+fn hex_value(b: u8) -> u8 { if b <= '9' { b - '0' } else { b - 'a' + 10u8 } }
+fn hex_low(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
+
+fn marker_byte(b: u8) -> str {
+    let s = "\x00".clone()
+    s.push_byte(hex_low(b >> 4u8))
+    s.push_byte(hex_low(b & 15u8))
+    s
+}
+
+fn marker_at(bs: [u8], at: u64) -> Option<u8> {
+    if at + 2u64 < bs.len && bs[at] == 0u8 && is_hex_digit(bs[at + 1u64]) && is_hex_digit(bs[at + 2u64]) {
+        return .Some(hex_value(bs[at + 1u64]) * 16u8 + hex_value(bs[at + 2u64]))
+    }
+    .None
+}
+
+fn has_marker(s: str) -> bool {
+    if !s.contains("\x00") { return false }
+    let bs: [u8] = s
+    let at: u64 = 0
+    while at < bs.len {
+        if marker_at(bs, at) is .Some(_) { return true }
+        at += 1
+    }
+    false
+}
+
+fn bytes_from_internal(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < bs.len {
+        if marker_at(bs, at) is .Some(b) {
+            out.push(b)
+            at += 3
+            continue
+        }
+        out.push(bs[at])
+        at += 1
+    }
+    out
+}
+
+fn utf8_len_at(raw: [u8], at: u64) -> u64 {
+    if at >= raw.len { return 0 }
+    let b = raw[at]
+    if b < 0x80 { return 1 }
+    let need: u64 = if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { return 0 }
+    if at + need >= raw.len { return 0 }
+    let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+    let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+    for k in 1..need + 1 {
+        let c = raw[at + k]
+        if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { return 0 }
+    }
+    need + 1
+}
+
+fn bytes_internal(raw: [u8]) -> str {
+    let whole: Option<str> = try std.text.from_utf8_slice(raw)
+    if whole is .Some(s) { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n > 1u64 {
+            let piece: Option<str> = try std.text.from_utf8_slice(raw[at..at + n])
+            if piece is .Some(t) { out.push(t); at += n; continue }
+        } else if n == 1u64 {
+            out.push_byte(raw[at])
+            at += 1
+            continue
+        }
+        out.push(marker_byte(raw[at]))
+        at += 1
+    }
+    out
+}
+
+fn raw_arg_value(lossy: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let valid: Option<str> = try std.text.from_utf8_slice(a.view_of())
+        if valid is .Some(s) {
+            if s == lossy { return .Some(a.into_vec()) }
+            continue
+        }
+        let loss = std.text.from_utf8_lossy(a.view_of())
+        if loss == lossy { return .Some(a.into_vec()) }
+        let lb: [u8] = loss
+        let leq: u64 = lb.len
+        for k in 0..lb.len { if lb[k] == '=' { leq = k; break } }
+        if leq < lb.len && loss[leq + 1u64..loss.len] == lossy {
+            let ab = a.view_of()
+            let re: u64 = ab.len
+            for k in 0..ab.len { if ab[k] == '=' { re = k; break } }
+            if re < ab.len {
+                let b = std.bytes.Bytes.with_capacity(ab.len - re - 1u64)
+                b.push_bytes(ab[re + 1u64..ab.len])
+                return .Some(b.into_vec())
+            }
+        }
+        if loss.starts_with("-w") && loss.len > 2u64 && loss[2u64..loss.len] == lossy {
+            let ab = a.view_of()
+            let b = std.bytes.Bytes.with_capacity(ab.len - 2u64)
+            b.push_bytes(ab[2u64..ab.len])
+            return .Some(b.into_vec())
+        }
+    }
+    .None
+}
+
+fn arg_text(lossy: str) -> str needs { std.sys.Env } {
+    if raw_arg_value(lossy.clone()) is .Some(raw) {
+        let s = bytes_internal(raw)
+        if has_marker(s.clone()) { return s }
+    }
+    lossy.clone()
+}
+
+fn opt_arg_text(v: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match v {
+        .Some(s) => .Some(arg_text(s)),
+        .None => .None,
+    }
+}
+
+fn existing_raw_arg() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args_bytes()
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let valid: Option<str> = try std.text.from_utf8_slice(a.view_of())
+        if valid is .None {
+            let os = std.path.OsPath.from_bytes(a.view_of())
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(os)
+            if st is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+fn stat_follow(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let os = std.path.OsPath.from_bytes(bytes_from_internal(p))
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(os)
+    st
+}
+
+fn lstat_raw(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let os = std.path.OsPath.from_bytes(bytes_from_internal(p))
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_os(os)
+    st
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if has_marker(p) { return stat_follow(p).is_some() }
+    kit.exists(p)
+}
+
+fn path_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    if has_marker(p) {
+        let st = stat_follow(p)
+        if st is .Some(s) { return s.kind is .Dir }
+        return false
+    }
+    kit.is_dir(p)
+}
+
+fn path_is_link(p: str) -> bool needs { std.sys.Fs } {
+    let st = lstat_raw(p)
+    if st is .Some(s) { s.kind is .Symlink } else { false }
+}
+
+fn raw_read_text(p: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(bytes_from_internal(p))
+    let bytes = std.sys.Fs.read_os(os) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.IoError { kind: kind, path: p.clone() }) }
+    kit.decode_text(bytes)?
+}
+
+fn path_read_text(p: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    if has_marker(p) { return raw_read_text(p)? }
+    kit.read_text(p)?
+}
+
+fn path_make_dirs(dir: str) needs { std.sys.Fs } fails { kit.Fail } {
+    if !has_marker(dir) {
+        kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
+        return
+    }
+    let top = stat_follow(dir.clone())
+    if top is .Some(s) { if s.kind is .Dir { return } }
+    let at: u64 = 1
+    while at <= dir.len {
+        if at < dir.len && dir.byte(at) != '/' { at += 1; continue }
+        let step = dir[0..at].clone()
+        at += 1
+        let st = stat_follow(step.clone())
+        if st is .Some(_) {
+            if step == dir {
+                fail kit.os_fail(std.sys.IoError { kind: .Exists, path: dir.clone() })
+            }
+            continue
+        }
+        let os = std.path.OsPath.from_bytes(bytes_from_internal(step.clone()))
+        std.sys.Fs.create_dir_mode_os(os, 0o777) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: step.clone() }) }
+    }
+}
+
+fn path_list(dir: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    if !has_marker(dir) {
+        let listing = std.sys.Fs.list_lossless(dir) catch { e => fail kit.os_fail(e) }
+        let names: Vec<str> = []
+        for entry in listing.entries { names.push(entry.name.clone()) }
+        for raw in listing.invalid { names.push(bytes_internal(raw.clone())) }
+        return names
+    }
+    let d = std.os.DirFd.open_dir_bytes(bytes_from_internal(dir)) catch { e => fail kit.os_fail(std.sys.io_of(e.code, dir.clone())) }
+    let b = d.borrow_dir()
+    let entries = std.os.BorrowedDirFd.list_dir(b) catch { e => {
+        std.os.DirFd.close_quiet(move d)
+        fail kit.os_fail(std.sys.io_of(e.code, dir.clone()))
+    } }
+    std.os.DirFd.close_quiet(move d)
+    let names: Vec<str> = []
+    for entry in entries { names.push(entry.name.clone()) }
+    names
+}
+
+fn next_codepoint(bs: [u8], at: u64) -> (u32, u64) {
+    if marker_at(bs, at) is .Some(b) { return (0xDC00u32 + b.to_u32(), 3u64) }
+    let n = utf8_len_at(bs, at)
+    if n <= 1u64 { return (bs[at].to_u32(), 1u64) }
+    if n == 2u64 {
+        let c = ((bs[at] & 31u8).to_u32() << 6u32) | (bs[at + 1u64] & 63u8).to_u32()
+        return (c, 2u64)
+    }
+    if n == 3u64 {
+        let c = ((bs[at] & 15u8).to_u32() << 12u32) | ((bs[at + 1u64] & 63u8).to_u32() << 6u32) | (bs[at + 2u64] & 63u8).to_u32()
+        return (c, 3u64)
+    }
+    let c = ((bs[at] & 7u8).to_u32() << 18u32) | ((bs[at + 1u64] & 63u8).to_u32() << 12u32) | ((bs[at + 2u64] & 63u8).to_u32() << 6u32) | (bs[at + 3u64] & 63u8).to_u32()
+    (c, 4u64)
+}
+
+fn surrogate_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while ai < ab.len && bi < bb.len {
+        let (ca, na) = next_codepoint(ab, ai)
+        let (cb, nb) = next_codepoint(bb, bi)
+        if ca != cb { return ca < cb }
+        ai += na
+        bi += nb
+    }
+    ai >= ab.len && bi < bb.len
+}
+
+fn sorted_names(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && surrogate_less(cur.clone(), out[j - 1u64].clone()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+fn encode_error(s: str) -> kit.Fail {
+    let bs: [u8] = s
+    let pos: u64 = 0
+    let at: u64 = 0
+    let bad: u8 = 0
+    while at < bs.len {
+        if marker_at(bs, at) is .Some(b) { bad = b; break }
+        let n = utf8_len_at(bs, at)
+        if n == 0 { at += 1; pos += 1; continue }
+        at += n
+        pos += 1
+    }
+    let ch = "\\udc"
+    ch.push_byte(hex_low(bad >> 4u8))
+    ch.push_byte(hex_low(bad & 15u8))
+    kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $pos: surrogates not allowed" }
+}
+
+fn convert_plain_err(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    let at: u64 = 0
+    while at < bs.len {
+        if marker_at(bs, at) is .Some(b) {
+            out.push("\\udc")
+            out.push_byte(hex_low(b >> 4u8))
+            out.push_byte(hex_low(b & 15u8))
+            at += 3
+            continue
+        }
+        let n = utf8_len_at(bs, at)
+        if n == 0 { at += 1; out.push_byte(bs[at - 1u64]); continue }
+        out.push(s[at..at + n].clone())
+        at += n
+    }
+    out
+}
+
+fn json_surrogates(text: str) -> str {
+    let bs: [u8] = text
+    let out = ""
+    let at: u64 = 0
+    while at < bs.len {
+        if bs[at] == 92u8 {
+            if at + 1u64 < bs.len && bs[at + 1u64] == 92u8 {
+                out.push(text[at..at + 2u64].clone())
+                at += 2
+                continue
+            }
+            if at + 8u64 <= bs.len && bs[at + 1u64] == 'u' && bs[at + 2u64] == '0' && bs[at + 3u64] == '0' && bs[at + 4u64] == '0' && bs[at + 5u64] == '0' && is_hex_digit(bs[at + 6u64]) && is_hex_digit(bs[at + 7u64]) {
+                out.push("\\udc")
+                out.push_byte(bs[at + 6u64])
+                out.push_byte(bs[at + 7u64])
+                at += 8
+                continue
+            }
+        }
+        let n = utf8_len_at(bs, at)
+        if n == 0 { n = 1 }
+        out.push(text[at..at + n].clone())
+        at += n
+    }
+    out
+}
+
+fn plain_surrogate_error(out: str) -> Option<(str, kit.Fail)> {
+    let bs: [u8] = out
+    let line_start: u64 = 0
+    let at: u64 = 0
+    while at <= bs.len {
+        if at == bs.len || bs[at] == '\n' {
+            let line_end = if at == bs.len { bs.len } else { at }
+            let line = out[line_start..line_end].clone()
+            if has_marker(line.clone()) {
+                let fail = encode_error(line)
+                return .Some((out[0..line_start].clone(), fail))
+            }
+            if at == bs.len { break }
+            line_start = at + 1u64
+        }
+        at += 1
+    }
+    .None
+}
+
+fn pct_byte(mut out: str, b: u8) {
+    out.push_byte('%')
+    out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+}
+
+/// A URL as requests sends it: a surrogate goes out as its WTF-8 bytes, percent-encoded.
+fn request_text(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    let at: u64 = 0
+    while at < bs.len {
+        if marker_at(bs, at) is .Some(b) {
+            let code = 0xDC00u32 + b.to_u32()
+            pct_byte(mut out, (0xE0u32 | (code >> 12u32)).to_u8())
+            pct_byte(mut out, (0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+            pct_byte(mut out, (0x80u32 | (code & 0x3Fu32)).to_u8())
+            at += 3
+            continue
+        }
+        let n = utf8_len_at(bs, at)
+        if n == 0 { at += 1; out.push_byte(bs[at - 1u64]); continue }
+        out.push(s[at..at + n].clone())
+        at += n
+    }
+    out
+}
+
 fn io_text(kind: std.sys.IoKind) -> str {
     match kind {
         .Other(code) => "[Errno $code] ${std.sys.IoKind.message(kind)}",

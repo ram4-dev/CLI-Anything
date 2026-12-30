@@ -53,6 +53,40 @@ except subprocess.TimeoutExpired:
 Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+RAWCLIENT = r"""import json, os, subprocess, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+run, result, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+hits = []
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def reply(self, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n: self.rfile.read(n)
+        hits.append(self.path)
+        self.reply({"prompt_id": "pid", "number": 1, "node_errors": {}})
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+port = srv.server_address[1]
+raw = b"cid-\xff".decode("utf-8", "surrogateescape")
+args = ["--url", f"http://127.0.0.1:{port}"]
+if mode == "json": args.append("--json")
+args += ["queue", "prompt", "-w", "wf.json", "--client-id", raw]
+p = subprocess.run([run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+srv.shutdown()
+open(result, "w", encoding="utf-8").write(json.dumps({
+    "code": p.returncode, "out": p.stdout.decode("utf8", "replace"),
+    "err": p.stderr.decode("utf8", "replace"), "hits": len(hits),
+}, ensure_ascii=True, indent=1))
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
 FULLERR = r"""import json, subprocess, sys
 run, base, result = sys.argv[1], sys.argv[2], sys.argv[3]
 with open("/dev/full", "wb") as full:
@@ -504,6 +538,26 @@ CASES = [
         ["--url", BASE, "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
         ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
     ]),
+    ("non-UTF-8 paths and arguments", [
+        ("write", "wf-\udcff.json", WF), ("write", "a.json", WF), ("write", "\udcff.json", WF),
+        *both("workflow", "load", "wf-\udcff.json"),
+        *both("workflow", "validate", "wf-\udcff.json"),
+        *both("queue", "prompt", "-w", "wf-\udcff.json", "--client-id", "x"),
+        *both("workflow", "list", "."),
+        *both("images", "download", "--filename", "ok.png", "--output", "out-\udcfe.png"),
+        *both("images", "download-all", "--prompt-id", "done", "--output-dir", "dir-\udcfe"),
+        *both("images", "download", "--filename", "a\udcff.png", "--output", "o.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "o.png", "--subfolder", "sub-\udcff"),
+        *both("images", "list", "--prompt-id", "pid-\udcff"),
+        *both("models", "node-info", "node-\udcff"),
+        *[["--url", "http://127.0.0.1:1/\udcff", "system", "stats"],
+          ["--url", "http://127.0.0.1:1/\udcff", "--json", "system", "stats"]],
+    ]),
+    ("queue prompt non-UTF-8 client id is refused before sending", [
+        ("write", "wf.json", WF), ("write", "rawclient.py", RAWCLIENT),
+        ("sh", f'"{sys.executable}" rawclient.py "{RUN}" r-plain.json plain'),
+        ("sh", f'"{sys.executable}" rawclient.py "{RUN}" r-json.json json'),
+    ]),
     ("download-all linked output folder and internal link", [
         ("sh", "mkdir -p real outi/real && ln -s real outlink && ln -s real outi/sub"),
         ["--url", BASE, "images", "download-all", "--prompt-id", "done", "--output-dir", "outlink"],
@@ -740,6 +794,24 @@ def links_escaping_refused(python, blood):
     if target != ["keep"]: return False
     return True
 
+def raw_client_id_refused(python, blood):
+    """Blood refuses a non-UTF-8 --client-id before sending, with the exact UnicodeEncodeError envelope;
+    Python sends it and only fails printing plain output."""
+    (pl, pf), (bl, bf) = python, blood
+    def load(files, name):
+        for k, v in files.items():
+            if k.endswith("/" + name): return json.loads(v)
+        return None
+    plain = load(bf, "r-plain.json")
+    js = load(bf, "r-json.json")
+    pp = load(pf, "r-plain.json")
+    pj = load(pf, "r-json.json")
+    if plain is None or js is None or pp is None or pj is None: return False
+    msg = "'utf-8' codec can't encode character '\\udcff' in position 4: surrogates not allowed"
+    want_plain = {"code": 1, "out": "", "err": f"Error: {msg}\n", "hits": 0}
+    want_json = {"code": 1, "out": json.dumps({"error": msg, "type": "UnicodeEncodeError"}) + "\n", "err": "", "hits": 0}
+    return plain == want_plain and js == want_json and pp["hits"] >= 1 and pj["hits"] >= 1
+
 ACCEPTED = {
     "interactive mode": ("Python's REPL runs click.prompt and aborts on EOF; Blood refuses the interactive mode with kit.no_repl (exit 2)", interactive_comfyui),
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option", answers_describe("cli-anything-comfyui", [
@@ -752,6 +824,7 @@ ACCEPTED = {
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
     "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
+    "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request instead of changing the bytes", raw_client_id_refused),
 }
 
 IO = {

@@ -9,9 +9,9 @@ fn path_suffix(path: str) -> str {
 }
 
 fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    if !kit.exists(path) { fail kit.runtime_error("Workflow file not found: $path") }
-    if kit.lower(path_suffix(path)) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
-    let text = kit.read_text(path)?
+    if !path_exists(path.clone()) { fail kit.runtime_error("Workflow file not found: $path") }
+    if kit.lower(path_suffix(path.clone())) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
+    let text = path_read_text(path.clone())?
     let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $path: $message") }
     if !(data is .Dict(_)) {
         fail kit.runtime_error("Workflow file must contain a JSON object (node graph), got: ${kit.type_name(data)}")
@@ -19,22 +19,22 @@ fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails
     data
 }
 
-fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail } {
     let dir = py_path(directory)
-    if !kit.exists(dir) { fail kit.runtime_error("Workflow directory not found: $directory") }
-    if !kit.is_dir(dir) { fail kit.runtime_error("Not a directory: $directory") }
-    let entries = std.sys.Fs.list(dir) catch { e => fail kit.os_fail(e) }
+    if !path_exists(dir.clone()) { fail kit.runtime_error("Workflow directory not found: $directory") }
+    if !path_is_dir(dir.clone()) { fail kit.runtime_error("Not a directory: $directory") }
+    let entries = path_list(dir.clone())?
     let names: Vec<str> = []
     for entry in entries {
-        if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+        if entry.ends_with(".json") { names.push(entry.clone()) }
     }
-    names.sort()
+    let names = sorted_names(names)
     let results: Vec<kit.Value> = []
     for name in names {
-        let path = py_join(dir, name)
+        let path = py_join(dir.clone(), name.clone())
         let valid = false
         let node_count: i64 = 0
-        let text: Option<str> = try { .Some(kit.read_text(path)?) } catch { _ => .None }
+        let text: Option<str> = try { .Some(path_read_text(path.clone())?) } catch { _ => .None }
         if text is .Some(body) {
             let data: Option<kit.Value> = try { .Some(kit.loads(body)?) } catch { kit.BadJson { .. } => .None }
             if data is .Some(v) {

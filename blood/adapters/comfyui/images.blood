@@ -2,7 +2,8 @@
 namespace comfyui
 
 fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { kit.Fail } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    let os = std.path.OsPath.from_bytes(bytes_from_internal(path))
+    let fd = std.sys.Fs.open_mode_os(os, .Truncate, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
@@ -26,15 +27,17 @@ fn list_output_images(base: str, prompt_id: str) -> kit.Value needs { http.Clien
 
 fn download_image(base: str, filename: str, output_path: str, subfolder: kit.Value, image_type: kit.Value, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let dest = py_path(output_path)
-    if kit.exists(dest) && !overwrite {
+    if path_exists(dest.clone()) && !overwrite {
         fail kit.runtime_error("Output file already exists: $output_path. Use overwrite=True to replace it.")
     }
+    if has_marker(filename.clone()) { fail encode_error(filename.clone()) }
+    if subfolder is .Str(sub) { if has_marker(sub.clone()) { fail encode_error(sub.clone()) } }
     let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
     if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
     let image_bytes = api_get_raw(base, "/view", params)?
-    let parent = py_parent(dest)
-    kit.make_dirs(parent) catch { e => fail kit.os_fail(e) }
-    write_bytes_file(dest, image_bytes.clone())?
+    let parent = py_parent(dest.clone())
+    path_make_dirs(parent)?
+    write_bytes_file(dest.clone(), image_bytes.clone())?
     kit.dict([
         ("status", kit.text("downloaded")),
         ("path", kit.text(real_path(dest))),
@@ -71,10 +74,7 @@ fn is_within(path: str, root: str) -> bool {
     path.starts_with("$root/")
 }
 
-fn is_link(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
-    st.kind is .Symlink
-}
+fn is_link(path: str) -> bool needs { std.sys.Fs } { path_is_link(path) }
 
 fn refusal_link(filename: str) -> kit.Fail {
     kit.runtime_error("Refusing to write image through a link: $filename")
@@ -84,9 +84,9 @@ fn refusal_link(filename: str) -> kit.Fail {
 /// missing folders; returns the open directory that holds the final file.
 fn open_under(move cur: std.os.DirFd, parts: Vec<str>, at: u64, shown: str) -> std.os.DirFd needs { std.os.Libc } fails { kit.Fail } {
     if at >= parts.len() { return cur }
-    let part = parts[at].clone()
+    let part_b = bytes_from_internal(parts[at].clone())
     let b = cur.borrow_dir()
-    let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow(part.clone())
+    let child: Result<std.os.DirFd, std.os.Errno> = try b.open_dir_at_nofollow_bytes(part_b)
     match child {
         .Ok(dir) => {
             std.os.DirFd.close_quiet(move cur)
@@ -97,11 +97,11 @@ fn open_under(move cur: std.os.DirFd, parts: Vec<str>, at: u64, shown: str) -> s
                 std.os.DirFd.close_quiet(move cur)
                 fail kit.os_fail(std.sys.io_of(e.code, shown.clone()))
             }
-            b.mkdir_at_bytes(part.clone(), 0o777) catch { e2 => {
+            b.mkdir_at_bytes(part_b, 0o777) catch { e2 => {
                 std.os.DirFd.close_quiet(move cur)
                 fail kit.os_fail(std.sys.io_of(e2.code, shown.clone()))
             } }
-            let dir = b.open_dir_at_nofollow(part) catch { e2 => {
+            let dir = b.open_dir_at_nofollow_bytes(part_b) catch { e2 => {
                 std.os.DirFd.close_quiet(move cur)
                 fail kit.os_fail(std.sys.io_of(e2.code, shown.clone()))
             } }
@@ -121,11 +121,11 @@ fn relative_parts(parent_real: str, root_real: str) -> Vec<str> {
 
 /// Opens the final path under the pinned directory without following a link, truncates and writes the bytes.
 fn secure_write(root_real: str, parent_real: str, leaf: str, data: Vec<u8>, output_path: str, filename: str) -> () needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
-    let root = std.os.DirFd.open_dir(root_real) catch { e => fail kit.os_fail(std.sys.io_of(e.code, output_path.clone())) }
+    let root = std.os.DirFd.open_dir_bytes(bytes_from_internal(root_real)) catch { e => fail kit.os_fail(std.sys.io_of(e.code, output_path.clone())) }
     let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, output_path.clone())?
     let b = dir.borrow_dir()
     let flags = std.sys.open_flags(.ReadWriteCreateNoFollow)
-    let fd = b.open_at_bytes(leaf, flags, 0o666) catch { e => {
+    let fd = b.open_at_bytes(bytes_from_internal(leaf), flags, 0o666) catch { e => {
         std.os.DirFd.close_quiet(move dir)
         if e.code == std.os.ELOOP { fail refusal_link(filename.clone()) }
         fail kit.os_fail(std.sys.io_of(e.code, output_path.clone()))
@@ -153,8 +153,8 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
         }
     }
     let out_dir = py_path(output_dir)
-    kit.make_dirs(out_dir) catch { e => fail kit.os_fail(e) }
-    let out_real = resolve_any(out_dir)
+    path_make_dirs(out_dir.clone())?
+    let out_real = resolve_any(out_dir.clone())
     // Check every destination before downloading the first image: its real folder must stay under the output folder
     // and its last part must not be a link.
     for img in kit.each(images.clone())? {
@@ -177,7 +177,7 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
         let subfolder = dict_get(img, "subfolder", kit.text(""))?
         let image_type = dict_get(img, "type", kit.text("output"))?
         let dest = py_join(out_dir, filename)
-        if kit.exists(dest) && !overwrite {
+        if path_exists(dest.clone()) && !overwrite {
             fail kit.runtime_error("Output file already exists: $dest. Use overwrite=True to replace it.")
         }
         let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])

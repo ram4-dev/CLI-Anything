@@ -30,6 +30,7 @@ fn queue_prompt(base: str, workflow: kit.Value, client_id: Option<str>) -> kit.V
         .Some(given) => given.clone(),
         .None => new_client_id()?,
     }
+    if has_marker(cid.clone()) { fail encode_error(cid.clone()) }
     let body = kit.dict([("prompt", workflow.clone()), ("client_id", kit.text(cid.clone()))])
     let result = api_post(base, "/prompt", body)?
     if kit.contains(result, "error")? {
