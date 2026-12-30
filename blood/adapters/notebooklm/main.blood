@@ -23,23 +23,28 @@ fn supports_json(args: Vec<str>) -> bool {
     a == "status" || a == "list" || a == "create" || a == "ask" || a == "history"
 }
 
-struct Nb { value: kit.Value, raw: Option<std.bytes.Bytes>, text: str }
+struct Nb { value: kit.Value, raw: Option<std.bytes.Bytes>, text: str, bad: Option<BadChar> }
 
 /// resolve_notebook_id: the option when truthy, else the session's active notebook (opening it if needed).
-fn resolve_nb(opt: Option<str>, move opt_raw: Option<std.bytes.Bytes>, sess: Option<Session>) -> Option<Nb> needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn resolve_nb(opt: Option<str>, move opt_raw: Option<std.bytes.Bytes>, sess: Option<Session>) -> Option<Nb> needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
     match opt {
         .Some(s) => {
             let text = s.clone()
-            if !text.is_empty() { return .Some(Nb { value: kit.text(text.clone()), raw: opt_raw, text: text }) }
+            if !text.is_empty() { return .Some(Nb { value: kit.text(text.clone()), raw: opt_raw, text: text, bad: .None }) }
         },
         .None => {},
     }
     let s = match sess { .Some(x) => x, .None => Session.open()? }
     let active = s.active()?
     match active {
-        .Str(t) => .Some(Nb { value: kit.text(t), raw: .None, text: t }),
-        other => if other.truthy() { .Some(Nb { value: other, raw: .None, text: "" }) } else { .None },
+        .Str(t) => .Some(Nb { value: kit.text(t), raw: .None, text: t, bad: s.bad }),
+        other => if other.truthy() { .Some(Nb { value: other, raw: .None, text: "", bad: .None }) } else { .None },
     }
+}
+
+fn unicode_encode_error(b: BadChar) -> kit.Fail {
+    let hex = std.text.to_hex([(b.code >> 8).to_u8(), b.code.to_u8()])
+    kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '\\u$hex' in position ${b.at}: surrogates not allowed" }
 }
 
 fn run_cmd(args: Vec<str>, move last_raw: Option<std.bytes.Bytes>, move nb: Option<Nb>, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
@@ -58,6 +63,7 @@ fn run_cmd(args: Vec<str>, move last_raw: Option<std.bytes.Bytes>, move nb: Opti
             if value.truthy() {
                 match value {
                     .Str(_) => {
+                        if nbt.bad is .Some(b) { fail unicode_encode_error(b) }
                         argv.push(encode("-n"))
                         match move nbt.raw {
                             .Some(b) => argv.push(move b),
@@ -88,7 +94,7 @@ fn run_cmd(args: Vec<str>, move last_raw: Option<std.bytes.Bytes>, move nb: Opti
     }
 }
 
-fn execute(inv: kit.Invocation, js: bool, sess: Option<Session>, raw: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, kit.Exit } {
+fn execute(inv: kit.Invocation, js: bool, sess: Option<Session>, raw: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
     let expected_arg: Option<str> = match inv.path {
         "notebook create" => .Some(inv.text("name")),
         "source add-url" => .Some(inv.text("url")),
@@ -142,7 +148,7 @@ fn print_out(watch: Option<std.sys.SignalWatcher>, move s: str) -> bool needs { 
     while at < text.len() {
         if interrupted(watch) { return true }
         let end = chunk_end(text, at)
-        kit.echo(text[at..end].clone())?
+        kit.write_raw(text[at..end].clone())?
         at = end
     }
     interrupted(watch)
@@ -165,7 +171,7 @@ fn print_err(watch: Option<std.sys.SignalWatcher>, move s: str) -> bool needs { 
     while at < text.len() {
         if interrupted(watch) { return true }
         let end = chunk_end(text, at)
-        kit.echo_err(text[at..end].clone())?
+        std.sys.Stdio.write_err_bytes_no_sigpipe(text[at..end].clone())?
         at = end
     }
     interrupted(watch)
@@ -196,14 +202,20 @@ fn uncaught(e: kit.Fail) -> kit.Outcome {
     kit.Outcome.Done { err: err, code: 1 }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Poll } {
     let raw = std.os.args_bytes()
     let sess: Option<Session> = .None
     let root_nb = inv.root.at("notebook_id")
     if root_nb.truthy() {
         let id = if root_nb is .Str(s) { s.clone() } else { root_nb.as_text() }
-        let opened = Session.open() catch { e => return .Ok(uncaught(e)) }
-        let saved = opened.set_active(id) catch { e => return .Ok(uncaught(e)) }
+        let opened = Session.open() catch {
+            kit.Fail { kind, message } => return .Ok(uncaught(kit.Fail { kind: kind.clone(), message: message.clone() })),
+            kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: out.clone(), err: err.clone() } }),
+        }
+        let saved = opened.set_active(id) catch {
+            kit.Fail { kind, message } => return .Ok(uncaught(kit.Fail { kind: kind.clone(), message: message.clone() })),
+            kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: out.clone(), err: err.clone() } }),
+        }
         sess = .Some(saved)
     }
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }

@@ -9,12 +9,16 @@
 
 Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
 and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
-says the command is not found; a lone surrogate in session JSON (from a `\udcXX` escape, where Python keeps it and
-passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root `--notebook` are not preserved in
-`session.json`; a lone surrogate in the program's `--json` output is printed as `\ufffd`; a `--json` answer with an
-integer of 5000 digits or 3000 nested levels is printed, where Python's json gives `ValueError` or `RecursionError`.
-Raw non-UTF-8 bytes given as arguments and as a subcommand `--notebook` value do reach the wrapped program unchanged;
-a root `--notebook` value that is not UTF-8 is saved in `session.json` and reaches the program as U+FFFD.
+says the command is not found; a lone surrogate in session JSON that is a raw-byte low surrogate (`\udc80`-`\udcff`,
+where Python keeps it and passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root
+`--notebook` are not preserved in `session.json`; other lone surrogates in `active_notebook` fail with Python's
+`UnicodeEncodeError` before anything is sent; a lone surrogate in the program's `--json` output is printed as
+`\ufffd`; a `--json` answer with an integer of 5000 digits or 3000 nested levels is printed, where Python's json gives
+`ValueError` or `RecursionError`.
+Raw non-UTF-8 bytes given as arguments and as a subcommand `--notebook` value do reach the wrapped program unchanged,
+including after `--` and with options interspersed; the byte positions come from the same walk as the parser and are
+checked against what `kit` read before sending. A root `--notebook` value that is not UTF-8 is saved in `session.json`
+and reaches the program as U+FFFD.
 
 ### Error names
 
@@ -30,8 +34,11 @@ a root `--notebook` value that is not UTF-8 is saved in `session.json` and reach
 ## Environment, temp file and Ctrl-C
 
 - The child is launched through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, inside the adapter.
-  Non-UTF-8 environment values and names reach the program byte for byte (parity case `stdin and environment`), and
-  non-UTF-8 arguments are restored from `std.os.args_bytes()` (parity case `raw arguments reach the program`).
+  Non-UTF-8 environment values and names reach the program byte for byte (parity case `stdin and environment`). When
+  every argument is valid UTF-8 the values `kit` read are used; only with non-UTF-8 arguments are they restored from
+  `std.os.args_bytes()`, at positions the same walk as the parser finds, and checked against `kit`'s value before
+  sending (parity cases `raw arguments reach the program`, `raw bytes with dashes and interspersed options` and
+  `dashes, interspersed options and command-like values`).
 - An `active_notebook` containing a NUL byte fails with `OSError` (`Invalid argument`), where Python raises
   `ValueError` (`embedded null byte`).
 - The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed
@@ -53,7 +60,11 @@ a root `--notebook` value that is not UTF-8 is saved in `session.json` and reach
   the program`, `ctrl-c ignored at startup is not watched`, `ctrl-c with raw arguments`, `ctrl-c after stdout
   closes`). The case sends SIGINT to the whole process group, like a terminal. Printing a successful outcome also runs
   under the watcher, so Ctrl-C while writing a large output prints `\nAborted!\n` and exits 1 (parity case
-  `ctrl-c while printing a large output to a slow reader`).
+  `ctrl-c while printing a large output to a slow reader`); terminal codes are stripped once, as `click.echo` does.
+  Reading and saving `session.json` also run under the watcher: Ctrl-C while reading, including a blocked FIFO,
+  prints `\nAborted!\n` and exits 1 (parity case `ctrl-c while reading session.json`); Ctrl-C while saving after the
+  write started finishes the save, then prints `\nAborted!\n` and exits 1, while a signal before the save leaves the
+  file untouched (parity case `ctrl-c while saving session.json finishes the save`).
 
 ## Defects kept for compatibility
 

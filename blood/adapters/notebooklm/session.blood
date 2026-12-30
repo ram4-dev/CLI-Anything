@@ -1,9 +1,12 @@
 /// The active-notebook file: ~/.cli-anything-notebooklm/session.json, with Python's Session class behavior.
 namespace notebooklm
 
-struct Session { file: str, data: kit.Value }
+@derive(Copy) struct BadChar { code: u32, at: u64 }
+struct Session { file: str, data: kit.Value, bad: Option<BadChar> }
 
 fn default_data() -> kit.Value { kit.dict([("active_notebook", .Null)]) }
+
+fn abort_exit() -> kit.Exit { kit.Exit { code: 1, err: "\nAborted!\n" } }
 
 /// Path.home() / ".cli-anything-notebooklm" / "session.json": HOME when set (even empty, which Python turns
 /// into "/"), otherwise the user's home directory; trailing slashes go (repeated ones and "." inside HOME stay).
@@ -19,22 +22,278 @@ fn session_file() -> str needs { std.sys.Env } {
     else { "$base/.cli-anything-notebooklm/session.json" }
 }
 
-fn Session.open() -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn json_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+fn skip_ws(s: str, mut at: u64) {
+    while at < s.len() && json_ws(s.byte(at)) { at += 1 }
+}
+
+fn hex4_at(s: str, at: u64) -> Option<u32> {
+    if at + 4 > s.len() { return .None }
+    let n = std.num.parse_u64_radix(s[at..at + 4], 16) ?? return .None
+    .Some(n.to_u32())
+}
+
+/// Scans a JSON string at its opening quote, keeping Python's character position and the first surrogate that
+/// os.fsencode would refuse (anything but the low surrogates dc80..dcff that carry raw bytes).
+fn scan_json_string(s: str, mut at: u64, want_bad: bool) -> (u64, Option<BadChar>) {
+    let bad: Option<BadChar> = .None
+    let pos: u64 = 0
+    at += 1
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 34 { at += 1; return (at, bad) }
+        if b == 92 {
+            if at + 1 >= s.len() { return (s.len(), bad) }
+            let c = s.byte(at + 1)
+            at += 2
+            if c == 117 {
+                let n = hex4_at(s, at) ?? 0xfffd
+                at += 4
+                let scalar = n
+                if n >= 0xd800 && n < 0xdc00 && std.text.matches_at(s, at, "\\u") {
+                    if hex4_at(s, at + 2) is .Some(low) {
+                        if low >= 0xdc00 && low < 0xe000 {
+                            scalar = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00)
+                            at += 6
+                        }
+                    }
+                }
+                if want_bad && scalar >= 0xd800 && scalar < 0xe000 && !(scalar >= 0xdc80 && scalar <= 0xdcff) && bad is .None {
+                    bad = .Some(BadChar { code: scalar, at: pos })
+                }
+                pos += 1
+            } else { pos += 1 }
+            continue
+        }
+        pos += 1
+        at += std.text.scalar_len(b)
+    }
+    (at, bad)
+}
+
+fn read_json_key(s: str, mut at: u64) -> (str, u64) {
+    let out = ""
+    at += 1
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == 34 { return (out, at + 1) }
+        if b == 92 {
+            if at + 1 >= s.len() { return (out, s.len()) }
+            let c = s.byte(at + 1)
+            at += 2
+            if c == 117 {
+                let n = hex4_at(s, at) ?? 0xfffd
+                at += 4
+                let scalar = n
+                if n >= 0xd800 && n < 0xdc00 && std.text.matches_at(s, at, "\\u") {
+                    if hex4_at(s, at + 2) is .Some(low) {
+                        if low >= 0xdc00 && low < 0xe000 {
+                            scalar = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00)
+                            at += 6
+                        }
+                    }
+                }
+                std.text.push_scalar(mut out, if scalar >= 0xd800 && scalar < 0xe000 { 0xfffd } else { scalar })
+            } else if c == 110 { out.push("\n") } else if c == 116 { out.push("\t") } else if c == 114 { out.push("\r") }
+            else if c == 98 { std.text.push_scalar(mut out, 8) } else if c == 102 { std.text.push_scalar(mut out, 12) }
+            else { std.text.push_scalar(mut out, c.to_u32()) }
+            continue
+        }
+        let w = std.text.scalar_len(b)
+        out.push(s[at..at + w])
+        at += w
+    }
+    (out, at)
+}
+
+fn skip_value(s: str, mut at: u64) -> u64 {
+    skip_ws(s, mut at)
+    if at >= s.len() { return at }
+    let b = s.byte(at)
+    if b == 34 { let (next, _) = scan_json_string(s, mut at, false); return next }
+    if b == 123 {
+        at += 1
+        skip_ws(s, mut at)
+        if at < s.len() && s.byte(at) == 125 { return at + 1 }
+        while at < s.len() {
+            skip_ws(s, mut at)
+            if at >= s.len() || s.byte(at) != 34 { return at }
+            let (_, next) = read_json_key(s, mut at)
+            at = next
+            skip_ws(s, mut at)
+            if at < s.len() && s.byte(at) == 58 { at += 1 }
+            at = skip_value(s, mut at)
+            skip_ws(s, mut at)
+            if at < s.len() && s.byte(at) == 44 { at += 1; continue }
+            if at < s.len() && s.byte(at) == 125 { return at + 1 }
+            return at
+        }
+        return at
+    }
+    if b == 91 {
+        at += 1
+        skip_ws(s, mut at)
+        if at < s.len() && s.byte(at) == 93 { return at + 1 }
+        while at < s.len() {
+            at = skip_value(s, mut at)
+            skip_ws(s, mut at)
+            if at < s.len() && s.byte(at) == 44 { at += 1; continue }
+            if at < s.len() && s.byte(at) == 93 { return at + 1 }
+            return at
+        }
+        return at
+    }
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == 44 || c == 125 || c == 93 || json_ws(c) { break }
+        at += 1
+    }
+    at
+}
+
+/// The last top-level `active_notebook` string's first offending surrogate, if the JSON has one.
+fn active_surrogate(text: str) -> Option<BadChar> {
+    let at: u64 = 0
+    skip_ws(text, mut at)
+    if at >= text.len() || text.byte(at) != 123 { return .None }
+    at += 1
+    let bad: Option<BadChar> = .None
+    while at < text.len() {
+        skip_ws(text, mut at)
+        if at >= text.len() || text.byte(at) == 125 { return bad }
+        if text.byte(at) != 34 { return bad }
+        let (key, next) = read_json_key(text, mut at)
+        at = next
+        skip_ws(text, mut at)
+        if at < text.len() && text.byte(at) == 58 { at += 1 } else { return bad }
+        skip_ws(text, mut at)
+        if key == "active_notebook" {
+            if at < text.len() && text.byte(at) == 34 {
+                let (next, b) = scan_json_string(text, mut at, true)
+                bad = b
+                at = next
+            } else {
+                bad = .None
+                at = skip_value(text, mut at)
+            }
+        } else {
+            at = skip_value(text, mut at)
+        }
+        skip_ws(text, mut at)
+        if at < text.len() && text.byte(at) == 44 { at += 1; continue }
+        return bad
+    }
+    bad
+}
+
+/// Reads a FIFO or other special file while SIGINT is watched: poll wakes on data or on the signal, so Ctrl-C
+/// aborts even when a blocking read would have waited forever.
+fn read_special(file: str, watch: Option<std.sys.SignalWatcher>) -> str needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail, kit.Exit } {
+    let owned = std.sys.Fs.open(file, .ReadNonBlock) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: file.clone() }) }
+    let raw = std.os.into_raw(move owned)
+    let poller = std.sys.Poll.open() catch { e => { close_raw(raw); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: file.clone() }) } }
+    let tok_file = std.sys.Token { raw: 1 }
+    std.sys.Poll.register(mut poller, raw, tok_file, std.sys.Interest.of(.Readable)) catch { e => { close_raw(raw); std.sys.Poll.close(mut poller) ?? (); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: file.clone() }) } }
+    match watch {
+        .Some(w) => if std.sys.Signals.poll_fd(w) is .Some(sfd) {
+            let tok_sig = std.sys.Token { raw: 2 }
+            std.sys.Poll.register_fd(mut poller, sfd, tok_sig, std.sys.Interest.of(.Readable)) catch { _ => {} }
+        },
+        .None => {},
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    let eof = false
+    let aborted = false
+    let failed: Option<std.sys.IoError> = .None
+    while !eof && !aborted && failed is .None {
+        if interrupted(watch) { aborted = true; break }
+        let woke = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000)) catch { e => { failed = .Some(std.sys.IoError { kind: e.kind, path: file.clone() }); break } }
+        if woke == 0 { continue }
+        let go = false
+        for ev in events {
+            if ev.token.raw == 1 && (ev.readable || ev.hangup || ev.error) { go = true }
+        }
+        if !go { continue }
+        let f = std.os.from_raw(raw)
+        let got = try { std.sys.Fs.read_some(f, mut data)? } catch { e => { if !(e.kind is .WouldBlock) { failed = .Some(std.sys.IoError { kind: e.kind, path: file.clone() }) }; 0 } }
+        let _ = std.os.into_raw(move f)
+        if failed is .None && got == 0 { eof = true }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    close_raw(raw)
+    if aborted { fail abort_exit() }
+    match failed {
+        .Some(e) => fail kit.os_fail(e),
+        .None => {},
+    }
+    kit.decode_text(std.bytes.Bytes.into_vec(data))?
+}
+
+fn close_raw(raw: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    std.sys.Fs.close_quiet(move f)
+}
+
+fn read_session(file: str, watch: Option<std.sys.SignalWatcher>) -> str needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail, kit.Exit } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: file.clone() }) }
+    if st.kind is .Other { return read_special(file, watch)? }
+    kit.read_text(file)?
+}
+
+fn Session.open() -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
     let file = session_file()
     let dir = kit.parent(file)
     kit.make_dirs(dir) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
-    if !kit.exists(file) { return Session { file: file, data: default_data() } }
-    let text = kit.read_text(file)?
-    let data = kit.loads(text) catch { kit.BadJson { .. } => default_data() }
-    Session { file: file, data: data }
+    if !kit.exists(file) { return Session { file: file, data: default_data(), bad: .None } }
+    let watch = open_optional_watch()
+    let text = read_session(file, watch) catch {
+        kit.Fail { kind, message } => { close_watch(move watch); fail kit.Fail { kind: kind.clone(), message: message.clone() } },
+        kit.Exit { code, out, err } => { close_watch(move watch); fail kit.Exit { code: code, out: out.clone(), err: err.clone() } },
+    }
+    if interrupted(watch) {
+        close_watch(move watch)
+        fail abort_exit()
+    }
+    let data = kit.loads(text) catch {
+        kit.BadJson { .. } => {
+            let cut_bad = interrupted(watch)
+            close_watch(move watch)
+            if cut_bad { fail abort_exit() }
+            return Session { file: file, data: default_data(), bad: .None }
+        },
+    }
+    let cut = interrupted(watch)
+    close_watch(move watch)
+    if cut { fail abort_exit() }
+    let bad: Option<BadChar> = if data is .Dict(_) { active_surrogate(text) } else { Option.None }
+    Session { file: file, data: data, bad: bad }
 }
 
 fn Session.active(s: Session) -> kit.Value fails { kit.Fail } { kit.get(s.data, "active_notebook")? }
 
-fn Session.set_active(s: Session, id: str) -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn Session.set_active(s: Session, id: str) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys } fails { kit.Fail, kit.Exit } {
     let data = s.data.clone()
     kit.put(mut data, "active_notebook", kit.text(id))?
+    let watch = open_optional_watch()
+    if interrupted(watch) {
+        close_watch(move watch)
+        fail abort_exit()
+    }
     let body = kit.dumps(data, .{ indent: 2, ascii: true })
-    kit.save_project(s.file, body) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
-    Session { file: s.file.clone(), data: data }
+    if interrupted(watch) {
+        close_watch(move watch)
+        fail abort_exit()
+    }
+    let save_failed: Option<std.sys.IoError> = .None
+    kit.save_project(s.file, body) catch { e => save_failed = .Some(e) }
+    let cut = interrupted(watch)
+    close_watch(move watch)
+    if cut { fail abort_exit() }
+    match save_failed {
+        .Some(e) => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: e.path }),
+        .None => {},
+    }
+    Session { file: s.file.clone(), data: data, bad: .None }
 }

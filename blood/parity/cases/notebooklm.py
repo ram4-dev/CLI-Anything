@@ -143,6 +143,8 @@ CASES.append(("errors from the program", [
     fake(stdout="{\"x\": 1} extra"), ["--json", "auth", "check"],
     fake(stdout="\x1b[32mverde ñ\x1b[0m\n"), ["auth", "check"],
     fake(stderr="\x1b[31mrojo\x1b[0m\n", code=1), ["auth", "check"],
+    fake(stdout="a\x1b\x1b[0m[31mX\n"), ["auth", "check"],
+    fake(stdout="\x1b\x1b[1m\x1b[0mX\n"), ["--json", "auth", "check"],
 ]))
 CASES.append(("error redaction", [
     fake(stderr="Error en /Users/ana/.notebooklm/storage_state.json y /home/bob/.notebooklm/storage_state.json\n", code=1), ["auth", "check"],
@@ -256,6 +258,23 @@ CASES.append(("raw bytes with dashes and interspersed options", [
     ["--notebook", "root-ok", "chat", "ask", "--notebook", "nb-\udce9", "Q"],
     ["chat", "--", "ask", "--", "ask-\udce9"],
 ]))
+CASES.append(("session active notebook with a lone surrogate", [
+    jfake(),
+    session_step('{"active_notebook": "\\ud800"}'),
+    ["source", "list"],
+    ["--json", "source", "list"],
+    ["chat", "ask", "Q"],
+    ["notebook", "summary"],
+    ["chat", "ask", "Q", "--notebook", "explicito"],
+    session_step('{"active_notebook": "a\\ud800b"}'),
+    ["source", "list"],
+    ["--json", "chat", "ask", "Q"],
+    session_step('{"active_notebook": "caf\\ufffd"}'),
+    ["source", "list"],
+    ["--json", "source", "list"],
+    session_step('{"active_notebook": "\\ud800"}'),
+    ["--notebook", "bueno", "auth", "status"],
+]))
 CTRL_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 mode = sys.argv[3] if len(sys.argv) > 3 else "default"
@@ -297,6 +316,71 @@ except FileNotFoundError:
 """
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['auth', 'status']")
 CTRL_RAW = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", "['download', 'report', os.fsdecode(b'caf\\xe9.md')]")
+SESS_READ_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def dfl():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+sess = Path(os.environ["HOME"]) / ".cli-anything-notebooklm" / "session.json"
+def run(args, label):
+    sess.parent.mkdir(parents=True, exist_ok=True)
+    if sess.exists() or sess.is_symlink():
+        sess.unlink()
+    os.mkfifo(sess)
+    proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=dfl)
+    time.sleep(1.5)
+    os.killpg(proc.pid, signal.SIGINT)
+    try:
+        out, err = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+    sess.unlink()
+    return (label, proc.returncode, out.decode("utf8", "replace"), err.decode("utf8", "replace"))
+lines = [run(["source", "list"], "plain"), run(["--json", "source", "list"], "json")]
+Path(outname).write_text("\n".join(repr(x) for x in lines) + "\n")
+"""
+SESS_READ = SESS_READ_SRC.replace("__RUN__", repr(str(RUN)))
+SESS_SAVE_SRC = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+def dfl():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+home = Path(os.environ["HOME"])
+d = home / ".cli-anything-notebooklm"
+sess = d / "session.json"
+d.mkdir(parents=True, exist_ok=True)
+sess.write_text('{"active_notebook": "viejo", "pad": "' + "x" * 5000000 + '"}')
+initial = sess.stat().st_size
+proc = subprocess.Popen([__RUN__, "--notebook", "nuevo", "auth", "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=dfl)
+deadline = time.time() + 15
+started = False
+while time.time() < deadline:
+    entries = list(d.iterdir())
+    hit = False
+    for e in entries:
+        if not e.is_file():
+            continue
+        size = e.stat().st_size
+        if e.name == "session.json" and size == initial:
+            continue
+        if size > initial // 2:
+            hit = True
+    if hit:
+        started = True
+        break
+    time.sleep(0.0002)
+if started:
+    os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=20)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+left = sorted(p.name for p in d.iterdir() if p.name != "session.json")
+Path(outname).write_text(f"started={started}\nrc={proc.returncode}\nout={out.decode('utf8', 'replace')!r}\nerr={err.decode('utf8', 'replace')!r}\nleft={left}\n")
+"""
+SESS_SAVE = SESS_SAVE_SRC.replace("__RUN__", repr(str(RUN)))
 TERM_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 def default_sigint():
@@ -397,6 +481,14 @@ CASES.append(("ctrl-c with raw arguments", [
 CASES.append(("ctrl-c after stdout closes", [
     ("write", "ctrl.py", CTRL),
     fake(sleep=30, ignore_sigint=True, close_stdout=True, marker="started"), ("sh", f'"{sys.executable}" ctrl.py started closed.txt'),
+]))
+CASES.append(("ctrl-c while reading session.json", [
+    ("write", "sess_read.py", SESS_READ),
+    ("sh", f'"{sys.executable}" sess_read.py sess_read.txt'),
+]))
+CASES.append(("ctrl-c while saving session.json finishes the save", [
+    ("write", "sess_save.py", SESS_SAVE),
+    ("sh", f'"{sys.executable}" sess_save.py sess_save.txt'),
 ]))
 CASES.append(("terminate and hangup leave no stderr temp file", [
     ("write", "term.py", TERM),
