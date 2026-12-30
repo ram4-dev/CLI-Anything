@@ -68,7 +68,8 @@ with open("fifo-result.txt", "w") as fh: fh.write(result)
 os.unlink(fifo)
 """
 
-FIFO_READER_SRC = r"""import os, subprocess, sys, threading
+FIFO_READER_SRC = r"""import os, signal, subprocess, sys, threading
+signal.alarm(8)
 run = sys.argv[1]
 fifo = "fifo.svg"
 try: os.unlink(fifo)
@@ -78,19 +79,28 @@ got = []
 def reader():
     with open(fifo, "rb") as fh:
         got.append(fh.read())
-t = threading.Thread(target=reader)
+t = threading.Thread(target=reader, daemon=True)
 t.start()
 try:
     p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", fifo, "--overwrite"], capture_output=True, timeout=5)
     result = "rc=%d\n" % p.returncode
 except subprocess.TimeoutExpired:
     result = "timed out\n"
-t.join(timeout=5)
+t.join(timeout=3)
 with open("fifo-received.bin", "wb") as fh:
     fh.write(got[0] if got else b"<nothing>")
 with open("fifo-reader.txt", "w") as fh:
     fh.write(result)
 os.unlink(fifo)
+"""
+
+FIFO_FAIL_SRC = r"""import subprocess, sys
+try:
+    p = subprocess.run([sys.executable, "fifo-reader-fail.py", "./fail-run"], capture_output=True, timeout=12)
+except subprocess.TimeoutExpired:
+    raise SystemExit("fifo reader script hung")
+if p.returncode != 0:
+    raise SystemExit("fifo reader script exited %d: %r" % (p.returncode, p.stderr))
 """
 
 UMASK_SRC = r"""import os, subprocess, sys, pathlib
@@ -374,6 +384,13 @@ CASES = [
         ["--json", "--project", "d.json", "export", "render", "/dev/stdout", "--overwrite"],
         ("write", "fifo-reader.py", FIFO_READER_SRC),
         ("sh", f'"{sys.executable}" fifo-reader.py "{RUN}"'),
+    ]),
+    ("fifo reader script ends when the binary fails", [
+        ("write", "fail-run", f"#!{sys.executable}\nimport sys\nsys.exit(1)\n"),
+        ("sh", "chmod +x fail-run"),
+        ("write", "fifo-reader-fail.py", FIFO_READER_SRC),
+        ("write", "fifo-fail.py", FIFO_FAIL_SRC),
+        ("sh", f'"{sys.executable}" fifo-fail.py'),
     ]),
     ("render to a fifo blocks like Python", [
         ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
