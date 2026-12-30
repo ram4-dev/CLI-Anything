@@ -27,11 +27,11 @@
 - A stream cut off mid-way leaves the chunks that already arrived on stdout, with Blood's own
   `Streaming Novita API error: ...` text instead of requests' error text.
 - `HTTP(S)_PROXY` is ignored by `net`: behind a proxy Python reaches the server and Blood does not.
-- A `\x01` in an ASCII key: Blood refuses it with `invalid header` (`Failed to list models: invalid header` in
-  `models`, `Streaming Novita API error: invalid header` in `stream`, and the generic `Novita API error: ` in
-  `chat`/`test`), while Python sends it. A CRLF in the key is refused by both, with `invalid header` in Blood and
-  requests' long `Invalid leading whitespace, reserved character(s), or return character(s) in header value: ...`
-  sentence in Python.
+- A control character (`\x01`, NUL, DEL, ...) in an ASCII key: Blood refuses it with `invalid header` (`Failed to
+  list models: invalid header` in `models`, `Streaming Novita API error: invalid header` in `stream`, and the
+  generic `Novita API error: ` in `chat`/`test`), while Python sends it. A CRLF in the key is refused by both, with
+  `invalid header` in Blood and requests' long `Invalid leading whitespace, reserved character(s), or return
+  character(s) in header value: ...` sentence in Python.
 - `NOVITA_API_BASE` empty or without an http/https scheme, in `stream` and `models`: Blood says `invalid URL` (or
   `invalid URL: only http and https`), while Python prints requests' sentence (`Invalid URL '...': No scheme
   supplied...` or `No connection adapters were found for '...'`). In `chat` and `test` both report
@@ -62,6 +62,9 @@
   files correctly and no data is lost. The fix is tracked in issue #4.
 - A lone surrogate (`\ud800`) in text: Python fails while printing it; Blood replaces it with U+FFFD on output
   and in `session.json`.
+- A JSON response nested 5,000 levels deep: Blood accepts it, saves it and prints it; Python stops with
+  `Error: maximum recursion depth exceeded` after writing only part of `session.json`. Nobody reaches that with real
+  data.
 
 ### Error names
 
@@ -128,8 +131,11 @@ Ctrl-C while printing a large answer or a long session history (`Aborted!`, exit
 variables read as bytes (unit tests in `env_tests.blood`).
 
 Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
-novita` (46 cases, all green; `--describe`, the interactive mode and the two Ctrl-C-during-save cases under
-`ACCEPTED`).
+novita` (48 cases, all green; `--describe`, the interactive mode, the two Ctrl-C-during-save cases and the bad-base
+stream error-order case under `ACCEPTED`). The error-order cases pair a missing key, a non-ASCII key, broken or
+non-UTF-8 config/session files, a non-finite temperature, `--max-tokens` outside 64 bits and bad or unreachable
+addresses, with and without `--json`; the config/session order, body-serialization order (saved non-finite messages
+before temperature) and bad-URL order in `stream` are compared there.
 
 Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
 novita` (30 cases, all green) and `tools/py.sh python blood/tools/io_test.py novita`; `blood/verify.sh novita`
