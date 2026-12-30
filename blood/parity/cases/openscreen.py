@@ -1,5 +1,5 @@
 """Projects are JSON, so most cases leave one behind to compare. Video cases render real clips from synthetic ones."""
-import atexit, json, pathlib, shutil, subprocess, sys, tempfile
+import atexit, json, pathlib, re, shutil, subprocess, sys, tempfile
 from tmpdir import mkdtemp
 
 V = pathlib.Path(mkdtemp("openscreen-media-")).resolve(); atexit.register(shutil.rmtree, V, True)
@@ -151,3 +151,63 @@ ACCEPTED = {
 }
 
 IO = {"plain": ["export", "presets"], "json": ["--json", "export", "presets"], "bad": ["nope"]}
+
+# Trajectory files the harness owns: a link in place of one is replaced, and the file it points at is left alone.
+TRAJ = ".cli-anything/previews/openscreen/quick/trajectory.json"
+
+def _os_json_paths(text):
+    return re.sub(r'[^\n"\']*\.json', '<JSON>', str(text))
+
+def _os_link_steps(kind):
+    if kind == "outside":
+        setup = 'mkdir -p "$HOME/afuera"; printf \'%s\\n\' \'{"afuera": true}\' > "$HOME/afuera/trajectory.json"'
+        target = '"$HOME/afuera/trajectory.json"'
+        before = 'cat "$HOME/afuera/trajectory.json" > antes.txt'
+        after = 'cat "$HOME/afuera/trajectory.json" > despues.txt'
+    elif kind == "broken":
+        setup = 'mkdir -p "$HOME/roto"; rm -f "$HOME/roto/trajectory.json"'
+        target = '"$HOME/roto/trajectory.json"'
+        before = 'if [ -e "$HOME/roto/trajectory.json" ]; then cat "$HOME/roto/trajectory.json" > antes.txt; else echo AUSENTE > antes.txt; fi'
+        after = 'if [ -e "$HOME/roto/trajectory.json" ]; then cat "$HOME/roto/trajectory.json" > despues.txt; else echo AUSENTE > despues.txt; fi'
+    else:
+        setup = 'mkdir -p "$PWD/otra"; printf \'%s\\n\' \'{"otra": true}\' > "$PWD/otra/real.json"'
+        target = '"$PWD/otra/real.json"'
+        before = 'cat "$PWD/otra/real.json" > antes.txt'
+        after = 'cat "$PWD/otra/real.json" > despues.txt'
+    return [MEDIA,
+        ("sh", f'mkdir -p {TRAJ.rsplit("/", 1)[0]}; rm -f {TRAJ}; {setup}; ln -s {target} {TRAJ}; {before}'),
+        ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"],
+        ("sh", f'{after}; test -L {TRAJ} && echo ENLACE > forma.txt || echo ARCHIVO > forma.txt')]
+
+def _os_link_check(kind, py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and _os_json_paths(po) == _os_json_paths(bo) and _os_json_paths(pe) == _os_json_paths(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    meta = {"outside": ("<BOX>/home/afuera/trajectory.json", '{"afuera": true}\n'),
+            "broken": ("<BOX>/home/roto/trajectory.json", "AUSENTE\n"),
+            "another": ("<WORK>/otra/real.json", '{"otra": true}\n')}
+    target_key, expected = meta[kind]
+    local_key = f"<WORK>/{TRAJ}"
+    before = pf.get("<WORK>/antes.txt") == bf.get("<WORK>/antes.txt") == expected
+    blood_keep = bf.get(target_key) == (None if kind == "broken" else expected)
+    if kind == "broken":
+        python_changed = target_key in pf and pf.get(target_key) != expected
+    else:
+        python_changed = pf.get(target_key) != expected
+    blood_after = bf.get("<WORK>/despues.txt") == expected
+    python_after = pf.get("<WORK>/despues.txt") != expected
+    blood_form = bf.get(local_key) is not None and not bf.get(local_key).startswith("-> ") and '"steps"' in bf.get(local_key)
+    python_form = pf.get(local_key) is not None and pf.get(local_key).startswith("-> ")
+    forms = bf.get("<WORK>/forma.txt") == "ARCHIVO\n" and pf.get("<WORK>/forma.txt") == "ENLACE\n"
+    known = {target_key, local_key, "<WORK>/antes.txt", "<WORK>/despues.txt", "<WORK>/forma.txt"}
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and before and blood_keep and python_changed and blood_after and python_after and blood_form and python_form and forms and rest_ok
+
+for _kind, _title in (("outside", "preview trajectory link to an outside file"),
+                      ("broken", "preview trajectory broken link"),
+                      ("another", "preview trajectory link to another folder")):
+    CASES.append((_title, _os_link_steps(_kind)))
+    ACCEPTED[_title] = ("Blood replaces the trajectory link and leaves its target alone",
+                        (lambda k: lambda py, bl: _os_link_check(k, py, bl))(_kind))

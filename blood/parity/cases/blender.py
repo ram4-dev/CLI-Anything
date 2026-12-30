@@ -232,3 +232,89 @@ ACCEPTED = {
 }
 
 IO = {"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}
+
+# Session and trajectory files the harness owns: a link in place of one is replaced, its target left alone.
+BL_SEED = '{"keep": "afuera"}'
+
+def _bl_json_paths(text):
+    return re.sub(r'[^\n"\']*\.json', '<JSON>', str(text))
+
+def _bl_link_target(kind):
+    return {"outside": '"$HOME/afuera"', "broken": '"$HOME/roto"', "another": '"$PWD/otra"'}[kind]
+
+def _bl_link_setup(op, T, session_present, trajectory_present):
+    seed_s = f'printf \'%s\\n\' \'{BL_SEED}\' > "$T/session.json"' if session_present else 'rm -f "$T/session.json"'
+    seed_t = f'printf \'%s\\n\' \'{BL_SEED}\' > "$T/trajectory.json"' if trajectory_present else 'rm -f "$T/trajectory.json"'
+    read_s = 'if [ -e "$T/session.json" ]; then cat "$T/session.json"; else echo AUSENTE; fi'
+    read_t = 'if [ -e "$T/trajectory.json" ]; then cat "$T/trajectory.json"; else echo AUSENTE; fi'
+    return ("sh", f'T={T}; S=$(ls -d root/blender/live/* | head -1); mkdir -p "$T"; rm -f "$S/session.json" "$S/trajectory.json"; '
+        f'{seed_s}; {seed_t}; ln -s "$T/session.json" "$S/session.json"; ln -s "$T/trajectory.json" "$S/trajectory.json"; '
+        f'{read_s} > {op}-session-antes.txt; {read_t} > {op}-trajectory-antes.txt; '
+        f'(test -L "$S/session.json" && echo ENLACE || echo ARCHIVO) > {op}-session-forma-antes.txt; '
+        f'(test -L "$S/trajectory.json" && echo ENLACE || echo ARCHIVO) > {op}-trajectory-forma-antes.txt')
+
+def _bl_link_after(op, T):
+    read_s = 'if [ -e "$T/session.json" ]; then cat "$T/session.json"; else echo AUSENTE; fi'
+    read_t = 'if [ -e "$T/trajectory.json" ]; then cat "$T/trajectory.json"; else echo AUSENTE; fi'
+    return ("sh", f'T={T}; S=$(ls -d root/blender/live/* | head -1); '
+        f'{read_s} > {op}-session-despues.txt; {read_t} > {op}-trajectory-despues.txt; '
+        f'(test -L "$S/session.json" && echo ENLACE || echo ARCHIVO) > {op}-session-forma-despues.txt; '
+        f'(test -L "$S/trajectory.json" && echo ENLACE || echo ARCHIVO) > {op}-trajectory-forma-despues.txt')
+
+def _bl_link_ops(kind):
+    if kind == "broken":
+        return [("start", False, False), ("push", False, False), ("stop", True, False)]
+    return [("start", True, True), ("push", True, True), ("stop", True, True)]
+
+def _bl_link_steps(kind):
+    T = _bl_link_target(kind)
+    steps = [("env", {"PATH": FAKE}), NEW, run("preview", "live", "start", "--mode", "manual", "--root-dir", "root")]
+    for op, sp, tp in _bl_link_ops(kind):
+        steps.append(_bl_link_setup(op, T, sp, tp))
+        if op == "start": steps.append(run("preview", "live", "start", "--mode", "manual", "--root-dir", "root"))
+        elif op == "push": steps.append(run("preview", "live", "push", "--root-dir", "root"))
+        else: steps.append(run("preview", "live", "stop", "--root-dir", "root"))
+        steps.append(_bl_link_after(op, T))
+    return steps
+
+def _bl_link_check(kind, py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and _bl_json_paths(po) == _bl_json_paths(bo) and _bl_json_paths(pe) == _bl_json_paths(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    T = {"outside": "<BOX>/home/afuera", "broken": "<BOX>/home/roto", "another": "<WORK>/otra"}[kind]
+    target_keys = {f"{T}/session.json", f"{T}/trajectory.json"}
+    local_keys = {f for f in (set(pf) | set(bf)) if "/root/blender/live/" in f and (f.endswith("/session.json") or f.endswith("/trajectory.json"))}
+    recorded = set()
+    ok = logs_ok and len(local_keys) == 2
+    for op, sp, tp in _bl_link_ops(kind):
+        names = [f"{op}-session-antes.txt", f"{op}-trajectory-antes.txt", f"{op}-session-despues.txt", f"{op}-trajectory-despues.txt",
+                 f"{op}-session-forma-antes.txt", f"{op}-trajectory-forma-antes.txt", f"{op}-session-forma-despues.txt", f"{op}-trajectory-forma-despues.txt"]
+        recorded |= {f"<WORK>/{n}" for n in names}
+        exp_s = BL_SEED + "\n" if sp else "AUSENTE\n"
+        exp_t = BL_SEED + "\n" if tp else "AUSENTE\n"
+        ok = ok and pf.get(f"<WORK>/{op}-session-antes.txt") == bf.get(f"<WORK>/{op}-session-antes.txt") == exp_s
+        ok = ok and pf.get(f"<WORK>/{op}-trajectory-antes.txt") == bf.get(f"<WORK>/{op}-trajectory-antes.txt") == exp_t
+        ok = ok and bf.get(f"<WORK>/{op}-session-despues.txt") == exp_s and bf.get(f"<WORK>/{op}-trajectory-despues.txt") == exp_t
+        ok = ok and pf.get(f"<WORK>/{op}-session-despues.txt") != exp_s
+        if op in ("start", "push"):
+            ok = ok and pf.get(f"<WORK>/{op}-trajectory-despues.txt") != exp_t
+            ok = ok and bf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ARCHIVO\n"
+        else:
+            ok = ok and pf.get(f"<WORK>/{op}-trajectory-despues.txt") == exp_t
+            ok = ok and bf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ENLACE\n"
+        ok = ok and bf.get(f"<WORK>/{op}-session-forma-despues.txt") == "ARCHIVO\n"
+        ok = ok and pf.get(f"<WORK>/{op}-session-forma-despues.txt") == "ENLACE\n"
+        ok = ok and pf.get(f"<WORK>/{op}-trajectory-forma-despues.txt") == "ENLACE\n"
+        for name in (f"{op}-session-forma-antes.txt", f"{op}-trajectory-forma-antes.txt"):
+            ok = ok and pf.get(f"<WORK>/{name}") == bf.get(f"<WORK>/{name}") == "ENLACE\n"
+    known = target_keys | local_keys | recorded
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return ok and rest_ok
+
+for _kind, _title in (("outside", "live session link to an outside file"),
+                      ("broken", "live session broken link"),
+                      ("another", "live session link to another folder")):
+    CASES.append((_title, _bl_link_steps(_kind)))
+    ACCEPTED[_title] = ("Blood replaces session and trajectory links and leaves their targets alone",
+                        (lambda k: lambda py, bl: _bl_link_check(k, py, bl))(_kind))
