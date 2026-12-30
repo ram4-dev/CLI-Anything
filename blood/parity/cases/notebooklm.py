@@ -38,6 +38,87 @@ NOEXEC.mkdir()
 (NOEXEC / "notebooklm").write_text("#!/nonexistent/interpreter\n")
 (NOEXEC / "notebooklm").chmod(0o644)
 
+HOME_SRC = r"""import json, os, subprocess, sys
+from pathlib import Path
+mode, outname = sys.argv[1], sys.argv[2]
+work = Path.cwd()
+planted = work / ".cli-anything-notebooklm" / "session.json"
+planted.parent.mkdir(parents=True, exist_ok=True)
+planted.write_text('{"active_notebook": "plantado"}')
+tmp = Path(os.environ["TMPDIR"])
+fake_home = tmp / "user-home"
+fake_home.mkdir(exist_ok=True)
+rel_home = work / "relhome"
+nonutf_home = Path(os.fsdecode(str(tmp).encode() + b"/h-\xff"))
+args = ["--notebook", "mio", "--json", "auth", "login"]
+env = dict(os.environ)
+if mode == "unset":
+    env.pop("HOME", None)
+elif mode == "relative":
+    env["HOME"] = "relhome"
+elif mode == "nonutf8":
+    env["HOME"] = os.fsdecode(str(tmp).encode() + b"/h-\xff")
+else:
+    raise SystemExit("unknown mode")
+if os.environ.get("PYTHONPATH"):
+    code = (
+        "import os, pwd, sys\n"
+        "fake = os.environ.pop('FAKE_PASSWD_HOME')\n"
+        "def getpwuid(uid):\n"
+        "    return pwd.struct_passwd(('u','x',uid,uid,'',fake,'/bin/sh'))\n"
+        "pwd.getpwuid = getpwuid\n"
+        "sys.argv = ['cli-anything-notebooklm'] + sys.argv[1:]\n"
+        "from cli_anything.notebooklm.notebooklm_cli import main\n"
+        "main()\n"
+    )
+    env["FAKE_PASSWD_HOME"] = str(fake_home)
+    cmd = [sys.executable, "-c", code, *args]
+else:
+    cmd = [__RUN__, *args]
+p = subprocess.run(cmd, cwd=work, env=env, capture_output=True)
+err = p.stderr.decode("utf8", "replace")
+if "Traceback (most recent call last)" in err:
+    err = "CRASH " + err.strip().split("\n")[-1] + "\n"
+def read(p):
+    return p.read_text() if p.exists() else None
+res = {
+  "rc": p.returncode,
+  "out": p.stdout.decode("utf8", "replace"),
+  "err": err,
+  "planted": planted.read_text(),
+  "fake_home_session": read(fake_home / ".cli-anything-notebooklm" / "session.json"),
+  "rel_home_session": read(rel_home / ".cli-anything-notebooklm" / "session.json"),
+  "nonutf_home_session": read(nonutf_home / ".cli-anything-notebooklm" / "session.json"),
+  "work_entries": sorted(str(x.relative_to(work)) for x in work.rglob("*")),
+}
+Path(outname).write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+HOME_HELPERS = {m: HOME_SRC.replace("__RUN__", repr(str(RUN))) for m in ("unset", "relative", "nonutf8")}
+HOME_SESSION = '{\n  "active_notebook": "mio"\n}'
+LOGIN_JSON_ERROR = '{"error": "JSON output is not supported for command: login", "type": "RuntimeError"}\n'
+
+def read_result(files, name):
+    for k, v in files.items():
+        if k.endswith("/" + name):
+            return json.loads(v)
+    return None
+
+def home_check(mode, message, session_key):
+    def check(python, blood):
+        (_, pf), (_, bf) = python, blood
+        pr = read_result(pf, f"home-{mode}.json"); br = read_result(bf, f"home-{mode}.json")
+        if pr is None or br is None: return False
+        if pr["planted"] != '{"active_notebook": "plantado"}' or br["planted"] != '{"active_notebook": "plantado"}': return False
+        if pr["rc"] != 1 or pr["out"] != LOGIN_JSON_ERROR or pr["err"] != "": return False
+        if pr[session_key] != HOME_SESSION: return False
+        if br["rc"] != 1 or br["out"] != "" or br["err"] != "CRASH RuntimeError: " + message + "\n": return False
+        if br[session_key] is not None: return False
+        if set(bf) - set(pf): return False
+        extra = set(pf) - set(bf)
+        if len(extra) != 1 or not next(iter(extra)).endswith("/.cli-anything-notebooklm/session.json"): return False
+        return True
+    return check
+
 def fake(**kwargs):
     return ("write", "fake.json", json.dumps(kwargs))
 
@@ -550,6 +631,19 @@ CASES.append(("session failures in HOME", [
     ("sh", f'"{sys.executable}" setup.py readonly_dir'), ["--notebook", "x", "auth", "status"], ["source", "list"],
     ("sh", f'"{sys.executable}" setup.py symlink_session'), ["--notebook", "sym", "auth", "status"],
 ]))
+CASES.append(("HOME empty is root, not the current folder", [
+    ("write", ".cli-anything-notebooklm/session.json", '{"active_notebook": "plantado"}'),
+    ("env", {"HOME": ""}),
+    ["--notebook", "mio", "--json", "auth", "login"],
+    ["source", "list"],
+]))
+for mode, title in (("unset", "HOME unset does not read or write the current folder"),
+                    ("relative", "HOME relative does not read or write the current folder"),
+                    ("nonutf8", "HOME not UTF-8 does not read or write the current folder")):
+    CASES.append((title, [
+        ("write", f"home_{mode}.py", HOME_HELPERS[mode]),
+        ("sh", f'"{sys.executable}" home_{mode}.py {mode} home-{mode}.json'),
+    ]))
 CASES.append(("interactive placeholder", [[], ["--json"], ["repl"], ["--notebook", "x"]]))
 CASES.append(("--describe", [["--describe"]]))
 
@@ -577,6 +671,9 @@ DESCRIBE_COMMANDS = [
 ACCEPTED = {
     "interactive placeholder": ("Blood refuses the placeholder REPL and has no repl command", placeholder_not_ported("cli-anything-notebooklm")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-notebooklm", DESCRIBE_COMMANDS)),
+    "HOME unset does not read or write the current folder": ("Blood refuses without a home directory; Python uses the system user's home", home_check("unset", "HOME is not set and no home directory is available", "fake_home_session")),
+    "HOME relative does not read or write the current folder": ("Blood refuses a relative HOME; Python uses it under the work folder", home_check("relative", "HOME must be an absolute path", "rel_home_session")),
+    "HOME not UTF-8 does not read or write the current folder": ("Blood refuses a non-UTF-8 HOME; Python uses its bytes under the box", home_check("nonutf8", "HOME is not valid UTF-8", "nonutf_home_session")),
 }
 
 OK = pathlib.Path(mkdtemp("fake-notebooklm-ok-"))

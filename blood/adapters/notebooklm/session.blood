@@ -8,17 +8,31 @@ fn default_data() -> kit.Value { kit.dict([("active_notebook", .Null)]) }
 
 fn abort_exit() -> kit.Exit { kit.Exit { code: 1, err: "\nAborted!\n" } }
 
-/// Path.home() / ".cli-anything-notebooklm" / "session.json": HOME when set (even empty, which Python turns
-/// into "/"), otherwise the user's home directory; trailing slashes go (repeated ones and "." inside HOME stay).
-fn session_file() -> str needs { std.sys.Env } {
-    let home = match std.sys.Env.var("HOME") {
-        .Some(h) => if h.is_empty() { "/" } else { h },
-        .None => std.sys.home_dir() ?? "",
+/// Path.home() / ".cli-anything-notebooklm" / "session.json": HOME as bytes when set (even empty, which Python
+/// turns into "/"), otherwise the user's home directory if std gives one; trailing slashes go (repeated ones and
+/// "." inside HOME stay). A relative or non-UTF-8 value fails instead of touching the current folder.
+fn session_file() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let home = match std.sys.Env.var_bytes("HOME") {
+        .Some(b) => {
+            if b.is_empty() { "/" }
+            else {
+                let h = try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => fail kit.runtime_error("HOME is not valid UTF-8") }
+                if !h.starts_with("/") { fail kit.runtime_error("HOME must be an absolute path") }
+                h
+            }
+        },
+        .None => match std.sys.home_dir() {
+            .Some(h) => {
+                if h.is_empty() { fail kit.runtime_error("HOME is not set and no home directory is available") }
+                if !h.starts_with("/") { fail kit.runtime_error("HOME must be an absolute path") }
+                h
+            },
+            .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
+        },
     }
     let base = home.clone()
     while base.len() > 1 && base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     if base.ends_with("/") { "${base}.cli-anything-notebooklm/session.json" }
-    else if base.is_empty() { ".cli-anything-notebooklm/session.json" }
     else { "$base/.cli-anything-notebooklm/session.json" }
 }
 
@@ -243,7 +257,7 @@ fn read_session(file: str, watch: Option<std.sys.SignalWatcher>) -> str needs { 
 }
 
 fn Session.open() -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
-    let file = session_file()
+    let file = session_file()?
     let dir = kit.parent(file)
     kit.make_dirs(dir) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
     if !kit.exists(file) { return Session { file: file, data: default_data(), bad: .None } }
