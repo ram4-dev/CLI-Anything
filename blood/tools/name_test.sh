@@ -160,6 +160,8 @@ def main():
     return 0
 PY
 cat > "$prepo/blood/parity/cases/folder-x.py" <<'PY'
+from entry import program
+assert program("folder-x") == "cli-anything-brand"
 CASES = [("name", [[], ["--help"]])]
 PY
 printf '#!/bin/sh\necho "program=cli-anything-brand"\n' > "$prepo/blood/dist/cli-anything-brand"
