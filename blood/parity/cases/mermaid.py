@@ -127,11 +127,18 @@ CASES = [
         ["--project", "d.json", "export", "render", "link.json"], ["--json", "--project", "d.json", "export", "render", "link.json"],
         ("sh", "cp d.json ro.json; chmod 444 ro.json"),
         ["--project", "ro.json", "project", "save"], ["--json", "--project", "ro.json", "project", "save"],
-        ["--project", "ro.json", "diagram", "set", "--text", "y"], ["--json", "--project", "ro.json", "diagram", "set", "--text", "z"],
-        ["project", "new", "-o", "d.json"], ["--json", "project", "new", "-o", "link.json"]]),
+        ["--project", "ro.json", "diagram", "set", "--text", "y"], ["--json", "--project", "ro.json", "diagram", "set", "--text", "z"]]),
+    ("project new does not overwrite", [["project", "new", "-o", "d.json"], ["--project", "d.json", "diagram", "set", "--text", "x"],
+        ["project", "new", "-o", "d.json"], ["--json", "project", "new", "-o", "d.json"],
+        ("sh", "ln -s d.json link.json"),
+        ["project", "new", "-o", "link.json"], ["--json", "project", "new", "-o", "link.json"],
+        ("sh", "head -c 20 d.json > head.txt"), ["--project", "d.json", "diagram", "show"]]),
     ("ctrl-c aborts a render", [("env", {"MERMAID_RENDERER_URL": f"{URL}/slow1200"}), ["project", "new", "-o", "d.json"],
         ("write", "ctrl.py", CTRL), ("sh", f'"{sys.executable}" ctrl.py abort abort.txt'),
         ("sh", f'"{sys.executable}" ctrl.py ignore ignore.txt')]),
+    ("credentials in URLs", [("env", {"MERMAID_LIVE_URL": "http://alice:s3cret@127.0.0.1:1/live"}), ["project", "new", "-o", "d.json"],
+        *pr("d.json", "export", "share"), *pr("d.json", "export", "share", "--mode", "view"),
+        ("env", {"MERMAID_RENDERER_URL": "http://alice:s3cret@127.0.0.1:1"}), *pr("d.json", "export", "render", "o.svg")]),
     ("interactive mode", [[], ["--json"], ["repl"]]),
 ]
 
@@ -153,8 +160,39 @@ def interactive_check(python, blood):
         if not ("Goodbye!" in pout or "Aborted!" in perr): return False
     return True
 
+def credentials_check(python, blood):
+    """Only the printed share URLs differ: Blood leaves the userinfo out."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba or pc != bc or pe != be: return False
+        if i in (1, 2, 3, 4):
+            if bo == po or "http://127.0.0.1:1/live/" not in bo or "alice" in bo or "s3cret" in bo: return False
+        elif po != bo: return False
+    return True
+
+def new_no_overwrite_check(python, blood):
+    """Blood refuses `project new -o` at an existing file or link; the project stays as it was."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or set(pf) != set(bf): return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if i in (2, 3, 4, 5):
+            want = "Output already exists: " + pa[-1]
+            if pc != 0 or bc != 1 or not be.startswith("CRASH FileExistsError: " + want): return False
+        elif i == 6:
+            if pc != 0 or bc != 0 or pe != be or bo != "x\n" or po == bo: return False
+        elif pc != bc or po != bo or pe != be: return False
+    changed = {name for name in pf if pf[name] != bf.get(name)}
+    if len(changed) != 2 or not any(k.endswith("/d.json") for k in changed) or not any(k.endswith("/head.txt") for k in changed): return False
+    d = [k for k in changed if k.endswith("/d.json")][0]
+    if '"code": "x"' not in bf[d] or '"code": "x"' in pf[d]: return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
+    "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
+    "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
 }
 
 IO = {"plain": ["project", "samples"], "json": ["--json", "project", "samples"], "bad": ["nope"]}

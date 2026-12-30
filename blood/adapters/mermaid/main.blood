@@ -182,6 +182,35 @@ fn urlopen_check(url: str) fails { kit.Fail } {
     let host = after.clone()
     if (try after.split_once("/")) is .Ok(p) { host = p.before.clone() }
     if host.is_empty() { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
+    // `urllib` takes `user:pass@host` for a host name: it never authenticates, and fails resolving it.
+    let authority = authority_of(url)
+    if authority.contains("@") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error [Errno -2] Name or service not known>" } }
+}
+
+/// The `scheme://authority` authority of a URL, without path, query or fragment.
+fn authority_of(url: str) -> str {
+    let at = url.find("://") catch { std.NotFound { .. } => return "" }
+    let start = at + 3
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    url[start..end].clone()
+}
+
+/// The URL without any `user:pass@` in its authority, so a printed URL never carries credentials.
+fn redact_url(url: str) -> str {
+    let sep = url.find("://") catch { std.NotFound { .. } => return url.clone() }
+    let start = sep + 3
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = url[start..end].clone()
+    let at = authority.rfind("@") catch { std.NotFound { .. } => return url.clone() }
+    "${url[0..start]}${authority[at + 1..authority.len()]}${url[end..url.len()]}"
 }
 
 /// `serialize_state`: compact JSON, zlib level 9, URL-safe base64 without padding, prefixed `pako:`.
@@ -235,7 +264,9 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             s.new_project(sample.clone(), theme.clone())?
             let result = kit.dict([("action", kit.text("new_project")), ("sample", kit.text(sample)), ("theme", kit.text(theme)), ("line_count", kit.int(lines_of(state_of(s.state, "code")?)?))])
             if !inv.text("output_path").is_empty() {
-                s.save_project(.Some(inv.text("output_path")))?
+                let output = inv.text("output_path")
+                if kit.exists(output) && !kit.is_dir(output) { fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $output" } }
+                s.save_project(.Some(output))?
                 let target = match s.path { .Some(p) => p.clone(), .None => "" }
                 result.set("path", kit.text(target))
             }
@@ -317,7 +348,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             std.sys.Fs.close_quiet(move fd)
             let result = kit.dict([
                 ("output", kit.text(target)), ("format", kit.text(fmt)), ("method", kit.text("mermaid-renderer")),
-                ("file_size", kit.int(kit.file_size(output))), ("url", kit.text(url)), ("action", kit.text("render")),
+                ("file_size", kit.int(kit.file_size(output))), ("url", kit.text(redact_url(url))), ("action", kit.text("render")),
             ])
             emit(result, "Rendered output", js)
         },
@@ -327,7 +358,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let serialized = serialize_state(st)?
             let base = base_of("MERMAID_LIVE_URL", LIVE_DEFAULT)
             let url = live_url(base, serialized, mode)?
-            let result = kit.dict([("action", kit.text("share")), ("mode", kit.text(mode)), ("url", kit.text(url))])
+            let result = kit.dict([("action", kit.text("share")), ("mode", kit.text(mode)), ("url", kit.text(redact_url(url)))])
             emit(result, "Generated share URL", js)
         },
         "session status" => emit(s.status(), "Session status", js),
