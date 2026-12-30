@@ -1041,11 +1041,12 @@ def trace_save_check(python, blood):
     owns = [e for e in ev if e["name"] == "fchown" and "blood-tmp" in e.get("path", "")]
     modes = [e for e in ev if e["name"] == "fchmod" and "blood-tmp" in e.get("path", "")]
     renames = [e for e in ev if e["name"].startswith("rename") and "blood-tmp" in e.get("path", "") and e.get("path", "").endswith("cfg.json")]
-    if len(owns) != 1 or len(modes) != 1 or len(renames) != 1: return False
-    ow, mo, re = owns[0], modes[0], renames[0]
+    syncs = [e for e in ev if e["name"] == "fsync" and "blood-tmp" in e.get("path", "")]
+    if len(owns) != 1 or len(modes) != 1 or len(renames) != 1 or len(syncs) != 1: return False
+    ow, mo, re, sy = owns[0], modes[0], renames[0], syncs[0]
     if ow["uid"] != br["uid"] or ow["gid"] != br["gid"]: return False
     if mo.get("mode") != 0o664: return False
-    if not (ow["i"] < mo["i"] < re["i"]): return False
+    if not (ow["i"] < mo["i"] < sy["i"] < re["i"]): return False
     return True
 if sys.platform.startswith("linux"):
     CASES.append(("config save creates the temporary 0600 and sets its owner before mode", [

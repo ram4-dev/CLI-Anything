@@ -447,8 +447,8 @@ fn atomic_write(full: [u8], shown: str, body: str, mode: u32, uid: u32, gid: u32
         fail kit.Fail { kind: "__terminated", message: "" }
     }
     let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
     if exists {
-        let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
         let owner_failed = false
         try { let _ = FileOwner.fchown(raw_fd, uid, gid)?; () } catch { _ => { owner_failed = true } }
         if term_seen(term) {
@@ -474,6 +474,18 @@ fn atomic_write(full: [u8], shown: str, body: str, mode: u32, uid: u32, gid: u32
             die_by_sigterm()
             fail kit.Fail { kind: "__terminated", message: "" }
         }
+    }
+    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(temporary)
+        if term_seen(term) { die_by_sigterm(); fail kit.Fail { kind: "__terminated", message: "" } }
+        fail kit.os_fail(std.sys.io_of(e.code, shown))
+    } }
+    if term_seen(term) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(temporary)
+        die_by_sigterm()
+        fail kit.Fail { kind: "__terminated", message: "" }
     }
     std.sys.Fs.close_quiet(move fd)
     if term_seen(term) {
@@ -545,6 +557,7 @@ fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os
     if new_len < total {
         std.sys.Fs.truncate(fd, new_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     }
+    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
 }
 
 fn write_in_place(raw: [u8], shown: str, body: str, truncate: bool) needs { std.sys.Fs } fails { kit.Fail } {
