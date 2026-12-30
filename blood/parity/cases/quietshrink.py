@@ -475,17 +475,22 @@ try:
 except subprocess.TimeoutExpired:
     os.kill(proc.pid, signal.SIGKILL)
     proc.wait()
-try:
-    os.kill(pid, signal.SIGKILL)
-except ProcessLookupError:
-    pass
-fin = time.time() + 2
-while time.time() < fin:
+def alive(p):
     try:
-        os.kill(pid, 0)
-        time.sleep(0.02)
+        os.kill(p, 0)
+        return True
     except ProcessLookupError:
-        break
+        return False
+    except PermissionError:
+        return True
+if alive(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+fin = time.time() + 2
+while time.time() < fin and alive(pid):
+    time.sleep(0.02)
 left = sorted(p.name for p in Path(os.environ["TMPDIR"]).glob("cli-anything-quietshrink-*.err"))
 clean_env = dict(os.environ); clean_env["QS_OP"] = ""
 try:
@@ -575,18 +580,19 @@ def read_pid(name, deadline=5):
         time.sleep(0.02)
     return None
 
-def state(pid):
-    try:
-        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return "gone"
-    return st.rsplit(")", 1)[1].split()[0]
-
 def alive(pid):
-    return pid is not None and state(pid) not in ("gone", "Z")
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 def kill_pid(pid):
-    if pid is None: return
+    if not alive(pid): return
     try: os.kill(pid, signal.SIGKILL)
     except OSError: pass
 
@@ -754,15 +760,16 @@ def held_mutex():
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     return fd
 
-def state(pid):
-    try:
-        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return "gone"
-    return st.rsplit(")", 1)[1].split()[0]
-
 def alive(pid):
-    return pid is not None and state(pid) not in ("gone", "Z")
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 def read_pid(name, deadline=5):
     end = time.time() + deadline
@@ -796,7 +803,7 @@ def bad_lock_file():
     except subprocess.TimeoutExpired:
         rc, out, err = None, "", "TIMEOUT"
     for pid in (ppid, cpid):
-        if pid:
+        if alive(pid):
             try: os.kill(pid, signal.SIGKILL)
             except OSError: pass
     try:
@@ -856,15 +863,16 @@ def read_pid(name, deadline=5):
         time.sleep(0.02)
     return None
 
-def state(pid):
-    try:
-        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return "gone"
-    return st.rsplit(")", 1)[1].split()[0]
-
 def alive(pid):
-    return pid is not None and state(pid) not in ("gone", "Z")
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 (work / "sub" / "deep").mkdir(parents=True)
 os.symlink("sub/deep", str(work / "lnk"))
@@ -878,7 +886,7 @@ try:
 except subprocess.TimeoutExpired:
     second = {"rc": None, "out": "", "err": "TIMEOUT"}
 for pid in (ppid, cpid):
-    if pid:
+    if alive(pid):
         try: os.kill(pid, signal.SIGKILL)
         except OSError: pass
 try: os.killpg(proc.pid, signal.SIGKILL)
