@@ -500,11 +500,43 @@ def _blood_preview_paths(blg, bf, mark):
             return False
     return True
 
-def _bl_link_norm(text):
+# What is left out of the comparison, by variant and step (the first preview live start is init-start):
+#   step         direct / chain                         broken
+#   new          -                                      -
+#   init-start   -                                      -
+#   start        trajectory_path, _session_path,         trajectory_path, _session_path,
+#                _trajectory_path                       _trajectory_path
+#   status       _trajectory_path (Blood may omit it)   -
+#   push         trajectory_path, _session_path,         trajectory_path, _session_path,
+#                _trajectory_path                       _trajectory_path
+#   stop         _trajectory_path (Blood may omit it)   -
+# Only the value of a listed field is replaced by <LINK>; every other line is compared.
+BL_LINK_FIELDS = ("trajectory_path", "_session_path", "_trajectory_path")
+
+def _bl_link_plan(kind, step):
+    if step in ("new", "init-start"): return (), False
+    if step in ("start", "push"): return BL_LINK_FIELDS, False
+    if kind != "broken" and step in ("status", "stop"): return ("_trajectory_path",), True
+    return (), False
+
+def _bl_link_norm(text, fields=()):
     out = []
     for l in text.splitlines():
-        if BL_MARK in l or re.match(r'^\s*(?:trajectory_path|_session_path|_trajectory_path):', l):
-            continue
+        for field in fields:
+            if re.match(r'^\s*' + re.escape(field) + r':', l):
+                l = re.sub(r'^(\s*' + re.escape(field) + r':)[^\r\n]*', r'\1 <LINK>', l)
+                break
+        out.append(l)
+    return '\n'.join(out)
+
+def _bl_field_lines(text, field):
+    return sum(1 for l in text.splitlines() if re.match(r'^\s*' + re.escape(field) + r':', l))
+
+def _bl_drop_one_field_line(text, field):
+    out, dropped = [], False
+    for l in text.splitlines():
+        if not dropped and re.match(r'^\s*' + re.escape(field) + r':', l):
+            dropped = True; continue
         out.append(l)
     return '\n'.join(out)
 
@@ -523,23 +555,31 @@ def _bl_summary_parts(text):
 
 BL_EMPTY_SUMMARY = 'trajectory_summary:\n  step_count: 0\n  recent_steps:'
 
-def _bl_link_pair_ok(po, pe, bo, be):
-    for ptext, btext in ((po, bo), (pe, be)):
-        pbase, psum = _bl_summary_parts(_bl_link_norm(ptext))
-        bbase, bsum = _bl_summary_parts(_bl_link_norm(btext))
+def _bl_link_pair_ok(kind, step, po, pe, bo, be):
+    fields, may_miss = _bl_link_plan(kind, step)
+    for stdout, ptext, btext in ((True, po, bo), (False, pe, be)):
+        pnorm = _bl_link_norm(ptext, fields)
+        bnorm = _bl_link_norm(btext, fields)
+        if may_miss and stdout:
+            if _bl_field_lines(pnorm, "_trajectory_path") != 1: return False
+            if _bl_field_lines(bnorm, "_trajectory_path") not in (0, 1): return False
+            if _bl_field_lines(bnorm, "_trajectory_path") == 0:
+                pnorm = _bl_drop_one_field_line(pnorm, "_trajectory_path")
+        pbase, psum = _bl_summary_parts(pnorm)
+        bbase, bsum = _bl_summary_parts(bnorm)
         if pbase != bbase: return False
         if psum != bsum and not (not bsum and all(s == BL_EMPTY_SUMMARY for s in psum)): return False
     return True
 
 def _bl_link_check(kind, py, bl):
     (pl, pf), (blg, bf) = py, bl
-    logs_ok = len(pl) == len(blg) and all(
-        pa == ba and pc == bc and bc == 0 and _bl_link_pair_ok(po, pe, bo, be)
-        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    steps = ["new", "init-start"] + [op for op, _, _ in _bl_link_ops()]
+    logs_ok = len(pl) == len(blg) == len(steps) and all(
+        pa == ba and pc == bc and bc == 0 and _bl_link_pair_ok(kind, step, po, pe, bo, be)
+        for step, (pa, pc, po, pe), (ba, bc, bo, be) in zip(steps, pl, blg))
     blood_log_clean = all(BL_MARK not in po and BL_MARK not in pe for _, _, po, pe in blg)
     if not _blood_preview_paths(blg, bf, BL_MARK): return False
     # Blood's outputs of both preview live start runs and of push must carry each path field exactly once, with its value.
-    steps = ["new", "init-start"] + [op for op, _, _ in _bl_link_ops()]
     if len(blg) != len(steps): return False
     session_dirs = sorted({k[:-len("/session.json")] for k in bf if k.startswith("<WORK>/root/blender/live/") and k.endswith("/session.json")})
     if len(session_dirs) != 1: return False
