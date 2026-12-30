@@ -1,0 +1,225 @@
+/// Where a request failed, and what is known about the failure.
+namespace net
+
+pub enum Phase {
+    /// Before contacting the server: invalid URL, header or credentials.
+    Prepare,
+    /// Resolving the host name.
+    Resolve,
+    /// Opening the TCP connection.
+    Connect,
+    /// TLS handshake.
+    Tls,
+    /// Writing the request.
+    Send,
+    /// Waiting for the status line and headers.
+    Response,
+    /// Reading the response body (or decoding it).
+    Body,
+}
+
+/// A failure with the phase where it happened. `url` is the server spoken to on that hop, cleaned
+/// of credentials; after a redirect it names the redirect target. `bytes_read` and
+/// `expected_bytes` describe a cut body when the server sent `Content-Length` (otherwise
+/// `expected_bytes` is 0).
+pub struct Failure {
+    phase: Phase,
+    timed_out: bool,
+    detail: str,
+    url: str,
+    bytes_read: u64 = 0,
+    expected_bytes: u64 = 0,
+    priv legacy: str = "",
+}
+
+/// The old three-way error, for callers that still catch `Error`.
+pub fn Failure.as_error(f: Failure) -> Error {
+    if f.timed_out { return Error.Timeout }
+    match f.phase {
+        .Resolve | .Connect | .Tls => Error.Connect { detail: f.legacy.clone() },
+        _ => Error.Other { detail: f.legacy.clone() },
+    }
+}
+
+/// An old `Error` raised while preparing a hop (URL, header, redirect).
+priv fn legacy_failure(e: Error, url: str) -> Failure {
+    match e {
+        .Connect { detail } => Failure { phase: Phase.Connect, timed_out: false, detail: detail.clone(), url: url.clone(), legacy: detail.clone() },
+        .Timeout => Failure {
+            phase: Phase.Prepare, timed_out: true, detail: "timed out".clone(), url: url.clone(), legacy: "".clone(),
+        },
+        .Other { detail } => Failure {
+            phase: Phase.Prepare, timed_out: false, detail: detail.clone(), url: url.clone(), legacy: detail.clone(),
+        },
+    }
+}
+
+priv fn timeout_failure(phase: Phase, url: str, detail: str) -> Failure {
+    Failure { phase: phase.clone(), timed_out: true, detail: detail.clone(), url: url.clone(), legacy: "".clone() }
+}
+
+/// A failure raised by net itself (a local file, a redirect) outside pkg/http.
+priv fn detail_failure(detail: str, url: str) -> Failure {
+    Failure { phase: Phase.Prepare, timed_out: false, detail: detail.clone(), url: url.clone(), legacy: detail.clone() }
+}
+
+/// Maps an error from `http.Client.open` (before the response started). `body_len` tells whether
+/// the request carried a large body, when pkg/http only says the transport failed: a reset while
+/// uploading is in the Send phase, one while waiting is in Response.
+priv fn open_failure(e: http.ClientError, url: str, body_len: u64) -> Failure {
+    let https: bool = url.starts_with("https://")
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { detail } => Failure {
+                phase: Phase.Connect, timed_out: false, detail: "$detail".clone(), url: url.clone(), legacy: "$detail".clone(),
+            },
+            .Dns { host, detail } => {
+                let shown = "cannot resolve $host: $detail"
+                Failure { phase: Phase.Resolve, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone() }
+            },
+            .Tls { kind, detail } => {
+                let shown = tls_error_detail(kind, detail)
+                Failure { phase: Phase.Tls, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone() }
+            },
+            .Timeout { phase } => match phase {
+                .Connect => if https {
+                    timeout_failure(Phase.Tls, url, "timed out during TLS handshake".clone())
+                } else {
+                    timeout_failure(Phase.Connect, url, "timed out connecting".clone())
+                },
+                .Header => timeout_failure(Phase.Response, url, "timed out waiting for the response".clone()),
+                .Idle => timeout_failure(Phase.Response, url, "timed out waiting for the response".clone()),
+                .Total => timeout_failure(Phase.Response, url, "timed out waiting for the response".clone()),
+            },
+            .BodyRead { .. } => Failure {
+                phase: Phase.Response, timed_out: false, detail: "connection closed before the response head ended".clone(),
+                url: url.clone(), legacy: "connection closed before the response ended".clone(),
+            },
+            .Transport { detail } => {
+                let sending: bool = body_len >= 16_384u64 || detail.contains("Broken pipe") || detail.contains("broken pipe")
+                let shown = "connection lost: $detail"
+                Failure {
+                    phase: if sending { Phase.Send } else { Phase.Response }, timed_out: false, detail: shown.clone(),
+                    url: url.clone(), legacy: shown.clone(),
+                }
+            },
+            .InvalidUrl { .. } => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "invalid URL".clone(), url: url.clone(), legacy: "invalid URL".clone(),
+            },
+            .InvalidHeader { .. } => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "invalid header".clone(), url: url.clone(), legacy: "invalid header".clone(),
+            },
+            .Insecure => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "http is not allowed".clone(), url: url.clone(), legacy: "http is not allowed".clone(),
+            },
+            .PrivateAddress { .. } => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "private address is not allowed".clone(), url: url.clone(),
+                legacy: "private address is not allowed".clone(),
+            },
+            .Downgrade { .. } => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "https redirect to http is not allowed".clone(), url: url.clone(),
+                legacy: "https redirect to http is not allowed".clone(),
+            },
+            .BadRedirect { .. } => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "invalid redirect".clone(), url: url.clone(), legacy: "invalid redirect".clone(),
+            },
+            .TooManyRedirects { max } => {
+                let shown = "Exceeded $max redirects."
+                Failure { phase: Phase.Prepare, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone() }
+            },
+            .Cancelled => Failure {
+                phase: Phase.Prepare, timed_out: false, detail: "cancelled".clone(), url: url.clone(), legacy: "cancelled".clone(),
+            },
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => {
+                let shown = "HTTP $status"
+                Failure { phase: Phase.Response, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone() }
+            },
+            .BodyTooLarge { .. } => Failure {
+                phase: Phase.Body, timed_out: false, detail: "response body too large".clone(), url: url.clone(),
+                legacy: "response body too large".clone(),
+            },
+            .Decode { .. } => Failure {
+                phase: Phase.Body, timed_out: false, detail: "response decoding failed".clone(), url: url.clone(),
+                legacy: "response decoding failed".clone(),
+            },
+            .Malformed { detail } => {
+                let shown = if detail == "bad reply at byte 0" { "bad status line: $detail" } else { "malformed response head: $detail" }
+                Failure {
+                    phase: Phase.Response, timed_out: false, detail: shown.clone(), url: url.clone(),
+                    legacy: "malformed response: $detail",
+                }
+            },
+        },
+    }
+}
+
+/// Maps an error while reading the response body. The old detail is kept in `legacy`; `detail`
+/// adds the byte counts Python's `IncompleteRead` reports.
+priv fn body_failure(e: http.ClientError, url: str, bytes_read: u64, expected: u64, encoded: bool) -> Failure {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => timeout_failure(Phase.Body, url, "timed out reading the body".clone()),
+            .Transport { detail } => {
+                let shown = "connection lost: $detail"
+                Failure {
+                    phase: Phase.Body, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone(),
+                    bytes_read, expected_bytes: if encoded { 0u64 } else { expected },
+                }
+            },
+            .BodyRead { .. } => {
+                let shown = incomplete_detail(bytes_read, expected, encoded)
+                Failure {
+                    phase: Phase.Body, timed_out: false, detail: shown.clone(), url: url.clone(),
+                    legacy: "connection closed before the response ended".clone(),
+                    bytes_read, expected_bytes: if encoded { 0u64 } else { expected },
+                }
+            },
+            other => {
+                let f: Failure = open_failure(http.ClientError.Request {
+                    method: .Get, url: url.clone(), kind: other.clone(),
+                }, url, 0u64)
+                f.phase = Phase.Body
+                f.bytes_read = bytes_read
+                f.expected_bytes = if encoded { 0u64 } else { expected }
+                f
+            },
+        },
+        .Response { status, kind, .. } => match kind {
+            .Malformed { detail } => {
+                let legacy = "malformed response: $detail"
+                let shown: str = if detail == "unexpected EOF before response body completed" {
+                    incomplete_detail(bytes_read, expected, encoded)
+                } else { detail.clone() }
+                Failure {
+                    phase: Phase.Body, timed_out: false, detail: shown, url: url.clone(), legacy,
+                    bytes_read, expected_bytes: if encoded { 0u64 } else { expected },
+                }
+            },
+            .Decode { .. } => Failure {
+                phase: Phase.Body, timed_out: false, detail: "response decoding failed".clone(), url: url.clone(),
+                legacy: "response decoding failed".clone(),
+            },
+            .BodyTooLarge { .. } => Failure {
+                phase: Phase.Body, timed_out: false, detail: "response body too large".clone(), url: url.clone(),
+                legacy: "response body too large".clone(),
+            },
+            .Status => {
+                let shown = "HTTP $status"
+                Failure { phase: Phase.Body, timed_out: false, detail: shown.clone(), url: url.clone(), legacy: shown.clone() }
+            },
+        },
+    }
+}
+
+/// Python's `IncompleteRead` wording, with the counts when the length was known.
+priv fn incomplete_detail(bytes_read: u64, expected: u64, encoded: bool) -> str {
+    if !encoded && expected > bytes_read {
+        "unexpected EOF before response body completed: IncompleteRead($bytes_read bytes read, ${expected - bytes_read} more expected)"
+    } else if bytes_read > 0u64 {
+        "unexpected EOF before response body completed: IncompleteRead($bytes_read bytes read)"
+    } else {
+        "unexpected EOF before response body completed".clone()
+    }
+}

@@ -1,0 +1,252 @@
+namespace net
+
+fn base() -> Request { Request { method: "GET".clone(), url: "http://example.test/x".clone() } }
+
+fn body_route(path: str, prefix: str, expected: u64, kind: http.RequestError) -> http.StubRoute {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.append("Content-Length", "$expected") catch { _ => () }
+    let bytes: Vec<u8> = Vec.with_capacity_u8(prefix.len)
+    bytes.push_str(prefix)
+    http.StubRoute {
+        method: Option.Some(http.Method.Get),
+        matcher: http.StubMatch.Exact { path: path.clone() },
+        reply: http.StubReply.BodyErr { status: 200u16, headers, prefix: bytes, kind: kind.clone() },
+    }
+}
+
+test "phase: every pkg/http phase maps and keeps the old Error output" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/dns" }, http.RequestError.Dns { host: "example.test".clone(), detail: "no such host".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/connect" }, http.RequestError.Connect { detail: "Connection refused".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/tls" }, http.RequestError.Tls { kind: .Handshake, detail: "alert".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-connect" }, http.RequestError.Timeout { phase: .Connect })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-header" }, http.RequestError.Timeout { phase: .Header })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/reset-small" }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/cut-head" }, http.RequestError.BodyRead { detail: "connection ended before reply completed".clone() })
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/reset-big" }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
+
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/dns".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Resolve
+                assert !f.timed_out
+                assert f.detail == "cannot resolve example.test: no such host"
+                assert f.url == "http://example.test/dns"
+                assert f.as_error() is .Connect { .. }
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/connect".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Connect
+                assert f.detail == "Connection refused"
+                match f.as_error() {
+                    .Connect { detail } => assert detail == "Connection refused",
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/tls".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Tls
+                assert f.detail.contains("tls handshake")
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/timeout-connect".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Connect && f.timed_out
+                assert f.detail == "timed out connecting"
+                assert f.as_error() is .Timeout
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/timeout-header".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Response && f.timed_out
+                assert f.detail == "timed out waiting for the response"
+            },
+            .Ok(_) => assert false,
+        }
+        // An https connect timeout in pkg/http is the TLS handshake when the server does not answer it.
+        match try_send(Request { method: "GET".clone(), url: "https://example.test/timeout-connect".clone() }) {
+            .Err(f) => assert f.phase is .Tls && f.timed_out,
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/reset-small".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Response
+                assert f.detail == "connection lost: Connection reset by peer"
+                match f.as_error() {
+                    .Other { detail } => assert detail == "connection lost: Connection reset by peer",
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/cut-head".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Response
+                assert f.detail.contains("response head")
+                match f.as_error() {
+                    .Other { detail } => assert detail == "connection closed before the response ended",
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        // A large body that fails on the transport is the sending phase, not the response wait.
+        let big: str = std.text.repeat("x", 20_000u64)
+        match try_send(Request { method: "POST".clone(), url: "http://example.test/reset-big".clone(), body: Option.Some(big) }) {
+            .Err(f) => assert f.phase is .Send,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 9u64
+    }
+}
+
+test "phase: a redirect error names the server spoken to, and a POST is never repeated" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.append("Location", "http://second.test:8080/fail") catch { _ => () }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/start".clone() }, 302u16, headers, []))
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/fail".clone() }, http.RequestError.Connect { detail: "Connection refused".clone() })
+        match try_send(Request { method: "GET".clone(), url: "http://first.test/start".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Connect
+                assert f.url == "http://second.test:8080/fail"
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/action".clone() }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
+        let keys: Vec<(str, str)> = []
+        match try_send(Request { method: "POST".clone(), url: "http://first.test/action".clone(), headers: keys, body: Option.Some("do it".clone()) }) {
+            .Err(f) => assert f.phase is .Response,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+fn read_head(peer: std.os.Fd) needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(peer, mut buf, 65_536u64) catch { _ => break }
+        if n == 0u64 { break }
+        if std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") { break }
+    }
+}
+
+/// Answers one connection with the given raw bytes after reading its request head, then closes.
+fn serve_once(listener: std.os.Fd, response: str) needs { std.sys.Net } {
+    let peer = std.sys.Net.accept(listener) catch { _ => return }
+    read_head(peer)
+    let bytes: [u8] = response
+    std.sys.Net.send(peer, bytes) catch { _ => () }
+    std.sys.Net.close_quiet(move peer)
+}
+
+test "phase: a weird status line, cut headers and a cut body arrive with detail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 }) catch { e => { assert false; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener) catch { e => { assert false; return } }
+        let base: str = "http://127.0.0.1:${port}"
+
+        let weird: str = "NOT HTTP AT ALL\r\n\r\n"
+        scope {
+            let srv = fork { serve_once(listener, weird.clone()) }
+            let res = try_send(Request { method: "GET".clone(), url: "$base/weird".clone() })
+            let _ = std.tasks.Task.join(move srv)
+            match res {
+                .Err(f) => {
+                    assert f.phase is .Response
+                    assert f.detail.contains("bad status line")
+                    assert f.url == "$base/weird"
+                },
+                .Ok(_) => assert false,
+            }
+        }
+
+        let cut_head: str = "HTTP/1.1 200 OK\r\nX-A: b"
+        scope {
+            let srv = fork { serve_once(listener, cut_head.clone()) }
+            let res = try_send(Request { method: "GET".clone(), url: "$base/cut-head".clone() })
+            let _ = std.tasks.Task.join(move srv)
+            match res {
+                .Err(f) => {
+                    assert f.phase is .Response
+                    assert f.detail.contains("response head")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+
+        let cut_body: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello"
+        scope {
+            let srv = fork { serve_once(listener, cut_body.clone()) }
+            let res = try_send(Request { method: "GET".clone(), url: "$base/cut-body".clone() })
+            let _ = std.tasks.Task.join(move srv)
+            match res {
+                .Err(f) => {
+                    assert f.phase is .Body
+                    assert f.bytes_read == 5u64 && f.expected_bytes == 100u64
+                    assert f.detail.contains("IncompleteRead(5 bytes read, 95 more expected)")
+                    match f.as_error() {
+                        .Other { detail } => assert detail == "malformed response: unexpected EOF before response body completed",
+                        _ => assert false,
+                    }
+                },
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "phase: body cut and body timeout keep the counts and the old detail" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(body_route("/cut", "hello", 100u64, http.RequestError.BodyRead { detail: "drop".clone() }))
+        http.ClientStubCtrl.add_route(body_route("/slow", "hi", 10u64, http.RequestError.Timeout { phase: .Idle }))
+        http.ClientStubCtrl.add_route(body_route("/lost", "hi", 10u64, http.RequestError.Transport { detail: "Connection reset by peer".clone() }))
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/cut".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Body
+                assert f.bytes_read == 5u64 && f.expected_bytes == 100u64
+                assert f.detail.contains("IncompleteRead(5 bytes read, 95 more expected)")
+                match f.as_error() {
+                    .Other { detail } => assert detail == "connection closed before the response ended",
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/slow".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Body && f.timed_out
+                assert f.detail == "timed out reading the body"
+                assert f.as_error() is .Timeout
+            },
+            .Ok(_) => assert false,
+        }
+        match try_send(Request { method: "GET".clone(), url: "http://example.test/lost".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Body
+                assert f.detail == "connection lost: Connection reset by peer"
+                assert f.bytes_read == 2u64 && f.expected_bytes == 10u64
+            },
+            .Ok(_) => assert false,
+        }
+        // Streaming and downloading report the same Failure.
+        let lines: Vec<str> = []
+        match try_stream_lines(Request { method: "GET".clone(), url: "http://example.test/cut".clone() }, { line => { lines.push(line.clone()); true } }) {
+            .Err(f) => assert f.phase is .Body && f.bytes_read == 5u64,
+            .Ok(_) => assert false,
+        }
+        match try_download(Request { method: "GET".clone(), url: "http://example.test/cut".clone() }, "/tmp/net-phase-unused") {
+            .Err(f) => assert f.phase is .Body && f.bytes_read == 5u64,
+            .Ok(_) => assert false,
+        }
+    }
+}

@@ -87,6 +87,26 @@ pub fn Error.message(e: Error) -> str {
     }
 }
 
+/// The same calls as `send`, `stream_lines` and `download`, reporting a `Failure` that says the
+/// phase, whether it timed out, the server of the hop and the body counts when it was cut.
+pub fn try_send(r: Request) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    try { Result.Ok(send_with(r, [], Auth.None, mut jar, true, now)?) } catch { f => Result.Err(f) }
+}
+
+pub fn try_download(r: Request, path: str) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    try { Result.Ok(download_with(r, [], Auth.None, mut jar, true, now, path)?) } catch { f => Result.Err(f) }
+}
+
+pub fn try_stream_lines(r: Request, on_line: str -> bool from { on_line }) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock } {
+    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    try { Result.Ok(stream_with(r, [], Auth.None, mut jar, true, now, on_line)?) } catch { f => Result.Err(f) }
+}
+
 pub fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 400 }
 
 /// A repeated header gives its values joined with ", ", as requests' headers do; cookies use
@@ -139,37 +159,61 @@ pub fn Session.with_auth(move s: Session, auth: Auth) -> Session {
 }
 
 pub fn Session.send(mut s: Session, r: Request) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    match Session.try_send(mut s, r) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
+}
+
+pub fn Session.try_send(mut s: Session, r: Request) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock } {
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    send_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now)?
+    try { Result.Ok(send_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now)?) } catch { f => Result.Err(f) }
 }
 
 pub fn Session.download(mut s: Session, r: Request, path: str) -> Reply needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    match Session.try_download(mut s, r, path) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
+}
+
+pub fn Session.try_download(mut s: Session, r: Request, path: str) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    download_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, path)?
+    try { Result.Ok(download_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, path)?) } catch { f => Result.Err(f) }
 }
 
 pub fn Session.stream_lines(mut s: Session, r: Request, on_line: str -> bool from { on_line }) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
+    match Session.try_stream_lines(mut s, r, on_line) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
+}
+
+pub fn Session.try_stream_lines(mut s: Session, r: Request, on_line: str -> bool from { on_line }) -> Result<Reply, Failure> needs { http.Client, std.sys.Clock } {
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    stream_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, on_line)?
+    try { Result.Ok(stream_with(r, s.headers.clone(), s.auth.clone(), mut s.jar, true, now, on_line)?) } catch { f => Result.Err(f) }
 }
 
 /// One request with no session cookies kept afterwards; redirects inside it still share cookies.
 pub fn send(r: Request) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
-    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
-    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    send_with(r, [], Auth.None, mut jar, true, now)?
+    match try_send(r) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
 }
 
 pub fn download(r: Request, path: str) -> Reply needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
-    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
-    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    download_with(r, [], Auth.None, mut jar, true, now, path)?
+    match try_download(r, path) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
 }
 
 pub fn stream_lines(r: Request, on_line: str -> bool from { on_line }) -> Reply needs { http.Client, std.sys.Clock } fails { Error } {
-    let jar: http.CookieJar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([17u8; 16]), cookie_limits())
-    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
-    stream_with(r, [], Auth.None, mut jar, true, now, on_line)?
+    match try_stream_lines(r, on_line) {
+        .Ok(v) => v,
+        .Err(f) => { let e = Failure.as_error(f); fail e },
+    }
 }
 
 // ── Prepared request ─────────────────────────────────────────────────────────

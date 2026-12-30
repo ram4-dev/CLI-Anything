@@ -3,12 +3,36 @@ namespace net
 
 // ── Reading bodies ───────────────────────────────────────────────────────────
 
-priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+priv fn expected_length(headers: http.ClientHeaders) -> u64 {
+    match headers.get("Content-Length") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn encoded_body(headers: http.ClientHeaders) -> bool {
+    match headers.get("Content-Encoding") {
+        .Some(v) => {
+            let t: str = v.trim()
+            !t.is_empty() && !std.text.eq_ignore_ascii_case(t, "identity")
+        },
+        .None => false,
+    }
+}
+
+priv fn detail_body(detail: str, url: str, bytes_read: u64, expected: u64, encoded: bool) -> Failure {
+    Failure {
+        phase: Phase.Body, timed_out: false, detail: detail.clone(), url: url.clone(), legacy: detail.clone(),
+        bytes_read, expected_bytes: if encoded { 0u64 } else { expected },
+    }
+}
+
+priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64, url: str, expected: u64, encoded: bool) -> Vec<u8> needs { http.Client } fails { Failure } {
     let out: Vec<u8> = Vec.with_capacity_u8(4096u64)
     loop {
-        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail body_failure(e, url, out.len(), expected, encoded) }
         let n: u64 = chunk.data.len()
-        if max_bytes > 0u64 && out.len() + n > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if max_bytes > 0u64 && out.len() + n > max_bytes { fail detail_body("response body too large", url, out.len(), expected, encoded) }
         if n > 0u64 { out.push_bytes(chunk.data.view_of()) }
         if chunk.done { break }
     }
@@ -19,15 +43,15 @@ priv fn read_all(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs {
 /// Calls `on_line` with each line's text, without its ending; false ends the read. Line breaks
 /// are LF, CR and CRLF only, as requests' iter_lines() splits bytes (the harnesses call it
 /// without decode_unicode); VT, FF, FS/GS/RS, NEL and U+2028/2029 stay inside the line.
-priv fn read_lines(mut handle: http.BodyHandle, _content_type: str, max_bytes: u64, on_line: str -> bool from { on_line }) -> () needs { http.Client } fails { Error } {
+priv fn read_lines(mut handle: http.BodyHandle, _content_type: str, max_bytes: u64, on_line: str -> bool from { on_line }, url: str, expected: u64, encoded: bool) -> () needs { http.Client } fails { Failure } {
     let pending: Vec<u8> = []
     let total: u64 = 0
     let stop: bool = false
     loop {
-        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail body_failure(e, url, total, expected, encoded) }
         let n: u64 = chunk.data.len()
         total += n
-        if max_bytes > 0u64 && total > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if max_bytes > 0u64 && total > max_bytes { fail detail_body("response body too large", url, total, expected, encoded) }
         pending.push_bytes(chunk.data.view_of())
         let start: u64 = 0
         let scan: u64 = 0
@@ -94,8 +118,12 @@ priv fn reply_of(status: u16, headers: http.ClientHeaders, move body: Vec<u8>, u
     Reply { status, reason: status_phrase(status), content_type: ct, text, headers: headers_of(headers), url: url.clone(), body }
 }
 
-priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64) -> Reply needs { http.Client } fails { Error } {
-    let p: Prepared = prepare(r, base_headers, base_auth)?
+priv fn body_len_of(body: Option<Vec<u8>>) -> u64 {
+    match body { .Some(bytes) => bytes.len(), .None => 0u64 }
+}
+
+priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64) -> Reply needs { http.Client } fails { Failure } {
+    let p: Prepared = prepare(r, base_headers, base_auth) catch { e => fail legacy_failure(e, "") }
     let cur_method: http.Method = p.method
     let cur_url: str = p.url.clone()
     let cur_headers: Vec<(str, str)> = p.headers.clone()
@@ -104,19 +132,22 @@ priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mu
     let prev_frag: str = fragment_of(cur_url)
     loop {
         let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
-        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let body_len: u64 = body_len_of(cur_body.clone())
         let hop: Hop = provide { http.Client.DecompressWith(decompress_config(p.max_bytes)) } {
-            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone()) catch { e => fail legacy_failure(e, cur_url) }
+            let opened = http.Client.open(req) catch { e => fail open_failure(e, cur_url, body_len) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
+            let expected: u64 = expected_length(headers)
+            let encoded: bool = encoded_body(headers)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone()) catch { e => fail legacy_failure(e, cur_url) }
             match step {
                 Step.Stop => {
-                    let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                    let body: Vec<u8> = read_all(mut handle, p.max_bytes, cur_url, expected, encoded)?
                     Hop.Response { status, headers, body }
                 },
                 Step.Follow { method, url, headers: next_headers, body: next_body, location } => {
-                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail legacy_failure(Error.Other { detail: "invalid redirect" }, cur_url) }
                     Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body, prev_frag: next_prev }
                 },
             }
@@ -144,24 +175,24 @@ priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mu
 /// sibling temp created with CreateNew (never clobbering an existing file) and the target is
 /// renamed into place only once the whole body arrived; a cut, timeout or error removes the
 /// temp and leaves any existing target untouched.
-priv fn copy_to_file(mut handle: http.BodyHandle, path: str, max_bytes: u64) -> () needs { http.Client, std.sys.Fs } fails { Error } {
+priv fn copy_to_file(mut handle: http.BodyHandle, path: str, max_bytes: u64, url: str, expected: u64, encoded: bool) -> () needs { http.Client, std.sys.Fs } fails { Failure } {
     let temp: str = temp_path_for(path)
-    let fd: std.os.Fd = std.sys.Fs.open(temp, .CreateNew) catch { e => fail Error.Other { detail: "cannot create $temp: ${std.text.show(e)}" } }
+    let fd: std.os.Fd = std.sys.Fs.open(temp, .CreateNew) catch { e => fail detail_failure("cannot create $temp: ${std.text.show(e)}", url) }
     defer std.sys.Fs.close_quiet(move fd)
     errdefer std.sys.Fs.remove(temp) ?? ()
     let total: u64 = 0
     loop {
-        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail map_client_error(e) }
+        let chunk = http.Client.read_body(mut handle, 65_536u64) catch { e => fail body_failure(e, url, total, expected, encoded) }
         let n: u64 = chunk.data.len()
         total += n
-        if max_bytes > 0u64 && total > max_bytes { fail Error.Other { detail: "response body too large" } }
+        if max_bytes > 0u64 && total > max_bytes { fail detail_body("response body too large", url, total, expected, encoded) }
         if n > 0u64 {
-            std.sys.Fs.write_all(fd, chunk.data.view_of()) catch { e => fail Error.Other { detail: "cannot write $temp: ${std.text.show(e)}" } }
+            std.sys.Fs.write_all(fd, chunk.data.view_of()) catch { e => fail detail_failure("cannot write $temp: ${std.text.show(e)}", url) }
         }
         if chunk.done { break }
     }
     // POSIX allows renaming while the fd is open; the defer closes it after.
-    std.sys.Fs.rename(temp, path) catch { e => fail Error.Other { detail: "cannot rename $temp: ${std.text.show(e)}" } }
+    std.sys.Fs.rename(temp, path) catch { e => fail detail_failure("cannot rename $temp: ${std.text.show(e)}", url) }
 }
 
 /// A fresh sibling name next to `path`, so two downloads (or a leftover file) never collide
@@ -174,8 +205,8 @@ priv fn temp_path_for(path: str) -> str needs { std.sys.Fs } {
     if dir.is_empty() { name } else { "$dir/$name" }
 }
 
-priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, path: str) -> Reply needs { http.Client, std.sys.Fs } fails { Error, std.sys.IoError } {
-    let p: Prepared = prepare(r, base_headers, base_auth)?
+priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, path: str) -> Reply needs { http.Client, std.sys.Fs } fails { Failure } {
+    let p: Prepared = prepare(r, base_headers, base_auth) catch { e => fail legacy_failure(e, "") }
     let cur_method: http.Method = p.method
     let cur_url: str = p.url.clone()
     let cur_headers: Vec<(str, str)> = p.headers.clone()
@@ -184,23 +215,26 @@ priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth
     let prev_frag: str = fragment_of(cur_url)
     loop {
         let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
-        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let body_len: u64 = body_len_of(cur_body.clone())
         let hop: Hop = provide { http.Client.DecompressWith(decompress_config(p.max_bytes)) } {
-            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone()) catch { e => fail legacy_failure(e, cur_url) }
+            let opened = http.Client.open(req) catch { e => fail open_failure(e, cur_url, body_len) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
+            let expected: u64 = expected_length(headers)
+            let encoded: bool = encoded_body(headers)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone()) catch { e => fail legacy_failure(e, cur_url) }
             match step {
                 Step.Follow { method, url, headers: next_headers, body: next_body, location } => {
-                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail legacy_failure(Error.Other { detail: "invalid redirect" }, cur_url) }
                     Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body, prev_frag: next_prev }
                 },
                 Step.Stop => {
                     if status >= 400u16 {
-                        let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                        let body: Vec<u8> = read_all(mut handle, p.max_bytes, cur_url, expected, encoded)?
                         Hop.Response { status, headers, body }
                     } else {
-                        copy_to_file(mut handle, path, p.max_bytes)?
+                        copy_to_file(mut handle, path, p.max_bytes, cur_url, expected, encoded)?
                         let empty: Vec<u8> = []
                         Hop.Response { status, headers, body: move empty }
                     }
@@ -226,8 +260,8 @@ priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth
     }
 }
 
-priv fn stream_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, on_line: str -> bool from { on_line }) -> Reply needs { http.Client } fails { Error } {
-    let p: Prepared = prepare(r, base_headers, base_auth)?
+priv fn stream_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mut jar: http.CookieJar, use_jar: bool, now: i64, on_line: str -> bool from { on_line }) -> Reply needs { http.Client } fails { Failure } {
+    let p: Prepared = prepare(r, base_headers, base_auth) catch { e => fail legacy_failure(e, "") }
     let cur_method: http.Method = p.method
     let cur_url: str = p.url.clone()
     let cur_headers: Vec<(str, str)> = p.headers.clone()
@@ -236,24 +270,27 @@ priv fn stream_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, 
     let prev_frag: str = fragment_of(cur_url)
     loop {
         let hop_headers: Vec<(str, str)> = if use_jar { headers_with_cookies(cur_headers.clone(), jar, cur_url, now) } else { cur_headers.clone() }
-        let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone())?
+        let body_len: u64 = body_len_of(cur_body.clone())
         let hop: Hop = provide { http.Client.DecompressWith(decompress_config(p.max_bytes)) } {
-            let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
+            let req: http.ClientRequest = make_request(p, cur_method, cur_url, hop_headers, cur_body.clone()) catch { e => fail legacy_failure(e, cur_url) }
+            let opened = http.Client.open(req) catch { e => fail open_failure(e, cur_url, body_len) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
+            let expected: u64 = expected_length(headers)
+            let encoded: bool = encoded_body(headers)
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone()) catch { e => fail legacy_failure(e, cur_url) }
             match step {
                 Step.Follow { method, url, headers: next_headers, body: next_body, location } => {
-                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
+                    let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail legacy_failure(Error.Other { detail: "invalid redirect" }, cur_url) }
                     Hop.Follow { status, headers, method, url, headers2: next_headers, body: next_body, prev_frag: next_prev }
                 },
                 Step.Stop => {
                     if status >= 400u16 {
-                        let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
+                        let body: Vec<u8> = read_all(mut handle, p.max_bytes, cur_url, expected, encoded)?
                         Hop.Response { status, headers, body }
                     } else {
                         let ct: str = content_type_of(headers)
-                        read_lines(mut handle, ct, p.max_bytes, on_line)?
+                        read_lines(mut handle, ct, p.max_bytes, on_line, cur_url, expected, encoded)?
                         let empty: Vec<u8> = []
                         Hop.Response { status, headers, body: move empty }
                     }
