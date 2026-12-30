@@ -41,7 +41,7 @@ c.close()
 }
 
 /// One CPython reader: keeps reading the counter until the shell writes its stop file, signals
-/// `started` after its first attempt, and writes `reads fails` atomically before exiting.
+/// `started` after its first attempt, and writes `reads fails positive` atomically before exiting.
 fn py_reader_script() -> str {
     r#"
 import os, sqlite3, sys, time
@@ -52,22 +52,25 @@ def put(name, text):
     os.replace(tmp, name)
 reads = 0
 fails = 0
+positive = 0
 started_written = False
 while True:
     if os.path.exists(stop):
         break
     try:
         c = sqlite3.connect(path, timeout=30)
-        c.execute("SELECT v FROM c WHERE id = 1").fetchone()
+        row = c.execute("SELECT v FROM c WHERE id = 1").fetchone()
         c.close()
         reads += 1
+        if row is not None and row[0] is not None and row[0] > 0:
+            positive += 1
     except Exception:
         fails += 1
         time.sleep(0.002)
     if not started_written:
         put(started, "1")
         started_written = True
-put(out, "%d %d" % (reads, fails))
+put(out, "%d %d %d" % (reads, fails, positive))
 "#
 }
 
@@ -186,19 +189,22 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
     let ran = kit.run(["python3", "$dir/setup.py", mode.clone(), path.clone()], 20)?
     assert ran.code == 0
 
-    // The CPython side: readers start and signal their first read, then writers run, then the
-    // readers are told to stop and are waited for, then the done marker is written.
+    // The CPython side: readers start and signal their first read, then writers run, the
+    // readers keep reading until both the CPython and Blood writers are done (written to
+    // `blood_done` by the test), then they are told to stop and are waited for, then the done
+    // marker is written.
     let script = "#!/bin/sh\n"
-    script.push("rm -f '@DIR@/bg_done' '@DIR@/bg_launched' '@DIR@/rd_0' '@DIR@/rd_1' '@DIR@/rd_0.started' '@DIR@/rd_1.started' '@DIR@/rd_0.stop' '@DIR@/rd_1.stop' '@DIR@/py_0.rc' '@DIR@/py_1.rc'\n")
+    script.push("rm -f '@DIR@/bg_done' '@DIR@/bg_launched' '@DIR@/blood_done' '@DIR@/rd_0' '@DIR@/rd_1' '@DIR@/rd_0.started' '@DIR@/rd_1.started' '@DIR@/rd_0.stop' '@DIR@/rd_1.stop' '@DIR@/py_0.rc' '@DIR@/py_1.rc'\n")
     if readers >= 1 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_0' '@DIR@/rd_0.started' '@DIR@/rd_0.stop' >/dev/null 2>&1 & R0=$$!\n") }
     if readers >= 2 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_1' '@DIR@/rd_1.started' '@DIR@/rd_1.stop' >/dev/null 2>&1 & R1=$$!\n") }
-    if readers >= 1 { script.push("while [ ! -e '@DIR@/rd_0.started' ]; do sleep 0.01; done\n") }
-    if readers >= 2 { script.push("while [ ! -e '@DIR@/rd_1.started' ]; do sleep 0.01; done\n") }
+    if readers >= 1 { script.push("i=0; while [ ! -e '@DIR@/rd_0.started' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n") }
+    if readers >= 2 { script.push("i=0; while [ ! -e '@DIR@/rd_1.started' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n") }
     if python >= 1 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_0' 2>&1 & P0=$$!\n") }
     if python >= 2 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_1' 2>&1 & P1=$$!\n") }
     script.push(": > '@DIR@/bg_launched'\n")
     if python >= 1 { script.push("wait $$P0; echo $$? > '@DIR@/py_0.rc.tmp' && mv '@DIR@/py_0.rc.tmp' '@DIR@/py_0.rc'\n") }
     if python >= 2 { script.push("wait $$P1; echo $$? > '@DIR@/py_1.rc.tmp' && mv '@DIR@/py_1.rc.tmp' '@DIR@/py_1.rc'\n") }
+    script.push("i=0; while [ ! -e '@DIR@/blood_done' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n")
     if readers >= 1 { script.push(": > '@DIR@/rd_0.stop'\n") }
     if readers >= 2 { script.push(": > '@DIR@/rd_1.stop'\n") }
     if readers >= 1 { script.push("wait $$R0\n") }
@@ -208,6 +214,7 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
     kit.write_text("$dir/bg.sh", script)?
     let _ = std.sys.Fs.remove("$dir/bg_done") catch { _ => () }
     let _ = std.sys.Fs.remove("$dir/bg_launched") catch { _ => () }
+    let _ = std.sys.Fs.remove("$dir/blood_done") catch { _ => () }
 
     let t0 = std.sys.Clock.now()
     let started = kit.run(["/bin/sh", "-c", "sh \"$dir/bg.sh\" >/dev/null 2>&1 & echo ok"], 10)?
@@ -235,7 +242,8 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
         ()
     }
     let ms = elapsed_ms(t0)
-    // The background CPython side must be finished too.
+    // All Blood writers are done: let the CPython readers stop, then wait for the background side.
+    kit.write_text("$dir/blood_done", "1")?
     wait_file("$dir/bg_done")
 
     // Every Blood writer completed every round with no error.
@@ -263,10 +271,11 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
     for i in 0..readers {
         let body = std.sys.Fs.read_text(reader_outs[i]) catch { _ => "missing".clone() }
         let parts = body.split(" ")
-        assert parts.len() == 2
+        assert parts.len() == 3
         let reads = std.num.parse_u64(parts[0]) ?? 0
         let fails = std.num.parse_u64(parts[1]) ?? 1
-        assert fails == 0 && reads > 0
+        let positive = std.num.parse_u64(parts[2]) ?? 0
+        assert fails == 0 && reads > 0 && positive > 0
     }
 
     // The counter is exactly the number of increments, and CPython's integrity_check says ok.
