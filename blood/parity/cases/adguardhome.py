@@ -1111,7 +1111,7 @@ def rewrite_disk_check(python, blood):
         if not p or p["rc"] == 0: return False
         if p["after"]["content"] == old: return False
     return True
-RACE_SAVE_SRC = r"""import json, os, subprocess, sys
+RACE_SAVE_SRC = r"""import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 RUN = __RUN__
 WORK = Path.cwd()
@@ -1148,7 +1148,25 @@ for i in range(iters):
     extra = sorted(x.name for x in d.iterdir() if x.name not in ("a.json", "b.json"))
     if extra: why.append("extra=" + ",".join(extra))
     if why: bad.append({"i": i, "why": why})
-res = {"iters": iters, "bad": len(bad), "first": bad[:3], "uid": st0.st_uid, "gid": st0.st_gid}
+ld = WORK / "lockprobe"; ld.mkdir()
+l1 = ld / "a.json"; l2 = ld / "b.json"
+l1.write_text(json.dumps(OLD)); os.link(l1, l2); os.chmod(l1, 0o664)
+holder = open(l1, "r+")
+fcntl.flock(holder, fcntl.LOCK_EX)
+lp = subprocess.Popen([RUN, "--config", str(l1), "--host", "hostL", "config", "save"], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+deadline = time.time() + 1.0
+changed = False
+while time.time() < deadline:
+    if l1.read_text() != json.dumps(OLD):
+        changed = True; break
+    if lp.poll() is not None:
+        changed = l1.read_text() != json.dumps(OLD); break
+    time.sleep(0.01)
+fcntl.flock(holder, fcntl.LOCK_UN)
+holder.close()
+lp.communicate(timeout=10)
+res = {"iters": iters, "bad": len(bad), "first": bad[:3], "uid": st0.st_uid, "gid": st0.st_gid,
+       "changed_while_locked": changed, "lock_rc": lp.returncode}
 Path("race.json").write_text(json.dumps(res, indent=2, sort_keys=True))
 """
 CASES.append(("config save from two processes on a hard link leaves one whole config", [
@@ -1163,7 +1181,9 @@ def race_save_check(python, blood):
     except (KeyError, ValueError, TypeError):
         return False
     if br.get("iters") != 60 or br.get("bad") != 0: return False
+    if br.get("changed_while_locked") is not False or br.get("lock_rc") != 0: return False
     if pr.get("iters") != 60: return False
+    if pr.get("changed_while_locked") is not True: return False
     if pr.get("bad", 0) > 60: return False
     return True
 LOCK_SAVE_SRC = r"""import fcntl, json, os, subprocess, sys, time
