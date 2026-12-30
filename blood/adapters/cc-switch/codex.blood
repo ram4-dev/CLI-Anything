@@ -160,6 +160,23 @@ fn is_inline_root_key(text: str, key: str) -> bool {
     inline_root_raw(text, key) is .Some(_)
 }
 
+/// Whether an assignment at `target` starts a table value with `{`, even when it spans several lines.
+fn provider_entry_inline_start(provider_text: str, target: Vec<str>) -> bool {
+    let section: Vec<str> = []
+    for line in provider_text.split("\n") {
+        if is_table_header(line.clone()) { section = header_path(line); continue }
+        match line_assignment(line) {
+            .Some(pair) => {
+                let full = section.clone()
+                for k in split_key_path(pair.0.clone()) { full.push(k.clone()) }
+                if full == target && pair.1.starts_with("{") { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
 /// Whether the root assignment `key = {` starts an inline table, even when its value spans several lines.
 fn root_inline_starts(text: str, key: str) -> bool {
     for line in text.split("\n") {
@@ -498,7 +515,7 @@ fn codex_toml_body(target: str, provider_config: str) -> str needs { std.sys.Fs,
                     let raw_entry = match provider_raw_for_path(provider_config.clone(), ["model_providers".clone(), pid.clone()].to_vec()) { .Some(r) => r, .None => "".clone() }
                     let rep = if ps is .Dict(_) {
                         if raw_entry.starts_with("{") && raw_entry.ends_with("}") { raw_entry }
-                        else if provider_inline { toml_value(ps.clone()) }
+                        else if provider_inline || provider_entry_inline_start(provider_config.clone(), ["model_providers".clone(), pid.clone()].to_vec()) { toml_value(ps.clone()) }
                         else { fail kit.Fail { kind: "ValueError", message: "Inline tables cannot contain a table" } }
                     } else if raw_entry.is_empty() {
                         toml_value(ps.clone())

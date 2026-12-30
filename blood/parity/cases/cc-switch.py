@@ -1430,6 +1430,8 @@ CODEX_MULTILINE_PROVS = {
     "dotted_scalar": 'model_providers.a = 5\n',
     "bracket_table": '[model_providers.a]\nbase_url = "http://u"\n',
     "inline_ml_string": "model_providers = {a = {name = '''a\nb'''}}\n",
+    "dotted_inline_ml_array": 'model_providers.a = {base_url = ["x",\n "y"]}\n',
+    "dotted_inline_ml_string": 'model_providers.a = {base_url = """\\\nm"""}\n',
     "inline_root_empty": 'model_providers = {}\n',
 }
 CASES.append(("codex multiline values and inline model_providers", codex_matrix_steps(CODEX_MULTILINE_FILES, CODEX_MULTILINE_PROVS, "m")))
