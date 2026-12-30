@@ -6,11 +6,13 @@ same body keys and order (camelCase, `contents` as a nested object for `/search`
 SDK when nothing was asked for), same headers (`x-api-key`, `User-Agent: cli-anything`, `Content-Type:
 application/json`, `x-exa-integration: cli-anything`), same base URL resolution (`EXA_BASE_URL` stripped, trailing
 slashes dropped, else `https://api.exa.ai`; `EXA_BASE_URL` is read in bytes, invalid UTF-8 kept and
-percent-encoded like Python's surrogateescape), same 600 s timeout and the same response parsing (camelCase to
-snake_case with non-ASCII keys lowercased like Python, the nine result fields kept when not None, the same errors
-for malformed `statuses` and `entities` and for a JSON body that is not an object, `cost_dollars` as the Python
-`CostDollars` dataclass text) and the same `ExaWarning` lines on stderr for `/search` response `warnings` (with
-the code line in `core/search.py` or `utils/exa_backend.py`, without repeats).
+percent-encoded like Python's surrogateescape), same 600 s timeout wording (`HTTPConnectionPool(host=...,
+port=...): Read timed out. (read timeout=600.0)`) and the same response parsing (camelCase to snake_case with
+non-ASCII keys lowercased like Python, the nine result fields kept when not None, the same errors for malformed
+`statuses`, `entities` and all `properties` fields, and for a JSON body that is not an object, `cost_dollars` as
+the Python `CostDollars` dataclass text) and the same `ExaWarning` lines on stderr for `/search` response
+`warnings`, written raw before results or errors (with the code line in `core/search.py` or
+`utils/exa_backend.py`, without repeats).
 
 ## Different from Python on purpose
 
@@ -36,7 +38,8 @@ the code line in `core/search.py` or `utils/exa_backend.py`, without repeats).
 
 ## Defects kept for compatibility
 
-- `server status` prints `Exa API error: 'results'` (or similar) when the reply is JSON without `results`.
+- `server status` parses the reply like `search` and prints `Exa API error: 'results'` (or the other parse error)
+  for a damaged 200 response, exiting 1.
 - `--json` output is not valid JSON for the `cost_dollars` key: `json.dumps(..., default=str)` turns the
   `CostDollars` dataclass into `"CostDollars(total=0.005, search=None, contents=None)"`, a string. Blood copies it.
 - `contents --content highlights` also asks for `text` (10 000 characters) because the SDK adds the default text
@@ -48,30 +51,36 @@ the code line in `core/search.py` or `utils/exa_backend.py`, without repeats).
 
 ## Remaining differences and shared limits
 
-- In plain output, a response whose `publishedDate`, `highlights`, `summary` or `text` is not a string fails in
-  Python while printing the line (`'int' object is not subscriptable`, `'int' object has no attribute 'strip'`,
-  ...) after the earlier lines reached stdout; Blood prints the whole result. In `--json` both print it. A
-  `highlights` string or object is shown by both (its characters or keys).
 - A lone `\ud800` in a response string becomes `\ufffd` in Blood with `--json`; Python keeps the escape in JSON and
   fails in plain mode encoding UTF-8.
 - An argument that is not UTF-8 reaches the query as `\ufffd` instead of Python's surrogate-escaped `\udcff`.
-- A JSON response nested 100 000 levels overflows the stack in the shared `kit.loads` (SIGSEGV); Python exits 1
-  with `maximum recursion depth exceeded`. It is shared code, not changed here.
+- A JSON response whose result contains an object nested about 1,000 levels deep fails in Python with
+  `maximum recursion depth exceeded` (its JSON error envelope) while Blood prints it; from about 10,000 levels
+  the shared `kit.loads` overflows the stack (SIGSEGV). Shared code, not changed here.
 
 ## Signals
 
 Ctrl-C while a request waits for headers or a slow body cancels it at once and prints `\nAborted!\n` on stderr, exit 1,
-like Click in Python (plain and `--json`; also `server status`). When SIGINT was already ignored when the process
-started, it is not watched and the request runs to its answer.
+like Click in Python (plain and `--json`; also `server status`). Ctrl-C while stdout is blocked on a full pipe also
+leaves `\nAborted!\n` and exits 1 (stdout is written in chunks when poll says it is writable, watching SIGINT).
+When SIGINT was already ignored when the process started, it is not watched and the request runs to its answer.
 
 ## Not tested
 
 - The real Exa API: no key was used (the harness may only be tried against a stand-in). `parity/fake_exa.py` covers
   the requests and answers, including odd shapes (no `results`, non-object results, `costDollars` that isn't an
-  object, malformed `statuses`/`entities`, `warnings`, 204, non-JSON body, Latin-1 charset, broken UTF-8, slow
-  headers and a slow body), and connection failures (refused port, path, query, IPv6, uppercase scheme and an
-  unresolvable host) were compared on local or reserved names. Blood reached API hosts over TLS 1.3 only (its TLS
-  speaks only TLS 1.3). The default `https://api.exa.ai` base URL was checked without sending a request (unit test).
+  object, malformed `statuses`, a table of damaged responses with malformed `entities` and `properties` on
+  search, contents and server status, non-text result fields, `warnings` in order and raw, 204, non-JSON body,
+  Latin-1 charset, broken UTF-8, slow headers, a slow body and a 200 KB body blocking stdout), and connection
+  failures (refused port, path, query, IPv6, uppercase scheme and an unresolvable host) were compared on local or
+  reserved names. Blood reached API hosts over TLS 1.3 only (its TLS speaks only TLS 1.3). The default
+  `https://api.exa.ai` base URL and `EXA_BASE_URL` invalid UTF-8 bytes were checked by unit test without a request;
+  an invalid-UTF-8 base path was also compared on a local stand-in.
+- The 600 s timeout itself was not waited out: its wording was unit-tested from the URL pieces and its exit code
+  matches Python.
+- The shared `kit.loads` limit was probed on a local stand-in: a result with a nested object of 900 levels
+  matched; at 1,000 levels Python failed with `maximum recursion depth exceeded` and Blood printed it; at 10,000
+  levels Blood crashed with SIGSEGV (Python had already failed).
 - `EXA_API_KEY` containing a newline, an emoji or a tab: Python's wording differs or it refuses (see above); only
   the Latin-1 key `ñ`, spaces and invalid UTF-8 bytes (`key\udcff`) were compared on the wire.
 - Redirects and a start with SIGINT ignored: compared against the stand-in on two local ports (302 and 307 to the
@@ -79,7 +88,8 @@ started, it is not watched and the request runs to its answer.
 
 ## Tried on the real thing
 
-Compared with the Python harness at commit `a4256bd`, the last change to its code.
+Compared with the Python harness at commit `a4256bd`, the last change to its code, and the Blood code at commit
+`438ac7bff3596da254dfe15044404be10741a6c5` (later commits here only update these notes).
 
 Only against `parity/fake_exa.py` (a Python stand-in speaking the API's JSON), a closed local port and a reserved
 unresolvable name (`nonexistent.invalid`): every command with and without `--json` matches the Python harness
