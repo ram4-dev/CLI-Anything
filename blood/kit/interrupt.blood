@@ -49,7 +49,12 @@ pub fn ctrl_ready(fd: i32, timeout_ns: Option<u64>) -> bool needs { std.sys.Poll
 
 /// True once Ctrl-C arrived for this run (or was pending when it started); it stays true.
 pub fn Invocation.interrupted(inv: Invocation) -> bool needs { std.sys.Poll } {
-    ctrl_ready(inv.ctrl_fd, .Some(0u64))
+    interrupted_fd(inv.ctrl_fd)
+}
+
+/// Same check for a saved watcher descriptor (`Invocation.ctrl_fd`).
+pub fn interrupted_fd(ctrl_fd: i32) -> bool needs { std.sys.Poll } {
+    ctrl_ready(ctrl_fd, .Some(0u64))
 }
 
 /// How many bytes to write before checking Ctrl-C again: a terminal and a pipe only take an atomic write
@@ -215,13 +220,18 @@ pub fn write_aborted() -> u8 needs { std.sys.Stdio, std.sys.Poll } {
 /// Opens a blocking operation in the run's task scope and cancels its token when Ctrl-C arrives. When the process
 /// started with SIGINT ignored it just runs `f`. A cut leaves `aborted()`.
 pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> Result<T, Fail>) -> Result<T, Fail> needs { std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
-    if inv.ctrl_fd < 0 {
+    cancelable_fd(inv.ctrl_fd, f)
+}
+
+/// The same cancellation for a saved watcher descriptor (`Invocation.ctrl_fd`).
+pub fn cancelable_fd<T>(ctrl_fd: i32, f: (std.tasks.CancelToken) -> Result<T, Fail>) -> Result<T, Fail> needs { std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
+    if ctrl_fd < 0 {
         return scope {
             let tok = std.tasks.scope_token()
             f(tok)
         }
     }
-    if inv.interrupted() { return .Err(aborted()) }
+    if interrupted_fd(ctrl_fd) { return .Err(aborted()) }
     let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
     let has_pipe = try {
         let _ = std.sys.ProcSys.pipe(mut pair)?
@@ -231,7 +241,7 @@ pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> R
         let tok = std.tasks.scope_token()
         let done_fd = if has_pipe { pair.read } else { -1i32 }
         let canceler = fork {
-            watch_cancel(inv.ctrl_fd, done_fd, tok)
+            watch_cancel(ctrl_fd, done_fd, tok)
         }
         let outcome = f(tok)
         if has_pipe { std.sys.Fs.close_quiet(std.os.from_raw(pair.write)) }
@@ -240,7 +250,7 @@ pub fn Invocation.cancelable<T>(inv: Invocation, f: (std.tasks.CancelToken) -> R
         outcome
     }
     if has_pipe { std.sys.Fs.close_quiet(std.os.from_raw(pair.read)) }
-    if inv.interrupted() { return .Err(aborted()) }
+    if interrupted_fd(ctrl_fd) { return .Err(aborted()) }
     result
 }
 
