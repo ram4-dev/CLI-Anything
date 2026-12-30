@@ -655,6 +655,153 @@ CASES.append(("child group signals and lock lifetime", [
     ("write", "signal_lock.py", SIGNAL_LOCK),
     ("sh", f'"{sys.executable}" signal_lock.py'),
 ]))
+
+LOCK_DIR_SRC = r"""import json, os, pathlib, shutil, signal, stat, subprocess, sys, time
+RUN = __RUN__
+FAST = __FAST__
+SLOW = __SLOW__
+work = pathlib.Path.cwd()
+home = pathlib.Path(os.environ["HOME"])
+lockdir = home / ".cli-anything-quietshrink-locks"
+
+def env_for(pathdir=FAST, tag="x", secs="0.8"):
+    env = dict(os.environ)
+    env["PATH"] = str(pathdir) + ":" + env.get("PATH", "")
+    env["SLOW_PARENT"] = f"p-{tag}"
+    env["SLOW_CHILD"] = f"c-{tag}"
+    env["SLOW_SECS"] = secs
+    return env
+
+def reset_lockdir():
+    if lockdir.is_symlink() or lockdir.is_file():
+        lockdir.unlink()
+    elif lockdir.exists():
+        try: os.chmod(lockdir, 0o700)
+        except OSError: pass
+        for p in lockdir.iterdir():
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+            elif p.is_dir():
+                shutil.rmtree(p)
+        lockdir.rmdir()
+
+def run_case(tag, setup, do_reset=True):
+    if do_reset:
+        reset_lockdir()
+    setup()
+    inp = work / f"{tag}.mov"
+    outp = work / f"{tag}_out.mov"
+    inp.write_text("x\n")
+    t0 = time.time()
+    try:
+        p = subprocess.run([RUN, "compress", inp.name, outp.name], cwd=work, env=env_for(), capture_output=True, text=True, timeout=4)
+        rc, out, err, timed = p.returncode, p.stdout, p.stderr, False
+    except subprocess.TimeoutExpired:
+        rc, out, err, timed = None, "", "TIMEOUT", True
+    elapsed = round(time.time() - t0, 2)
+    return {"rc": rc, "out": out, "err": err, "timed": timed, "elapsed": elapsed, "out_exists": outp.exists()}
+
+def nothing():
+    pass
+
+def wrong_mode(mode):
+    def f():
+        lockdir.mkdir()
+        os.chmod(lockdir, mode)
+    return f
+
+def symlink_dir():
+    target = home / "elsewhere"
+    target.mkdir()
+    os.chmod(target, 0o700)
+    os.symlink(str(target), str(lockdir))
+
+def held_mutex():
+    import fcntl
+    lockdir.mkdir()
+    os.chmod(lockdir, 0o700)
+    fd = os.open(str(lockdir), os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+def state(pid):
+    try:
+        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return "gone"
+    return st.rsplit(")", 1)[1].split()[0]
+
+def alive(pid):
+    return pid is not None and state(pid) not in ("gone", "Z")
+
+def read_pid(name, deadline=5):
+    end = time.time() + deadline
+    while time.time() < end:
+        p = work / name
+        if p.exists() and p.read_text().strip():
+            return int(p.read_text().strip())
+        time.sleep(0.02)
+    return None
+
+def bad_lock_file():
+    reset_lockdir()
+    inp = work / "badlock.mov"
+    inp.write_text("x\n")
+    out1 = work / "badlock_out1.mov"
+    out2 = work / "badlock_out2.mov"
+    proc = subprocess.Popen([RUN, "compress", inp.name, out1.name], cwd=work, env=env_for(SLOW, "bad", "2"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+    ppid = read_pid("p-bad"); cpid = read_pid("c-bad")
+    found = []
+    end = time.time() + 2
+    while time.time() < end:
+        if lockdir.is_dir():
+            found = sorted(p for p in lockdir.iterdir() if p.name.endswith(".lock"))
+            if found: break
+        time.sleep(0.02)
+    for f in found:
+        os.chmod(f, 0o666)
+    try:
+        p = subprocess.run([RUN, "compress", inp.name, out2.name], cwd=work, env=env_for(), capture_output=True, text=True, timeout=4)
+        rc, out, err = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        rc, out, err = None, "", "TIMEOUT"
+    for pid in (ppid, cpid):
+        if pid:
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError: pass
+    try: proc.wait(timeout=3)
+    except Exception: proc.kill()
+    return {"rc": rc, "out": out, "err": err, "found": len(found), "out2_exists": out2.exists()}
+
+reset_lockdir()
+res = {}
+res["normal"] = run_case("normal", nothing)
+res["normal"]["dir_exists"] = lockdir.is_dir() and not lockdir.is_symlink()
+res["normal"]["dir_mode"] = stat.S_IMODE(lockdir.lstat().st_mode) if lockdir.exists() else None
+res["normal"]["dir_uid"] = lockdir.lstat().st_uid if lockdir.exists() else None
+res["normal"]["euid"] = os.geteuid()
+res["normal"]["entries"] = sorted(p.name for p in lockdir.iterdir()) if lockdir.exists() else None
+res["mode755"] = run_case("mode755", wrong_mode(0o755))
+res["mode555"] = run_case("mode555", wrong_mode(0o555))
+res["symlink"] = run_case("symlink", symlink_dir)
+reset_lockdir()
+holder = held_mutex()
+res["mutex_busy"] = run_case("mutexbusy", nothing, False)
+os.close(holder)
+res["bad_lock"] = bad_lock_file()
+reset_lockdir()
+try: (home / "elsewhere").rmdir()
+except OSError: pass
+pathlib.Path("result.txt").write_text(json.dumps(res, sort_keys=True))
+"""
+LOCK_DIR = LOCK_DIR_SRC.replace("__RUN__", repr(str(RUN))).replace("__FAST__", repr(str(FAST))).replace("__SLOW__", repr(str(SLOW)))
+CASES.append(("compress lock folder security", [
+    ("write", "lock_dir.py", LOCK_DIR),
+    ("sh", f'"{sys.executable}" lock_dir.py'),
+]))
 CASES.append(("terminate and hangup leave no stderr temp file", [
     ("write", "in.mov", "x\n"), ("write", "term.py", TERM),
     ("env", {"QS_OP": "sleep", "QS_MARKER": "started-term", "QS_SLEEP": "30", "QS_IGNORE_INT": "1", "QS_TRAP_INT": ""}),
@@ -1032,6 +1179,34 @@ def signal_lock_ok(python, blood):
         return False
     return True
 
+
+def lock_dir_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        br = json.loads(bf.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return False
+    n = br.get("normal") or {}
+    if n.get("rc") != 0 or not n.get("dir_exists") or n.get("dir_mode") != 0o700 or n.get("dir_uid") != n.get("euid") or n.get("entries") != []:
+        return False
+    folder_msg = "Error: Lock folder cannot be used: <BOX>/home/.cli-anything-quietshrink-locks. It must be a folder you own with mode 0700, not a link.\n"
+    for tag in ("mode755", "mode555", "symlink"):
+        r = br.get(tag) or {}
+        if r.get("rc") != 1 or r.get("err") != folder_msg or r.get("out") != "" or r.get("out_exists") or r.get("timed"):
+            return False
+    m = br.get("mutex_busy") or {}
+    if m.get("rc") != 1 or m.get("timed") or m.get("elapsed", 9) > 2 or m.get("err") != "Error: Lock folder is busy: <BOX>/home/.cli-anything-quietshrink-locks. Try again.\n" or m.get("out_exists"):
+        return False
+    b = br.get("bad_lock") or {}
+    err = b.get("err", "")
+    prefix = "Error: Lock file cannot be used: <BOX>/home/.cli-anything-quietshrink-locks/"
+    suffix = ".lock. It must be a regular file you own with mode 0600, not a link.\n"
+    if b.get("found") != 3 or b.get("rc") != 1 or b.get("out") != "" or b.get("out2_exists"):
+        return False
+    if not (err.startswith(prefix) and err.endswith(suffix)) or len(err) != len(prefix) + 64 + len(suffix):
+        return False
+    return True
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -1068,6 +1243,7 @@ ACCEPTED = {
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "child group signals and lock lifetime": ("Blood kills the child group on signals, its locks live with the child and a killed wrapper keeps them", signal_lock_ok),
+    "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
 }
 
 IO = {
