@@ -21,10 +21,38 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd -P)"   # blood/
 box="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/db-gc-test.XXXXXX")" && pwd -P)"
 kids=()
+# kill_tree PID: stops PID and every descendant, children first, by process number. A shell stand-in that is killed
+# leaves its sleep child behind otherwise, holding a folder inside the box; macOS then refuses to remove it.
+kill_tree() {
+  local p="$1" sig="${2:-TERM}" c
+  for c in $(ps -ax -o pid=,ppid= 2>/dev/null | awk -v p="$p" '$2 == p { print $1 }'); do kill_tree "$c" "$sig"; done
+  kill "-$sig" "$p" 2>/dev/null || true
+}
 cleanup() {
-  for p in ${kids[@]+"${kids[@]}"}; do kill "$p" 2>/dev/null || true; done
-  if [ -f "$box/du-blood.pid" ]; then kill "$(cat "$box/du-blood.pid")" 2>/dev/null || true; fi
-  rm -rf "$box"
+  local rc=$? p i alive
+  trap - EXIT
+  for p in ${kids[@]+"${kids[@]}"}; do kill_tree "$p"; done
+  if [ -f "$box/du-blood.pid" ]; then p="$(cat "$box/du-blood.pid" 2>/dev/null || true)"; case "$p" in ''|*[!0-9]*) ;; *) kill_tree "$p" ;; esac; fi
+  i=0
+  while [ "$i" -lt 50 ]; do
+    alive=0
+    for p in ${kids[@]+"${kids[@]}"}; do if kill -0 "$p" 2>/dev/null; then alive=1; else wait "$p" 2>/dev/null || true; fi; done
+    if [ -f "$box/du-blood.pid" ]; then p="$(cat "$box/du-blood.pid" 2>/dev/null || true)"; case "$p" in ''|*[!0-9]*) ;; *) if kill -0 "$p" 2>/dev/null; then alive=1; fi ;; esac; fi
+    [ "$alive" = 0 ] && break
+    sleep 0.1; i=$(( i + 1 ))
+  done
+  for p in ${kids[@]+"${kids[@]}"}; do kill_tree "$p" KILL; done
+  if [ -f "$box/du-blood.pid" ]; then p="$(cat "$box/du-blood.pid" 2>/dev/null || true)"; case "$p" in ''|*[!0-9]*) ;; *) kill_tree "$p" KILL ;; esac; fi
+  i=0
+  while [ "$i" -lt 10 ]; do
+    rm -rf -- "$box" 2>/dev/null && break
+    sleep 0.2; i=$(( i + 1 ))
+  done
+  if [ -e "$box" ]; then
+    echo "✖ could not remove the temporary folder $box" >&2
+    [ "$rc" = 0 ] && rc=1
+  fi
+  exit "$rc"
 }
 trap cleanup EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
@@ -159,7 +187,7 @@ for sh in "${shells[@]}"; do
   exists "$d_busy" && ok "$sh: kept the store a running compiler holds" || bad "$sh: removed the store a running compiler holds"
   exists "$d_free" && bad "$sh: kept an old store while over the limit" || ok "$sh: dropped the old store nobody holds"
   exists "$d_gone" && bad "$sh: kept the gone checkout's store" || ok "$sh: dropped the gone checkout's store"
-  kill "$busy" 2>/dev/null || true; wait "$busy" 2>/dev/null || true
+  kill_tree "$busy"; wait "$busy" 2>/dev/null || true
   load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
   exists "$d_busy" && bad "$sh: kept a store after the compiler let go of it" || ok "$sh: dropped it once no compiler holds it"
   # The same store named in the process list with a // is still that store.
@@ -169,7 +197,7 @@ for sh in "${shells[@]}"; do
   sleep 0.4
   load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
   exists "$d_two" && ok "$sh: a store named with // in the process list is still in use" || bad "$sh: a store named with // in the process list was removed"
-  kill "$busy" 2>/dev/null || true; wait "$busy" 2>/dev/null || true
+  kill_tree "$busy"; wait "$busy" 2>/dev/null || true
   # And named through a link.
   d_ln="$(store "$co" 64 900 $(( 48 * 3600 )) 0)"
   if ln -s "$db" "$box/db-link-$sh" 2>/dev/null; then
@@ -178,7 +206,7 @@ for sh in "${shells[@]}"; do
     sleep 0.4
     load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
     exists "$d_ln" && ok "$sh: a store named through a link in the process list is still in use" || bad "$sh: a store named through a link in the process list was removed"
-    kill "$busy" 2>/dev/null || true; wait "$busy" 2>/dev/null || true
+    kill_tree "$busy"; wait "$busy" 2>/dev/null || true
   fi
 done
 
@@ -220,6 +248,14 @@ for sh in "${shells[@]}"; do
   own1="$( ( cd "$co1" && env XDG_CACHE_HOME="$co1/cache/" PATH="$co1/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s" "$BLOOD_DB_DIR"' ) )"
   case "$own1" in *"//"*) bad "$sh: XDG_CACHE_HOME with a trailing slash left a // in the store path: $own1" ;; *) ok "$sh: a trailing slash in XDG_CACHE_HOME gives a clean store path" ;; esac
   exists "$d_slash" && bad "$sh: a trailing slash kept an old store" || ok "$sh: a trailing slash still trims"
+  # A cache reached with a dot segment is normalized before anything is loaded, with no dot segment or // left in
+  # the store or the package cache, and the store under the real path still trims.
+  co4="$(mk_co "five-dots-$sh")"; mkdir -p "$co4/nested"; d_dots="$(store "$co4" 73 8 $(( 48 * 3600 )) 0)"
+  rm -f "$co4/cache/cli-anything-blood/.db_gc.stamp"
+  dot_out="$( ( cd "$co4" && env XDG_CACHE_HOME="$co4/nested/../cache" PATH="$co4/bin:$PATH" BLOOD_CC=true "$sh" -c '. ./blood/env.sh && printf "%s\n%s" "$BLOOD_PKG_CACHE" "$BLOOD_DB_DIR"' ) )"
+  case "$dot_out" in *"/.."*|*"/../"*|*"//"*) bad "$sh: XDG_CACHE_HOME with .. left a dot segment: $dot_out" ;; *) ok "$sh: XDG_CACHE_HOME with .. gives a clean path" ;; esac
+  case "$dot_out" in "$co4/cache/cli-anything-blood/pkgs"*) ok "$sh: XDG_CACHE_HOME with .. resolves to the real cache" ;; *) bad "$sh: XDG_CACHE_HOME with .. gave '$dot_out'" ;; esac
+  exists "$d_dots" && bad "$sh: a cache with .. kept an old store" || ok "$sh: a cache with .. still trims its store"
   co3="$(mk_co "five-link-$sh")"; d_l="$(store "$co3" 72 8 $(( 48 * 3600 )) 0)"
   ln -s "$co3/cache" "$box/cache-link-$sh"
   rm -f "$co3/cache/cli-anything-blood/.db_gc.stamp"
@@ -496,7 +532,7 @@ for sh in "${shells[@]}"; do
   load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
   exists "$d_rel" && ok "$sh: a compiler started with a relative --db keeps its store" || bad "$sh: a relative --db in the process list did not keep the store"
   ! exists "$d_free" && ok "$sh: a cache whose path has --db still trims other old stores" || bad "$sh: a cache path containing --db blocked the trim"
-  kill "$relp" 2>/dev/null || true; wait "$relp" 2>/dev/null || true
+  kill_tree "$relp"; wait "$relp" 2>/dev/null || true
   d_abs="$(store "$co" 82 8 $(( 48 * 3600 )) 0)"
   FAKE_BLOOD_SLEEP=60 "$co/cache/cli-anything-blood/toolchain/0.0.24/blood" --db "$d_abs" build >/dev/null 2>&1 &
   absp=$!; kids+=("$absp")
@@ -509,7 +545,7 @@ for sh in "${shells[@]}"; do
   ( cd "$co" && env -i PATH="$co/bin:$PATH" LC_ALL=C BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 BLOOD_DB_GC_PROC=ps "$BASH" "$co/blood/tools/db_gc" "$(dbdir "$co")" "$own" >/dev/null 2>&1 )
   exists "$d_abs" && ok "$sh: the ps reader keeps the store of a running compiler named with --db" || bad "$sh: the ps reader removed the store of a running compiler"
   ! exists "$d_ps" && ok "$sh: the ps reader drops an old store nobody holds" || bad "$sh: the ps reader kept an old store nobody holds"
-  kill "$absp" 2>/dev/null || true; wait "$absp" 2>/dev/null || true
+  kill_tree "$absp"; wait "$absp" 2>/dev/null || true
   # A compiler that starts while the trim weighs the stores is seen right before the removal.
   d_late="$(store "$co" 83 8 $(( 48 * 3600 )) 0)"
   cat > "$co/bin/du" <<EOF
@@ -521,7 +557,7 @@ EOF
   rm -f "$box/du-started" "$box/du-blood.pid"
   load "$co" "$sh" BLOOD_DB_TTL_H=1 BLOOD_DB_MAX_GB=1 >/dev/null
   exists "$d_late" && ok "$sh: a compiler that starts during the trim keeps its store" || bad "$sh: removed the store of a compiler that started during the trim"
-  if [ -f "$box/du-blood.pid" ]; then kill "$(cat "$box/du-blood.pid")" 2>/dev/null || true; fi
+  if [ -f "$box/du-blood.pid" ]; then kill_tree "$(cat "$box/du-blood.pid")"; fi
   rm -f "$co/bin/du"
 done
 
