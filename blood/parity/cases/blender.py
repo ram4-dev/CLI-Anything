@@ -771,6 +771,12 @@ def _bl_log_check(kind, py, bl):
         meta_ok = meta_ok and bf.get("<WORK>/log-antes-meta.txt") == "AUSENTE\n" and target_key not in bf
     session_dirs = sorted({k[:-len("/session.json")] for k in bf if k.startswith("<WORK>/root/blender/live/") and k.endswith("/session.json")})
     if len(session_dirs) != 1: return False
+    def start_markers_once(text):
+        found = re.findall(r'(?m)^\s*"?(process_start|process_start_pid)"?\s*:', text)
+        return found.count("process_start") == 1 and found.count("process_start_pid") == 1
+    # Blood writes both markers in stdout of the JSON stop and in session.json: each must be there once.
+    markers_ok = (start_markers_once("".join(out for _, _, out, _ in blg)) and
+        start_markers_once(bf.get(f"{session_dirs[0]}/session.json", "")))
     log_key = f"{session_dirs[0]}/poller.log"
     log_keys_b = sorted(k for k in bf if k.endswith("/poller.log"))
     log_keys_p = sorted(k for k in pf if k.endswith("/poller.log"))
@@ -781,7 +787,7 @@ def _bl_log_check(kind, py, bl):
     known = book | {target_key} | set(log_keys_b) | (doc_keys & (set(pf) | set(bf)))
     mark_ok = not any(BL_LOG_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book and k not in log_keys_b)
     rest_ok = all(strip(pf.get(f, "")) == strip(bf.get(f, "")) for f in (set(pf) | set(bf)) - known)
-    return logs_ok and meta_ok and log_ok and form_ok and mark_ok and rest_ok
+    return logs_ok and meta_ok and markers_ok and log_ok and form_ok and mark_ok and rest_ok
 
 for _kind, _title in (("direct", "poller log direct link"),
                       ("chain", "poller log chained link"),
