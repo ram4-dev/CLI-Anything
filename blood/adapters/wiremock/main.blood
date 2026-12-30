@@ -227,9 +227,17 @@ fn quote_segment(s: str) -> str {
     out
 }
 
+/// One path segment, escaped whole. Dot-only segments are double-encoded so URL dot-segment removal
+/// cannot turn them into a different endpoint.
+fn path_segment(s: str) -> str {
+    let q = quote_segment(s)
+    if q == "." || q == ".." { return q.replace(".", "%252E") }
+    q
+}
+
 fn stub_get(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let stub_id = inv.text("stub_id")
-    let data = send_json(c, "GET", "/mappings/$stub_id", .Null, .Null)?
+    let data = send_json(c, "GET", "/mappings/${path_segment(stub_id.clone())}", .Null, .Null)?
     if js { return json_out(data) }
     let id = short_id(kit.get(data, "id", kit.text(stub_id.clone()))?)?
     let req = kit.get(data, "request", kit.dict([]))?
@@ -362,7 +370,7 @@ fn scenario_set(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
     let name = inv.text("name")
     let state = inv.text("state")
     let body = kit.dict([("state", kit.text(state.clone()))])
-    send_no_json(c, "PUT", "/scenarios/${quote_segment(name.clone())}/state", .Null, body)?
+    send_no_json(c, "PUT", "/scenarios/${path_segment(name.clone())}/state", .Null, body)?
     if js { return json_out(kit.dict([("status", kit.text("ok"))])) }
     kit.Outcome.Done { raw: "✓ Scenario '$name' set to state '$state'\n" }
 }
@@ -570,7 +578,7 @@ fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { htt
         "stub get" => stub_get(c, inv, js)?,
         "stub create" => stub_create(c, inv, js)?,
         "stub quick" => stub_quick(c, inv, js)?,
-        "stub delete" => { let id = inv.text("stub_id"); send_no_json(c, "DELETE", "/mappings/$id", .Null, .Null)?; ok_status(js, "Deleted stub $id") },
+        "stub delete" => { let id = inv.text("stub_id"); send_no_json(c, "DELETE", "/mappings/${path_segment(id.clone())}", .Null, .Null)?; ok_status(js, "Deleted stub $id") },
         "stub reset" => { send_no_json(c, "POST", "/mappings/reset", .Null, .Null)?; ok_status(js, "Stubs reset to default mappings") },
         "stub save" => { send_no_json(c, "POST", "/mappings/save", .Null, .Null)?; ok_status(js, "Mappings saved to disk") },
         "stub import" => stub_import(c, inv, js)?,

@@ -15,6 +15,7 @@ def seed_stub(body_json):
     return sh(f"curl -s -X POST http://127.0.0.1:{PORT}/__admin/mappings -H 'Content-Type: application/json' -d {body_json!r} > /dev/null")
 SEED = seed_stub('{"request":{"method":"GET","url":"/hola"},"response":{"status":200,"body":"hi \u00f1"},"name":"saludo","metadata":{"k":1}}')
 HITS = sh(f'curl -s http://127.0.0.1:{PORT}/__hits > hits.txt')
+def HIT(n): return sh(f'curl -s http://127.0.0.1:{PORT}/__hits > hits-{n}.txt')
 
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-wiremock"
 CTRL = r"""import json, os, signal, subprocess, sys, time, urllib.request
@@ -343,6 +344,33 @@ CASES += [
 ]
 
 
+CASES += [
+    ("ids in paths", [
+        ("call", lambda: seed_rich(stubs=[
+            {"id": "a/b", "name": "slash", "request": {"method": "GET", "url": "/a"}, "response": {"status": 200}},
+            {"id": "a?b=c", "name": "query", "request": {"method": "GET", "url": "/b"}, "response": {"status": 200}},
+            {"id": "a#b", "name": "hash", "request": {"method": "GET", "url": "/c"}, "response": {"status": 200}},
+            {"id": "a%b", "name": "percent", "request": {"method": "GET", "url": "/d"}, "response": {"status": 200}},
+            {"id": "a.b", "name": "dot", "request": {"method": "GET", "url": "/e"}, "response": {"status": 200}},
+            {"id": "../mappings", "name": "dotslash", "request": {"method": "GET", "url": "/f"}, "response": {"status": 200}},
+            {"id": "%2e%2e/mappings", "name": "encoded", "request": {"method": "GET", "url": "/g"}, "response": {"status": 200}},
+            {"id": ".", "name": "dotonly", "request": {"method": "GET", "url": "/h"}, "response": {"status": 200}},
+            {"id": "..", "name": "dotdot", "request": {"method": "GET", "url": "/i"}, "response": {"status": 200}},
+        ])),
+        H + ["stub", "get", "a/b"], HIT(1),
+        H + ["stub", "get", "a?b=c"], HIT(2),
+        H + ["stub", "get", "a#b"], HIT(3),
+        H + ["stub", "get", "a%b"], HIT(4),
+        H + ["stub", "get", "a.b"], HIT(5),
+        H + ["stub", "delete", "../mappings"], HIT(6),
+        H + ["stub", "delete", "%2e%2e/mappings"], HIT(7),
+        H + ["stub", "delete", "."], HIT(8),
+        H + ["stub", "delete", ".."], HIT(9),
+        H + ["scenario", "set", "a/b ñ?&#", "Started"], HIT(10),
+        H + ["scenario", "set", "..", "Started"], HIT(11),
+    ]),
+]
+
 RICH_STUBS = [
     {"id": "", "name": "", "request": {}, "response": {}},
     {"id": "22222222", "name": "[bold]negrita[/] [red]rojo[/red] [#ff8800]naranja[/] [on blue]azul[/] [bold red on blue]x[/]", "request": {"method": "GET", "url": "/m"}, "response": {"status": 200}},
@@ -490,7 +518,27 @@ CASES += [
     ]),
 ]
 
+def ids_in_paths(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    expected = [
+        "/__admin/mappings/a%2Fb", "/__admin/mappings/a%3Fb%3Dc", "/__admin/mappings/a%23b",
+        "/__admin/mappings/a%25b", "/__admin/mappings/a.b", "/__admin/mappings/..%2Fmappings",
+        "/__admin/mappings/%252e%252e%2Fmappings", "/__admin/mappings/%252E",
+        "/__admin/mappings/%252E%252E", "/__admin/scenarios/a%2Fb%20%C3%B1%3F%26%23/state",
+        "/__admin/scenarios/%252E%252E/state",
+    ]
+    if len(pl) != len(bl) or [e[1] for e in bl] != [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1]: return False
+    def raw_paths(files, name):
+        for k, v in files.items():
+            if k.endswith("/" + name):
+                return [h["raw_path"] for h in json.loads(v)["hits"]]
+        return None
+    if raw_paths(bf, "hits-11.txt") != expected: return False
+    if raw_paths(pf, "hits-11.txt") == expected: return False
+    return len(pf) == len(bf)
+
 ACCEPTED = {
+    "ids in paths": ("ids are escaped as one path segment", ids_in_paths),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-wiremock", [
         "record snapshot", "record start", "record status", "record stop", "request count", "request find",
         "request list", "request reset", "request unmatched", "reset", "scenario list", "scenario reset",

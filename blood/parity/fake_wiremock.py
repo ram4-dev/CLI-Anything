@@ -64,7 +64,7 @@ class H(http.server.BaseHTTPRequestHandler):
         body, raw = self.read_json()
         if p == "/__admin/reset":
             H.st = fresh(); return self.out(200, {})
-        hit = {"method": self.command, "path": p, "query": u.query, "json": isinstance(body, (dict, list))}
+        hit = {"method": self.command, "path": p, "raw_path": u.path, "query": u.query, "json": isinstance(body, (dict, list))}
         if auth is not None: hit["auth"] = True
         H.st["hits"].append(hit)
         st = H.st
