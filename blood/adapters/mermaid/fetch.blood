@@ -1,0 +1,63 @@
+/// Renderer requests that stop when Ctrl-C arrives, as urllib's blocking read does with Click's handler.
+namespace mermaid
+
+pub enum Fetch {
+    Reply(net.Reply),
+    Refused(net.Error),
+    Interrupted,
+}
+
+fn plain_get(url: str) -> Fetch needs { http.Client, std.sys.Clock } {
+    let request = net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }
+    match try net.send(request) {
+        .Ok(reply) => Fetch.Reply(reply),
+        .Err(err) => Fetch.Refused(err),
+    }
+}
+
+fn fetch_async(url: str, ch: std.sync.Channel<Fetch>) needs { http.Client, std.sys.Clock } {
+    let request = net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }
+    let got = match try net.send(request) {
+        .Ok(reply) => Fetch.Reply(reply),
+        .Err(err) => Fetch.Refused(err),
+    };
+    match ch.send(move got) {
+        .Ok(_) => (),
+        .Err(e) => match move e { .Full { .. } | .Closed { .. } => () },
+    }
+}
+
+/// `urlopen` with Click's Ctrl-C: a SIGINT ignored at startup stays ignored; otherwise the request is cancelled and
+/// reported as `Interrupted`. The watcher opens here, on the calling thread, before any worker thread exists, so the
+/// worker inherits its blocked mask and the signal reaches the signalfd.
+pub fn fetch_get(url: str) -> Fetch needs { http.Client, std.tasks.Tasks, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } {
+    let previous = std.sys.ProcSys.signal(2i32, std.sys.SIG_IGN);
+    if previous == std.sys.SIG_IGN { return plain_get(url) }
+    let _ = std.sys.ProcSys.signal(2i32, previous);
+    let watch = std.sys.Signals.open([.Int]) catch { _ => return plain_get(url) };
+    let ch: std.sync.Channel<Fetch> = std.sync.Channel.new<Fetch>(1u64);
+    let outcome = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token();
+        let worker = fork { fetch_async(url, ch) };
+        let got: Option<Fetch> = Option.None;
+        let aborted = false;
+        while got is .None && !aborted {
+            let failed = false;
+            match ch.recv_timeout(20_000_000u64) {
+                .Ok(v) => { got = Option.Some(v) },
+                .Err(e) => match e { .Timeout => (), .Closed => { failed = true } },
+            }
+            if got is .None && !aborted {
+                let sig: Option<std.sys.Signal> = std.sys.Signals.try_recv(watch) catch { _ => Option.None };
+                if sig is .Some(.Int) { aborted = true }
+            }
+            if failed && got is .None { aborted = true }
+        }
+        if aborted { tok.cancel() }
+        let _ = std.tasks.Task.join_ok<()>(move worker);
+        if aborted { Fetch.Interrupted } else { got ?? Fetch.Interrupted }
+    };
+    ch.close_drain(|move _: Fetch| {});
+    std.sys.Signals.close(move watch) catch { _ => () };
+    outcome
+}

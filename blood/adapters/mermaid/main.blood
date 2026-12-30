@@ -227,7 +227,7 @@ fn urllib_reason(detail: str) -> str {
     detail.clone()
 }
 
-fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client, Zlib } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client, Zlib } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "project new" => {
             let sample = inv.text("sample")
@@ -294,10 +294,15 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)
             let url = render_url(base, serialized, fmt.clone())?
             urlopen_check(url)?
-            let reply = net.send(net.Request { method: "GET".clone(), url: url.clone(), headers: [("User-Agent", "Mozilla/5.0")], timeout_ms: 60_000 }) catch {
-                net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${urllib_reason(detail)}>" },
-                net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
-                net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: detail },
+            let fetched = fetch_get(url.clone())
+            let reply = match fetched {
+                .Reply(reply) => reply,
+                .Refused(err) => match err {
+                    net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${urllib_reason(detail)}>" },
+                    net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
+                    net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: detail },
+                },
+                .Interrupted => fail kit.Exit { code: 1, err: "\nAborted!\n" },
             }
             if reply.status >= 400u16 {
                 fail kit.Fail { kind: "urllib.error.HTTPError", message: "HTTP Error ${reply.status}: ${net.status_phrase(reply.status)}" }
@@ -343,7 +348,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
 fn naming() -> kit.Naming { kit.Naming { json_flag: "json_mode", traceback: true } }
 
 /// The root callback opens `--project`, the command runs, then `--dry-run`-less runs save a modified project.
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client, Zlib } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client, Zlib } {
     let given = inv.root.at("project_path").as_text()
     let dry_run = inv.root.at("dry_run").truthy()
     let s = Session { state: .None, path: .None, modified: false, undo: [], redo: [] }
@@ -367,13 +372,17 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     if !dry_run && !given.is_empty() && s.is_open() && s.modified {
         try { s.save_project(.None)? } catch { kit.Fail { kind, message } => { unsaved = .Some(kit.Fail { kind: kind.clone(), message: message.clone() }) } }
     }
-    let failure: Option<kit.Fail> = if unsaved is .Some(e) { unsaved } else { wrong }
-    if failure is .Some(e) { return .Err(e) }
+    // Python prints the command's output before Click's close callback tries to auto-save and fails.
+    if unsaved is .Some(e) {
+        let (_, err) = kit.error_lines(naming(), e, js)
+        return .Ok(kit.Outcome.Done { out: said, err: err, code: 1 })
+    }
+    if wrong is .Some(e) { return .Err(e) }
     .Ok(kit.Outcome.Done { out: said })
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Zlib, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, Zlib, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

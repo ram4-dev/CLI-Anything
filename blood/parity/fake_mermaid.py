@@ -4,20 +4,33 @@ code length and a body; /live/<mode> is not fetched by either (share only builds
 
   fake_mermaid.py PORT
 """
-import base64, http.server, json, sys, urllib.parse, zlib
+import base64, http.server, json, sys, time, urllib.parse, zlib
+active = 0
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, code, body=b"", kind="text/plain"):
         b = body if isinstance(body, bytes) else body.encode(); self.send_response(code)
-        self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(b))); self.end_headers()
+        try: self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError): pass
     def decode(self, token):
         if not token.startswith("pako:"): return None
         s = token[5:]
         raw = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
         return json.loads(zlib.decompress(raw))
     def do_GET(self):
+        global active
         u = urllib.parse.urlsplit(self.path); p = u.path
         if p == "/": return self.send(200, b"mermaid fake")
+        if p == "/busy": return self.send(200, b"1" if active else b"0")
+        if p.startswith("/slow"):
+            head = p.split("/")[1]
+            try: ms = int(head[4:])
+            except ValueError: return self.send(400, b"bad delay")
+            active += 1
+            try: time.sleep(ms / 1000)
+            finally: active -= 1
+            p = p[len(head) + 1:]
         if p.startswith("/svg/"):
             state = self.decode(p[5:])
             if state is None: return self.send(400, b"bad payload")

@@ -1,11 +1,59 @@
 """Mermaid Live Editor harness against the stand-in renderer `parity/fake_mermaid.py`."""
 from _server import start
-import json
+from tmpdir import mkdtemp
+import atexit, json, pathlib, shutil, sys
 PORT = start("fake_mermaid.py")
 URL = f"http://127.0.0.1:{PORT}"
 RENDER = URL
 LIVE = f"{URL}/live"
 ENV = {"MERMAID_RENDERER_URL": RENDER, "MERMAID_LIVE_URL": LIVE}
+
+BIN = pathlib.Path(mkdtemp("fake-mermaid-"))
+atexit.register(shutil.rmtree, BIN)
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-mermaid"
+RUN = BIN / "run-mermaid"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-mermaid'; from cli_anything.mermaid.mermaid_cli import main; main()" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+CTRL_SRC = r"""import os, signal, subprocess, sys, time, urllib.request
+from pathlib import Path
+def default_sigint(): signal.signal(signal.SIGINT, signal.SIG_DFL)
+def ignore_sigint(): signal.signal(signal.SIGINT, signal.SIG_IGN)
+mode, outname = sys.argv[1], sys.argv[2]
+proc = subprocess.Popen([__RUN__, "--project", "d.json", "export", "render", "o.svg"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=ignore_sigint if mode == "ignore" else default_sigint)
+deadline = time.time() + 5
+busy = False
+while time.time() < deadline:
+    try:
+        if urllib.request.urlopen(__BASE__ + "/busy", timeout=0.2).read() == b"1":
+            busy = True
+            break
+    except Exception: pass
+    time.sleep(0.02)
+time.sleep(0.05)
+if busy:
+    os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=8)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    err += b"<TIMEOUT>"
+fin = time.time() + 5
+while time.time() < fin:
+    try:
+        if urllib.request.urlopen(__BASE__ + "/busy", timeout=0.2).read() == b"0":
+            break
+    except Exception: pass
+    time.sleep(0.05)
+Path(outname).write_text(f"busy={busy}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+"""
+CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(URL))
 
 both = lambda *a: [list(a), ["--json", *a]]
 pr = lambda proj, *a: [["--project", proj, *a], ["--json", "--project", proj, *a]]
@@ -73,6 +121,17 @@ CASES = [
         + pr("d.json", "session", "undo") + pr("d.json", "session", "redo") + pr("d.json", "diagram", "show") + pr("d.json", "session", "redo")
         + pr("d.json", "session", "redo") + pr("d.json", "session", "status") + pr("d.json", "diagram", "set", "--text", "tres")
         + pr("d.json", "session", "redo") + pr("d.json", "session", "status")),
+    ("read-only files and same-file output", [["project", "new", "-o", "d.json"], ["--project", "d.json", "diagram", "set", "--text", "x"],
+        ("write", "ro.svg", "viejo"), ("sh", "chmod 444 ro.svg; ln -s d.json link.json"),
+        ["--project", "d.json", "export", "render", "ro.svg", "--overwrite"], ["--json", "--project", "d.json", "export", "render", "ro.svg", "-f", "png", "--overwrite"],
+        ["--project", "d.json", "export", "render", "link.json"], ["--json", "--project", "d.json", "export", "render", "link.json"],
+        ("sh", "cp d.json ro.json; chmod 444 ro.json"),
+        ["--project", "ro.json", "project", "save"], ["--json", "--project", "ro.json", "project", "save"],
+        ["--project", "ro.json", "diagram", "set", "--text", "y"], ["--json", "--project", "ro.json", "diagram", "set", "--text", "z"],
+        ["project", "new", "-o", "d.json"], ["--json", "project", "new", "-o", "link.json"]]),
+    ("ctrl-c aborts a render", [("env", {"MERMAID_RENDERER_URL": f"{URL}/slow1200"}), ["project", "new", "-o", "d.json"],
+        ("write", "ctrl.py", CTRL), ("sh", f'"{sys.executable}" ctrl.py abort abort.txt'),
+        ("sh", f'"{sys.executable}" ctrl.py ignore ignore.txt')]),
     ("interactive mode", [[], ["--json"], ["repl"]]),
 ]
 
