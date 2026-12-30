@@ -275,6 +275,35 @@ fn scheme_of_url(url: str) -> str {
     "".clone()
 }
 
+/// A net failure after the request is already on the wire must not be reported as a failed connection:
+/// the action may have reached the game. Keep Python's exception name where net gives enough detail.
+fn send_error(e: net.Error) -> kit.Fail {
+    match e {
+        .Timeout => kit.Fail { kind: "TimeoutError", message: "timed out" },
+        .Connect { .. } => kit.runtime_error(CONNECT_MESSAGE),
+        .Other { detail } => {
+            if detail == "connection closed before the response ended" {
+                return kit.Fail { kind: "http.client.RemoteDisconnected", message: "Remote end closed connection without response" }
+            }
+            if detail == "malformed response: unexpected EOF before response body completed" {
+                return kit.Fail { kind: "http.client.IncompleteRead", message: "unexpected EOF before response body completed" }
+            }
+            if detail.starts_with("malformed response: ") {
+                let rest = detail[20..detail.len()].clone()
+                return kit.Fail { kind: "http.client.BadStatusLine", message: rest }
+            }
+            if detail.starts_with("invalid URL") { return kit.runtime_error(CONNECT_MESSAGE) }
+            if detail.starts_with("connection lost: ") {
+                let rest = detail[17..detail.len()].clone()
+                if rest == "Connection reset by peer" { return kit.Fail { kind: "ConnectionResetError", message: "[Errno 104] Connection reset by peer" } }
+                if rest == "Broken pipe" { return kit.Fail { kind: "BrokenPipeError", message: "[Errno 32] Broken pipe" } }
+                return kit.Fail { kind: "ConnectionError", message: "connection lost after the request was sent: $rest" }
+            }
+            kit.runtime_error("game bridge request failed: $detail")
+        },
+    }
+}
+
 fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     check_timeout(timeout)?
     let headers: Vec<(str, str)> = if method == "POST" { [("Content-Type", "application/json")] } else { [] }
@@ -283,11 +312,7 @@ fn send_hop(method: str, target: Target, body: Option<kit.Value>, timeout: f64) 
     let sent_reply = send_interruptible(req)
     match sent_reply {
         .Aborted => fail abort_fail(),
-        .Failed { error } => match error {
-            net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
-            net.Error.Connect { .. } => fail kit.runtime_error(CONNECT_MESSAGE),
-            net.Error.Other { .. } => fail kit.runtime_error(CONNECT_MESSAGE),
-        },
+        .Failed { error } => fail send_error(error),
         .Reply { reply } => reply,
     }
 }

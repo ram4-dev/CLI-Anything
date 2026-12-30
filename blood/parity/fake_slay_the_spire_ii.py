@@ -6,9 +6,10 @@ Every request path ends with /api/v1/singleplayer; the prefix before it picks th
   /bytes/<name>   200 with odd bodies (non-JSON, non-object, invalid UTF-8, numbers...)
   /http/<code>    that HTTP status with a sample body (3xx redirect to the sample state)
   /delay<ms>[/<marker path>]  touches the marker path (if given) when the request arrives, then waits
+  /cut/<kind>     reads the request, then answers badly: eof (closes), reset (RST), nonhttp, trunc, info (101)
 The /__reset and /__hits control endpoints are never counted as hits.
 """
-import http.server, json, os, sys, threading, time, urllib.parse
+import http.server, json, os, socket, struct, sys, threading, time, urllib.parse
 
 STATES = {
     "combat": {"state_type": "monster", "message": "Tu turno \u00f1", "run": {"act": 1, "floor": 3, "ascension": 7, "character": "IRONCLAD"},
@@ -165,6 +166,28 @@ class H(http.server.BaseHTTPRequestHandler):
                 if self.command == "GET": return self.out(200, state_bytes("combat"))
                 return self.echo(raw, path, query)
             except (BrokenPipeError, ConnectionResetError): return
+        if prefix.startswith("/cut/"):
+            kind = prefix[len("/cut/"):]
+            self.close_connection = True
+            try:
+                if kind == "eof":
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.connection.close()
+                elif kind == "reset":
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
+                elif kind == "nonhttp":
+                    self.connection.sendall(b"not http at all\r\n\r\n")
+                    self.connection.close()
+                elif kind == "trunc":
+                    self.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"a\":")
+                    self.connection.close()
+                elif kind == "info":
+                    self.connection.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n")
+                    self.connection.close()
+            except OSError:
+                pass
+            return
         if prefix.startswith("/bytes/"):
             name = prefix[len("/bytes/"):]
             body = BODIES.get(name, b"{}")

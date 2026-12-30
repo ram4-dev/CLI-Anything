@@ -201,6 +201,23 @@ CASES = [
         ("write", "hits.py", HITS),
         ("sh", f'"{sys.executable}" hits.py'),
     ]),
+    ("post-send connection cut", [
+        ("call", reset),
+        at("/cut/eof", "raw-state"), at("/cut/eof", "end-turn"),
+        at("/cut/reset", "raw-state"), at("/cut/reset", "end-turn"),
+        ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
+    ]),
+    ("post-send bad status and truncated", [
+        ("call", reset),
+        at("/cut/nonhttp", "raw-state"), at("/cut/nonhttp", "end-turn"),
+        at("/cut/trunc", "raw-state"), at("/cut/trunc", "end-turn"),
+        ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
+    ]),
+    ("post-send 1xx", [
+        ("call", reset),
+        at("/cut/info", "raw-state"), at("/cut/info", "end-turn"),
+        ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
+    ]),
     ("empty url makes no request", [
         ("call", reset), ["--base-url", "", "raw-state"], ["--base-url", "", "state"],
         ["--base-url", "", "play-card", "1"], ("write", "hits.py", HITS),
@@ -249,6 +266,20 @@ def refused_check(python, blood):
     if pf != bf or not any('"count": 0' in str(v) for v in pf.values()): return False
     return only_program_name(python, blood)
 
+def post_send_bad_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or not any('"count": 4' in str(v) for v in pf.values()): return False
+    if len(pl) != 4 or len(bl) != 4: return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if "Cannot connect" in be: return False
+        if "http.client.BadStatusLine: not http at all" in pe:
+            if be != "CRASH http.client.BadStatusLine: bad reply at byte 0\n": return False
+        elif "http.client.IncompleteRead: IncompleteRead(" in pe:
+            if be != "CRASH http.client.IncompleteRead: unexpected EOF before response body completed\n": return False
+        elif pe != be: return False
+    return True
+
 def describe_check(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 1 or len(bl) != 1 or pf != bf: return False
@@ -268,6 +299,7 @@ ACCEPTED = {
     "--describe": ("--describe does not exist in Python; Blood prints its own description as JSON", describe_check),
     "interactive mode not ported": ("Python opens its REPL; Blood refuses", interactive_not_ported("cli-anything-slay_the_spire_ii")),
     "refused before request": ("the oversized-integer usage error names the Blood binary cli-anything-slay_the_spire_ii", refused_check),
+    "post-send bad status and truncated": ("net does not keep the bad status line or the partial body length; Blood names Python's exception with its own neutral message", post_send_bad_check),
 }
 
 IO = {
