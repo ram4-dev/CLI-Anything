@@ -71,6 +71,12 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out(200, ans)
         if resp == "big":
             return self.out(200, {"data": "ñ" * 500000})
+        if resp == "big_two_step":
+            size = int(MODE.get("size", "60000000"))
+            if self.command == "GET" and p == "/control/filtering/status":
+                return self.out(200, b'{"enabled":true,"interval":12,"filters":[],"pad":"' + b"x" * size + b'"}')
+            if self.command == "GET" and p == "/control/querylog_config":
+                return self.out(200, b'{"enabled":true,"interval":24,"pad":"' + b"x" * size + b'"}')
         if resp == "delay_body":
             part1 = b'{"version": "v0.107.0", "pad": "'
             part2 = b'x' * 100 + b'"}'

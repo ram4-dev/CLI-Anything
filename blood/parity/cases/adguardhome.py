@@ -309,6 +309,92 @@ CASES.append(("ctrl-c with stdout blocked on a full pipe", [RESET, mode(respond=
     ("write", "fullpipe.py", fullpipe),
     ("sh", shlex.quote(sys.executable) + " fullpipe.py")]))
 
+BIG_CTRL_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.parse, urllib.request
+from pathlib import Path
+RUN = __RUN__
+U = __U__
+SIZE = __SIZE__
+def ctl(path, **q):
+    url = U + path + ("?" + urllib.parse.urlencode(q) if q else "")
+    return urllib.request.urlopen(url, timeout=2).read()
+def hits():
+    return json.loads(ctl("/_hits"))
+def reset():
+    ctl("/_reset"); ctl("/_mode", respond="big_two_step", size=str(SIZE))
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def start(args):
+    p = subprocess.Popen([RUN, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+    deadline = time.time() + 10
+    seen = False
+    while time.time() < deadline:
+        if hits(): seen = True; break
+        time.sleep(0.001)
+    return p, seen
+def run_once(args, cut):
+    reset()
+    p, seen = start(args)
+    if not seen:
+        p.kill(); p.communicate(); return {"error": "no hit"}
+    t0 = time.time()
+    if cut is not None:
+        time.sleep(cut)
+        if p.poll() is not None:
+            p.communicate(); return None
+        os.killpg(p.pid, signal.SIGINT)
+    out, err = p.communicate(timeout=15)
+    dt = time.time() - t0
+    return {"rc": p.returncode, "out_empty": len(out) == 0, "aborted": b"Aborted!" in err, "posts": [h["method"] for h in hits() if h["method"] == "POST"], "dt": dt}
+def baseline(args, two):
+    reset()
+    p, seen = start(args)
+    if not seen:
+        p.kill(); p.communicate(); return {"error": "no hit"}
+    t0 = time.time()
+    post_at = None
+    if two:
+        while p.poll() is None:
+            if post_at is None and any(h["method"] == "POST" for h in hits()):
+                post_at = time.time() - t0
+            time.sleep(0.001)
+        out, err = p.communicate()
+    else:
+        out, err = p.communicate()
+    dt = time.time() - t0
+    return {"rc": p.returncode, "out_empty": len(out) == 0, "aborted": b"Aborted!" in err, "posts": [h["method"] for h in hits() if h["method"] == "POST"], "dt": dt, "post_at": post_at}
+name = sys.argv[1]
+args = json.loads(sys.argv[2])
+two = sys.argv[3] == "two"
+result = []
+base = baseline(args, two)
+if base.get("error") or base["rc"] != 0 or (two and base.get("post_at") is None):
+    result.append(f"{name} baseline failed: {base!r}")
+else:
+    scale = base["post_at"] if two else base["dt"]
+    valid = 0
+    for frac in [0.15, 0.3, 0.45, 0.6, 0.75]:
+        r = run_once(args, scale * frac)
+        if r is None: continue
+        valid += 1
+        bad = []
+        if r.get("error"): bad.append("error=" + r["error"])
+        if r.get("rc") != 1: bad.append(f"rc={r.get('rc')}")
+        if not r.get("aborted"): bad.append("no Aborted!")
+        if two and r.get("posts"): bad.append("POST after abort")
+        if two and not r.get("out_empty"): bad.append("printed output after abort")
+        if bad:
+            result.append(f"{name} cut={frac:.2f} scale={scale:.3f}: " + ", ".join(bad))
+    if valid == 0:
+        result.append(f"{name}: no cut while the process was alive")
+Path(sys.argv[4]).write_text("\n".join(result) + ("\n" if result else "ok\n"))
+"""
+big_ctrl = BIG_CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__U__", repr(U)).replace("__SIZE__", "60000000")
+CASES.append(("ctrl-c during large two-step and output responses", [RESET,
+    ("write", "big-ctrl.py", big_ctrl),
+    ("sh", shlex.quote(sys.executable) + " big-ctrl.py 'filter toggle off' " + shlex.quote(json.dumps(H + ["filter", "toggle", "off"])) + " two big-toggle.txt"),
+    ("sh", shlex.quote(sys.executable) + " big-ctrl.py 'log config --disabled' " + shlex.quote(json.dumps(H + ["log", "config", "--disabled"])) + " two big-log.txt"),
+    ("sh", shlex.quote(sys.executable) + " big-ctrl.py 'filter list' " + shlex.quote(json.dumps(H + ["filter", "list"])) + " one big-list.txt")]))
+
 # New config files are created 0600.
 def config_mode(python, blood):
     (pl, pf), (bl, bf) = python, blood

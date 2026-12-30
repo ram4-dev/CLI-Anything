@@ -15,10 +15,13 @@
 
 ## Signals
 
-Ctrl-C while a request waits for headers or a slow body cancels it at once and prints `\nAborted!\n` on stderr, exit 1,
-like Click in Python (plain and `--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and
-exits 1 (stdout is written in chunks when poll says it is writable, watching SIGINT). When SIGINT was already ignored when
-the process started, it is not watched and the request runs to its answer.
+One SIGINT watcher is opened at the start of the run, after checking the inherited disposition with `sigaction` without
+changing it, and stays open through every request and while stdout is written. Ctrl-C while a request waits for headers or
+a slow body cancels it at once; Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while
+printing aborts before any further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in
+Python (plain and `--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1
+(stdout is written in chunks when poll says it is writable). When SIGINT was already ignored when the process started, it
+is not watched and the request runs to its answer.
 
 `--json` errors from `main` are Python's: `{"error": "..."}` on stdout with exit 1 (no `type` key), or the bare message on stderr without `--json`. Like Python, `main` decides JSON by looking for the exact argument `--json` anywhere in `argv`, even when Click took it as an option's value.
 
