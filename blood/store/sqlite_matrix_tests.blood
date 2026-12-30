@@ -97,8 +97,9 @@ except sqlite3.OperationalError as e:
 "#
 }
 
-/// A CPython writer that holds a write transaction until the test writes `release`: it signals
-/// `locked` after its UPDATE and writes `0` (or `1 <error>`) to `done` after committing.
+/// A CPython writer that holds a write transaction until the test writes `release` (with a
+/// deadline so it ends alone if the test fails first): it signals `locked` after its UPDATE and
+/// writes `0` (or `1 <error>`) to `done` after committing.
 fn py_hold_writer_script() -> str {
     r#"
 import os, sqlite3, sys, time
@@ -112,11 +113,17 @@ try:
     c.execute("BEGIN IMMEDIATE")
     c.execute("UPDATE c SET v = v + 1 WHERE id = 1")
     put(locked, "1")
-    while not os.path.exists(release):
+    deadline = time.time() + 30
+    while not os.path.exists(release) and time.time() < deadline:
         time.sleep(0.005)
-    c.execute("COMMIT")
+    if os.path.exists(release):
+        c.execute("COMMIT")
+        code = "0"
+    else:
+        c.execute("ROLLBACK")
+        code = "1 release timeout"
     c.close()
-    put(done, "0")
+    put(done, code)
 except Exception as e:
     put(done, "1 %s" % e)
 "#
