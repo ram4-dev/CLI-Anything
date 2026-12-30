@@ -33,6 +33,7 @@ fn bad_json_env(inv: kit.Invocation) -> Option<str> needs { std.sys.Env } {
     let raw = env_text("WIREMOCK_JSON") ?? return .None
     if raw.is_empty() { return .None }
     let low = kit.lower(kit.strip(raw.clone()))
+    if low.is_empty() { return .None }
     if low == "1" || low == "true" || low == "t" || low == "yes" || low == "y" || low == "on" { return .None }
     if low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return .None }
     .Some(raw)

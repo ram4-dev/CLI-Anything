@@ -264,6 +264,7 @@ CASES = [
         ["--host", "", "--port", str(PORT), "status"],
         ("env", {"WIREMOCK_HOST": "127.0.0.1", "WIREMOCK_PORT": "abc"}), ["stub", "list"],
         ("env", {"WIREMOCK_HOST": "127.0.0.1", "WIREMOCK_PORT": str(PORT), "WIREMOCK_JSON": "1"}), ["status"],
+        ("env", {"WIREMOCK_HOST": "127.0.0.1", "WIREMOCK_PORT": str(PORT), "WIREMOCK_JSON": " "}), ["status"],
         ("env", {"WIREMOCK_HOST": "127.0.0.1", "WIREMOCK_PORT": str(PORT), "WIREMOCK_JSON": "maybe"}), ["status"],
     ]),
     ("nonsense and down", [RESET,
