@@ -244,25 +244,33 @@ CTRL_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.request
 from pathlib import Path
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_IGN if __MODE__ == "ignored" else signal.SIG_DFL)
+def hits():
+    return len(json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()))
 mode = sys.argv[2]
 outname = sys.argv[1]
 args = __ARGS__
 U = __U__
-try: urllib.request.urlopen(U + "/_reset", timeout=1).read()
-except Exception: pass
+try: base = hits()
+except Exception: base = 0
 proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 10
 seen = False
 while time.time() < deadline:
     try:
-        if json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()):
+        if hits() > base:
             seen = True; break
     except Exception: pass
     time.sleep(0.02)
 time.sleep(0.2)
+alive = proc.poll() is None
+sent = False
 t0 = time.time()
-if seen:
-    os.killpg(proc.pid, signal.SIGINT)
+if seen and alive:
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+        sent = True
+    except ProcessLookupError:
+        pass
 try:
     out, err = proc.communicate(timeout=5)
     dt = time.time() - t0
@@ -271,38 +279,76 @@ except subprocess.TimeoutExpired:
     out, err = proc.communicate()
     out += b"<TIMEOUT>"
     dt = None
-Path(outname).write_text(f"seen={seen}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\n")
+bad = []
+if not seen: bad.append("no hit")
+if not alive: bad.append("exited before signal")
+if not sent: bad.append("no signal")
+if mode == "ignored":
+    if proc.returncode != 0: bad.append("rc")
+    if b"Aborted!" in err: bad.append("aborted")
+    if dt is None: bad.append("timed out")
+    fast = dt is not None
+else:
+    if proc.returncode != 1: bad.append("rc")
+    if b"Aborted!" not in err: bad.append("no Aborted!")
+    fast = dt is not None and dt < 2
+    if not fast: bad.append("slow")
+Path(outname).write_text(f"seen={seen}\nalive={alive}\nsent={sent}\nrc={proc.returncode}\nout={out!r}\nerr={err!r}\nfast_ok={fast}\nbad={','.join(bad)}\n")
 """
-FULLPIPE_SRC = r"""import json, os, signal, subprocess, sys, time, urllib.request
+FULLPIPE_SRC = r"""import json, os, select, signal, subprocess, sys, time, urllib.request
 from pathlib import Path
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+def hits():
+    return len(json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()))
 U = __U__
 args = __ARGS__
-try: urllib.request.urlopen(U + "/_reset", timeout=1).read()
-except Exception: pass
+try: base = hits()
+except Exception: base = 0
 proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
 deadline = time.time() + 10
 seen = False
 while time.time() < deadline:
     try:
-        if json.loads(urllib.request.urlopen(U + "/_hits", timeout=1).read()):
+        if hits() > base:
             seen = True; break
     except Exception: pass
     time.sleep(0.02)
-time.sleep(0.5)
-t0 = time.time()
+first = b""
 if seen:
-    os.killpg(proc.pid, signal.SIGINT)
+    r, _, _ = select.select([proc.stdout], [], [], 5)
+    if r: first = os.read(proc.stdout.fileno(), 1)
+started = bool(first)
+time.sleep(0.2)
+alive = proc.poll() is None
+sent = False
+t0 = time.time()
+if seen and started and alive:
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+        sent = True
+    except ProcessLookupError:
+        pass
 try:
-    out, err = proc.communicate(timeout=5)
+    rest, err = proc.communicate(timeout=5)
+    out = first + rest
     dt = time.time() - t0
 except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
-    out, err = proc.communicate()
+    rest, err = proc.communicate()
+    out = first + rest
     err += b"<TIMEOUT>"
     dt = None
-Path("fullpipe.txt").write_text(f"seen={seen}\nrc={proc.returncode}\nerr={err!r}\naborted_fast={dt is not None and dt < 2}\nnonempty={bool(out)}\n")
+bad = []
+if not seen: bad.append("no hit")
+if not started: bad.append("no output")
+if not alive: bad.append("exited before signal")
+if not sent: bad.append("no signal")
+if proc.returncode != 1: bad.append("rc")
+if b"Aborted!" not in err: bad.append("no Aborted!")
+fast = dt is not None and dt < 2
+if not fast: bad.append("slow")
+Path("fullpipe.txt").write_text(f"seen={seen}\nstarted={started}\nalive={alive}\nsent={sent}\nrc={proc.returncode}\nerr={err!r}\nfast_ok={fast}\nnonempty={bool(out)}\nbad={','.join(bad)}\n")
 """
 args_main = repr(H + ["server", "status"])
 ctrl_plain = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", args_main).replace("__U__", repr(U)).replace("__MODE__", '"plain"')
@@ -332,9 +378,31 @@ mode = sys.argv[1]
 work = Path.cwd()
 def default_sigint():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-def finish(p, synced, fd=None, name=None):
-    if synced:
-        os.killpg(p.pid, signal.SIGINT)
+def wait_blocked(p, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if p.poll() is not None: return False
+        try:
+            state = None
+            for line in open(f"/proc/{p.pid}/status"):
+                if line.startswith("State:"): state = line.split()[1]
+            wchan = open(f"/proc/{p.pid}/wchan").read().strip()
+            if state in ("S", "D") and wchan not in ("", "0"):
+                return True
+        except OSError:
+            time.sleep(0.2)
+            return p.poll() is None
+        time.sleep(0.005)
+    return False
+def finish(p, ready, fd=None, name=None):
+    alive = p.poll() is None
+    sent = False
+    if ready and alive:
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+            sent = True
+        except ProcessLookupError:
+            pass
     timed = False
     try:
         out, err = p.communicate(timeout=5)
@@ -344,7 +412,14 @@ def finish(p, synced, fd=None, name=None):
         timed = True
     if fd is not None:
         os.close(fd)
-    res = {"rc": p.returncode, "out": out.decode("utf8", "replace"), "err": err.decode("utf8", "replace"), "timed": timed, "synced": synced}
+    bad = []
+    if not ready: bad.append("not blocked")
+    if not alive: bad.append("exited before signal")
+    if not sent: bad.append("no signal")
+    if timed: bad.append("timed out")
+    if p.returncode != 1: bad.append("rc")
+    if b"Aborted!" not in err: bad.append("no Aborted!")
+    res = {"rc": p.returncode, "out": out.decode("utf8", "replace"), "err": err.decode("utf8", "replace"), "timed": timed, "synced": ready, "alive": alive, "sent": sent, "bad": ",".join(bad)}
     Path(name).write_text(json.dumps(res, indent=2, sort_keys=True))
 if mode == "read":
     fifo = work / "cfg.fifo"
@@ -359,7 +434,9 @@ if mode == "read":
         except OSError:
             if p.poll() is not None:
                 break
-    finish(p, fd is not None, fd, "fifo-read.json")
+            time.sleep(0.01)
+    ready = fd is not None and wait_blocked(p)
+    finish(p, ready, fd, "fifo-read.json")
 else:
     fifo = work / "f.fifo"
     os.mkfifo(fifo)
@@ -369,7 +446,9 @@ else:
     while time.time() < deadline and not newdir.exists():
         if p.poll() is not None:
             break
-    finish(p, newdir.exists(), None, "fifo-write.json")
+        time.sleep(0.01)
+    ready = newdir.exists() and wait_blocked(p)
+    finish(p, ready, None, "fifo-write.json")
 """
 CASES.append(("ctrl-c aborts while config waits on a FIFO", [
     ("write", "fifo_ctrl.py", FIFO_CTRL_SRC.replace("__RUN__", repr(str(RUN)))),
