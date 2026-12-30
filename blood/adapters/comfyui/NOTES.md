@@ -28,9 +28,9 @@ repeat with `Error: invalid input`, and a no, empty answer, EOF or Ctrl-C become
 |---|---|---|
 | no subcommand or `repl` | opens the interactive REPL | refused with `kit.no_repl` (root) or `No such command 'repl'`, exit 2 |
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
-| an error while `--url` has userinfo | prints the base URL it was given | prints the URL without userinfo in connection and URL errors |
-| `models node-info` and `images list` path data | the value goes raw into the URL path | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
-| `images download-all` with a server image name containing `..` or starting with `/` | joins it onto the output folder | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; names inside the folder (including subfolders) work as before |
+| an error while `--url` has userinfo | — | prints the URL without userinfo in connection and URL errors |
+| `models node-info` and `images list` path data | — | the value is percent-encoded as one path segment: `/`, `?`, `#`, `%` and non-ASCII never change the route or query, and a segment that is `.` or `..` has its dots encoded |
+| `images download-all` with a server image name containing `..` or starting with `/` | — | refuses with `RuntimeError` before requesting `/view`: `Refusing image filename outside the output directory: <name>`; names inside the folder (including subfolders) work as before |
 | connection dropped before headers vs. body cut mid-response | `ConnectionError` wording vs. `ChunkedEncodingError` with its `IncompleteRead` counts | the shared `net` reports both as one body-read detail, so both take the `Cannot connect to ComfyUI at ...` wording (`RuntimeError`) |
 | a failed prompt write on stdout (`/dev/full`, closed pipe) | exits 120 with the first `Error: [Errno ...]` line plus the interpreter's `Exception ignored` lines | exits 120 with that `Error: [Errno ...]` line (plain); in `--json` the exit code is the same |
 | a transport error the shared `net` words itself (IPv6 literal, invalid header) | requests' own wording | `net`'s wording and class; connection failures instead use requests' host/port/url wording as above |

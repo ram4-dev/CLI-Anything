@@ -435,7 +435,7 @@ def interactive_comfyui(python, blood):
     return True
 
 def userinfo_redacted(python, blood):
-    """The port never shows the URL's userinfo in an error; Python prints the URL it was given."""
+    """The port never shows the URL's userinfo in an error."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != len(bl): return False
     seen = 0
@@ -463,7 +463,7 @@ def pct_segment(s):
 
 def api_paths_stay_one_segment(python, blood):
     """Every value in a path goes as one escaped/encoded segment: Blood keeps slash, question, hash, percent and
-    dot-dot inside the segment; Python lets them change the request route."""
+    dot-dot inside the segment."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != 25 or len(bl) != 25: return False
     safe_node = {"echo..", "echo.", "echo ñ 🗺️"}
@@ -509,8 +509,8 @@ def truncated_response_is_a_connection_error(python, blood):
     return seen == 2
 
 def escaping_filenames_refused(python, blood):
-    """The port refuses a server-supplied image name with ".." or an absolute path; Python writes it (here
-    inside the case's box) and exits 0."""
+    """The port refuses a server-supplied image name with ".." or an absolute path, before requesting it, and writes
+    nothing outside the output folder."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
@@ -524,7 +524,7 @@ def escaping_filenames_refused(python, blood):
                 if json.loads(bo).get("type") != "RuntimeError" or "Refusing image filename outside the output directory" not in json.loads(bo).get("error", ""): return False
             else:
                 if bo != "" or not be.startswith("Error: Refusing image filename outside the output directory: "): return False
-    # Python wrote the escaped files inside the box; Blood did not.
+    # Blood leaves no file outside the output folder.
     extra = set(pf) - set(bf)
     return any("escape" in k for k in extra) and all("escape" not in k for k in bf)
 
@@ -536,7 +536,7 @@ ACCEPTED = {
         "queue interrupt", "queue prompt", "queue status", "system info", "system stats", "workflow list",
         "workflow load", "workflow validate"])),
     "connection errors": ("credentials in --url are never shown in Blood's connection error", userinfo_redacted),
-    "api path data stays one segment": ("route data stays one escaped segment in Blood where Python lets it change the request", api_paths_stay_one_segment),
+    "api path data stays one segment": ("every value in a path is sent as one escaped segment", api_paths_stay_one_segment),
     "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
 }
