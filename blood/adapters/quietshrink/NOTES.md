@@ -17,7 +17,7 @@
 
 `compress` and `doctor` pass the path found by `which` on both sides, so their children get the same `argv[0]`.
 
-The output, backup and same-file guards and the per-path locks cover another `compress` run; they do not cover an unrelated program creating the output or backup path while the script is running. The compress locks cover concurrent `compress` runs of the same user on the same machine that share `/tmp`: every run of that user uses the same folder regardless of `HOME`, `TMPDIR` or working folder. They do not cover another user (each user has its own folder by euid), a service or container with a private `/tmp` or mount namespace, or a program other than `compress` writing the same paths. Another local user who creates that fixed folder first can make `compress` refuse; it cannot make it run without locks or write into the entry.
+The output, backup and same-file guards and the per-path locks cover another `compress` run; they do not cover an unrelated program creating the output or backup path while the script is running. The compress locks cover concurrent `compress` runs of the same user on the same machine that share `/tmp`: every run of that user uses the same folder regardless of `HOME`, `TMPDIR` or working folder. They do not cover another user (each user has its own folder by euid), a service or container with a private `/tmp` or mount namespace, or a program other than `compress` writing the same paths. Another local user who creates that fixed folder first can make `compress` refuse; it cannot make it run without locks or write into the entry. If someone removes the folder while a run uses it, a second run on the same video can start. The folder's own mutex is waited for 0.5 s: with about 100 or more `compress` starting at once some exit 1 with `Lock folder is busy`. With a umask that removes the owner's write or search bits (0277, 0377) the new folder is refused.
 
 ### Error names
 
@@ -174,7 +174,9 @@ alive and an immediate `env -u HOME compress --replace --overwrite v.mov` exited
 
 At commit `5596a7232852bd5d6b1c4929907a4922626f58a9` on Linux x86-64, the parity cases passed with the lock test
 binaries built from a temporary copy whose internal `LOCK_ROOT` constant points under the test temporary folder
-(never the real `/tmp` lock folder; production code has no environment variable or option for it). The signal and
+(production code has no environment variable or option for it). The other `compress` cases run the built program, so
+they create and remove lock files with unique names in the real `/tmp` lock folder of the user running them, and fail if
+that folder can't be used. The signal and
 lock parity cases were run 10 times with two CPU-bound processes of the test run alongside; `blood/verify.sh
 quietshrink` with `heavy-turn --mem 2G` ended `ALL GREEN` plain and under `nohup` on the final commit (full HEAD
 in the PR). No installed program was run for these parity checks.

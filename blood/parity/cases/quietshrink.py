@@ -66,7 +66,7 @@ BAD_INTERP = broken("bad-interp", f"#!{NOEXEC}\nexit 0\n")
 # The artisanal wrapper that runs the Python CLI when parity.py gave it PYTHONPATH (its boot folder), else Blood.
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-quietshrink"
 
-# Lock tests must not use the real /tmp lock folder of the machine running them. A test binary is built from a
+# Lock tests (concurrency, signals, folder checks) do not use the real /tmp lock folder; the other compress cases do. A test binary is built from a
 # copy of the adapter with its internal LOCK_ROOT constant changed to a folder under BIN; production code has no
 # environment variable or option for the lock root. The normal root is shared by cases that only use unique video
 # paths; the signal case inspects lock files and the security case changes the lock folder, so each has its own.
