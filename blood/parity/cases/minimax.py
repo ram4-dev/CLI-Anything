@@ -77,6 +77,28 @@ def tts_readonly_output(python, blood):
         and be == "Error: Output file already exists: ro.mp3\n" \
         and pf.get("<WORK>/ro.mp3") == bf.get("<WORK>/ro.mp3") == "ro"
 
+def config_api_key_masked(python, blood):
+    """Python prints the first 10 characters of an API key (or all of a short one); Blood prints only ***."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf:
+        return False
+    secrets_in_python = ("sk-corta", "sk-una-cla", "sk-una-clave-muy-larga-123456")
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or pc != 0:
+            return False
+        for ch in ("sk-corta", "sk-una-cla", "sk-una-clave"):
+            if ch in bo or ch in be:
+                return False
+        if po == bo and pe == be:
+            continue
+        # Only the api_key display differs: Blood shows *** and Python shows the key or its first 10 characters.
+        if "***" not in bo and "***" not in be:
+            return False
+        joined = po + pe
+        if not any(x in joined for x in secrets_in_python):
+            return False
+    return True
+
 def stream_invalid_utf8(python, blood):
     """Python decodes each streamed line strictly and fails; net.stream_lines decodes with U+FFFD and Blood finishes."""
     (pl, pf), (bl, bf) = python, blood
@@ -208,20 +230,22 @@ CASES = [
     ("config", [setenv(),
         *both("config", "path"), *both("config", "get"), *both("config", "get", "api_key"), *both("config", "get", ""),
         *both("config", "set", "default_model", "MiniMax-M2.7"), *both("config", "get"), *both("config", "get", "default_model"),
-        *both("config", "get", "api_key"), *both("config", "set", "api_key", "sk-corta"),
-        *both("config", "get"), *both("config", "get", "api_key"),
-        *both("config", "set", "api_key", "sk-una-clave-muy-larga-123456"),
-        *both("config", "get"), *both("config", "get", "api_key"),
+        *both("config", "get", "api_key"),
         *both("config", "delete", "default_model"), *both("config", "delete", "default_model"),
         *both("config", "delete", "api_key"), *both("config", "get"), *both("config", "delete", "api_key"),
         whome(".config/cli-anything-minimax/config.json", "{"), *both("config", "get"), *both("config", "set", "default_model", "x"),
         whome(".config/cli-anything-minimax/config.json", b"\xff"), *both("config", "get"), *both("config", "set", "default_model", "x")]),
+    ("config api key", [setenv(),
+        *both("config", "set", "api_key", "sk-corta"),
+        *both("config", "get"), *both("config", "get", "api_key"),
+        *both("config", "set", "api_key", "sk-una-clave-muy-larga-123456"),
+        *both("config", "get"), *both("config", "get", "api_key"),
+        *both("config", "delete", "api_key"), *both("config", "get")]),
     ("api key and base", [setenv(MINIMAX_API_KEY=""),
         ["chat", "-p", "echo"], ["--json", "chat", "-p", "echo"],
         whome(".config/cli-anything-minimax/config.json", '{"api_key": "sk-de-config"}'),
         ["chat", "-p", "echo"], ["--json", "chat", "-p", "echo"],
         *both("--api-key", "sk-cli", "chat", "-p", "echo"),
-        *both("config", "set", "api_key", "sk-nueva-clave-larga"),
         setenv(MINIMAX_API_KEY="sk-de-env"),
         *both("chat", "-p", "echo"),
         *both("--model", "MROOT", "chat", "-p", "echo", "--model", ""),
@@ -275,7 +299,7 @@ CASES = [
         whome(".cli-anything-minimax/session.json", '{"messages": [], "history": []}'),
         ("sh", 'chmod 444 "$HOME/.cli-anything-minimax/session.json"'),
         *both("session", "clear"), ["chat", "-p", "hola"], *both("session", "status")]),
-    ("config file mode is 600", [setenv(), ["config", "set", "api_key", "sk-secreta-larga"],
+    ("config file mode is 600", [setenv(), ["config", "set", "default_model", "MiniMax-M2.7"],
         ("sh", f'"{sys.executable}" -c \'import os, pathlib; p = pathlib.Path(os.environ["HOME"]) / ".config/cli-anything-minimax/config.json"; pathlib.Path("mode.txt").write_text(oct(p.stat().st_mode & 0o777))\'')]),
     ("invalid utf-8 from server", [setenv(), *both("chat", "-p", "bad-utf8-body"), *both("chat", "-p", "bad-utf8-text"),
         *both("stream", "-p", "bad-utf8")]),
@@ -336,6 +360,7 @@ ACCEPTED = {
     "tts output symlink": ("Python follows the link and overwrites its target; Blood refuses it", tts_symlink_output),
     "tts output dangling symlink": ("Python creates the link's target; Blood refuses the link", tts_dangling_symlink),
     "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
+    "config api key": ("Python prints an API key from config (10 characters or the whole short key); Blood prints ***", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),
     "server absent streaming": ("requests' connection error text differs from Blood's detail", only_request_detail),

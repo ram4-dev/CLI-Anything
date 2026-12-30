@@ -128,12 +128,16 @@ fn first_n_chars(s: str, n: u64) -> str {
 }
 
 fn mask_config_value(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    // The key itself is never printed: Python shows its first 10 characters, or the whole key when shorter.
+    if v is .Str(s) {
+        if !s.is_empty() { return kit.text("***") }
+        return v.clone()
+    }
     let n = kit.size(v)?
     if n > 10u64 {
-        if v is .Str(s) { return kit.text("${first_n_chars(s, 10)}...") }
         if v is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
         if v is .Dict(_) { fail kit.type_error("unhashable type: 'slice'") }
-        fail kit.type_error("can only concatenate str (not \"${kit.type_name(v)}\") to str")
+        fail kit.type_error("can only concatenate str (not \"${kit.type_name(v)}\" to str)")
     }
     v.clone()
 }
@@ -300,7 +304,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
             let cfg = load_config()?
             kit.put(mut cfg, key, kit.text(value))?
             save_config(cfg)?
-            let display = if key == "api_key" && value.char_count() > 10u64 { "${first_n_chars(value, 10)}..." } else { value.clone() }
+            let display = if key == "api_key" && !value.is_empty() { "***".clone() } else { value.clone() }
             kit.render(kit.dict([("key", kit.text(key)), ("value", kit.text(display))]), "✓ Set $key = $display", js)
         },
         "config get" => {
@@ -310,7 +314,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, st
                 let key = inv.text("key")
                 let val = kit.get(cfg, key, .Null)?
                 if val.truthy() {
-                    let shown = if key == "api_key" && val is .Str(_) { mask_config_value(val)? } else { val }
+                    let shown = if key == "api_key" { mask_config_value(val)? } else { val }
                     let text_val = if shown is .Str(t) { t.clone() } else { kit.show(shown.clone()) }
                     return kit.render(kit.dict([("key", kit.text(key)), ("value", shown)]), "$key = $text_val", js)
                 }
