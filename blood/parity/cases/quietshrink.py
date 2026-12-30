@@ -542,9 +542,16 @@ for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal
 pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
 f = open(sys.argv[2], "wb", buffering=0)
 n = max(1, int(round(float(sys.argv[3]) / 0.1)))
-for _ in range(n):
-    f.write(b"NEW")
-    time.sleep(0.1)
+gate = os.environ.get("SLOW_GATE")
+if gate:
+    end = time.time() + 10
+    while not pathlib.Path(gate).exists() and time.time() < end:
+        f.write(b"NEW")
+        time.sleep(0.1)
+else:
+    for _ in range(n):
+        f.write(b"NEW")
+        time.sleep(0.1)
 f.close()
 '''
 child = subprocess.Popen([sys.executable, "-c", child_src, os.environ["SLOW_CHILD"], target, os.environ.get("SLOW_SECS", "0.8")], close_fds=False)
@@ -603,7 +610,10 @@ def run_matrix():
             tag = f"{name}-{target}"
             inp = work / f"in-{tag}.mov"
             inp.write_text("ORIGINAL\n")
-            proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(SLOW, tag), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+            gate = f"gate-{tag}"
+            env = env_for(SLOW, tag)
+            env["SLOW_GATE"] = gate
+            proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
             ppid = read_pid(f"p-{tag}")
             cpid = read_pid(f"c-{tag}")
             time.sleep(0.2)
@@ -629,13 +639,17 @@ def run_matrix():
                 retry = {"rc": rp.returncode, "out": rp.stdout, "err": rp.stderr}
             except subprocess.TimeoutExpired:
                 retry = {"rc": None, "out": "", "err": "TIMEOUT"}
-            deadline = time.time() + 2.0
+            pathlib.Path(gate).write_text("go")
+            deadline = time.time() + 3.0
             while time.time() < deadline and (alive(ppid) or alive(cpid)):
                 time.sleep(0.02)
             dead = not alive(ppid) and not alive(cpid)
             backup = work / (inp.name + ".quietshrink_backup")
             btxt = backup.read_text() if backup.exists() else None
             kill_pid(ppid); kill_pid(cpid)
+            for pname in (f"p-{tag}", f"c-{tag}", gate):
+                try: (work / pname).unlink()
+                except OSError: pass
             out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt, "retry": retry}
     return out
 
@@ -673,6 +687,9 @@ def run_sigkill():
     after_other_locks = lock_files()
     after = subprocess.run([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(FAST, "after"), capture_output=True, text=True, timeout=5)
     kill_pid(ppid); kill_pid(cpid)
+    for pname in ("p-kill", "c-kill"):
+        try: (work / pname).unlink()
+        except OSError: pass
     return {"wrapper_rc": proc.returncode, "writing": writing, "backup_during": btxt, "retry": argued, "finished": finished, "final": final, "backup_gone": backup_gone, "stale": stale, "other_rc": other_out.returncode, "after_other_locks": after_other_locks, "after_rc": after.returncode, "lock_files": lock_files()}
 
 matrix = run_matrix()
