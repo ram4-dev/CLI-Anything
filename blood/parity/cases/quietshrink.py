@@ -496,6 +496,165 @@ CASES.append(("ctrl-c gives the child its 0.25 s grace", [
              "QS_SIGINT_CLEANUP": "0.1", "QS_CLEANUP_MARKER": "cleaned.txt"}),
     ("sh", f'"{sys.executable}" ctrl_group.py grace.txt'),
 ]))
+
+SLOW_FAKE = '#!' + sys.executable + '\n' + r"""import json, os, pathlib, signal, subprocess, sys, time
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, signal.SIG_IGN)
+args = sys.argv[1:]
+replace = False; pos = []; i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--quality", "-q", "--gop", "-g", "--audio", "-a"):
+        i += 2; continue
+    if a == "--replace": replace = True; i += 1; continue
+    if a in ("--json", "--verbose"): i += 1; continue
+    pos.append(a); i += 1
+inp = pos[0]; given = pos[1] if len(pos) > 1 else None
+if replace:
+    target = inp
+    backup = inp + ".quietshrink_backup"
+    pathlib.Path(backup).write_bytes(pathlib.Path(inp).read_bytes())
+else:
+    if given is not None: target = given
+    elif inp.endswith(".mov"): target = inp[:-4] + "_compressed.mov"
+    else: target = inp + "_compressed." + inp + ".mov"
+pathlib.Path(target).write_bytes(b"")
+pathlib.Path(os.environ["SLOW_PARENT"]).write_text(str(os.getpid()))
+child_src = '''import os, pathlib, signal, sys, time
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, signal.SIG_IGN)
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+f = open(sys.argv[2], "wb", buffering=0)
+n = max(1, int(round(float(sys.argv[3]) / 0.1)))
+for _ in range(n):
+    f.write(b"NEW")
+    time.sleep(0.1)
+f.close()
+'''
+child = subprocess.Popen([sys.executable, "-c", child_src, os.environ["SLOW_CHILD"], target, os.environ.get("SLOW_SECS", "0.8")], close_fds=False)
+child.wait()
+if replace and pathlib.Path(backup).exists():
+    pathlib.Path(backup).unlink()
+print(json.dumps({"ok": 1}))
+"""
+FAST_FAKE = '#!' + sys.executable + '\n' + 'import json\nprint(json.dumps({"ok": 1}))\n'
+
+SIGNAL_LOCK_SRC = r"""import json, os, pathlib, signal, subprocess, sys, time
+RUN = __RUN__
+SLOW = __SLOW__
+FAST = __FAST__
+work = pathlib.Path.cwd()
+
+def env_for(pathdir, tag, secs="0.8"):
+    env = dict(os.environ)
+    env["PATH"] = str(pathdir) + ":" + env.get("PATH", "")
+    env["SLOW_PARENT"] = f"p-{tag}"
+    env["SLOW_CHILD"] = f"c-{tag}"
+    env["SLOW_SECS"] = secs
+    return env
+
+def read_pid(name, deadline=5):
+    end = time.time() + deadline
+    while time.time() < end:
+        p = work / name
+        if p.exists():
+            txt = p.read_text().strip()
+            if txt:
+                return int(txt)
+        time.sleep(0.02)
+    return None
+
+def state(pid):
+    try:
+        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return "gone"
+    return st.rsplit(")", 1)[1].split()[0]
+
+def alive(pid):
+    return pid is not None and state(pid) not in ("gone", "Z")
+
+def kill_pid(pid):
+    if pid is None: return
+    try: os.kill(pid, signal.SIGKILL)
+    except OSError: pass
+
+def run_matrix():
+    out = {}
+    for name, sig in (("int", signal.SIGINT), ("term", signal.SIGTERM), ("hup", signal.SIGHUP)):
+        for target in ("pid", "group"):
+            tag = f"{name}-{target}"
+            inp = work / f"in-{tag}.mov"
+            inp.write_text("ORIGINAL\n")
+            proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(SLOW, tag), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+            ppid = read_pid(f"p-{tag}")
+            cpid = read_pid(f"c-{tag}")
+            time.sleep(0.2)
+            t0 = time.time()
+            if target == "pid":
+                proc.send_signal(sig)
+            else:
+                os.killpg(proc.pid, sig)
+            timed_out = False
+            try:
+                so, se = proc.communicate(timeout=5)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except OSError: pass
+                proc.kill()
+                so, se = proc.communicate()
+                rc = None
+            elapsed = round(time.time() - t0, 2)
+            deadline = time.time() + 1.0
+            while time.time() < deadline and (alive(ppid) or alive(cpid)):
+                time.sleep(0.02)
+            dead = not alive(ppid) and not alive(cpid)
+            backup = work / (inp.name + ".quietshrink_backup")
+            btxt = backup.read_text() if backup.exists() else None
+            kill_pid(ppid); kill_pid(cpid)
+            out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt}
+    return out
+
+def run_sigkill():
+    inp = work / "kill.mov"
+    inp.write_text("ORIGINAL\n")
+    tag = "kill"
+    proc = subprocess.Popen([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(SLOW, tag, "0.8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+    ppid = read_pid(f"p-{tag}"); cpid = read_pid(f"c-{tag}")
+    time.sleep(0.2)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    time.sleep(0.25)
+    writing = alive(ppid) and alive(cpid)
+    backup = work / (inp.name + ".quietshrink_backup")
+    btxt = backup.read_text() if backup.exists() else None
+    retry = subprocess.run([RUN, "compress", inp.name, "--overwrite"], cwd=work, env=env_for(FAST, "retry"), capture_output=True, text=True, timeout=5)
+    argued = {"rc": retry.returncode, "out": retry.stdout, "err": retry.stderr}
+    deadline = time.time() + 4
+    while time.time() < deadline and (alive(ppid) or alive(cpid)):
+        time.sleep(0.02)
+    finished = not alive(ppid) and not alive(cpid)
+    final = inp.read_text()
+    backup_gone = not backup.exists()
+    after = subprocess.run([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(FAST, "after"), capture_output=True, text=True, timeout=5)
+    kill_pid(ppid); kill_pid(cpid)
+    return {"wrapper_rc": proc.returncode, "writing": writing, "backup_during": btxt, "retry": argued, "finished": finished, "final": final, "backup_gone": backup_gone, "after_rc": after.returncode}
+
+result = {"matrix": run_matrix(), "sigkill": run_sigkill()}
+pathlib.Path("result.txt").write_text(json.dumps(result, sort_keys=True))
+"""
+SLOW = folder("slow")
+(SLOW / "quietshrink").write_text(SLOW_FAKE)
+(SLOW / "quietshrink").chmod(0o755)
+FAST = folder("fast")
+(FAST / "quietshrink").write_text(FAST_FAKE)
+(FAST / "quietshrink").chmod(0o755)
+SIGNAL_LOCK = SIGNAL_LOCK_SRC.replace("__RUN__", repr(str(RUN))).replace("__SLOW__", repr(str(SLOW))).replace("__FAST__", repr(str(FAST)))
+CASES.append(("child group signals and lock lifetime", [
+    ("write", "signal_lock.py", SIGNAL_LOCK),
+    ("sh", f'"{sys.executable}" signal_lock.py'),
+]))
 CASES.append(("terminate and hangup leave no stderr temp file", [
     ("write", "in.mov", "x\n"), ("write", "term.py", TERM),
     ("env", {"QS_OP": "sleep", "QS_MARKER": "started-term", "QS_SLEEP": "30", "QS_IGNORE_INT": "1", "QS_TRAP_INT": ""}),
@@ -845,6 +1004,34 @@ def two_runs_chain(python, blood):
 def two_runs_symlink(python, blood):
     return second_refused("input", {"<WORK>/in.mov": "origIn\n", "<WORK>/out1.mov": "compressed:origIn\n", "<WORK>/out2.mov": None})(python, blood)
 
+
+def signal_lock_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        br = json.loads(bf.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return False
+    matrix = br.get("matrix") or {}
+    if sorted(matrix) != sorted(["int-pid", "int-group", "term-pid", "term-group", "hup-pid", "hup-group"]):
+        return False
+    for name, rc, err in (("int", 1, "\nAborted!\n"), ("term", -15, ""), ("hup", -1, "")):
+        for target in ("pid", "group"):
+            r = matrix[f"{name}-{target}"]
+            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("backup") != "ORIGINAL\n" or r.get("elapsed", 99) > 3:
+                return False
+    s = br.get("sigkill") or {}
+    retry = s.get("retry") or {}
+    if s.get("wrapper_rc") != -9 or not s.get("writing") or s.get("backup_during") != "ORIGINAL\n":
+        return False
+    if retry.get("rc") != 1 or retry.get("out") != "":
+        return False
+    err = retry.get("err", "")
+    if not (err.startswith("Error: Another compress is running on the ") and " on the input file: " in err and err.endswith(". Wait for it to finish and try again.\n")):
+        return False
+    if not s.get("finished") or s.get("final") != "NEW" * 8 or not s.get("backup_gone") or s.get("after_rc") != 0:
+        return False
+    return True
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -880,6 +1067,7 @@ ACCEPTED = {
     "two compress runs: output of one is input of the other": ("Blood locks the shared path and refuses the second run", two_runs_chain),
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
+    "child group signals and lock lifetime": ("Blood kills the child group on signals, its locks live with the child and a killed wrapper keeps them", signal_lock_ok),
 }
 
 IO = {

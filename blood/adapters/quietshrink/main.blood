@@ -8,6 +8,8 @@ const BASH_MISSING: str = "quietshrink bash CLI not found on $$PATH. Install it 
 struct Ran { code: i64, out: Vec<u8>, err: Vec<u8> }
 /// Ctrl-C reached Click, which prints `\nAborted!` and leaves with 1.
 struct Aborted {}
+/// TERM or HUP reached the wrapper: it stopped the child's group and leaves by the same signal.
+struct Terminated { signal: i32 }
 
 fn encode(s: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
@@ -31,9 +33,22 @@ fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try std.sys.Signals.close(move w)
 }
 
-fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
-    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
-    got is .Some(.Int)
+fn caught_signal(w: std.sys.SignalWatcher) -> Option<i32> needs { std.sys.Signals } {
+    match std.sys.Signals.try_recv(w) catch { _ => .None } {
+        .Some(s) => .Some(std.sys.Signal.number(s)),
+        .None => .None,
+    }
+}
+
+/// Sends `sig` to the child's whole process group (the child starts its own group).
+fn signal_group(pid: u32, sig: i32) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(-(pid.to_i32()), sig)
+}
+
+fn die_by_signal(sig: i32) needs { std.sys.Process, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(sig, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), sig)
+    std.sys.Process.exit((128 + sig).to_u8())
 }
 
 fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
@@ -142,46 +157,49 @@ fn exec_refusal(program: str, display: str) -> Option<kit.Fail> needs { std.sys.
 /// Runs `program` (already looked up on PATH) with the environment snapshot, capturing stdout and stderr as
 /// Python's `subprocess.run(capture_output=True, text=True, check=True)` does; Ctrl-C kills the child like
 /// `subprocess.run` and reports how Click aborts.
-fn run_program(program: str, display: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+fn run_program(program: str, display: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted, Terminated } {
     if exec_refusal(program.clone(), display.clone()) is .Some(f) { fail f }
-    let watch = std.sys.Signals.open([.Int]) catch { e => fail spawn_fail(e, display) }
+    let watch = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail spawn_fail(e, display) }
     let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail spawn_fail(e, display) } }
     let argv: Vec<std.bytes.Bytes> = [encode(program.clone())]
     for a in args { argv.push(encode(a)) }
     let cmd = std.sys.RawCommand.new(move argv)
     cmd.env = .Some(std.sys.Env.snapshot())
-    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: true, reset_sigpipe: true, detached: false }
     let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); discard(err_path); fail spawn_fail(e, display) } }
     discard(err_path)
     let pid = std.sys.ReadPipeChild.pid(child)
     let out = std.bytes.Bytes.new()
     let done = false
-    let stopped = false
-    while !done && !stopped {
-        if interrupted(watch) { stopped = true; break }
+    let stop_sig: Option<i32> = .None
+    while !done && stop_sig is .None {
+        if caught_signal(watch) is .Some(s) { stop_sig = .Some(s); break }
         let timed = false
         let failure: Option<std.sys.IoError> = .None
         let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut out, 50_000_000) catch {
             std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
             e => { failure = .Some(e); 0 }
         }
-        if failure is .Some(e) { std.sys.ReadPipeChild.abort(move child); close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); fail spawn_fail(e, display) }
+        if failure is .Some(e) { signal_group(pid, 9); std.sys.ReadPipeChild.abort(move child); close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); fail spawn_fail(e, display) }
         if timed { continue }
         if n == 0 { done = true }
     }
     // stdout reached EOF; wait for the child without blocking signals (it may close stdout and stay alive).
     let exited = false
-    while done && !stopped && !exited {
-        if interrupted(watch) { stopped = true; break }
+    while done && stop_sig is .None && !exited {
+        if caught_signal(watch) is .Some(s) { stop_sig = .Some(s); break }
         if child_exited(pid) { exited = true } else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
     }
-    if !stopped && interrupted(watch) { stopped = true }
-    if stopped {
+    if stop_sig is .None { if caught_signal(watch) is .Some(s) { stop_sig = .Some(s) } }
+    if stop_sig is .Some(sig) {
+        signal_group(pid, sig)
         grace_raw(pid)
+        signal_group(pid, 9)
         std.sys.ReadPipeChild.abort(move child)
         close_watch(move watch)
         std.sys.Fs.close_quiet(move err_fd)
-        fail Aborted {}
+        if sig == 2 { fail Aborted {} }
+        fail Terminated { signal: sig }
     }
     let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); fail spawn_fail(e, display) } }
     let err_buf = std.sys.Fs.read_regular_bounded_fd(err_fd, std.sys.MAX_FILE_LEN) catch { _ => std.bytes.Bytes.new() }
@@ -363,7 +381,7 @@ fn busy_fail(role: str, shown: str) -> kit.Fail {
 /// Takes a non-blocking flock for each resolved path the run will write (input, real output and backup, duplicates
 /// once) before the guard checks, in resolved-path order input, output, backup. Holds all of them until the script
 /// finishes. Where the lock folder cannot be used the run goes on unchecked, like before.
-fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail } {
     let dir = lock_dir()
     if !ensure_lock_dir(dir.clone()) { return PathLocks { dir, held: Vec.new_linear<HeldLock>() } }
     let mutex = open_lock_mutex(dir.clone())
@@ -378,16 +396,27 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
     let busy = false
     let busy_role = ""
     let busy_shown = ""
+    let unsafe = false
+    let unsafe_file = ""
     for spec in specs {
-        if busy { continue }
+        if busy || unsafe { continue }
         let file = lock_file_path(dir.clone(), spec.0.clone())
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file.clone()), .ReadWriteCreateNoFollow, 0o600) catch { _ => continue }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file.clone()), .ReadWriteCreateNoFollow, 0o600) catch { _ => { unsafe = true; unsafe_file = file.clone(); continue } }
         let state: i64 = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; 0i64 } catch { e => if e.kind is .WouldBlock { 1i64 } else { 2i64 } }
         if state == 0 {
-            held.push_linear(HeldLock { fd: .Some(fd), file: file.clone() })
+            let raw = fd.borrow().raw_fd()
+            let inheritable = try { std.os.Libc.fcntl(raw, std.os.F_SETFD, 0)?; true } catch { _ => false }
+            if inheritable {
+                held.push_linear(HeldLock { fd: .Some(fd), file: file.clone() })
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                unsafe = true
+                unsafe_file = file.clone()
+            }
         } else {
             std.sys.Fs.close_quiet(move fd)
             if state == 1 { busy = true; busy_role = spec.1.clone(); busy_shown = spec.2.clone() }
+            else { unsafe = true; unsafe_file = file.clone() }
         }
     }
     if busy {
@@ -395,11 +424,16 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
         close_lock_mutex(move mutex)
         fail busy_fail(busy_role, busy_shown)
     }
+    if unsafe {
+        drop_held(move held, mutex is .Some(_))
+        close_lock_mutex(move mutex)
+        fail kit.Fail { kind: "FileExistsError", message: "Lock file cannot be used: $unsafe_file. Remove it and run again." }
+    }
     close_lock_mutex(move mutex)
     PathLocks { dir, held }
 }
 
-fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { kit.Fail, Aborted, Terminated } {
     let bash_cli = find_bash_cli()?
     let quality = inv.text("quality")
     let gop = inv.args.at("gop")
@@ -453,7 +487,7 @@ fn which_ffprobe() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     first_bad
 }
 
-fn probe(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+fn probe(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted, Terminated } {
     let path = posix_path(inv.text("input_path"))
     let ffprobe = match which_ffprobe() {
         .Some(p) => p,
@@ -515,7 +549,7 @@ fn presets(json: bool) -> str {
     out
 }
 
-fn doctor(json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+fn doctor(json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted, Terminated } {
     let checks: Vec<kit.Value> = []
     let ffmpeg = kit.which("ffmpeg")
     checks.push(kit.dict([
@@ -553,7 +587,7 @@ fn root_help() -> str {
     spec.nodes[0].help_text.clone()
 }
 
-fn run(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted, kit.Exit } {
+fn run(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { kit.Fail, Aborted, Terminated, kit.Exit } {
     match inv.path {
         "" => .Done { out: "${root_help()}\n" },
         "compress" => compress(inv, json)?,
@@ -568,7 +602,7 @@ fn naming() -> kit.Naming {
     kit.Naming { json_flag: "json_mode", keep: ["ClickException", "FileExistsError"], traceback: true }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
     if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-quietshrink, version $VERSION\n" }) }
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let json = inv.flag("json_mode")
@@ -576,6 +610,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
         Aborted {} => .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }),
+        Terminated { signal } => { die_by_signal(signal); .Ok(kit.Outcome.Done { out: "", code: 1 }) },
     }
 }
 
@@ -623,7 +658,7 @@ fn spec_with_overwrite() -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
         match eager(std.os.args()) {
             1 => return kit.leave(kit.Exit { code: 0, out: "cli-anything-quietshrink, version $VERSION\n" }),
             2 => return kit.leave(kit.Exit { code: 0, out: "${root_help()}\n" }),
