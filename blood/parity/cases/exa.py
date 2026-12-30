@@ -104,6 +104,10 @@ CASES = [
         + both("contents", "warn")),
     ("server status warnings", [("env", {"EXA_API_KEY": "warnkey"}), *both("server", "status")]),
     ("non-utf8 api key", [("env", {"EXA_API_KEY": "key\udcff"}), *both("search", "q"), *both("server", "status")]),
+    ("non-utf8 base url stays on the configured server", [
+        ("env", {"EXA_BASE_URL": BASE + "/\udcff"}), *both("search", "q"), *both("contents", "https://x"),
+        *both("server", "status"),
+    ]),
     ("malformed response shapes", [step for q in ("toplist", "topstr", "topnull", "topnum", "ents_str", "ents_int", "ents_item",
         "ents_bad", "ents_ok", "hl_str", "hl_obj") for step in both("search", q)]
         + [step for u in ("toplist", "topstr", "statuses_str", "statuses_int", "statuses_item", "statuses_none", "statuses_ok",

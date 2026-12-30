@@ -205,15 +205,6 @@ fn pretty(data: kit.Value) -> str {
     }
 }
 
-fn base_url() -> str needs { std.sys.Env } {
-    let raw = std.sys.Env.var("EXA_BASE_URL") ?? ""
-    let trimmed = kit.strip(raw)
-    let url = if trimmed.is_empty() { DEFAULT_BASE.clone() } else { trimmed }
-    let end = url.len()
-    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
-    url[0..end].clone()
-}
-
 fn hex_digits(n: u32, width: u64) -> str {
     let digits = "0123456789abcdef"
     let out = ""
@@ -249,6 +240,47 @@ fn surrogate_cps(bytes: [u8]) -> (Vec<u32>, bool) {
         i += 1u64
     }
     (out, invalid)
+}
+
+fn hex2_upper(b: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u32).to_u64()
+    let lo = (b & 15u32).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+/// Python's `os.environ` decodes bytes with surrogateescape; requests then UTF-8-encodes a surrogate
+/// (surrogatepass) and percent-encodes it, so invalid byte 0xFF goes as %ED%B3%BF.
+fn base_url_from(raw: [u8]) -> str {
+    let (cps, _) = surrogate_cps(raw)
+    let from: u64 = 0u64
+    let to: u64 = cps.len()
+    while from < to && is_space(cps[from]) { from += 1u64 }
+    while to > from && is_space(cps[to - 1u64]) { to -= 1u64 }
+    if from >= to { return DEFAULT_BASE.clone() }
+    let out = ""
+    for i in from..to {
+        let c = cps[i]
+        if c >= 0xDC80u32 && c <= 0xDCFFu32 {
+            let b1 = 0xE0u32 | (c >> 12u32)
+            let b2 = 0x80u32 | ((c >> 6u32) & 0x3Fu32)
+            let b3 = 0x80u32 | (c & 0x3Fu32)
+            out.push("%${hex2_upper(b1)}%${hex2_upper(b2)}%${hex2_upper(b3)}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '/' { end -= 1 }
+    out[0..end].clone()
+}
+
+/// The base URL in bytes: the default is used only when unset or blank; invalid UTF-8 is kept.
+fn base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_bytes("EXA_BASE_URL") {
+        .Some(b) => base_url_from(b.view_of()),
+        .None => DEFAULT_BASE.clone(),
+    }
 }
 
 fn latin1_key_error(raw: std.bytes.Bytes) -> kit.Fail {

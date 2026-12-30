@@ -16,3 +16,12 @@ test "blank EXA_BASE_URL selects the default API URL without a request" {
         assert base_url() == "http://127.0.0.1:9"
     }
 }
+
+test "EXA_BASE_URL in bytes keeps invalid UTF-8 instead of using the default API URL" {
+    assert base_url_from(b"http://127.0.0.1:9/\xff") == "http://127.0.0.1:9/%ED%B3%BF"
+    assert base_url_from(b"  http://127.0.0.1:9/\xff/  ") == "http://127.0.0.1:9/%ED%B3%BF"
+    assert base_url_from(b"\xff") == "%ED%B3%BF"
+    assert base_url_from(b"") == "https://api.exa.ai"
+    assert base_url_from(b"\xc2\xa0\t") == "https://api.exa.ai"
+    assert base_url_from(b" http://127.0.0.1:9/ ") == "http://127.0.0.1:9"
+}

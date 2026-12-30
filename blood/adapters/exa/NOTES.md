@@ -5,7 +5,8 @@ same body keys and order (camelCase, `contents` as a nested object for `/search`
 `/contents`, `maxAgeHours` only for `always = 0` and `never = -1`, default `text` at 10 000 characters added by the
 SDK when nothing was asked for), same headers (`x-api-key`, `User-Agent: cli-anything`, `Content-Type:
 application/json`, `x-exa-integration: cli-anything`), same base URL resolution (`EXA_BASE_URL` stripped, trailing
-slashes dropped, else `https://api.exa.ai`), same 600 s timeout and the same response parsing (camelCase to
+slashes dropped, else `https://api.exa.ai`; `EXA_BASE_URL` is read in bytes, invalid UTF-8 kept and
+percent-encoded like Python's surrogateescape), same 600 s timeout and the same response parsing (camelCase to
 snake_case with non-ASCII keys lowercased like Python, the nine result fields kept when not None, the same errors
 for malformed `statuses` and `entities` and for a JSON body that is not an object, `cost_dollars` as the Python
 `CostDollars` dataclass text) and the same `ExaWarning` lines on stderr for `/search` response `warnings` (with
