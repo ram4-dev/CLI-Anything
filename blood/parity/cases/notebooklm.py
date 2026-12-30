@@ -53,8 +53,6 @@ def jfake(**kwargs):
     payload = {"title": "Cuaderno ñ 🗺️", "count": 2, "items": ["a", "b"], "ok": True}
     return fake(stdout="  resultado ñ 🗺️  \n", stdout_json=json.dumps(payload), **kwargs)
 
-CMD_STEPS = [fake(**c) if isinstance(c, dict) else c for c in []]
-
 COMMANDS = [
     ("auth status", ["auth", "status"], True, False),
     ("auth login", ["auth", "login"], False, False),
