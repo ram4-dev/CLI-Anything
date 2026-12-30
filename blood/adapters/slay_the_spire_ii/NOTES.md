@@ -101,7 +101,9 @@ variables, so the other Python behaviors are copied and listed below.
   exact integer, including values outside i64; more than 4300 decimal digits in an integer argument fail with
   Click's usage error (exit 2) before any request, counting the decimal digits of the text as written (leading
   zeros included; sign, underscores and spaces not counted) and showing that original text in the error as
-  Python does. Parity case `refused before request` checks that the server
+  Python does. The check is by value, not by position: any raw argument (whole, or what follows its first `=`)
+  that spells that same integer with more than 4300 decimal digits is refused, so a false positive is possible
+  only if another argument holds that same long number. Parity case `refused before request` checks that the server
   received nothing for all the pre-send failures, and `big integers exact` covers every integer command.
 - State normalization: an unknown/falsy `state_type` becomes `unknown` (non-string values through Python
   `str()`); wrong-typed nested fields are replaced by `{}`/`[]`; absent numeric fields default to 0/false but
