@@ -16,7 +16,7 @@ FAKE = ROOT / "parity" / "fake_blender"
 BASE_PATH = os.environ.get("PATH", "/usr/bin:/bin")
 LINUX = sys.platform.startswith("linux")
 
-box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-"))
+box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-")).resolve()
 home = box / "home"; home.mkdir()
 work = box / "work"; work.mkdir()
 sessions = []
@@ -113,7 +113,13 @@ def alive(pid):
         state = pathlib.Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[0]
         return state not in ("Z", "X")
     except OSError:
-        return True
+        pass
+    # macOS has no /proc: ask ps, so a zombie the parent hasn't reaped counts as gone.
+    p = subprocess.run(["/bin/ps", "-p", str(int(pid)), "-o", "stat="], capture_output=True, text=True, env={"LC_ALL": "C", "LANG": "C"})
+    if p.returncode == 0:
+        s = p.stdout.strip()
+        if s.startswith("Z") or s.startswith("X"): return False
+    return True
 
 def pollers(session_dir):
     out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
@@ -194,10 +200,26 @@ def is_poller_for_pid(pid, session_dir):
     try:
         raw = pathlib.Path(f"/proc/{int(pid)}/cmdline").read_bytes()
         args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        n = len(args)
+        return n >= 5 and args[n - 5:n] == ["preview", "live", "monitor", "--session-dir", session_dir]
     except OSError:
-        return False
-    n = len(args)
-    return n >= 5 and args[n - 5:n] == ["preview", "live", "monitor", "--session-dir", session_dir]
+        pass
+    # macOS: ps joins the arguments with spaces; match the trailing folder the way kit's is_poller_text does.
+    p = subprocess.run(["/bin/ps", "-ww", "-p", str(int(pid)), "-o", "command="], capture_output=True, text=True,
+                       env={"TZ": "UTC0", "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
+    if p.returncode != 0: return False
+    line = p.stdout.strip()
+    marker = " preview live monitor --session-dir "
+    at = line.rfind(marker)
+    if at < 0: return False
+    arg = line[at + len(marker):]
+    if not arg.startswith("/") or "\n" in arg or "\r" in arg or arg.startswith(" ") or arg.endswith(" "): return False
+    try:
+        if os.path.exists(arg) and os.path.exists(session_dir):
+            return os.path.realpath(arg) == os.path.realpath(session_dir)
+    except OSError:
+        pass
+    return arg == session_dir
 
 def record_state(session_dir, poller):
     pid = poller.get("pid")
@@ -511,6 +533,17 @@ def symlink_case(job):
     stopped = blood(env, "preview", "live", "stop", *root_args, project=parg, cwd=cwd)
     stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
     gone = not alive(proc.pid)
+    if sys.platform == "darwin" and variant == "relative":
+        # macOS ps doesn't show the working folder, so an unmarked poller named with a relative --session-dir
+        # cannot be resolved: it is busy, start launches no new poller, stop warns and doesn't signal it.
+        ok = (not running and alive(proc.pid)
+              and again.get("poller", {}).get("launched") is not True
+              and not stopped_ok and stopped["poller"].get("terminated") is False and "warning" in stopped)
+        time.sleep(1.8)
+        if proc.poll() is None:
+            proc.kill(); proc.wait()
+        return f"{kind} poller, link in {placement}, {variant}", ok, "" if ok else (
+            f"running={running} start={again.get('poller')} stop={stopped.get('poller')} alive={alive(proc.pid)}")
     time.sleep(1.8)
     after = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
     sess = read_session(d)

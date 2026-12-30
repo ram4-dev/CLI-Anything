@@ -109,6 +109,13 @@ def home_check(mode, message, session_key):
         pr = read_result(pf, f"home-{mode}.json"); br = read_result(bf, f"home-{mode}.json")
         if pr is None or br is None: return False
         if pr["planted"] != '{"active_notebook": "plantado"}' or br["planted"] != '{"active_notebook": "plantado"}': return False
+        if sys.platform == "darwin" and mode == "nonutf8":
+            # macOS refuses a path that is not UTF-8 (EILSEQ), so Python fails before writing the session too.
+            if pr["rc"] != 1 or pr["out"] != "" or not pr["err"].startswith("CRASH OSError: [Errno 92] Illegal byte sequence: "): return False
+            if pr[session_key] is not None: return False
+            if br["rc"] != 1 or br["out"] != "" or br["err"] != "CRASH RuntimeError: " + message + "\n": return False
+            if br[session_key] is not None: return False
+            return set(bf) <= set(pf) and set(pf) - set(bf) == set()
         if pr["rc"] != 1 or pr["out"] != LOGIN_JSON_ERROR or pr["err"] != "": return False
         if pr[session_key] != HOME_SESSION: return False
         if br["rc"] != 1 or br["out"] != "" or br["err"] != "CRASH RuntimeError: " + message + "\n": return False
@@ -456,7 +463,7 @@ home = Path(os.environ["HOME"])
 d = home / ".cli-anything-notebooklm"
 sess = d / "session.json"
 d.mkdir(parents=True, exist_ok=True)
-sess.write_text('{"active_notebook": "viejo", "pad": "' + "x" * 5000000 + '"}')
+sess.write_text('{"active_notebook": "viejo", "pad": "' + "x" * 12000000 + '"}')
 initial = sess.stat().st_size
 proc = subprocess.Popen([__RUN__, "--notebook", "nuevo", "auth", "status"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=dfl)
 deadline = time.time() + 15
@@ -468,14 +475,14 @@ while time.time() < deadline:
         if not e.is_file():
             continue
         size = e.stat().st_size
-        if e.name == "session.json" and size == initial:
+        if size == 0 or (e.name == "session.json" and size == initial):
             continue
-        if size > initial // 2:
-            hit = True
+        hit = True
     if hit:
         started = True
         break
-    time.sleep(0.0002)
+    if proc.poll() is not None:
+        break
 if started:
     os.killpg(proc.pid, signal.SIGINT)
 try:

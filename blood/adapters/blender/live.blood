@@ -220,10 +220,11 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
         let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }
         return kit.dict([("launched", kit.boolean(false)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
     }
+    // Replace a missing file or link with an owned regular file first. Then let the child open the path itself with
+    // append: on macOS opening /dev/fd/N does not carry the append flag and a second poller overwrote the first log.
     let log_fd = kit.open_owned(log.clone()) catch { e => fail kit.os_fail(e) }
-    let log_open = "/dev/fd/${log_fd.borrow().raw_fd()}"
-    let child = kit.launch(argv, .File { path: log_open, append: true }, .MergeStdout) catch { e => { std.sys.Fs.close_quiet(move log_fd); fail e } }
     std.sys.Fs.close_quiet(move log_fd)
+    let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout) catch { e => fail e }
     let pid = kit.int(child.pid.to_i64())
     kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone())), ("process_start_pid", kit.int(child.pid.to_i64()))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])

@@ -1,5 +1,5 @@
 """Every command against parity/fake_minimax.py; the MINIMAX_BASE_URL override always points at it."""
-import atexit, json, os, pathlib, shutil, sys
+import atexit, errno, json, os, pathlib, shutil, sys
 from tmpdir import mkdtemp
 from _server import start
 from _checks import interactive_not_ported, answers_describe
@@ -376,7 +376,7 @@ def only_request_detail(python, blood):
         path = "/chat/completions" if is_stream else "/v1/t2a_v2"
         py_detail = ("HTTPConnectionPool(host='127.0.0.1', port=1): Max retries exceeded with url: "
                      + path + " (Caused by NewConnectionError(\"HTTPConnection(host='127.0.0.1', port=1): "
-                     "Failed to establish a new connection: [Errno 111] Connection refused\"))")
+                     f"Failed to establish a new connection: [Errno {errno.ECONNREFUSED}] Connection refused\"))")
         py_msg, bl_msg = prefix + py_detail, prefix + "Connection refused"
         if "--json" in pa:
             if (po, pe, bo, be) != (_json_error(py_msg), "", _json_error(bl_msg), ""):
@@ -511,30 +511,43 @@ def api_key_newline(python, blood):
 
 def tts_output_not_utf8(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    want_py = [
-        (["tts", "-t", "notify:<WORK>/sent-p", "-o", "f\udce9-p.mp3"], 1, "",
-         "Error: 'utf-8' codec can't encode character '\\udce9' in position 18: surrogates not allowed\n"),
-        (["--json", "tts", "-t", "notify:<WORK>/sent-j", "-o", "f\udce9-j.mp3"], 0,
-         '{\n  "output_file": "f\\udce9-j.mp3",\n  "size_bytes": 12,\n  "model": "speech-2.8-hd",\n  "voice": "English_Graceful_Lady"\n}\n', ""),
-    ]
+    if sys.platform == "darwin":
+        # macOS refuses a filename that is not UTF-8 with EILSEQ before writing it; Python requests the audio first
+        # in the plain command, and refuses before any request in the --json one.
+        want_py = [
+            (["tts", "-t", "notify:<WORK>/sent-p", "-o", "f\udce9-p.mp3"], 1, "",
+             "CRASH OSError: [Errno 92] Illegal byte sequence: 'f\\udce9-p.mp3'\n"),
+            (["--json", "tts", "-t", "notify:<WORK>/sent-j", "-o", "f\udce9-j.mp3"], 1, "",
+             "CRASH OSError: [Errno 92] Illegal byte sequence: 'f\\udce9-j.mp3'\n"),
+        ]
+    else:
+        want_py = [
+            (["tts", "-t", "notify:<WORK>/sent-p", "-o", "f\udce9-p.mp3"], 1, "",
+             "Error: 'utf-8' codec can't encode character '\\udce9' in position 18: surrogates not allowed\n"),
+            (["--json", "tts", "-t", "notify:<WORK>/sent-j", "-o", "f\udce9-j.mp3"], 0,
+             '{\n  "output_file": "f\\udce9-j.mp3",\n  "size_bytes": 12,\n  "model": "speech-2.8-hd",\n  "voice": "English_Graceful_Lady"\n}\n', ""),
+        ]
     if len(pl) != len(bl) or len(pl) != len(want_py):
         return False
     for (pa, pc, po, pe), exp in zip(pl, want_py):
         if (pa, pc, po, pe) != exp:
             return False
     for (ba, bc, bo, be), exp in zip(bl, want_py):
-        out, err, code = _key_fail_log(exp[0]) if False else ("", "Error: Output path is not valid UTF-8\n", 1)
+        out, err, code = ("", "Error: Output path is not valid UTF-8\n", 1)
         if "--json" in exp[0]:
             out, err, code = json.dumps({"error": "Output path is not valid UTF-8", "type": "RuntimeError"}) + "\n", "", 1
         if (ba, bc, bo, be) != (exp[0], code, out, err):
             return False
-    audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
-    want_pf = {
-        "<WORK>/f\udce9-p.mp3": audio_head,
-        "<WORK>/f\udce9-j.mp3": audio_head,
-        "<WORK>/sent-p": "request",
-        "<WORK>/sent-j": "request",
-    }
+    if sys.platform == "darwin":
+        want_pf = {"<WORK>/sent-p": "request", "<WORK>/sent-j": "request"}
+    else:
+        audio_head = "<binary b'\\x00\\x01\\xfe\\xff'>"
+        want_pf = {
+            "<WORK>/f\udce9-p.mp3": audio_head,
+            "<WORK>/f\udce9-j.mp3": audio_head,
+            "<WORK>/sent-p": "request",
+            "<WORK>/sent-j": "request",
+        }
     return pf == want_pf and bf == {}
 
 def interactive_exact(python, blood):
@@ -565,7 +578,9 @@ def interactive_exact(python, blood):
             else:
                 return False
         elif pa == ["repl"]:
-            if (pc, po, pe) != (0, linux_out, linux_err):
+            py_ok = (pc, po, pe) == (0, linux_out, linux_err) or (
+                pc == 1 and pe == "CRASH OSError: [Errno 22] Invalid argument\n" and po.startswith(banner) and "Goodbye!" not in po)
+            if not py_ok:
                 return False
             if (bc, bo, be) != (2, "", "Usage: cli-anything-minimax [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-minimax --help' for help.\n\nError: No such command 'repl'.\n"):
                 return False

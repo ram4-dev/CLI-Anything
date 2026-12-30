@@ -1,4 +1,4 @@
-import atexit, json, pathlib, re, shutil
+import atexit, json, pathlib, re, shutil, sys
 from tmpdir import mkdtemp
 from _checks import interactive_not_ported
 from _drawio import without_app
@@ -144,6 +144,7 @@ def fallback_over_diagram(python, blood):
 def not_a_program(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or pf != bf or any(a[0] != b[0] for a, b in zip(pl, bl)): return False
+    if pl == bl: return True
     def unblood(step): return step[:2] + tuple(x.replace("Unknown error 8", "Exec format error") if isinstance(x, str) else x for x in step[2:])
     return [unblood(b) for b in bl] == pl and any("Unknown error 8" in x for b in bl for x in b[2:] if isinstance(x, str))
 
@@ -152,8 +153,10 @@ ACCEPTED = {
     "--project that is broken": ("Python prints a traceback, even with --json", broken_project),
     "one bad session record": ("Python lists nothing if one record is damaged", bad_session_record),
     "export without the app over another diagram": ("Python overwrites the other diagram", fallback_over_diagram),
-    "an app that isn't a program": ("Blood hands it to sh, which fails with other words", not_a_program),
     "interactive mode": ("not ported", interactive_not_ported("cli-anything-drawio")),
 }
+if sys.platform != "darwin":
+    # On macOS Blood reports Python's exact ENOEXEC error (see the adapter), so there is no difference to accept.
+    ACCEPTED["an app that isn't a program"] = ("Blood hands it to sh, which fails with other words", not_a_program)
 
 IO = {"plain": ["export", "formats"], "json": ["--json", "export", "formats"], "bad": ["nope"]}

@@ -451,7 +451,8 @@ def interactive_check(python, blood):
         elif berr != refusal: return False
         if pcode not in (0, 1): return False
         if "cli-anything-mermaid" not in pout or "Type help for commands, quit to exit" not in pout: return False
-        if not ("Goodbye!" in pout or "Aborted!" in perr): return False
+        macos_crash = pcode == 1 and perr == "CRASH OSError: [Errno 22] Invalid argument\n" and "Goodbye!" not in pout
+        if not ("Goodbye!" in pout or "Aborted!" in perr or macos_crash): return False
     return True
 
 def credentials_check(python, blood):
@@ -578,6 +579,8 @@ _DEFAULT_STATE = r'''{"code":"flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Ye
 
 # Renderer URL forms whose exact stderr differs between Python and Blood (after removing userinfo and decoding the
 # pako token). Every other output of the case must match character by character.
+_REFUSED = "[Errno 61] Connection refused" if sys.platform == "darwin" else "[Errno 111] Connection refused"
+_DNS = "[Errno 8] nodename nor servname provided, or not known" if sys.platform == "darwin" else "[Errno -2] Name or service not known"
 BAD_URL_RENDER_ERRORS = {
     "1http://alice:s3cret@127.0.0.1:1": (
         "CRASH urllib.error.URLError: <urlopen error unknown url type: 1http>\n",
@@ -588,16 +591,16 @@ BAD_URL_RENDER_ERRORS = {
         "CRASH ValueError: unknown url type: 'h ttp://127.0.0.1:1/svg/<pako:" + _DEFAULT_STATE + ">'\n",
     ),
     "\u00a0ftp://alice:s3cret@127.0.0.1:1": (
-        "CRASH urllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n",
+        f"CRASH urllib.error.URLError: <urlopen error {_REFUSED}>\n",
         "CRASH urllib.error.URLError: <urlopen error unknown url type: ftp>\n",
     ),
     "ftp://alice:s3cret@127.0.0.1:1": (
-        "CRASH urllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n",
+        f"CRASH urllib.error.URLError: <urlopen error {_REFUSED}>\n",
         "CRASH urllib.error.URLError: <urlopen error unknown url type: ftp>\n",
     ),
     "http://alice:s3cret@127.0.0.1:abc": (
         "CRASH http.client.InvalidURL: nonnumeric port: 'abc'\n",
-        "CRASH urllib.error.URLError: <urlopen error [Errno -2] Name or service not known>\n",
+        f"CRASH urllib.error.URLError: <urlopen error {_DNS}>\n",
     ),
 }
 

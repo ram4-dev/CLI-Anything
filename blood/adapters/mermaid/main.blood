@@ -207,7 +207,7 @@ fn urlopen_check(raw_url: str) -> str fails { kit.Fail } {
     if host.is_empty() { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
     // `urllib` takes `user:pass@host` for a host name: it never authenticates, and fails resolving it.
     let authority = authority_of(url.clone())
-    if authority.contains("@") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error [Errno -2] Name or service not known>" } }
+    if authority.contains("@") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }}>" } }
     dialable_url(url)
 }
 
@@ -314,11 +314,11 @@ fn click_error(message: str) -> kit.Exit { kit.Exit { code: 1, err: "Error: $mes
 
 /// The OSError words urllib puts inside `<urlopen error ...>`: net's detail, with Python's errno when known.
 fn urllib_reason(detail: str) -> str {
-    if detail.contains("Connection refused") { return "[Errno 111] Connection refused" }
-    if detail.contains("cannot resolve") { return "[Errno -2] Name or service not known" }
-    if detail.contains("Network is unreachable") { return "[Errno 101] Network is unreachable" }
-    if detail.contains("No route to host") { return "[Errno 113] No route to host" }
-    if detail.contains("Connection reset") { return "[Errno 104] Connection reset by peer" }
+    if detail.contains("Connection refused") { return if std.os.macos() { "[Errno 61] Connection refused" } else { "[Errno 111] Connection refused" } }
+    if detail.contains("cannot resolve") { return if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" } }
+    if detail.contains("Network is unreachable") { return if std.os.macos() { "[Errno 51] Network is unreachable" } else { "[Errno 101] Network is unreachable" } }
+    if detail.contains("No route to host") { return if std.os.macos() { "[Errno 65] No route to host" } else { "[Errno 113] No route to host" } }
+    if detail.contains("Connection reset") { return if std.os.macos() { "[Errno 54] Connection reset by peer" } else { "[Errno 104] Connection reset by peer" } }
     detail.clone()
 }
 

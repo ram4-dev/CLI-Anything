@@ -38,6 +38,10 @@ fn render_with_app(inv: kit.Invocation, source: str, target: str) -> kit.Value n
     }
     for (name, flag) in [("transparent", "--transparent"), ("crop", "--crop")] { if inv.flag(name) { argv.push(flag.clone()) } }
     let ran = kit.run(argv, 60) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, argv[0])) }
+    // On macOS execvp falls back to /bin/sh for a file that isn't a program; Python's subprocess raises ENOEXEC.
+    if std.os.macos() && ran.code == 126 && ran.stderr.contains("cannot execute binary file") {
+        fail kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(argv[0])}" }
+    }
     if ran.timed_out { fail kit.Fail { kind: "TimeoutExpired", message: "Command '${kit.repr(kit.texts(argv))}' timed out after 60 seconds" } }
     if ran.code != 0 { fail kit.runtime_error("draw.io export failed (exit ${ran.code}):\n  stderr: ${last_500(ran.stderr)}") }
     if !kit.exists(target) { fail kit.runtime_error("draw.io produced no output file.\n  Expected: $target\n  stdout: ${last_500(ran.stdout)}") }
