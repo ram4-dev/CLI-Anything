@@ -14,7 +14,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if b: self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
-        self.wfile.write(b)
+        try: self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError): pass
     def go(self):
         u = urllib.parse.urlsplit(self.path)
         p = u.path
@@ -48,6 +49,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if resp == "null": return self.out(200, b"null", "application/json")
         if resp == "list": return self.out(200, [1, "a", {"b": True}, None, 1.5])
         if resp == "num": return self.out(200, b"42", "application/json")
+        if resp == "clients_bad": return self.out(200, {"clients": 5})
+        if resp == "clients_str": return self.out(200, {"clients": {"a": 1}})
         if resp == "status204": return self.out(204, b"")
         if resp == "status401": return self.out(401, {"message": "Unauthorized"})
         if resp == "status500": return self.out(500, b"server error\n", "text/plain")

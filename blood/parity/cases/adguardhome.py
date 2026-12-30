@@ -1,5 +1,5 @@
 """Every command against parity/fake_adguardhome.py. Control calls reset/mode the shared server, and the `sh`
-steps copy its hit log into the work folder (hits.txt) so parity compares what each version sent."""
+steps copy its hit log into the work folder (hits*.txt) so parity compares what each version sent."""
 import base64, json, os, pathlib, shlex, sys, urllib.parse, urllib.request
 from _server import start
 from _checks import interactive_not_ported, answers_describe
@@ -22,8 +22,9 @@ def mode(**q): return ctl("/_mode", **q)
 ECHO = mode(respond="echo")
 ECHO_POST = mode(respond="echo_post")
 PLAIN = mode(respond="")
-_HITS_PY = "import urllib.request;open('hits.txt','wb').write(urllib.request.urlopen(" + repr(U + "/_hits") + ").read())"
-FETCH = ("sh", shlex.quote(sys.executable) + " -c " + shlex.quote(_HITS_PY))
+def fetch(name):
+    code = "import urllib.request;open(" + repr(name) + ",'wb').write(urllib.request.urlopen(" + repr(U + "/_hits") + ").read())"
+    return ("sh", shlex.quote(sys.executable) + " -c " + shlex.quote(code))
 
 GROUPS = ["config", "server", "filter", "blocking", "blocking parental", "blocking safebrowsing", "blocking safesearch",
           "blocked-services", "clients", "stats", "log", "rewrite", "dhcp", "tls"]
@@ -62,6 +63,34 @@ ALL_COMMANDS = [
     ["dhcp", "remove-static", "--mac", "aa:bb", "--ip", "192.168.1.9"], ["dhcp", "remove-static", "--mac", "aa:bb", "--ip", "1.2.3.4", "--hostname", "h"],
     ["tls", "status"],
 ]
+NOT_SAVE = [a for a in ALL_COMMANDS if a[:2] != ["config", "save"]]
+
+def key_flags(h=None, **kw):
+    return kw
+
+CONFIG_VALUES = {
+    "int": {"host": "127.0.0.1", "port": PORT, "username": "u", "password": "p", "https": False},
+    "strport": {"host": "127.0.0.1", "port": str(PORT), "username": "u", "password": "p", "https": True},
+    "boolport": {"host": 5, "port": True, "username": 0, "password": "", "https": "yes"},
+    "nulls": {"host": "h", "port": None, "username": None, "password": None, "https": None},
+    "floatport": {"host": "h", "port": 3000.0, "username": "u", "password": "p", "https": 1},
+    "p443": {"host": "127.0.0.1", "port": 443, "username": "u", "password": "p", "https": False},
+    "s443": {"host": "127.0.0.1", "port": "443", "username": "u", "password": "p", "https": False},
+    "p80": {"host": "127.0.0.1", "port": 80, "username": "u", "password": "p", "https": False},
+}
+
+def config_steps():
+    st = []
+    for name, obj in CONFIG_VALUES.items():
+        st.append(("write", f"in-{name}.json", json.dumps(obj)))
+        st += both("--config", f"in-{name}.json", "config", "show")
+        st += both("--config", f"in-{name}.json", "config", "save")
+        st += both("--config", f"out-{name}.json", "--host", "h2", "config", "save")
+    return st
+
+def mode_sh(modefile, path):
+    code = ("import os;open(" + repr(modefile) + ",'a').write(" + repr(path) + " + ' ' + format(os.stat(" + repr(path) + ").st_mode & 0o777, 'o') + '\\n')")
+    return ("sh", shlex.quote(sys.executable) + " -c " + shlex.quote(code))
 
 CASES = [
     ("help everywhere", [["--help"]] + [[g, "--help"] for g in GROUPS] + [[c, "--help"] for c in CMDS]
@@ -69,11 +98,312 @@ CASES = [
     ("usage errors", [["nope"], ["config", "nope"], ["config"], ["server"], ["filter", "toggle"], ["filter", "toggle", "maybe"],
         ["filter", "add"], ["filter", "add", "--url", "u"], ["clients", "add", "--name", "n"], ["blocked-services", "set"],
         ["--port", "abc", "server", "status"], ["--port"], ["--host"], ["--jsn", "config", "show"], ["-x"],
-        ["--config"], ["--json"], ["server", "status", "extra"], ["log", "show", "--limit", "x"], ["stats", "config", "--interval", "1.5"],
+        ["--config"], ["server", "status", "extra"], ["log", "show", "--limit", "x"], ["stats", "config", "--interval", "1.5"],
         ["--port", "1.5", "config", "show"], ["--port", "-1", "config", "show"], ["--port", "0", "config", "show"],
         ["--host", "", "config", "show"], ["--username", "", "config", "show"], ["filter", "toggle", "ON"],
-        ["rewrite", "add", "--domain"], ["dhcp", "add-static", "--mac", "a"]]),
-    ("every command echoes the request", [RESET, ECHO] + [step for a in ALL_COMMANDS if not a[:2] == ["config", "save"] for step in both(*(H + a))]),
-    ("fallbacks and realistic answers", [RESET, PLAIN] + [step for a in ALL_COMMANDS if not a[:2] == ["config", "save"] for step in both(*(H + a))]),
-    ("sent bodies with realistic answers", [RESET, ECHO_POST] + [step for a in ALL_COMMANDS if not a[:2] == ["config", "save"] for step in both(*(H + a))]),
+        ["rewrite", "add", "--domain"], ["dhcp", "add-static", "--mac", "a"],
+        ["--host", "--json", "config", "show"], ["--json", "--port", "x", "config", "show"]]),
+    ("every command echoes the request", [RESET, ECHO] + [s for a in NOT_SAVE for s in both(*(H + a))]),
+    ("fallbacks and realistic answers", [RESET, PLAIN] + [s for a in NOT_SAVE for s in both(*(H + a))]),
+    ("sent bodies with realistic answers", [RESET, ECHO_POST] + [s for a in NOT_SAVE for s in both(*(H + a))]),
+    ("config files and values", [RESET, PLAIN] + config_steps() + [
+        ("write", "cfg.json", json.dumps({"host": "127.0.0.1", "port": PORT, "username": "u", "password": "p", "https": False})),
+        *both("--config", "cfg.json", "config", "test"),
+        # default path, overwrite, --config "" falls back to default
+        *both("config", "save"),
+        *both("config", "show"),
+        *both("--host", "127.0.0.1", "--port", str(PORT), "--username", "u", "--password", "p", "--https", "config", "save"),
+        *both("config", "show"),
+        *both("--config", "", "config", "show"),
+        # path spellings and nested folders
+        *both("--config", "a//b/./c.json", "config", "save"),
+        *both("--config", "d/", "config", "save"),
+        *both("--config", "./e.json", "config", "save"),
+        *both("--config", "..", "config", "save"),
+        *both("--config", "deep/x/y/z.json", "config", "save"),
+        # existing file with an extra key is replaced
+        ("write", "old.json", '{"host": "old", "extra": 1}'),
+        *both("--config", "old.json", "config", "save"),
+        *both("--config", "old.json", "config", "show"),
+        # errors: read-only, directory, parent is a file
+        ("write", "ro.json", "{}"),
+        ("sh", "chmod 444 ro.json"),
+        *both("--config", "ro.json", "config", "save"),
+        ("sh", "chmod 644 ro.json"),
+        ("sh", "mkdir sub"),
+        *both("--config", "sub", "config", "save"),
+        ("write", "pf", "x"),
+        *both("--config", "pf/x.json", "config", "save"),
+        # link to a file, and permissions kept
+        ("write", "real.json", '{"old": 1}'),
+        ("sh", "ln -s real.json link.json"),
+        *both("--config", "link.json", "config", "save"),
+        *both("--config", "link.json", "config", "show"),
+        ("write", "perm.json", "{}"),
+        ("sh", "chmod 600 perm.json"),
+        *both("--config", "perm.json", "config", "save"),
+        mode_sh("modes.txt", "perm.json"),
+        mode_sh("modes.txt", "link.json"),
+    ]),
+    ("environment overrides", [RESET, PLAIN,
+        ("write", "cfg.json", json.dumps({"host": "filehost", "port": 1, "username": "fu", "password": "fp", "https": True})),
+        ("env", {"AGH_HOST": "127.0.0.1", "AGH_PORT": str(PORT), "AGH_USERNAME": "eu", "AGH_PASSWORD": "ep"}),
+        *both("config", "show"),
+        *both("config", "test"),
+        *both("--host", "filehost", "--username", "cli", "--password", "", "config", "show"),
+        ("env", {"AGH_HOST": "", "AGH_PORT": "", "AGH_USERNAME": "", "AGH_PASSWORD": ""}),
+        *both("--config", "cfg.json", "config", "show"),
+        *both("config", "show"),
+        ("env", {"AGH_PORT": " 3000 "}),
+        *both("config", "show"),
+        ("env", {"AGH_PORT": "+3000"}),
+        *both("config", "show"),
+        ("env", {"AGH_PORT": "abc"}),
+        *both("config", "show"),
+        ("env", {"AGH_PORT": ""}),
+        # config file broken typed values in load_config
+        ("write", "badjson.json", "{"),
+        ("write", "list.json", "[]"),
+        ("write", "listhost.json", '["host"]'),
+        ("write", "int.json", "5"),
+        ("write", "str.json", '"host"'),
+        ("write", "null.json", "null"),
+        ("write", "badutf8.json", b"\xff\xfe"),
+        *both("--config", "badjson.json", "config", "show"),
+        *both("--config", "list.json", "config", "show"),
+        *both("--config", "listhost.json", "config", "show"),
+        *both("--config", "int.json", "config", "show"),
+        *both("--config", "str.json", "config", "show"),
+        *both("--config", "null.json", "config", "show"),
+        *both("--config", "badutf8.json", "config", "show"),
+        # https flag on a non-443 port sends https; connection fails (detail differs, see server down)
+    ]),
+    ("response shapes", [RESET] + [
+        s for resp in ["text", "badjson", "empty", "null", "list", "num", "status204", "status401", "status500",
+                       "unicode_escaped", "unicode_raw", "clients_bad", "clients_str"]
+        for s in [mode(respond=resp),
+                  *both(*(H + ["server", "status"])),
+                  *both(*(H + ["--json", "config", "test"])),
+                  *both(*(H + ["filter", "status"])),
+                  *both(*(H + ["filter", "toggle", "on"])),
+                  *both(*(H + ["log", "config", "--enabled"])),
+                  *both(*(H + ["clients", "show", "--name", "pc"])),
+                  *both(*(H + ["rewrite", "list"])),
+                  *both(*(H + ["server", "restart"])),
+                  *both(*(H + ["log", "show", "--limit", "5", "--offset", "2"]))]]),
+    ("auth, hits, redirect and cookies", [RESET, PLAIN,
+        mode(auth="u:p"),
+        *both(*H, "--username", "u", "--password", "p", "config", "test"),
+        fetch("hits-ok.txt"),
+        *both(*H, "--username", "u", "--password", "wrong", "config", "test"),
+        fetch("hits-wrong.txt"),
+        *both(*(H + ["config", "test"])),
+        fetch("hits-none.txt"),
+        RESET, mode(respond="redirect"),
+        *aboth("server", "status"),
+        fetch("hits-redirect.txt"),
+        RESET, mode(respond="cookie"),
+        *aboth("filter", "toggle", "on"),
+        fetch("hits-cookie.txt"),
+        RESET, PLAIN,
+        *both(*H, "--username", "u", "server", "status"),
+        *both(*H, "--password", "p", "server", "status"),
+        *both(*H, "--username", "u", "--password", "ÿ", "server", "status"),
+        ("env", {"AGH_HOST": "127.0.0.1", "AGH_PORT": str(PORT), "AGH_USERNAME": "eu", "AGH_PASSWORD": "ep"}),
+        *both(*(H + ["server", "status"])),
+        fetch("hits-auth.txt"),
+    ]),
+    ("interactive", [[], ["repl"], ["--json"], ["--json", "repl"]]),
+    ("--describe", [["--describe"]]),
 ]
+
+# Ctrl-C while a request is in flight: the shared server delays its answer, the wrapper gets SIGINT like a terminal.
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-adguardhome"
+BIN = pathlib.Path(mkdtemp("agh-ctrl-"))
+RUN = BIN / "run-agh"
+RUN.write_text("#!/bin/sh\nif [ -n \"$PYTHONPATH\" ]; then\n  exec " + shlex.quote(sys.executable) + " -c \"import sys; sys.argv[0]='cli-anything-adguardhome'; from cli_anything.adguardhome.adguardhome_cli import main; main()\" \"$@\"\nelse\n  exec " + shlex.quote(str(BLOOD)) + " \"$@\"\nfi\n")
+RUN.chmod(0o755)
+CTRL_SRC = r"""import os, signal, subprocess, sys, time, urllib.request
+from pathlib import Path
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+outname = sys.argv[1]
+args = __ARGS__
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_sigint)
+time.sleep(0.5)
+os.killpg(proc.pid, signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=10)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    out, err = proc.communicate()
+    out += b"<TIMEOUT>"
+Path(outname).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+"""
+for name, extra in (("plain", []), ("json", ["--json"])):
+    code = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__ARGS__", repr(extra + H + ["server", "status"]))
+    CASES.append((f"ctrl-c mid request {name}", [RESET, mode(respond="delay", seconds="1.5"),
+        ("write", f"ctrl-{name}.py", code), ("sh", shlex.quote(sys.executable) + f" ctrl-{name}.py out-{name}.txt")]))
+
+# New config files are 0600 in Blood (they can hold a password), where Python uses the umask's default.
+def config_mode(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl: return False
+    pm, bm = pf.get("<BOX>/home/.config/cli-anything-adguardhome.json"), bf.get("<BOX>/home/.config/cli-anything-adguardhome.json")
+    if not pm or pm != bm: return False
+    mk = "<WORK>/mode.txt"
+    pfiles = {k: v for k, v in pf.items() if k != mk}; bfiles = {k: v for k, v in bf.items() if k != mk}
+    if pfiles != bfiles: return False
+    return pf.get(mk) == "644\n" and bf.get(mk) == "600\n"
+CASES.append(("config save new file mode", [RESET,
+    ("write", "run.sh", "#!/bin/sh\nif [ -n \"$PYTHONPATH\" ]; then\n  exec " + shlex.quote(sys.executable) + " -c \"import sys; sys.argv[0]='cli-anything-adguardhome'; from cli_anything.adguardhome.adguardhome_cli import main; main()\" \"$@\"\nelse\n  exec " + shlex.quote(str(BLOOD)) + " \"$@\"\nfi\n"),
+    ("sh", "chmod +x run.sh; umask 022; ./run.sh config save >/dev/null"),
+    ("sh", shlex.quote(sys.executable) + " -c 'import os; p=os.path.expanduser(\"~/.config/cli-anything-adguardhome.json\"); open(\"mode.txt\",\"w\").write(format(os.stat(p).st_mode & 0o777, \"o\")+\"\\n\")'")
+]))
+
+def server_down(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
+    if pf != bf: return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != 1 or bcode != 1: return False
+        if "s3cr3t" in pout + perr + bout + berr: return False
+        if "--json" in args:
+            if perr != "" or berr != "": return False
+            try:
+                pj, bj = json.loads(pout), json.loads(bout)
+            except ValueError: return False
+            if set(pj) != {"error"} or set(bj) != {"error"}: return False
+            pe, be = pj["error"], bj["error"]
+        else:
+            if pout != "" or bout != "": return False
+            pe, be = perr, berr
+            if not pe.endswith("\n") or not be.endswith("\n"): return False
+            pe, be = pe[:-1], be[:-1]
+        head = "Cannot connect to AdGuardHome at http://127.0.0.1:1/control.\nEnsure AdGuardHome is running and accessible.\n"
+        tail = "\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: "
+        if not pe.startswith(head) or not be.startswith(head): return False
+        if "Or Docker: docker run --name adguardhome -p 1:3000 adguard/adguardhome" not in pe or "Or Docker: docker run --name adguardhome -p 1:3000 adguard/adguardhome" not in be: return False
+        if tail not in pe or tail not in be: return False
+        perr_tail = pe.split(tail, 1)[1]; berr_tail = be.split(tail, 1)[1]
+        if "HTTPConnectionPool(host='127.0.0.1', port=1)" not in perr_tail: return False
+        if not berr_tail or "s3cr3t" in berr_tail: return False
+    return True
+
+CASES.append(("server down", [RESET,
+    ["--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "server", "status"],
+    ["--json", "--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "server", "status"],
+    ["--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "config", "test"],
+    ["--json", "--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "filter", "list"]]))
+
+def nonutf8_host(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
+    if pf.get("<WORK>/hits.txt") != "[]" or bf.get("<WORK>/hits.txt") != "[]": return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != 1 or bcode != 1: return False
+        if "s3cr3t" in pout + perr + bout + berr: return False
+        if "--json" in args:
+            if perr != "" or berr != "": return False
+            try:
+                pj, bj = json.loads(pout), json.loads(bout)
+            except ValueError: return False
+            if set(pj) != {"error"} or set(bj) != {"error"}: return False
+            if "is not a valid IDNA label" not in pj["error"]: return False
+            if "invalid URL: invalid host name" not in bj["error"]: return False
+        else:
+            if pout != "" or bout != "": return False
+            if "is not a valid IDNA label" not in perr: return False
+            if "invalid URL: invalid host name" not in berr: return False
+    return True
+
+CASES.append(("non-UTF-8 host never falls back to the default server", [RESET, PLAIN,
+    ("env", {"AGH_HOST": "localhost\udcff", "AGH_PORT": str(PORT), "AGH_USERNAME": "admin", "AGH_PASSWORD": "s3cr3t"}),
+    ["config", "test"], ["--json", "config", "test"], ["server", "status"], ["--json", "server", "status"],
+    fetch("hits.txt")]))
+
+def nonutf8_json(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf.get("hits.txt") != b"[]" or bf.get("hits.txt") != b"[]": return False
+    if len(pl) != len(bl): return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != 1 or bcode != 1 or pout != "" or bout != "": return False
+        if "s3cr3t" in pout + perr + bout + berr: return False
+        if "Failed to parse: Name 'localhost" not in perr: return False
+        if "invalid URL: invalid host name" not in berr: return False
+    return True
+
+def nonutf8_port(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf or pf.get("<WORK>/hits.txt") != "[]": return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != 1 or bcode != 1 or pout != "" or bout != "": return False
+        if "CRASH ValueError: invalid literal for int() with base 10: '30" not in perr: return False
+        if "CRASH ValueError: invalid literal for int() with base 10: '30" not in berr: return False
+        if perr == berr: return False
+    return True
+
+CASES.append(("non-UTF-8 port is not absent", [RESET, PLAIN,
+    ("env", {"AGH_HOST": "127.0.0.1", "AGH_PORT": "30\udcff"}),
+    ["config", "show"], ["--json", "--config", "nope.json", "config", "show"],
+    fetch("hits.txt")]))
+
+def nonlatin_password(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf or pf.get("<WORK>/hits.txt") != "[]": return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != 1 or bcode != 1: return False
+        if "secr3t" in pout + perr + bout + berr: return False
+        if "--json" in args:
+            # Python crashes with a traceback; Blood reports the error in the JSON envelope.
+            if pout != "" or berr != "": return False
+            if "CRASH UnicodeEncodeError: 'latin-1' codec can't encode" not in perr: return False
+            try: bj = json.loads(bout)
+            except ValueError: return False
+            if set(bj) != {"error"} or "basic auth username or password is not latin-1" not in bj["error"]: return False
+        else:
+            if pout != "" or bout != "": return False
+            if "CRASH UnicodeEncodeError: 'latin-1' codec can't encode" not in perr: return False
+            if "basic auth username or password is not latin-1" not in berr: return False
+    return True
+
+CASES.append(("non-Latin-1 password in the environment", [RESET, PLAIN,
+    ("env", {"AGH_HOST": "127.0.0.1", "AGH_PORT": str(PORT), "AGH_USERNAME": "u", "AGH_PASSWORD": "secr3t\udcff"}),
+    ["server", "status"], ["--json", "server", "status"],
+    fetch("hits.txt")]))
+
+def usage_hint(python, blood):
+    """Click suggests the shortest help option (-h here); Blood's kit always says --help in its usage hint."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if pcode != bcode or pout != bout: return False
+        if perr == berr: continue
+        if "-h' for help." not in perr or "--help' for help." not in berr: return False
+        if perr.replace("-h' for help.", "--help' for help.") != berr: return False
+        if "-h' for help." in berr: return False
+    return True
+
+ACCEPTED = {
+    "usage errors": ("Click suggests '-h' as the help option; Blood's usage hint always says --help", usage_hint),
+    "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-adguardhome")),
+    "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-adguardhome", CMDS)),
+    "config save new file mode": ("Blood creates the config file 0600 because it holds a password; Python uses the umask's 0666", config_mode),
+    "server down": ("Python reports requests' connection-error detail; Blood reports net's detail", server_down),
+    "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
+    "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),
+    "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
+}
+
+IO = {
+    "plain": ["config", "show"],
+    "json": ["--json", "config", "show"],
+    "bad": ["nope"],
+    "own": [
+        {"name": "connection error stderr", "args": ["--host", "127.0.0.1", "--port", "1", "server", "status"], "exit": 1, "contains": "Cannot connect to AdGuardHome"},
+        {"name": "connection error stderr /dev/full", "args": ["--host", "127.0.0.1", "--port", "1", "server", "status"], "err": "full", "exit": 120},
+        {"name": "connection error stderr closed pipe", "args": ["--host", "127.0.0.1", "--port", "1", "server", "status"], "err": "closed", "exit": 120},
+        {"name": "connection error stdout /dev/full", "args": ["--json", "--host", "127.0.0.1", "--port", "1", "server", "status"], "out": "full", "exit": 120},
+        {"name": "connection error stdout closed pipe", "args": ["--json", "--host", "127.0.0.1", "--port", "1", "server", "status"], "out": "closed", "exit": 1},
+    ],
+}
