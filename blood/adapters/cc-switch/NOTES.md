@@ -82,6 +82,11 @@ this harness.
 - A SIGKILL or Ctrl-C between replacing the live files and committing the database can leave the new files with
   the previous database; `commit` runs directly after the file writes, and no case drives a kill into that exact
   window.
+- An existing Claude `settings.json` with duplicate object keys (`{"env": {"K": "hand", "K": "alpha"}}`) keeps
+  only the last value when read as JSON, so the earlier hand-written value is lost without a copy; Python behaves
+  the same.
+- The saved-value check for backups uses Python's equality, where `1` and `true` are equal (as does Python's data
+  equality), so a saved provider value `1` makes an existing `true` count as saved.
 
 ## Shared limits from `store` / `kit`
 
