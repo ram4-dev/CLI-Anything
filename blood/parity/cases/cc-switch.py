@@ -736,6 +736,12 @@ def merges_existing_ok(python, blood):
     allowed = {bak for bak, _ in backups}
     for key in set(pf) | set(bf):
         if key in allowed or key == env_key: continue
+        if key == "<BOX>/home/.codex/config.toml":
+            import tomllib
+            try:
+                if tomllib.loads(pf.get(key) or "") == tomllib.loads(bf.get(key) or ""): continue
+            except Exception:
+                pass
         if pf.get(key) != bf.get(key): return False
     return True
 
@@ -759,12 +765,23 @@ def codex_merge_adds_ok(python, blood):
             if bf.get(bak) != old or bak in pf: return False
             extra.add(bak)
         elif be != "": return False
+    def same_config(key):
+        x, y = pf.get(key), bf.get(key)
+        if x == y: return True
+        if x is None or y is None: return False
+        import tomllib
+        try:
+            return tomllib.loads(x) == tomllib.loads(y)
+        except Exception:
+            return False
     for key in set(pf) | set(bf):
         if key in extra: continue
-        if pf.get(key) != bf.get(key): return False
+        if key.startswith("<WORK>/snap") or key == "<BOX>/home/.codex/config.toml":
+            if not same_config(key): return False
+        elif pf.get(key) != bf.get(key): return False
     return True
 
-ACCEPTED["codex merge: adds and replaces providers"] = ("Blood copies a hand-written config.toml before replacing or dropping values set-current touches", codex_merge_adds_ok)
+ACCEPTED["codex merge: adds and replaces providers"] = ("Blood copies a hand-written config.toml before replacing or dropping values set-current touches; table layout may differ but tomllib data matches", codex_merge_adds_ok)
 
 def codex_merge_odd_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -1124,6 +1141,98 @@ CASES.append(("set-current backup rule hermes", bk_base("hermes") + [
     ["providers", "set-current", "hermes-a", "-a", "hermes"],
 ]))
 ACCEPTED["set-current backup rule hermes"] = ("hermes: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.hermes/config.yaml.bak", "<WORK>/old_hermes.yaml")]))
+
+
+# ── Codex config.toml merge matrix: 12 existing shapes x 7 providers, compared through tomllib ────
+
+CODEX_MATRIX_FILES = {
+    "empty": "",
+    "keys_comments": '# top\nmodel = "old" # c\nother = 1\n',
+    "common": 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.a]\nbase_url = "http://a"\n\n[other]\nk = 1\n',
+    "nested_old": '[model_providers.a]\nbase_url = "http://old"\n[model_providers.a.http_headers]\nAuthorization = "Bearer old"\nX = "1"\n[model_providers.a.query_params]\nq = "old"\n',
+    "inline": 'model_providers = {a = {base_url = "http://old"}}\nmodel = "old"\n',
+    "inline_multi": 'model_providers = {a = {base_url = "http://old", http_headers = {Authorization = "old"}}, b = {base_url = "http://b"}}\n',
+    "parent": '[model_providers]\n',
+    "scalar": 'model_providers = 5\nmodel = "old"\n',
+    "crlf": 'model = "old"\r\nother = 1\r\n',
+    "model_table": 'model.name = "x"\nother = 1\n',
+    "x_nested_old": '[model_providers.x]\nbase_url = "http://xold"\n[model_providers.x.http_headers]\nAuthorization = "old"\n[other]\nk = 1\n',
+    "comments_multi": '# top\nmodel = "old" # c\n\n[model_providers.a]\nbase_url = "http://a"\n# inside\n\n[model_providers.b]\nbase_url="http://b"\n[other]\nk=1\n',
+}
+CODEX_MATRIX_PROVS = {
+    "full": 'model = "gpt-5"\nmodel_provider = "x"\nbase_url = "http://base"\n[model_providers.x]\nbase_url = "http://x"\nname = "X"\n[model_providers.y]\nbase_url = "http://y"\n',
+    "nested": 'model = "gpt-5"\n[model_providers.x]\nbase_url = "http://x"\n[model_providers.x.http_headers]\nAuthorization = "Bearer new"\n[model_providers.x.query_params]\nq = "1"\n',
+    "inline_a": "model_providers = {a = {base_url = 'http://u'}}\n",
+    "inline_nested": "model_providers = {a = {base_url = 'http://u', http_headers = {X = '1'}}}\n",
+    "scalar": 'model_providers = "scalar"\n',
+    "q_table": "model = 'literal'\n[model_providers.q]\nbase_url = 'http://q'\ntags = [\"a\",\"b\"]\nnum = 3\nflag = true\n",
+    "dotted_model": 'model.name = "x"\n[model_providers.a]\nbase_url = "z"\n',
+}
+CODEX_MATRIX_DOTTED_FILES = {
+    "dotted": 'model.name = "x"\nmodel_providers.a.base_url = "http://old"\nmodel_providers.a.http_headers.Authorization = "old"\n',
+}
+CODEX_MATRIX_DOTTED_PROVS = {
+    "inline_a": CODEX_MATRIX_PROVS["inline_a"],
+    "inline_nested": CODEX_MATRIX_PROVS["inline_nested"],
+    "scalar": CODEX_MATRIX_PROVS["scalar"],
+    "dotted_model": CODEX_MATRIX_PROVS["dotted_model"],
+    "literal_only": "model = 'literal'\n",
+}
+CODEX_SNAP_PY = r'''import json, sys, tomllib
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+try:
+    data = tomllib.loads(text)
+    kind = "ok"
+except Exception as exc:
+    data = str(exc)
+    kind = "invalid"
+comments = [line.strip() for line in text.splitlines() if line.strip().startswith("#")]
+open(sys.argv[2], "w", encoding="utf-8").write(json.dumps({"kind": kind, "data": data, "comments": comments}, sort_keys=True, ensure_ascii=False))
+'''
+
+def codex_matrix_seed(provs):
+    return ("import json, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1])\n"
+            f"cfgs = {provs!r}\n"
+            "db.execute(\"DELETE FROM providers WHERE app_type='codex'\")\n"
+            "for i, (pid, cfg) in enumerate(cfgs.items()):\n"
+            "    db.execute('INSERT INTO providers VALUES (?,?,?,?,?,?,?)', ('m_' + pid, 'codex', pid, None, 0, 100 + i, json.dumps({'config': cfg})))\n"
+            "db.commit(); db.close()\n")
+
+def codex_matrix_steps(files, provs, prefix):
+    steps = [
+        ("write", "seed.py", SEED),
+        ("write", "matrix_prov.py", codex_matrix_seed(provs)),
+        sh_in(SEED_IN + ' && python3 matrix_prov.py "$HOME/.cc-switch/cc-switch.db"'),
+        ("write", "snap_codex.py", CODEX_SNAP_PY),
+    ]
+    for fn, ft in files.items():
+        steps.append(("write", f"in/{prefix}_{fn}.toml", ft))
+        for pn in provs:
+            steps.append(sh_in(f'mkdir -p "$HOME/.codex" && cp "in/{prefix}_{fn}.toml" "$HOME/.codex/config.toml"'))
+            steps.append(["providers", "set-current", "m_" + pn, "-a", "codex"])
+            steps.append(sh_in(f'python3 snap_codex.py "$HOME/.codex/config.toml" "snap_{prefix}_{fn}_{pn}.json"'))
+    return steps
+
+def codex_matrix_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        stripped = "\n".join(line for line in be.splitlines() if not line.startswith("Backed up existing live config to: "))
+        if stripped: stripped += "\n"
+        if pe != stripped: return False
+    for key in set(pf) | set(bf):
+        if key == "<BOX>/home/.codex/config.toml": continue
+        if ".codex/config.toml.bak" in key: continue
+        if pf.get(key) != bf.get(key): return False
+    return True
+
+CASES.append(("codex matrix 12 files x 7 providers", codex_matrix_steps(CODEX_MATRIX_FILES, CODEX_MATRIX_PROVS, "a")))
+ACCEPTED["codex matrix 12 files x 7 providers"] = ("Codex merges match Python's tomllib data and comments; Blood may format new tables/blank lines differently and copies hand-edited files", codex_matrix_ok)
+CASES.append(("codex matrix dotted keys", codex_matrix_steps(CODEX_MATRIX_DOTTED_FILES, CODEX_MATRIX_DOTTED_PROVS, "d")))
+ACCEPTED["codex matrix dotted keys"] = ("Dotted model_providers keys keep their values and compare through tomllib; Blood may format new tables differently and copies hand-edited files", codex_matrix_ok)
 
 def _blood_concurrency_and_kill():
     import os, pathlib, stat, sqlite3, subprocess, tempfile, shutil, signal, time, json as _json

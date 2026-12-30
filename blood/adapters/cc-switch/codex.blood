@@ -33,75 +33,57 @@ fn toml_value(v: kit.Value) -> str {
     }
 }
 
-struct TomlLine { text: str }
+fn toml_path(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(".") }
+        out.push(store.toml.encode_basic(parts[i].clone()))
+    }
+    out
+}
 
 fn is_table_header(line: str) -> bool {
     let t = kit.strip(line.clone())
     t.starts_with("[") && t.ends_with("]") && !t.starts_with("#")
 }
 
-/// The path segments of a table header line `[a.b]`, quotes removed simply.
+fn unquote_key(k: str) -> str {
+    let t = kit.strip(k.clone())
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+/// Dotted key segments, respecting quoted keys.
+fn split_key_path(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = kit.strip(raw.clone())
+    let quote = 0u8
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote && (i == 0 || s.byte(i - 1) != '\\') { quote = 0 }
+        } else if b == 34 || b == 39 { quote = b }
+        else if b == 46 {
+            out.push(unquote_key(s[start..i].clone()))
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = kit.strip(s[start..s.len()].clone())
+    if !last.is_empty() { out.push(unquote_key(last)) }
+    out
+}
+
+/// The path segments of a table header line `[a.b]`.
 fn header_path(line: str) -> Vec<str> {
     let t = kit.strip(line.clone())
     let inner = t[1..t.len() - 1].clone()
     let inner = if inner.starts_with("[") && inner.ends_with("]") { inner[1..inner.len() - 1].clone() } else { inner }
-    let out: Vec<str> = []
-    for part in std.text.split(inner, ".") {
-        let p = kit.strip(part.clone())
-        if p.len() >= 2 && ((p.starts_with("\"") && p.ends_with("\"")) || (p.starts_with("'") && p.ends_with("'"))) {
-            out.push(p[1..p.len() - 1].clone())
-        } else { out.push(p) }
-    }
-    out
-}
-
-fn path_is_provider(path: Vec<str>) -> bool {
-    path.len() == 2 && path[0] == "model_providers"
-}
-fn path_is_any_provider(path: Vec<str>) -> bool {
-    path.len() >= 1 && path[0] == "model_providers"
-}
-
-struct Block { header: Option<str>, header_path: Vec<str>, lines: Vec<str> }
-
-/// Splits the document into the root block and one block per table header, keeping every line as it was.
-fn toml_blocks(text: str) -> Vec<Block> {
-    let lines = if text.is_empty() { Vec<str>.new() } else { text.split("\n").map({ l => l.clone() }) }
-    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
-    let blocks: Vec<Block> = []
-    let cur_lines: Vec<str> = []
-    let cur_header: Option<str> = .None
-    let cur_path: Vec<str> = []
-    for line in lines {
-        if is_table_header(line.clone()) {
-            blocks.push(Block { header: cur_header.clone(), header_path: cur_path.clone(), lines: cur_lines.clone() })
-            cur_lines = []
-            cur_lines.push(line.clone())
-            cur_header = .Some(line.clone())
-            cur_path = header_path(line)
-        } else {
-            cur_lines.push(line.clone())
-        }
-    }
-    blocks.push(Block { header: cur_header, header_path: cur_path, lines: cur_lines })
-    blocks
-}
-
-fn join_blocks(blocks: Vec<Block>) -> str {
-    let lines: Vec<str> = []
-    for b in blocks { for l in b.lines { lines.push(l.clone()) } }
-    if lines.is_empty() { return "" }
-    let out = std.text.join(lines, "\n")
-    if out.ends_with("\n") { out } else { "$out\n" }
-}
-
-/// Removes the value part of a `key = value` line, keeping the key and any trailing comment. None when
-/// the line is not an assignment of `key`.
-fn line_key(line: str) -> Option<str> {
-    let t = kit.strip(line.clone())
-    if t.is_empty() || t.starts_with("#") || t.starts_with("[") { return .None }
-    let eq = t.split_once("=") catch { std.NotFound { .. } => return .None }
-    .Some(kit.strip(eq.before.clone()))
+    split_key_path(inner)
 }
 
 fn split_comment(rest: str) -> (str, str) {
@@ -118,143 +100,16 @@ fn split_comment(rest: str) -> (str, str) {
     (kit.strip(rest), "".clone())
 }
 
-/// The raw value text of `key` in a block (`key = ...`), with a trailing comment dropped: tomlkit copies the
-/// provider's own value formatting, not its comment.
-fn block_raw(block: Block, key: str) -> Option<str> {
-    for line in block.lines {
-        if line_key(line.clone()) is .Some(k) {
-            if k == key {
-                let t = kit.strip(line.clone())
-                let p = t.split_once("=") catch { _ => continue }
-                let (value, _comment) = split_comment(p.after.clone())
-                return .Some(value)
-            }
-        }
-    }
-    .None
+fn line_assignment(line: str) -> Option<(str, str)> {
+    let t = kit.strip(line.clone())
+    if t.is_empty() || t.starts_with("#") || t.starts_with("[") { return .None }
+    let p = t.split_once("=") catch { _ => return .None }
+    let key = kit.strip(p.before.clone())
+    if key.is_empty() { return .None }
+    let (val, _comment) = split_comment(p.after.clone())
+    .Some((key, val))
 }
 
-/// The entries of a provider's `[model_providers.<id>]` table from the provider's own text, or the parsed dict.
-fn provider_entries(provider_text: str, provider_doc: kit.Value, pk: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    for b in toml_blocks(provider_text) {
-        if b.header.is_some() && path_is_provider(b.header_path.clone()) && b.header_path[1] == pk {
-            for line in b.lines.clone() {
-                if line_key(line.clone()) is .Some(k) {
-                    let t = kit.strip(line)
-                    let p = t.split_once("=") catch { _ => continue }
-                    let (value, _comment) = split_comment(p.after.clone())
-                    out.push((k, value))
-                }
-            }
-            return out
-        }
-    }
-    let table = match provider_doc.at("model_providers").at(pk) {
-        .Dict(d) => d,
-        _ => return out,
-    }
-    for i in 0..table.len() { out.push((table.keys[i].clone(), toml_value(table.values[i].clone()))) }
-    out
-}
-
-fn render_entries(entries: Vec<(str, str)>) -> Vec<str> {
-    let out: Vec<str> = []
-    for e in entries { out.push("${toml_key(e.0.clone())} = ${e.1.clone()}") }
-    out
-}
-
-/// Merges the provider's TOML fields into the existing config without deleting other settings.
-fn codex_toml_body(target: str, provider_config: str) -> str  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
-    let existing_text = match (try read_file_opt(target)) {
-        .Ok(v) => match v { .Some(t) => t.clone(), .None => "".clone() },
-        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
-    }
-    let existing_doc: kit.Value = match try_parse_toml(existing_text.clone()) {
-        .Ok(v) => v,
-        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
-    }
-    let provider_doc: kit.Value = match try_parse_toml(provider_config.clone()) {
-        .Ok(v) => v,
-        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
-    }
-    let text = existing_text.clone()
-    // Root scalars copied from the provider, keeping the rest of the existing file.
-    for key in ["model", "model_provider", "base_url"] {
-        if provider_doc.has(key) {
-            let raw = match block_raw(toml_blocks(provider_config.clone())[0], key.clone()) { .Some(v) => v, .None => toml_value(provider_doc.at(key.clone())) }
-            if existing_doc.has(key) { text = set_root_key(text, key, raw)? } else { text = insert_root_key(text, key, raw) }
-        }
-    }
-    if provider_doc.has("model_providers") {
-        let pv = provider_doc.at("model_providers")
-        if pv is .Dict(pdict) {
-            text = merge_model_providers(text, provider_config.clone(), provider_doc.clone(), pdict)?
-        } else {
-            let raw = match block_raw(toml_blocks(provider_config.clone())[0], "model_providers") { .Some(v) => v, .None => toml_value(pv) }
-            text = set_root_or_replace(text, existing_doc.at("model_providers"), "model_providers", raw)?
-        }
-    }
-    text
-}
-
-fn try_parse_toml(text: str) -> Result<kit.Value, kit.Fail> {
-    if kit.strip(text).is_empty() { return .Ok(kit.dict([])) }
-    match (try store.toml.parse(text)) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(kit.Fail { kind: e.kind.clone(), message: e.message.clone() }),
-    }
-}
-
-/// `existing_doc[key] = value` for a scalar root key when the key is already there.
-fn set_root_key(text: str, key: str, raw: str) -> str fails { kit.Fail } {
-    match (try store.toml.set_value(text.clone(), key.clone(), raw)) {
-        .Ok(t) => t,
-        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
-    }
-}
-
-/// Inserts a new root key after the last root line, with a blank line before the first table as tomlkit does.
-fn insert_root_key(text: str, key: str, raw: str) -> str {
-    let lines = if text.is_empty() { Vec<str>.new() } else { text.split("\n").map({ l => l.clone() }) }
-    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
-    let first_table = lines.len()
-    for i in 0..lines.len() { if is_table_header(lines[i].clone()) { first_table = i; break } }
-    let mut_pos = first_table
-    while mut_pos > 0 && lines[mut_pos - 1].is_empty() { mut_pos -= 1 }
-    let _ = try lines.insert(mut_pos, "${toml_key(key)} = $raw")
-    if first_table < lines.len() {
-        if mut_pos + 1 < lines.len() && !lines[mut_pos + 1].is_empty() {
-            let _ = try lines.insert(mut_pos + 1, "")
-        }
-    }
-    join_lines(lines)
-}
-
-fn join_lines(lines: Vec<str>) -> str {
-    if lines.is_empty() { return "" }
-    "${std.text.join(lines, "\n")}\n"
-}
-
-fn set_root_or_replace(text: str, existing_val: kit.Value, key: str, raw: str) -> str fails { kit.Fail } {
-    if existing_val is .Dict(_) {
-        return replace_root_with_scalar(text, key, raw)
-    }
-    set_root_key(text, key, raw)?
-}
-
-fn replace_root_with_scalar(text: str, key: str, raw: str) -> str {
-    let blocks = toml_blocks(text)
-    let kept: Vec<Block> = []
-    for b in blocks {
-        if b.header is .Some(_) && path_is_any_provider(b.header_path.clone()) { continue }
-        kept.push(b.clone())
-    }
-    return insert_root_key(join_blocks(kept), key, raw)
-}
-
-
-/// Splits the inside of a TOML inline table at top-level commas (outside strings and braces).
 fn split_inline_items(inner: str) -> Vec<str> {
     let out: Vec<str> = []
     let quote = 0u8
@@ -282,162 +137,291 @@ fn split_inline_items(inner: str) -> Vec<str> {
     out
 }
 
-fn unquote_key(k: str) -> str {
-    let t = kit.strip(k.clone())
-    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
-        return t[1..t.len() - 1].clone()
+/// Raw text of a root `key = { ... }` assignment when it is written inline.
+fn inline_root_raw(text: str, key: str) -> Option<str> {
+    for line in text.split("\n") {
+        let t = kit.strip(line.clone())
+        if t.is_empty() || t.starts_with("#") { continue }
+        if is_table_header(line) { break }
+        match line_assignment(line) {
+            .Some(pair) => {
+                let keys = split_key_path(pair.0)
+                if keys.len() == 1 && keys[0] == key && pair.1.starts_with("{") && pair.1.ends_with("}") {
+                    return .Some(pair.1)
+                }
+            },
+            .None => (),
+        }
     }
-    t
+    .None
 }
 
-/// Raw `key = value` pairs of a provider's root inline `model_providers = {...}`, keyed by name.
-fn inline_provider_raw(provider_text: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let root = toml_blocks(provider_text)[0]
-    for line in root.lines {
-        if line_key(line.clone()) == .Some("model_providers".clone()) {
-            let t = kit.strip(line.clone())
-            let p = t.split_once("=") catch { _ => continue }
-            let (value, _c) = split_comment(p.after.clone())
-            if value.starts_with("{") && value.ends_with("}") {
-                let inner = value[1..value.len() - 1].clone()
-                for item in split_inline_items(inner) {
-                    let pair = item.split_once("=") catch { _ => continue }
-                    out.push((unquote_key(pair.before.clone()), kit.strip(pair.after.clone())))
-                }
+fn is_inline_root_key(text: str, key: str) -> bool {
+    inline_root_raw(text, key) is .Some(_)
+}
+
+/// One entry of a root inline table `outer = { entry = raw, ... }`.
+fn inline_entry_raw(text: str, outer: str, entry: str) -> Option<str> {
+    match inline_root_raw(text, outer) {
+        .Some(raw) => {
+            let inner = raw[1..raw.len() - 1].clone()
+            for item in split_inline_items(inner) {
+                let pair = item.split_once("=") catch { _ => continue }
+                let k = unquote_key(pair.before.clone())
+                if k == entry { return .Some(kit.strip(pair.after.clone())) }
             }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Merges the entries of one root inline table into another, keeping each untouched entry's raw text.
+fn merge_inline_raw(existing_raw: str, provider_raw: str) -> str {
+    let inner = existing_raw[1..existing_raw.len() - 1].clone()
+    let p_inner = provider_raw[1..provider_raw.len() - 1].clone()
+    let p_pairs: Vec<(str, str)> = []
+    for item in split_inline_items(p_inner) {
+        let pair = item.split_once("=") catch { _ => continue }
+        p_pairs.push((unquote_key(pair.before.clone()), "${kit.strip(pair.before.clone())} = ${kit.strip(pair.after.clone())}"))
+    }
+    let out_items: Vec<str> = []
+    let used: Vec<str> = []
+    for item in split_inline_items(inner) {
+        let pair = item.split_once("=") catch { _ => continue }
+        let k = unquote_key(pair.before.clone())
+        let mut_text = item.clone()
+        for pp in p_pairs.clone() {
+            if pp.0 == k { mut_text = pp.1.clone(); used.push(k.clone()); break }
+        }
+        out_items.push(mut_text)
+    }
+    for pp in p_pairs {
+        if !used.contains(pp.0.clone()) { out_items.push(pp.1.clone()) }
+    }
+    "{${std.text.join(out_items, ", ")}}"
+}
+
+/// The provider's own source text for the value at `target`, keeping quotes and spacing; None when it
+/// is not a simple assignment (the caller falls back to serializing the parsed value).
+fn provider_raw_for_path(provider_text: str, target: Vec<str>) -> Option<str> {
+    if target.len() == 2 {
+        match inline_entry_raw(provider_text.clone(), target[0].clone(), target[1].clone()) {
+            .Some(raw) => return .Some(raw),
+            .None => (),
+        }
+    }
+    let section: Vec<str> = []
+    for line in provider_text.split("\n") {
+        if is_table_header(line.clone()) {
+            section = header_path(line)
+            continue
+        }
+        match line_assignment(line) {
+            .Some(pair) => {
+                let full = section.clone()
+                for k in split_key_path(pair.0.clone()) { full.push(k.clone()) }
+                if full == target { return .Some(pair.1) }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn try_parse_toml(text: str) -> Result<kit.Value, kit.Fail> {
+    if kit.strip(text).is_empty() { return .Ok(kit.dict([])) }
+    match (try store.toml.parse(text)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(kit.Fail { kind: e.kind.clone(), message: e.message.clone() }),
+    }
+}
+
+fn doc_parse(text: str) -> kit.Value fails { kit.Fail } {
+    match try_parse_toml(text.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn set_toml_path(text: str, path: Vec<str>, raw: str) -> str fails { kit.Fail } {
+    match (try store.toml.set_value(text.clone(), toml_path(path), raw)) {
+        .Ok(t) => t,
+        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+}
+
+fn delete_toml_path_if_present(text: str, path: Vec<str>) -> str fails { kit.Fail } {
+    let doc = doc_parse(text.clone())?
+    if doc_value_at(doc, path.clone()) is .None { return text.clone() }
+    match (try store.toml.delete_path(text.clone(), toml_path(path))) {
+        .Ok(t) => t,
+        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+}
+
+/// Inserts every field of a table value at `base_path` as TOML table sections, as tomlkit does with a
+/// copied table.
+fn insert_table_value(text: str, base_path: Vec<str>, d: kit.Dict, provider_text: str) -> str fails { kit.Fail } {
+    let out = text.clone()
+    for i in 0..d.len() {
+        let p = base_path.clone()
+        p.push(d.keys[i].clone())
+        let v = d.values[i].clone()
+        if v is .Dict(child) {
+            if child.len() == 0 {
+                out = set_toml_path(out, p, "{}".clone())?
+            } else {
+                out = insert_table_value(out, p, child, provider_text.clone())?
+            }
+        } else {
+            let raw = match provider_raw_for_path(provider_text.clone(), p.clone()) {
+                .Some(r) => r,
+                .None => toml_value(v),
+            }
+            out = set_toml_path(out, p, raw)?
         }
     }
     out
 }
 
-fn merge_model_providers(text: str, provider_text: str, provider_doc: kit.Value, pdict: kit.Dict) -> str fails { kit.Fail } {
-    let blocks = toml_blocks(text)
-    // Provider styles: sections `[model_providers.id]`, or an inline table on the root `model_providers = {...}`.
-    let provider_inline = provider_doc.has("model_providers") && provider_text.contains("model_providers = {")
-    let current = blocks.clone()
-    let out = text.clone()
-    if provider_inline {
-        // Python creates `[model_providers]` with one inline entry per provider.
-        let current_blocks = current.clone()
-        let target_idx: Option<u64> = .None
-        for i in 0..current_blocks.len() {
-            if current_blocks[i].header is .Some(_) && current_blocks[i].header_path.len() == 1 && current_blocks[i].header_path[0] == "model_providers" { target_idx = .Some(i); break }
+/// Sets a root key from the provider: scalars replace the value (keeping the line's comment), dotted/inline
+/// provider values become the matching table or inline value. A table in the existing file is dropped first.
+fn apply_root_value(text: str, key: str, pv: kit.Value, raw: Option<str>, provider_text: str) -> str fails { kit.Fail } {
+    let path = [key.clone()].to_vec()
+    let doc = doc_parse(text.clone())?
+    let existing = doc_value_at(doc, path.clone())
+    if existing is .Some(ev) && kit.equal(ev, pv.clone()) { return text.clone() }
+    let real_raw = raw is .Some(_)
+    let raw_text = match raw { .Some(r) => r, .None => toml_value(pv.clone()) }
+    if pv is .Dict(d) {
+        if real_raw && raw_text.starts_with("{") && raw_text.ends_with("}") {
+            let out = if existing is .Some(_) { delete_toml_path_if_present(text, path.clone())? } else { text.clone() }
+            return set_toml_path(out, path, raw_text)?
         }
-        if target_idx is .Some(i) {
-            let lines = current_blocks[i].lines.clone()
-            let raw_inline = inline_provider_raw(provider_text.clone())
-            for j in 0..pdict.len() {
-                let pk = pdict.keys[j].clone()
-                let mut_raw: Option<str> = .None
-                for pair in raw_inline.clone() { if pair.0 == pk { mut_raw = .Some(pair.1.clone()) } }
-                let raw = match mut_raw { .Some(v) => v, .None => toml_value(pdict.values[j].clone()) }
-                lines.push("${toml_key(pk)} = $raw")
-            }
-            current_blocks[i].lines = lines
-            out = join_blocks(current_blocks)
-        } else {
-            // Add a new `[model_providers]` table at the end (or after root keys).
-            let raw_inline = inline_provider_raw(provider_text.clone())
-            let section: Vec<str> = ["[model_providers]".clone()]
-            for j in 0..pdict.len() {
-                let pk = pdict.keys[j].clone()
-                let mut_raw: Option<str> = .None
-                for pair in raw_inline.clone() { if pair.0 == pk { mut_raw = .Some(pair.1.clone()) } }
-                let raw = match mut_raw { .Some(v) => v, .None => toml_value(pdict.values[j].clone()) }
-                section.push("${toml_key(pk)} = $raw")
-            }
-            let new_blocks = current_blocks.clone()
-            if new_blocks.len() > 0 {
-                let prev = new_blocks.len() - 1
-                if !new_blocks[prev].lines.is_empty() && !kit.strip(new_blocks[prev].lines[new_blocks[prev].lines.len() - 1].clone()).is_empty() {
-                    new_blocks[prev].lines.push("".clone())
-                }
-            }
-            new_blocks.push(Block { header: .Some("[model_providers]".clone()), header_path: ["model_providers"].to_vec(), lines: section })
-            out = join_blocks(new_blocks)
-        }
-        return out
+        let out = if existing is .Some(_) { delete_toml_path_if_present(text, path.clone())? } else { text.clone() }
+        if d.len() == 0 { return set_toml_path(out, path, "{}".clone())? }
+        return insert_table_value(out, path, d, provider_text.clone())?
     }
-    let work = current.clone()
-    // Removing a root scalar `model_providers = ...`: Python replaces it with the provider's table.
-    if !work.is_empty() && work[0].header.is_none() {
-        let kept: Vec<str> = []
-        for line in work[0].lines.clone() {
-            if line_key(line.clone()) == .Some("model_providers".clone()) {
-                let t = kit.strip(line.clone())
-                let p = t.split_once("=") catch { _ => continue }
-                let (value, _c) = split_comment(p.after.clone())
-                if value.starts_with("{") && value.ends_with("}") {
-                    // Existing inline table: Python's tomlkit refuses to put a table inside it.
-                    fail kit.Fail { kind: "ValueError", message: "Inline tables cannot contain a table" }
-                }
-                continue
-            }
-            kept.push(line.clone())
-        }
-        work[0].lines = kept
-    }
-    for j in 0..pdict.len() {
-        let pk = pdict.keys[j].clone()
-        let entries = provider_entries(provider_text.clone(), provider_doc.clone(), pk.clone())
-        let body = render_entries(entries)
-        // Find an existing section for this provider.
-        let found: Option<u64> = .None
-        for i in 0..work.len() {
-            if work[i].header is .Some(_) && path_is_provider(work[i].header_path.clone()) && work[i].header_path[1] == pk { found = .Some(i); break }
-        }
-        if found is .Some(i) {
-            let old = work[i].lines.clone()
-            let trailing: u64 = 0
-            let at = old.len()
-            while at > trailing + 1 && kit.strip(old[old.len() - 1 - trailing].clone()).is_empty() { trailing += 1 }
-            let lines: Vec<str> = []
-            lines.push(old[0].clone())
-            for l in body { lines.push(l.clone()) }
-            for _ in 0..trailing { lines.push("".clone()) }
-            let hdr = work[i].header.clone()
-            let hp = work[i].header_path.clone()
-            work[i] = Block { header: hdr, header_path: hp, lines: lines }
-        } else {
-            // Insert a new section: after the last model_providers section, or at the end of the document.
-            let at: u64 = work.len()
-            let last_prov: Option<u64> = .None
-            for i in 0..work.len() {
-                if work[i].header is .Some(_) && path_is_any_provider(work[i].header_path.clone()) { last_prov = .Some(i) }
-            }
-            if last_prov is .Some(i) {
-                at = i + 1
-                // The trailing blank lines of the previous section already separate the new one.
-            }
-            let lines: Vec<str> = ["[model_providers.$pk]".clone()]
-            for l in body { lines.push(l.clone()) }
-            let blank_before = at > 0 && previous_needs_blank(work, at)
-            let new_block = Block { header: .Some("[model_providers.$pk]".clone()), header_path: ["model_providers", pk.clone()].to_vec(), lines: lines }
-            if blank_before {
-                // Add a blank line at the end of the block before the insertion point.
-                let prev = at - 1
-                if !work[prev].lines.is_empty() && !kit.strip(work[prev].lines[work[prev].lines.len() - 1].clone()).is_empty() {
-                    work[prev].lines.push("".clone())
-                }
-            }
-            let _ = try work.insert(at, new_block)
-        }
-    }
-    // Remove an inline scalar root model_providers if it existed before adding sections.
-    join_blocks(work)
+    let out = if existing is .Some(v) && v is .Dict(_) { delete_toml_path_if_present(text, path.clone())? } else { text.clone() }
+    set_toml_path(out, path, raw_text)?
 }
 
-/// Whether a new table inserted at `at` needs a blank line before it (tomlkit separates tables, except right
-/// after an empty parent `[model_providers]` header).
-fn previous_needs_blank(blocks: Vec<Block>, at: u64) -> bool {
-    if at == 0 { return false }
-    let prev = blocks[at - 1]
-    if prev.lines.is_empty() { return false }
-    // An empty `[model_providers]` header right before a child table has no blank line.
-    if prev.header.is_some() && prev.header_path.len() == 1 && prev.header_path[0] == "model_providers" {
-        let only_header = prev.lines.len() == 1 || (prev.lines.len() > 1 && kit.strip(prev.lines[1].clone()).is_empty() && prev.lines.len() == 2)
-        if only_header { return false }
+/// `existing_doc` with the provider's fields merged in, as data (the net the assembled text is compared with).
+fn expected_codex_merge(existing_doc: kit.Value, provider_doc: kit.Value) -> kit.Value {
+    let base: kit.Dict = if existing_doc is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    for key in ["model", "model_provider", "base_url"] {
+        if provider_doc.has(key) { base.set(key.clone(), provider_doc.at(key)) }
     }
-    !kit.strip(prev.lines[prev.lines.len() - 1].clone()).is_empty() || true
+    if provider_doc.has("model_providers") {
+        let pv = provider_doc.at("model_providers")
+        if pv is .Dict(pd) {
+            let existing_mp = match base.index("model_providers".clone()) { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+            let mp: kit.Dict = if existing_mp is .Dict(od) { od.clone() } else { kit.Dict.new() }
+            for i in 0..pd.len() { mp.set(pd.keys[i].clone(), pd.values[i].clone()) }
+            base.set("model_providers", kit.Value.Dict { dict: mp })
+        } else {
+            base.set("model_providers", pv.clone())
+        }
+    }
+    kit.Value.Dict { dict: base }
+}
+
+/// Merges the provider's TOML fields into the existing config without deleting other settings, then
+/// re-reads the assembled text and refuses to return anything that differs from the expected data.
+fn codex_toml_body(target: str, provider_config: str) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
+    let existing_text = match (try read_file_opt(target)) {
+        .Ok(v) => match v { .Some(t) => t.clone(), .None => "".clone() },
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
+    }
+    let existing_doc = match try_parse_toml(existing_text.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
+    }
+    let provider_doc = match try_parse_toml(provider_config.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
+    }
+    let expected = expected_codex_merge(existing_doc.clone(), provider_doc.clone())
+    let text = existing_text.clone()
+    for key in ["model", "model_provider", "base_url"] {
+        if provider_doc.has(key) {
+            let pv = provider_doc.at(key)
+            let raw = provider_raw_for_path(provider_config.clone(), [key.clone()].to_vec())
+            text = apply_root_value(text, key.clone(), pv, raw, provider_config.clone())?
+        }
+    }
+    if provider_doc.has("model_providers") {
+        let pv = provider_doc.at("model_providers")
+        if pv is .Dict(pd) {
+            let existing_mp = doc_value_at(existing_doc.clone(), ["model_providers".clone()].to_vec())
+            let existing_inline = existing_mp is .Some(_) && is_inline_root_key(existing_text.clone(), "model_providers".clone())
+            let provider_inline = is_inline_root_key(provider_config.clone(), "model_providers".clone())
+            if existing_inline && !provider_inline {
+                fail kit.Fail { kind: "ValueError", message: "Inline tables cannot contain a table" }
+            }
+            if existing_inline && provider_inline {
+                let ex_raw = match inline_root_raw(existing_text.clone(), "model_providers".clone()) { .Some(r) => r, .None => "{}".clone() }
+                let pr_raw = match inline_root_raw(provider_config.clone(), "model_providers".clone()) { .Some(r) => r, .None => "{}".clone() }
+                let merged_raw = merge_inline_raw(ex_raw, pr_raw)
+                text = set_toml_path(text, ["model_providers".clone()].to_vec(), merged_raw)?
+            } else {
+                if existing_mp is .Some(old) && !(old is .Dict(_)) {
+                    text = delete_toml_path_if_present(text, ["model_providers".clone()].to_vec())?
+                }
+                if pd.len() == 0 && existing_mp is .None {
+                    text = set_toml_path(text, ["model_providers".clone()].to_vec(), "{}".clone())?
+                }
+                for i in 0..pd.len() {
+                    let pid = pd.keys[i].clone()
+                    let ps = pd.values[i].clone()
+                    let entry_path = ["model_providers".clone(), pid.clone()].to_vec()
+                    if existing_mp is .Some(.Dict(om)) {
+                        if om.has(pid.clone()) {
+                            let old_entry = match om.index(pid.clone()) { .Some(j) => om.values[j].clone(), .None => kit.Value.Null }
+                            if kit.equal(old_entry, ps.clone()) { continue }
+                            text = delete_toml_path_if_present(text, entry_path.clone())?
+                        }
+                    }
+                    if provider_inline {
+                        let raw = match provider_raw_for_path(provider_config.clone(), entry_path.clone()) {
+                            .Some(r) => r,
+                            .None => toml_value(ps),
+                        }
+                        text = set_toml_path(text, entry_path, raw)?
+                    } else if ps is .Dict(inner) {
+                        if inner.len() == 0 {
+                            text = set_toml_path(text, entry_path, "{}".clone())?
+                        } else {
+                            text = insert_table_value(text, entry_path, inner, provider_config.clone())?
+                        }
+                    } else {
+                        let raw = match provider_raw_for_path(provider_config.clone(), entry_path.clone()) {
+                            .Some(r) => r,
+                            .None => toml_value(ps),
+                        }
+                        text = set_toml_path(text, entry_path, raw)?
+                    }
+                }
+            }
+        } else {
+            let raw = match provider_raw_for_path(provider_config.clone(), ["model_providers".clone()].to_vec()) {
+                .Some(r) => r,
+                .None => toml_value(pv.clone()),
+            }
+            if existing_doc.has("model_providers") {
+                let old_mp = existing_doc.at("model_providers")
+                if old_mp is .Dict(_) { text = delete_toml_path_if_present(text, ["model_providers".clone()].to_vec())? }
+            }
+            text = set_toml_path(text, ["model_providers".clone()].to_vec(), raw)?
+        }
+    }
+    let actual = match try_parse_toml(text.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail kit.runtime_error("Codex config merge verification failed: ${e.message}"),
+    }
+    if !kit.equal(actual, expected) {
+        fail kit.runtime_error("Codex config merge verification failed: merged config does not match the provider data")
+    }
+    text
 }
