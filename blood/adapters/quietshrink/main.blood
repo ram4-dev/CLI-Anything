@@ -549,15 +549,17 @@ fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, 
     let input = posix_path(inv.text("input_path"))
     let replace = inv.flag("replace")
     let given_out: Option<str> = match inv.opt_text("output_path") { .Some(p) => .Some(posix_path(p)), .None => .None }
-    let actual = script_output(input.clone(), given_out.clone(), replace)
-    let backup = "${input}.quietshrink_backup"
+    let script_input = script_path(input.clone())
+    let script_given: Option<str> = match given_out.clone() { .Some(p) => .Some(script_path(p)), .None => .None }
+    let actual = script_output(script_input.clone(), script_given.clone(), replace)
+    let backup = "${script_input}.quietshrink_backup"
     let locks = acquire_locks(input.clone(), actual.clone(), backup)?
     defer release_locks(move locks)
     output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
     let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
     if replace { args.push("--replace") }
-    args.push(script_path(input))
-    if given_out is .Some(p) { args.push(script_path(p)) }
+    args.push(script_input)
+    if script_given is .Some(p) { args.push(p) }
     let ran = run_program(bash_cli.clone(), bash_cli, args)?
     let stdout = decode(ran.out)?
     let stderr = decode(ran.err)?

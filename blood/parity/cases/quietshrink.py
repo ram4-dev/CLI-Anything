@@ -1149,6 +1149,11 @@ if marker.exists():
     marker.unlink()
 pathlib.Path("result.txt").write_text(f"rc={proc.returncode}\ntimed_out={timed_out}\nout={out!r}\n")
 """.replace("__RUN__", repr(str(RUN)))
+CASES.append(("compress leading-dash default output follows the script path", [
+    ("write", "-screen", "orig\n"),
+    ("write", "_compressed./-screen.mov", "PRECIOUS\n"),
+    ["compress", "--", "-screen"],
+]))
 CASES.append(("compress touches the terminal in a pty", [
     ("write", "in.mov", "x\n"), ("write", "pty_run.py", PTY_SRC),
     ("env", {"QS_TTY": "1", "QS_TTY_MARKER": "child.pid"}),
@@ -1445,6 +1450,14 @@ def leading_dash_ok(python, blood):
         and py[1] == fake_plain(QS_ARGS + ["in.mov", "--replace"]) and bb[1] == fake_plain(QS_ARGS + ["in.mov", "./--replace"]) \
         and py[2] == fake_plain(QS_ARGS + ["-in.mov", "--replace"]) and bb[2] == fake_plain(QS_ARGS + ["./-in.mov", "./--replace"])
 
+def leading_dash_output_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or pf != bf or pl[0][0] != bl[0][0]:
+        return False
+    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
+    return py[0] == fake_plain(QS_ARGS + ["-screen"]) and bb[0] == existing_output("_compressed./-screen.mov") \
+        and bf.get("<WORK>/-screen") == "orig\n" and bf.get("<WORK>/_compressed./-screen.mov") == "PRECIOUS\n"
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -1481,6 +1494,7 @@ ACCEPTED = {
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
+    "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
     "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
     "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
