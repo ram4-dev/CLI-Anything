@@ -487,7 +487,13 @@ while time.time() < fin:
     except ProcessLookupError:
         break
 left = sorted(p.name for p in Path(os.environ["TMPDIR"]).glob("cli-anything-quietshrink-*.err"))
-Path(outname).write_text(f"rc={proc.returncode}\nleft={left}\n")
+clean_env = dict(os.environ); clean_env["QS_OP"] = ""
+try:
+    sweep = subprocess.run([__RUN__, "compress", "in.mov"], env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    sweep_rc = sweep.returncode
+except subprocess.TimeoutExpired:
+    sweep_rc = None
+Path(outname).write_text(f"rc={proc.returncode}\nleft={left}\nsweep={sweep_rc}\n")
 Path(marker).unlink()
 """
 TERM = TERM_SRC.replace("__RUN__", repr(str(RUN)))
@@ -550,7 +556,7 @@ SLOW = __SLOW__
 FAST = __FAST__
 work = pathlib.Path.cwd()
 
-def env_for(pathdir, tag, secs="0.8"):
+def env_for(pathdir, tag, secs="1.6"):
     env = dict(os.environ)
     env["PATH"] = str(pathdir) + ":" + env.get("PATH", "")
     env["SLOW_PARENT"] = f"p-{tag}"
@@ -612,14 +618,19 @@ def run_matrix():
                 so, se = proc.communicate()
                 rc = None
             elapsed = round(time.time() - t0, 2)
-            deadline = time.time() + 1.0
+            try:
+                rp = subprocess.run([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(FAST, f"retry-{tag}"), capture_output=True, text=True, timeout=5)
+                retry = {"rc": rp.returncode, "out": rp.stdout, "err": rp.stderr}
+            except subprocess.TimeoutExpired:
+                retry = {"rc": None, "out": "", "err": "TIMEOUT"}
+            deadline = time.time() + 2.0
             while time.time() < deadline and (alive(ppid) or alive(cpid)):
                 time.sleep(0.02)
             dead = not alive(ppid) and not alive(cpid)
             backup = work / (inp.name + ".quietshrink_backup")
             btxt = backup.read_text() if backup.exists() else None
             kill_pid(ppid); kill_pid(cpid)
-            out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt}
+            out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt, "retry": retry}
     return out
 
 def lock_files():
@@ -1081,6 +1092,61 @@ CASES.append(("compress help lists --overwrite", [
     ["compress", "--help"],
 ]))
 
+PTY_SRC = r"""import os, pathlib, pty, select, signal, subprocess, sys, time
+RUN = __RUN__
+master, slave = pty.openpty()
+def setup():
+    os.setsid()
+    os.login_tty(slave)
+proc = subprocess.Popen([RUN, "compress", "in.mov", "--json"], stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ), preexec_fn=setup, close_fds=True)
+os.close(slave)
+out = b""
+timed_out = False
+deadline = time.time() + 3
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try: chunk = os.read(master, 4096)
+        except OSError: chunk = b""
+        if chunk: out += chunk
+    if proc.poll() is not None:
+        while True:
+            r, _, _ = select.select([master], [], [], 0.02)
+            if not r: break
+            try: chunk = os.read(master, 4096)
+            except OSError: break
+            if not chunk: break
+            out += chunk
+        break
+    if time.time() >= deadline:
+        timed_out = True
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except OSError: pass
+        break
+if timed_out:
+    proc.wait()
+marker = pathlib.Path("child.pid")
+pid = None
+if marker.exists():
+    try: pid = int(marker.read_text().strip())
+    except ValueError: pid = None
+if pid:
+    try: os.kill(pid, 0)
+    except OSError: pid = None
+if pid:
+    try: os.kill(pid, signal.SIGKILL)
+    except OSError: pass
+os.close(master)
+if marker.exists():
+    marker.unlink()
+pathlib.Path("result.txt").write_text(f"rc={proc.returncode}\ntimed_out={timed_out}\nout={out!r}\n")
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("compress touches the terminal in a pty", [
+    ("write", "in.mov", "x\n"), ("write", "pty_run.py", PTY_SRC),
+    ("env", {"QS_TTY": "1", "QS_TTY_MARKER": "child.pid"}),
+    ("sh", f'"{sys.executable}" pty_run.py'),
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []
@@ -1240,10 +1306,14 @@ def signal_lock_ok(python, blood):
     matrix = br.get("matrix") or {}
     if sorted(matrix) != sorted(["int-pid", "int-group", "term-pid", "term-group", "hup-pid", "hup-group"]):
         return False
-    for name, rc, err in (("int", 1, "\nAborted!\n"), ("term", -15, ""), ("hup", -1, "")):
+    for name, rc, err, backup in (("int", 1, "\nAborted!\n", "ORIGINAL\n"), ("term", -15, "", None), ("hup", -1, "", None)):
         for target in ("pid", "group"):
             r = matrix[f"{name}-{target}"]
-            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("backup") != "ORIGINAL\n" or r.get("elapsed", 99) > 3:
+            if r.get("timed_out") or r.get("rc") != rc or not r.get("dead") or r.get("stdout") != "" or r.get("stderr") != err or r.get("backup") != backup or r.get("elapsed", 99) > 3:
+                return False
+            retry = r.get("retry") or {}
+            rerr = retry.get("err", "")
+            if retry.get("rc") != 1 or retry.get("out") != "" or not rerr.startswith("Error: Another compress is running on the input file: ") or not rerr.endswith(" Wait for it to finish and try again.\n"):
                 return False
     s = br.get("sigkill") or {}
     retry = s.get("retry") or {}
@@ -1256,7 +1326,7 @@ def signal_lock_ok(python, blood):
         return False
     if not s.get("finished") or s.get("final") != "NEW" * 8 or not s.get("backup_gone") or s.get("after_rc") != 0:
         return False
-    if len(s.get("stale") or []) != 3 or s.get("other_rc") != 0 or s.get("after_other_locks") != [] or s.get("lock_files") != [] or br.get("matrix_locks") != []:
+    if len(s.get("stale") or []) != 3 or s.get("other_rc") != 0 or s.get("after_other_locks") != [] or s.get("lock_files") != [] or len(br.get("matrix_locks") or []) != 3:
         return False
     return True
 
@@ -1343,7 +1413,7 @@ ACCEPTED = {
     "two compress runs: same input through a link": ("Blood locks the resolved input path and refuses the second run", two_runs_symlink),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
-    "child group signals and lock lifetime": ("Blood kills the child group on signals, its locks live with the child and a killed wrapper keeps them", signal_lock_ok),
+    "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
     "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
 }

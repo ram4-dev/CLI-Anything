@@ -23,6 +23,13 @@ def has_env(name):
 
 
 def run(role, args):
+    if envb("QS_TTY"):
+        marker = envb("QS_TTY_MARKER")
+        if marker:
+            pathlib.Path(os.fsdecode(marker)).write_bytes(str(os.getpid()).encode())
+        import termios
+        attrs = termios.tcgetattr(0)
+        termios.tcsetattr(0, termios.TCSADRAIN, attrs)
     op = envb("QS_OP").decode("utf8", "replace")
     if op in ("sleep", "close"):
         marker = envb("QS_MARKER")
