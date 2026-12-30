@@ -109,7 +109,7 @@ priv fn send_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, mu
             let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag)?
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
             match step {
                 Step.Stop => {
                     let body: Vec<u8> = read_all(mut handle, p.max_bytes)?
@@ -189,7 +189,7 @@ priv fn download_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth
             let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag)?
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
             match step {
                 Step.Follow { method, url, headers: next_headers, body: next_body, location } => {
                     let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
@@ -241,7 +241,7 @@ priv fn stream_with(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth, 
             let opened = http.Client.open(req) catch { e => fail map_client_error(e) }
             let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             defer http.Client.close_body_quiet(move handle)
-            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag)?
+            let step: Step = redirect_step(status, headers.clone(), cur_method, cur_url, cur_headers.clone(), cur_body.clone(), hops, p.allow_redirects, prev_frag, p.own_headers.clone())?
             match step {
                 Step.Follow { method, url, headers: next_headers, body: next_body, location } => {
                     let (_, next_prev): (str, str) = resolve_redirect(cur_url, location, prev_frag) catch { _ => fail Error.Other { detail: "invalid redirect" } }
