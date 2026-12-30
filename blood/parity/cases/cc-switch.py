@@ -1478,6 +1478,64 @@ def comment_above_ok(python, blood):
 
 ACCEPTED["codex comments above replaced table"] = ("Comments directly above a model_providers table that is replaced or deleted stay, with no copy needed when the old values match a saved provider", comment_above_ok)
 
+# ── the Codex TOML merge verification net catches a deliberately broken merge ───────────────────
+
+def _toml_merge_safety_net():
+    import os, pathlib, shutil, sqlite3, subprocess, tempfile, json as _json
+    if os.environ.get("PYTHONPATH", ""):
+        return
+    src = pathlib.Path(__file__).resolve().parents[2]
+    box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-sabotage-"))
+    try:
+        ws = box / "ws"; dbdir = box / "db"; home = box / "home"; cc = box / "cc"
+        for p in (ws, dbdir, home, cc / ".cc-switch"):
+            p.mkdir(parents=True, exist_ok=True)
+        for name in ("kit", "net", "mcp", "store", "tools", "adapters"):
+            shutil.copytree(src / name, ws / name)
+        for name in ("package.lock", "workspace.blood"):
+            shutil.copy2(src / name, ws / name)
+        codex = ws / "adapters" / "cc-switch" / "codex.blood"
+        text = codex.read_text()
+        old = 'if provider_doc.has(key) { base.set(key.clone(), provider_doc.at(key)) }'
+        assert text.count(old) == 1, "expected_codex_merge line not found once"
+        codex.write_text(text.replace(old, 'if provider_doc.has(key) { base.set(key.clone(), kit.text("sabotaged")) }'))
+        blood = os.environ.get("BLOOD")
+        assert blood, "BLOOD is not set"
+        comp = {k: os.environ[k] for k in ("BLOOD_TOOLCHAIN", "BLOOD_PKG_CACHE", "BLOOD_CC", "BLOOD_STD_STORE", "PATH") if os.environ.get(k)}
+        env = dict(comp)
+        env["HOME"] = str(home)
+        env["CCSWITCH_HOME"] = str(cc)
+        env["TMPDIR"] = str(box)
+        out = box / "cli-anything-cc-switch"
+        r = subprocess.run([blood, "--db", str(dbdir), "build", "cc_switch.main", "-o", str(out)], cwd=ws, env=env, capture_output=True, text=True, timeout=180)
+        assert r.returncode == 0, (r.stdout + r.stderr)[-1000:]
+        dbp = cc / ".cc-switch" / "cc-switch.db"
+        db = sqlite3.connect(dbp)
+        db.execute("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, category TEXT, is_current INTEGER, sort_index INTEGER, settings_config TEXT)")
+        db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("old", "codex", "Old", None, 1, 1, _json.dumps({"config": 'model = "old"\n'})))
+        db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("new", "codex", "New", None, 0, 2, _json.dumps({"config": 'model = "gpt-5"\nbase_url = "http://x"\n[model_providers.x]\nbase_url = "http://x"\n'})))
+        db.commit(); db.close()
+        target = home / ".codex" / "config.toml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        before = 'model = "keep"\nother = 1\n'
+        target.write_text(before)
+        run_env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(home), "CCSWITCH_HOME": str(cc), "TMPDIR": str(box), "LANG": "en_US.UTF-8"}
+        p = subprocess.run([str(out), "providers", "set-current", "new", "-a", "codex"], env=run_env, capture_output=True, text=True, timeout=60)
+        assert p.returncode == 1, (p.returncode, p.stdout[-300:], p.stderr[-500:])
+        assert p.stdout == "", p.stdout
+        last = p.stderr.strip().splitlines()[-1] if p.stderr.strip() else ""
+        assert last == "RuntimeError: Codex config merge verification failed: merged config does not match the provider data", last
+        assert target.read_text() == before
+        assert not (target.parent / "config.toml.bak").exists()
+        db = sqlite3.connect(dbp)
+        cur = dict(db.execute("SELECT id, is_current FROM providers").fetchall())
+        db.close()
+        assert cur == {"old": 1, "new": 0}, cur
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+CASES.append(("codex merge verification catches a broken merge", [["--help"], ("call", _toml_merge_safety_net)]))
+
 
 # ── minors: scientific float formatting, non-UTF-8 live files, protected folders ────────────────
 
