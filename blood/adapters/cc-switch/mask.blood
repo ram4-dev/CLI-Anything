@@ -3,10 +3,10 @@ namespace cc_switch
 
 /// `_is_sensitive_key`: the key looks like a credential.
 fn is_sensitive_key(key: str) -> bool {
-    let lowered = std.text.lower(key)
+    let lowered = kit.lower(key)
     let normalized = ""
     for c in lowered.chars() {
-        if std.text.is_alphanumeric(c) { std.text.push_scalar(mut normalized, c) } else { normalized.push("_") }
+        if is_alnum(c) { std.text.push_scalar(mut normalized, c) } else { normalized.push("_") }
     }
     normalized = std.text.trim_matches(normalized, "_")
     if normalized.is_empty() { return false }
