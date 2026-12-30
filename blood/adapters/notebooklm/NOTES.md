@@ -48,8 +48,8 @@ anything is sent.
   `std.os.args_bytes()`, at positions the same walk as the parser finds, and checked against `kit`'s value before
   sending (parity cases `raw arguments reach the program`, `raw bytes with dashes and interspersed options` and
   `dashes, interspersed options and command-like values`).
-- An `active_notebook` containing a NUL byte fails with `OSError` (`Invalid argument`), where Python raises
-  `ValueError` (`embedded null byte`) (parity case `session active notebook with a NUL byte`, accepted).
+- Any argument containing a NUL byte fails before the program is launched with Python's `ValueError` (`embedded null
+  byte`) (parity case `session active notebook with a NUL byte`).
 - The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed
   (empty, bad format), a missing interpreter and a permissions refusal are reported with Python's class and words
   (parity case `program missing or not runnable`). It never runs a program installed on the machine or uses the

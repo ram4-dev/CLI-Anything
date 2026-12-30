@@ -679,22 +679,6 @@ CASES.append(("session active notebook with a NUL byte", [
 CASES.append(("interactive placeholder", [[], ["--json"], ["repl"], ["--notebook", "x"]]))
 CASES.append(("--describe", [["--describe"]]))
 
-def nul_check(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if pf != bf or len(pl) != len(bl): return False
-    for i, ((pargs, pcode, pout, perr), (bargs, bcode, bout, berr)) in enumerate(zip(pl, bl)):
-        if pargs != bargs or pcode != 1 or bcode != 1: return False
-        if i == 1:
-            if pout != '{"error": "embedded null byte", "type": "ValueError"}\n' or perr != "": return False
-            if not bout.startswith('{"error": "Invalid argument: '): return False
-            if not bout.endswith('\", "type": "OSError"}\n'): return False
-            if berr != "": return False
-        else:
-            if pout != "" or bout != "": return False
-            if perr != "Error: embedded null byte\n": return False
-            if not (berr.startswith("Error: Invalid argument: '") and berr.endswith("'\n")): return False
-    return True
-
 def placeholder_not_ported(prog):
     banner = f"{prog} v0.1.0\nExperimental harness scaffold. Use --help to inspect command groups.\n"
     refusal = f"Error: interactive mode is not available in this build. Run '{prog} --help' for the commands.\n"
@@ -722,7 +706,6 @@ ACCEPTED = {
     "HOME unset does not read or write the current folder": ("Blood refuses without a home directory; Python uses the system user's home", home_check("unset", "HOME is not set and no home directory is available", "fake_home_session")),
     "HOME relative does not read or write the current folder": ("Blood refuses a relative HOME; Python uses it under the work folder", home_check("relative", "HOME must be an absolute path", "rel_home_session")),
     "HOME not UTF-8 does not read or write the current folder": ("Blood refuses a non-UTF-8 HOME; Python uses its bytes under the box", home_check("nonutf8", "HOME is not valid UTF-8", "nonutf_home_session")),
-    "session active notebook with a NUL byte": ("Blood raises OSError for the NUL byte; Python raises ValueError", nul_check),
 }
 
 OK = pathlib.Path(mkdtemp("fake-notebooklm-ok-"))

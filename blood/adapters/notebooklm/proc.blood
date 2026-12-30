@@ -87,7 +87,15 @@ fn spawn_fail(e: std.sys.IoError, prog: str) -> kit.Fail {
     kit.Fail { kind: kind, message: "$what: ${kit.str_repr(prog)}" }
 }
 
+fn has_nul(b: std.bytes.Bytes) -> bool {
+    for x in b.view_of() { if x == 0 { return true } }
+    false
+}
+
 fn run_child(move argv: Vec<std.bytes.Bytes>, prog: str) -> RawRun needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
+    for i in 0..argv.len() {
+        if has_nul(argv[i]) { fail kit.Fail { kind: "ValueError", message: "embedded null byte" } }
+    }
     let watch: Option<std.sys.SignalWatcher> = if sigint_ignored() {
         .None
     } else {
