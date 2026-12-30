@@ -40,7 +40,7 @@ fn json_config_body(config: kit.Value) -> str {
 
 /// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
 /// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
-fn claude_config_body(path: str, env: kit.Value) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
+fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
     let existing: kit.Value = match read_file_opt(path)? {
         .Some(text) if !text.is_empty() => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
@@ -52,6 +52,23 @@ fn claude_config_body(path: str, env: kit.Value) -> (str, bool)  needs { std.sys
     let current = match base.index("env") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
     let env_reset = had_env && !(current is .Dict(_))
     let existing_env: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    if old_config is .Some(oc) {
+        match claude_effective_env(oc) {
+            .Some(oe) => if oe is .Dict(od) {
+                let incoming: kit.Dict = if env is .Dict(x) { x } else { kit.Dict.new() }
+                for j in 0..od.len() {
+                    let k = od.keys[j].clone()
+                    if !incoming.has(k.clone()) {
+                        match existing_env.index(k.clone()) {
+                            .Some(idx) => if kit.equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
     let merged = kit.Value.Dict { dict: existing_env }
     let env_d = match env { .Dict(x) => x.clone(), _ => kit.Dict.new() }
     for i in 0..env_d.len() {
@@ -180,7 +197,7 @@ fn env_file_values(text: str, key: str) -> Vec<str> {
 
 /// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
 /// they are, overridden keys take the new value and new keys are appended sorted.
-fn env_config_body(path: str, env: kit.Value) -> str  needs { std.sys.Fs } fails { kit.Fail } {
+fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> str  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "items") }
     let incoming = kit.Dict.new()
     let d = if env is .Dict(x) { x } else { kit.Dict.new() }
@@ -188,6 +205,15 @@ fn env_config_body(path: str, env: kit.Value) -> str  needs { std.sys.Fs } fails
         let k = d.keys[i].clone()
         if !is_valid_env_key(k.clone()) { continue }
         incoming.set(k, kit.text(env_value(d.values[i].clone())))
+    }
+    let old_env = kit.Dict.new()
+    if old_config is .Some(oc) {
+        match gemini_effective_env(oc) {
+            .Some(oe) => if oe is .Dict(od) {
+                for j in 0..od.len() { old_env.set(od.keys[j].clone(), kit.text(env_value(od.values[j].clone()))) }
+            },
+            .None => (),
+        }
     }
     let existing_text = match read_file_opt(path)? { .Some(t) => t.clone(), .None => "".clone() }
     let seen = kit.Dict.new()
@@ -203,6 +229,10 @@ fn env_config_body(path: str, env: kit.Value) -> str  needs { std.sys.Fs } fails
                         seen.set(key, kit.boolean(true))
                     }
                     continue
+                }
+                if old_env.has(key.clone()) {
+                    let oldv = match old_env.index(key.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
+                    if kit.equal(kit.text(pair.1.clone()), oldv) { continue }
                 }
                 seen.set(key, kit.boolean(true))
                 lines.push(raw_line.clone())

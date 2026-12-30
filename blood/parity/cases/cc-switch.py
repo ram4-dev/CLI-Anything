@@ -1850,3 +1850,130 @@ def _blood_concurrency_and_kill():
         shutil.rmtree(box, ignore_errors=True)
 
 CASES.append(("set-current concurrency and SIGKILL", [["--help"], ("call", _blood_concurrency_and_kill)]))
+
+
+# ── switching provider removes what the departing one set and the new one does not ──────────────
+
+SWITCH_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+def prov(i, app, name, cfg):
+    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, None, 0, 30, json.dumps(cfg)))
+prov("swc_a", "claude", "Claude A", {"env": {"ANTHROPIC_AUTH_TOKEN": "sk-cl-token-old-1234567890", "ANTHROPIC_BASE_URL": "https://old.example.test"}})
+prov("swc_b", "claude", "Claude B", {"env": {"ANTHROPIC_API_KEY": "sk-cl-key-new-1234567890"}})
+prov("swg_a", "gemini", "Gemini A", {"env": {"GEMINI_API_KEY": "sk-gm-key-old-1234567890", "GEMINI_AUTH_TOKEN": "sk-gm-token-old-1234567890", "GEMINI_BASE_URL": "https://old.example.test"}})
+prov("swg_b", "gemini", "Gemini B", {"env": {"GEMINI_API_KEY": "sk-gm-key-new-1234567890"}})
+prov("swx_a", "codex", "Codex A", {"config": "model = \"gpt-5\"\n", "auth": {"OPENAI_API_KEY": "sk-cx-old-1234567890"}})
+prov("swx_b", "codex", "Codex B", {"config": "model = \"gpt-5-mini\"\n"})
+db.commit(); db.close()
+'''
+SWITCH_BASE = [("write", "seed.py", SEED), ("write", "switch_seed.py", SWITCH_SEED_PY),
+               sh_in(SEED_IN + ' && python3 switch_seed.py "$HOME/.cc-switch/cc-switch.db"')]
+EDIT_CLAUDE = r'''import json, os
+p = os.path.join(os.environ["HOME"], ".claude", "settings.json")
+d = json.load(open(p))
+e = d.setdefault("env", {})
+e["HAND_EXTRA"] = "keep"
+e["ANTHROPIC_AUTH_TOKEN"] = "sk-cl-hand-token-1234567890"
+json.dump(d, open(p, "w"), indent=2)
+open(p, "a").write("\n")
+'''
+EDIT_CODEX = r'''import json, os
+p = os.path.join(os.environ["HOME"], ".codex", "auth.json")
+d = json.load(open(p))
+d["HAND_EXTRA"] = "keep"
+json.dump(d, open(p, "w"), indent=2)
+open(p, "a").write("\n")
+'''
+
+CASES.append(("switch clears claude env", SWITCH_BASE + [
+    ("write", "edit_claude.py", EDIT_CLAUDE),
+    ["providers", "set-current", "swc_a", "-a", "claude"],
+    ["providers", "set-current", "swc_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" claude_clean.json'),
+    ["providers", "set-current", "swc_a", "-a", "claude"],
+    sh_in('python3 edit_claude.py'),
+    ["providers", "set-current", "swc_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" claude_hand.json'),
+]))
+
+def switch_claude_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for a, b in zip(pl, bl):
+        if a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != "": return False
+    for k in bf:
+        if k.endswith(".bak"): return False
+    try:
+        clean = json.loads(bf.get("<WORK>/claude_clean.json") or "").get("env", {})
+        hand = json.loads(bf.get("<WORK>/claude_hand.json") or "").get("env", {})
+    except ValueError:
+        return False
+    if clean != {"ANTHROPIC_API_KEY": "sk-cl-key-new-1234567890"}: return False
+    if hand.get("ANTHROPIC_API_KEY") != "sk-cl-key-new-1234567890": return False
+    if hand.get("ANTHROPIC_AUTH_TOKEN") != "sk-cl-hand-token-1234567890": return False
+    if hand.get("HAND_EXTRA") != "keep" or "ANTHROPIC_BASE_URL" in hand: return False
+    return True
+
+ACCEPTED["switch clears claude env"] = ("set-current removes departing claude env keys that the new provider does not define when the live value still matches the saved one, and keeps hand-changed or hand-added keys", switch_claude_ok)
+
+CASES.append(("switch clears gemini env", SWITCH_BASE + [
+    ["providers", "set-current", "swg_a", "-a", "gemini"],
+    ["providers", "set-current", "swg_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" gemini_clean.env'),
+    ["providers", "set-current", "swg_a", "-a", "gemini"],
+    sh_in('printf "HAND_EXTRA=keep\\n" >> "$HOME/.gemini/.env" && sed -i "s/^GEMINI_AUTH_TOKEN=.*/GEMINI_AUTH_TOKEN=sk-gm-hand-token-1234567890/" "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "swg_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" gemini_hand.env'),
+]))
+
+def _env_map(text):
+    out = {}
+    for line in (text or "").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+def switch_gemini_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for a, b in zip(pl, bl):
+        if a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != "": return False
+    for k in bf:
+        if k.endswith(".bak"): return False
+    clean = _env_map(bf.get("<WORK>/gemini_clean.env"))
+    hand = _env_map(bf.get("<WORK>/gemini_hand.env"))
+    if clean != {"GEMINI_API_KEY": "sk-gm-key-new-1234567890"}: return False
+    if hand.get("GEMINI_API_KEY") != "sk-gm-key-new-1234567890": return False
+    if hand.get("GEMINI_AUTH_TOKEN") != "sk-gm-hand-token-1234567890": return False
+    if hand.get("HAND_EXTRA") != "keep" or "GEMINI_BASE_URL" in hand: return False
+    return True
+
+ACCEPTED["switch clears gemini env"] = ("set-current removes departing gemini .env keys that the new provider does not define when the live value still matches the saved one, and keeps hand-changed or hand-added keys", switch_gemini_ok)
+
+CASES.append(("switch clears codex auth", SWITCH_BASE + [
+    ("write", "edit_codex.py", EDIT_CODEX),
+    ["providers", "set-current", "swx_a", "-a", "codex"],
+    ["providers", "set-current", "swx_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/config.toml" codex_clean.toml && if [ -e "$HOME/.codex/auth.json" ]; then echo yes > codex_auth_clean.txt; else echo no > codex_auth_clean.txt; fi'),
+    ["providers", "set-current", "swx_a", "-a", "codex"],
+    sh_in('python3 edit_codex.py'),
+    ["providers", "set-current", "swx_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/config.toml" codex_hand.toml && if [ -e "$HOME/.codex/auth.json" ]; then echo yes > codex_auth_hand.txt; else echo no > codex_auth_hand.txt; fi'),
+]))
+
+def switch_codex_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for a, b in zip(pl, bl):
+        if a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != "": return False
+    for k in bf:
+        if k.endswith(".bak"): return False
+    if bf.get("<WORK>/codex_auth_clean.txt") != "no\n": return False
+    if bf.get("<WORK>/codex_auth_hand.txt") != "yes\n": return False
+    if 'model = "gpt-5-mini"' not in (bf.get("<WORK>/codex_clean.toml") or ""): return False
+    auth = json.loads(bf.get("<BOX>/home/.codex/auth.json") or "{}")
+    if auth.get("HAND_EXTRA") != "keep": return False
+    return True
+
+ACCEPTED["switch clears codex auth"] = ("set-current deletes codex auth.json when it is exactly the departing provider's auth and the new provider has none, and keeps a hand-modified auth.json", switch_codex_ok)

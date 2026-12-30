@@ -352,7 +352,7 @@ fn backup_warnings(backups: Vec<str>) -> str {
 
 /// `_write_live_config`: writes the current provider's config for the app and answers what it echoed and any
 /// stderr warning for a backup made beside a hand-written file.
-fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.Value>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let rows = rows_of(mut db, "SELECT * FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
     if rows.is_empty() { return ("".clone(), "".clone()) }
     let row = rows[0].clone()
@@ -372,7 +372,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { st
     match app {
         "claude" => {
             let env = env_config(config)?
-            let (body, _reset) = claude_config_body(target.clone(), env.clone())?
+            let (body, _reset) = claude_config_body(target.clone(), env.clone(), old_config.clone())?
             let configs = provider_configs(mut db, "claude".clone())?
             let (reg, old_text) = read_old_for_safe(target.clone())?;
             let old_ok = match old_text {
@@ -410,6 +410,25 @@ fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { st
                     }
                     ops.push(live_plan(auth_target, json_config_body(auth.clone()), true, Vec<str>.new(), old_ok))
                     wrote = true
+                } else if old_config is .Some(oc) {
+                    if oc is .Dict(od) {
+                        if od.has("auth") {
+                            let oa = match od.index("auth") { .Some(j) => od.values[j].clone(), .None => kit.Value.Null }
+                            if oa is .Dict(_) {
+                                let auth_target = join_path(home.clone(), ".codex/auth.json")
+                                let (_, old_text) = read_old_for_safe(auth_target.clone())?;
+                                if old_text is .Some(t) {
+                                    match parse_config_opt(t) {
+                                        .Some(v) => if kit.equal(v, oa) {
+                                            ops.push(live_delete(auth_target))
+                                            wrote = true
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else if config is .List(items) {
                 for it in items {
@@ -436,8 +455,15 @@ fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { st
             let written: Vec<str> = []
             let configs = provider_configs(mut db, "gemini".clone())?
             let env = gemini_env_config(config.clone())?
-            if env.truthy() {
-                let body = env_config_body(target.clone(), env.clone())?
+            let old_has_env = match old_config.clone() {
+                .Some(oc) => match gemini_effective_env(oc) {
+                    .Some(oe) => if oe is .Dict(od) { od.len() > 0 } else { oe.truthy() },
+                    .None => false,
+                },
+                .None => false,
+            }
+            if env.truthy() || old_has_env {
+                let body = env_config_body(target.clone(), env.clone(), old_config.clone())?
                 let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => gemini_env_old_safe(t, env, configs.clone()),

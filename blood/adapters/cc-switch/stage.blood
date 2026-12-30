@@ -7,6 +7,7 @@ struct LivePlan {
     backup_if_lost: bool,
     candidates: Vec<str>,
     old_ok: bool,
+    delete_file: bool,
 }
 
 struct PreparedOp {
@@ -17,10 +18,15 @@ struct PreparedOp {
     backup_path: str,
     temp: str,
     in_place: bool,
+    delete_file: bool,
 }
 
 fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>, old_ok: bool) -> LivePlan {
-    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone(), old_ok: old_ok }
+    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone(), old_ok: old_ok, delete_file: false }
+}
+
+fn live_delete(target: str) -> LivePlan {
+    LivePlan { target: target.clone(), body: "".clone(), backup_if_lost: false, candidates: Vec<str>.new(), old_ok: true, delete_file: true }
 }
 
 fn remove_quiet(path: str) needs { std.sys.Fs } {
@@ -96,6 +102,10 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
     refuse_link_loop(plan.target.clone())?
     let full = kit.resolve(plan.target.clone())
     let shown = kit.abspath(plan.target.clone())
+    if plan.delete_file {
+        if kit.exists(full.clone()) && kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
+        return PreparedOp { target: plan.target.clone(), full: full, shown: shown, body: "".clone(), backup_path: "".clone(), temp: "".clone(), in_place: false, delete_file: true }
+    }
     kit.make_dirs(kit.parent(shown.clone())) catch { e => fail kit.os_fail(e) }
     if kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
     let existing = kit.exists(full.clone())
@@ -141,6 +151,7 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
         backup_path: backup_path,
         temp: temp,
         in_place: in_place,
+        delete_file: false,
     }
 }
 
@@ -185,6 +196,16 @@ fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } 
     while i < prepared.len() {
         let shown = prepared[i].shown.clone()
         let backup = prepared[i].backup_path.clone()
+        if prepared[i].delete_file {
+            if kit.exists(prepared[i].full.clone()) {
+                std.sys.Fs.remove(prepared[i].full.clone()) catch {
+                    e => fail partial_fail(io_fail(e.kind, shown.clone()), done.clone(), "".clone(), warnings.clone())
+                }
+            }
+            done.push(shown.clone())
+            i += 1
+            continue
+        }
         if prepared[i].in_place {
             let result: Result<(), kit.Fail> = try write_in_place(prepared[i].full.clone(), shown.clone(), prepared[i].body.clone())
             match result {
