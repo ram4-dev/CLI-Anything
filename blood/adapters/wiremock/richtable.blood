@@ -1,4 +1,5 @@
 /// rich.Table(title=..., show_header=True) as print_table prints it, for the subset the WireMock harness uses.
+/// From rich 15.0.0 (MIT; see LICENSE-rich).
 namespace wiremock
 
 struct TableCfg { width: u64, color_system: u8, no_color: bool }

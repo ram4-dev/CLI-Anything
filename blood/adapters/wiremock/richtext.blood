@@ -1,4 +1,5 @@
 /// Rich's Text, markup, wrapping and segments needed by Table().print (emoji shortcodes stay as written).
+/// From rich 15.0.0 (MIT; see LICENSE-rich).
 namespace wiremock
 
 @derive(Copy)

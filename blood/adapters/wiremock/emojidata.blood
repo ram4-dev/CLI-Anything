@@ -1,4 +1,5 @@
 /// rich._emoji_codes.EMOJI (rich 15.0.0), name=emoji per line, for Console.render_str(emoji=True).
+/// From rich 15.0.0 (MIT; see LICENSE-rich).
 namespace wiremock
 
 const EMOJI_TABLE: str = r####"+1=👍

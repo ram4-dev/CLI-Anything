@@ -18,6 +18,14 @@ HITS = sh(f'curl -s http://127.0.0.1:{PORT}/__hits > hits.txt')
 def HIT(n): return sh(f'curl -s http://127.0.0.1:{PORT}/__hits > hits-{n}.txt')
 
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-wiremock"
+ADAPTER = pathlib.Path(__file__).resolve().parents[2] / "adapters" / "wiremock"
+def check_rich_license():
+    lic = (ADAPTER / "LICENSE-rich").read_text(encoding="utf-8")
+    assert "Copyright (c) 2020 Will McGugan" in lic and "Permission is hereby granted" in lic and "THE SOFTWARE IS PROVIDED" in lic
+    for name in ("emojidata.blood", "unidata.blood", "richstyle.blood", "richtext.blood", "richtable.blood"):
+        head = "\n".join((ADAPTER / name).read_text(encoding="utf-8").splitlines()[:4])
+        assert "rich 15.0.0" in head and "MIT" in head and "LICENSE-rich" in head, name
+
 CTRL = r"""import json, os, signal, subprocess, sys, time, urllib.request
 mode, result, blood, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if os.environ.get("PYTHONPATH"):
@@ -194,6 +202,7 @@ CASES = [
         ["--host", "127.0.0.1", "--port", "1", "settings", "get"],
         ["--host", "127.0.0.1", "--port", "1", "record", "stop"],
     ]),
+    ("rich license", [("call", check_rich_license)]),
     ("--describe", [["--describe"]]),
 ]
 

@@ -1,4 +1,5 @@
 /// Rich's styles, colors and markup needed by Table().print: the subset print_table uses.
+/// From rich 15.0.0 (MIT; see LICENSE-rich).
 namespace wiremock
 
 @derive(Copy)
