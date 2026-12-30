@@ -82,8 +82,8 @@ variables, so the other Python behaviors are copied and listed below.
   reports the first 200 characters of the text (`Expected JSON response, got: ...`), and invalid UTF-8 reports
   CPython's `UnicodeDecodeError` message.
 - `action --kv` follows Python `str.isdigit()` and `int()`: decimal digits from the Unicode decimal
-  blocks listed in `coerce.blood` (not all Unicode scripts; the mathematical digits U+1D7D8–U+1D7FF are not
-  recognized and are sent as text) become integers, including fullwidth and Arabic-Indic digits; superscripts,
+  blocks listed in `coerce.blood` (not all Unicode scripts; the mathematical digits U+1D7CE–U+1D7FF are
+  included) become integers, including fullwidth and Arabic-Indic digits; superscripts,
   circled digits and mixed invalid digit characters fail with `invalid literal for int() with base 10: ...`. More
   than 4300 decimal digits in one value fail before any request with `Error: Exceeds the limit (4300 digits) for
   integer string conversion: value has N digits; use sys.set_int_max_str_digits() to increase the limit`.
@@ -92,8 +92,10 @@ variables, so the other Python behaviors are copied and listed below.
   before any request; an invalid `--kv` error wins over the request error.
 - Integer arguments and options (`play-card`, `use-potion`, `--ascension`, every index option) are sent as the
   exact integer, including values outside i64; more than 4300 decimal digits in an integer argument fail with
-  Click's usage error (exit 2) before any request. Parity case `refused before request` checks that the server
-  received nothing for the three pre-send failures, and `big integers exact` covers every integer command.
+  Click's usage error (exit 2) before any request, counting the decimal digits of the text as written (leading
+  zeros included; sign, underscores and spaces not counted) and showing that original text in the error as
+  Python does. Parity case `refused before request` checks that the server
+  received nothing for all the pre-send failures, and `big integers exact` covers every integer command.
 - State normalization: an unknown/falsy `state_type` becomes `unknown` (non-string values through Python
   `str()`); wrong-typed nested fields are replaced by `{}`/`[]`; absent numeric fields default to 0/false but
   an explicit `null` stays null; a shop item that is not an object raises the same `AttributeError`.
