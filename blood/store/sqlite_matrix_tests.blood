@@ -12,6 +12,11 @@ fn matrix_folder() -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails {
     std.test.TempDir.with_prefix("store-matrix")?
 }
 
+/// Waits for a file another process writes as its signal; the test's @timeout bounds a missing one.
+fn wait_file(path: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    while !kit.exists(path) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
 /// One CPython writer: `rounds` transactions of `UPDATE c SET v = v + 1 WHERE id = 1`, committed.
 fn py_writer_script() -> str {
     r#"
@@ -35,56 +40,124 @@ c.close()
 "#
 }
 
-/// One CPython reader: reads the counter as fast as it can for `seconds`.
+/// One CPython reader: keeps reading the counter until the shell writes its stop file, signals
+/// `started` after its first attempt, and writes `reads fails positive` atomically before exiting.
 fn py_reader_script() -> str {
     r#"
-import sqlite3, sys, time
-path, out, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+import os, sqlite3, sys, time
+path, out, started, stop = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
 reads = 0
 fails = 0
-end = time.time() + seconds
-while time.time() < end:
+positive = 0
+started_written = False
+deadline = time.time() + 120
+while True:
+    if os.path.exists(stop) or time.time() >= deadline:
+        break
     try:
         c = sqlite3.connect(path, timeout=30)
-        c.execute("SELECT v FROM c WHERE id = 1").fetchone()
+        row = c.execute("SELECT v FROM c WHERE id = 1").fetchone()
         c.close()
         reads += 1
+        if row is not None and row[0] is not None and row[0] > 0:
+            positive += 1
     except Exception:
         fails += 1
         time.sleep(0.002)
-open(out, "w").write("%d %d" % (reads, fails))
+    if not started_written:
+        put(started, "1")
+        started_written = True
+put(out, "%d %d %d" % (reads, fails, positive))
 "#
 }
 
-/// One CPython reader for the starvation test: reads for `seconds`, counting each read (and
-/// failure) that **started** in the given window `[from, to]` seconds after the start, so reads made
-/// before the Blood writer takes its lock are not counted for it. Writes `in_window fails_in_window
-/// total`.
-fn window_reader_script() -> str {
+/// One CPython reader that tries a single read once the writer's `locked` signal exists. With
+/// `timeout=0` it answers at once: `ok <v>` if readers are allowed and `locked <message>` if the
+/// write transaction excludes them. Writes its answer atomically.
+fn locked_reader_script() -> str {
     r#"
-import sqlite3, sys, time
-path, out, seconds, lo, hi = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
-reads = 0
-fails = 0
-win = 0
-win_fails = 0
-start = time.time()
-end = start + seconds
-while time.time() < end:
-    t = time.time() - start
-    try:
-        c = sqlite3.connect(path, timeout=30)
-        c.execute("SELECT v FROM c WHERE id = 1").fetchone()
-        c.close()
-        reads += 1
-        if lo <= t <= hi:
-            win += 1
-    except Exception:
-        fails += 1
-        if lo <= t <= hi:
-            win_fails += 1
-        time.sleep(0.002)
-open(out, "w").write("%d %d %d" % (win, win_fails, reads + fails))
+import os, sqlite3, sys, time
+path, locked, out = sys.argv[1], sys.argv[2], sys.argv[3]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
+deadline = time.time() + 30
+while not os.path.exists(locked) and time.time() < deadline:
+    time.sleep(0.005)
+if not os.path.exists(locked):
+    put(out, "error timeout waiting for locked")
+    sys.exit(0)
+try:
+    c = sqlite3.connect(path, isolation_level=None, timeout=0)
+    v = c.execute("SELECT v FROM c WHERE id = 1").fetchone()[0]
+    c.close()
+    put(out, "ok %d" % v)
+except sqlite3.OperationalError as e:
+    if str(e) == "database is locked":
+        put(out, "locked database is locked")
+    else:
+        put(out, "error %s" % e)
+except Exception as e:
+    put(out, "error %s: %s" % (type(e).__name__, e))
+"#
+}
+
+/// A CPython reader with a 30 s busy timeout that signals `at_read` before its SELECT and writes
+/// `ok <v>` (or `error <class>: <message>`) atomically before exiting.
+fn wait_reader_script() -> str {
+    r#"
+import os, sqlite3, sys
+path, at_read, out, done = sys.argv[1:5]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
+try:
+    c = sqlite3.connect(path, timeout=30)
+    put(at_read, "1")
+    v = c.execute("SELECT v FROM c WHERE id = 1").fetchone()[0]
+    c.close()
+    put(out, "ok %d" % v)
+except Exception as e:
+    put(out, "error %s: %s" % (type(e).__name__, e))
+put(done, "1")
+"#
+}
+
+/// A CPython writer that holds a write transaction until the test writes `release` (with a
+/// deadline so it ends alone if the test fails first): it signals `locked` after its UPDATE and
+/// writes `0` (or `1 <error>`) to `done` after committing.
+fn py_hold_writer_script() -> str {
+    r#"
+import os, sqlite3, sys, time
+path, locked, release, done = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
+try:
+    c = sqlite3.connect(path, isolation_level=None)
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE c SET v = v + 1 WHERE id = 1")
+    put(locked, "1")
+    deadline = time.time() + 30
+    while not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.005)
+    if os.path.exists(release):
+        c.execute("COMMIT")
+        code = "0"
+    else:
+        c.execute("ROLLBACK")
+        code = "1 release timeout"
+    c.close()
+    put(done, code)
+except Exception as e:
+    put(done, "1 %s" % e)
 "#
 }
 
@@ -95,6 +168,8 @@ mode, path = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(path, isolation_level=None)
 if mode == "wal":
     c.execute("PRAGMA journal_mode=WAL")
+else:
+    c.execute("PRAGMA journal_mode=DELETE")
 c.execute("DROP TABLE IF EXISTS c")
 c.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, v INTEGER)")
 c.execute("INSERT INTO c VALUES(1, 0)")
@@ -153,24 +228,37 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
     let ran = kit.run(["python3", "$dir/setup.py", mode.clone(), path.clone()], 20)?
     assert ran.code == 0
 
-    // The CPython side: writers and readers all started together in the background, then a done marker.
+    // The CPython side: readers start and signal their first read, then writers run, the
+    // readers keep reading until both the CPython and Blood writers are done (written to
+    // `blood_done` by the test), then they are told to stop and are waited for, then the done
+    // marker is written.
     let script = "#!/bin/sh\n"
+    script.push("rm -f '@DIR@/bg_done' '@DIR@/bg_launched' '@DIR@/blood_done' '@DIR@/rd_0' '@DIR@/rd_1' '@DIR@/rd_0.started' '@DIR@/rd_1.started' '@DIR@/rd_0.stop' '@DIR@/rd_1.stop' '@DIR@/py_0.rc' '@DIR@/py_1.rc'\n")
+    if readers >= 1 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_0' '@DIR@/rd_0.started' '@DIR@/rd_0.stop' >/dev/null 2>&1 & R0=$$!\n") }
+    if readers >= 2 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_1' '@DIR@/rd_1.started' '@DIR@/rd_1.stop' >/dev/null 2>&1 & R1=$$!\n") }
+    if readers >= 1 { script.push("i=0; while [ ! -e '@DIR@/rd_0.started' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n") }
+    if readers >= 2 { script.push("i=0; while [ ! -e '@DIR@/rd_1.started' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n") }
     if python >= 1 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_0' 2>&1 & P0=$$!\n") }
     if python >= 2 { script.push("python3 '@DIR@/writer.py' '@MODE@' '@PATH@' '@ROUNDS@' >'@DIR@/py_1' 2>&1 & P1=$$!\n") }
-    if readers >= 1 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_0' 1.0 >/dev/null 2>&1 & R0=$$!\n") }
-    if readers >= 2 { script.push("python3 '@DIR@/reader.py' '@PATH@' '@DIR@/rd_1' 1.0 >/dev/null 2>&1 & R1=$$!\n") }
-    if python >= 1 { script.push("wait $$P0; echo $$? > '@DIR@/py_0.rc'\n") }
-    if python >= 2 { script.push("wait $$P1; echo $$? > '@DIR@/py_1.rc'\n") }
+    script.push(": > '@DIR@/bg_launched'\n")
+    if python >= 1 { script.push("wait $$P0; echo $$? > '@DIR@/py_0.rc.tmp' && mv '@DIR@/py_0.rc.tmp' '@DIR@/py_0.rc'\n") }
+    if python >= 2 { script.push("wait $$P1; echo $$? > '@DIR@/py_1.rc.tmp' && mv '@DIR@/py_1.rc.tmp' '@DIR@/py_1.rc'\n") }
+    script.push("i=0; while [ ! -e '@DIR@/blood_done' ] && [ $$i -lt 6000 ]; do sleep 0.01; i=$$((i+1)); done\n")
+    if readers >= 1 { script.push(": > '@DIR@/rd_0.stop'\n") }
+    if readers >= 2 { script.push(": > '@DIR@/rd_1.stop'\n") }
     if readers >= 1 { script.push("wait $$R0\n") }
     if readers >= 2 { script.push("wait $$R1\n") }
-    script.push("echo done > '@DIR@/bg_done'\n")
+    script.push("echo done > '@DIR@/bg_done.tmp' && mv '@DIR@/bg_done.tmp' '@DIR@/bg_done'\n")
     script = script.replace("@DIR@", dir.clone()).replace("@MODE@", mode.clone()).replace("@PATH@", path.clone()).replace("@ROUNDS@", "${WRITER_ROUNDS}")
     kit.write_text("$dir/bg.sh", script)?
     let _ = std.sys.Fs.remove("$dir/bg_done") catch { _ => () }
+    let _ = std.sys.Fs.remove("$dir/bg_launched") catch { _ => () }
+    let _ = std.sys.Fs.remove("$dir/blood_done") catch { _ => () }
 
     let t0 = std.sys.Clock.now()
     let started = kit.run(["/bin/sh", "-c", "sh \"$dir/bg.sh\" >/dev/null 2>&1 & echo ok"], 10)?
     assert started.code == 0
+    wait_file("$dir/bg_launched")
     // One task per Blood writer (at most 5), each doing its rounds.
     let p0 = path.clone()
     let p1 = path.clone()
@@ -193,10 +281,9 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
         ()
     }
     let ms = elapsed_ms(t0)
-    // The background CPython side must be finished too.
-    let waited: u64 = 0
-    while waited < 30_000 && !kit.exists("$dir/bg_done") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
-    assert kit.exists("$dir/bg_done")
+    // All Blood writers are done: let the CPython readers stop, then wait for the background side.
+    kit.write_text("$dir/blood_done", "1")?
+    wait_file("$dir/bg_done")
 
     // Every Blood writer completed every round with no error.
     let outs: Vec<str> = [w0, w1, w2, w3, w4]
@@ -205,6 +292,9 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
         let bar = body.rfind("|") catch { std.NotFound { .. } => 0u64 }
         let done = body[0..bar].clone()
         let err = if bar < body.len() { body[bar + 1..body.len()].clone() } else { "".clone() }
+        if !(done == "${WRITER_ROUNDS}" && err.is_empty()) {
+            std.sys.Stdio.eprintln("  ${label}: blood writer ${i} done=${done} err=${err}")
+        }
         assert done == "${WRITER_ROUNDS}" && err.is_empty()
     }
     // Every CPython writer exited 0, and every reader made reads with no failure.
@@ -220,10 +310,11 @@ fn matrix_cell(dir: str, mode: str, blood: u64, python: u64, readers: u64) -> ()
     for i in 0..readers {
         let body = std.sys.Fs.read_text(reader_outs[i]) catch { _ => "missing".clone() }
         let parts = body.split(" ")
-        assert parts.len() == 2
+        assert parts.len() == 3
         let reads = std.num.parse_u64(parts[0]) ?? 0
         let fails = std.num.parse_u64(parts[1]) ?? 1
-        assert fails == 0 && reads > 0
+        let positive = std.num.parse_u64(parts[2]) ?? 0
+        assert fails == 0 && reads > 0 && positive > 0
     }
 
     // The counter is exactly the number of increments, and CPython's integrity_check says ok.
@@ -265,12 +356,13 @@ test "matrix against CPython: journal modes x writers x mix x readers" {
     }
 }
 
-/// A Blood writer holding a write transaction while CPython readers run: in WAL the readers keep
-/// reading; in rollback-journal mode `bsqlite`'s writer excludes every reader until it commits, while
-/// a CPython writer lets CPython readers read during its transaction (run below as a baseline), so
-/// the window where the Blood transaction is held has no reads. The window counts only reads that
-/// started while the writer held its transaction (0.6 to 1.8 s of a 2.5 s reader; the writer takes it
-/// at 0.4 s and lets go at 1.9 s).
+/// A Blood writer holding a write transaction while a CPython reader tries to read: in WAL the
+/// reader is answered; in rollback-journal mode `bsqlite`'s writer excludes every reader until it
+/// commits, while a CPython writer lets CPython readers read during its transaction (run below as a
+/// baseline). The reader uses a zero busy timeout, so the answer is the same on a loaded machine:
+/// `ok` when it can read and `locked` when the writer excludes it. The test holds the transaction
+/// until the reader has answered; there are no timed windows or sleeps.
+@timeout(ms: 120_000)
 test "a Blood write transaction lets CPython readers run in WAL and holds them in rollback-journal mode; a CPython writer lets them read in both" {
     provide { std.sys.Host } {
         let tdir = matrix_folder()?
@@ -284,70 +376,81 @@ test "a Blood write transaction lets CPython readers run in WAL and holds them i
             let _ = db.execute("INSERT INTO c VALUES(1, 0)", [])?
             db.commit()?
         }
-        kit.write_text("$dir/reader.py", window_reader_script())?
-        kit.write_text("$dir/py_writer.py", r#"
-import sqlite3, sys, time
-path, ready = sys.argv[1], sys.argv[2]
-c = sqlite3.connect(path, isolation_level=None)
-c.execute("BEGIN IMMEDIATE")
-c.execute("UPDATE c SET v = v + 1 WHERE id = 1")
-open(ready, "w").close()
-time.sleep(1.5)
-c.execute("COMMIT"); c.close()
-"#)?
+        kit.write_text("$dir/reader.py", locked_reader_script())?
+        kit.write_text("$dir/wait_reader.py", wait_reader_script())?
+        kit.write_text("$dir/py_writer.py", py_hold_writer_script())?
         kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
+        kit.write_text("$dir/waited.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=30)\nv = c.execute('SELECT v FROM c WHERE id = 1').fetchone()[0]\nc.close()\nprint('ok %d' % v)\n")?
         for mode in ["delete", "wal"] {
             if mode == "wal" { assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0 }
-            // CPython's own writer, same window: readers keep reading in both journal modes.
-            let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 2.5 0.6 1.8 >/dev/null 2>&1 & echo ok"], 10)?
+            // CPython's own writer holds its transaction while the reader tries: readers read in both modes.
+            let py_locked = "$dir/py_locked_${mode}"
+            let py_release = "$dir/py_release_${mode}"
+            let py_done = "$dir/py_done_${mode}"
+            let py_read = "$dir/py_read_${mode}"
+            let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/py_writer.py\" \"$path\" \"$py_locked\" \"$py_release\" \"$py_done\" >/dev/null 2>&1 & echo ok"], 10)?
             assert r.code == 0
-            std.sys.Clock.sleep(std.time.millis(400))
-            let pr = kit.run(["python3", "$dir/py_writer.py", path.clone(), "$dir/py_ready"], 20)?
-            assert pr.code == 0
-            let waited_py: u64 = 0
-            while waited_py < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited_py += 20 }
-            let py_body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
-            let py_parts = py_body.split(" ")
-            assert py_parts.len() == 3
-            let py_win = std.num.parse_u64(py_parts[0]) ?? 0
-            let py_fails = std.num.parse_u64(py_parts[1]) ?? 1
-            assert py_fails == 0 && py_win > 100
-            std.sys.Fs.remove("$dir/reads") catch { _ => () }
-            std.sys.Fs.remove("$dir/py_ready") catch { _ => () }
-            let r = kit.run(["/bin/sh", "-c", "python3 \"$dir/reader.py\" \"$path\" \"$dir/reads\" 2.5 0.6 1.8 >/dev/null 2>&1 & echo ok"], 10)?
-            assert r.code == 0
-            std.sys.Clock.sleep(std.time.millis(400))
-            let t0 = std.sys.Clock.now()
+            wait_file(py_locked.clone())
+            let rr = kit.run(["python3", "$dir/reader.py", path.clone(), py_locked.clone(), py_read.clone()], 20)?
+            assert rr.code == 0
+            let py_body = std.sys.Fs.read_text(py_read.clone()) catch { _ => "missing".clone() }
+            assert py_body.starts_with("ok ")
+            kit.write_text(py_release.clone(), "go")?
+            wait_file(py_done.clone())
+            let py_rc = std.sys.Fs.read_text(py_done.clone()) catch { _ => "1 missing".clone() }
+            assert py_rc.trim() == "0"
+            // Blood holds its write transaction while the reader tries; release only after it answered.
+            let bl_locked = "$dir/bl_locked_${mode}"
+            let bl_read = "$dir/bl_read_${mode}"
+            let bl_wait_read = "$dir/wait_read_${mode}"
+            let bl_wait_out = "$dir/wait_out_${mode}"
+            let bl_wait_done = "$dir/wait_done_${mode}"
+            let body = ""
+            let body_ok = false
+            let wait_launch_ok = false
+            let wait_started = false
+            let wait_pending = false
             {
                 let db = open_rw(path.clone())?
                 defer Db.close(move db)
                 let _ = db.execute("BEGIN", [])?
                 let _ = db.execute("UPDATE c SET v = v + 1 WHERE id = 1", [])?
-                let left = 1500 - (std.sys.Clock.now() - t0) / 1_000_000
-                if left > 0 { std.sys.Clock.sleep(std.time.millis(left.to_i64())) }
+                kit.write_text(bl_locked.clone(), "1")?
+                let br = kit.run(["python3", "$dir/reader.py", path.clone(), bl_locked.clone(), bl_read.clone()], 20)?
+                if br.code == 0 {
+                    body = std.sys.Fs.read_text(bl_read.clone()) catch { _ => "missing".clone() }
+                    if mode == "wal" {
+                        body_ok = body.starts_with("ok ")
+                    } else {
+                        // Rollback-journal mode: the writer excludes every reader for the whole transaction.
+                        body_ok = body == "locked database is locked"
+                    }
+                }
+                if mode == "delete" {
+                    // A CPython reader with a busy timeout waits while the transaction is held and
+                    // reads the committed value only after the rollback.
+                    let shw = "python3 \"$dir/wait_reader.py\" \"$path\" \"$bl_wait_read\" \"$bl_wait_out\" \"$bl_wait_done\" >/dev/null 2>&1 & echo ok"
+                    let lr = kit.run(["/bin/sh", "-c", shw], 10) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
+                    wait_launch_ok = lr.code == 0
+                    if wait_launch_ok {
+                        wait_started = wait_for(bl_wait_read.clone(), 10_000)
+                        wait_pending = wait_started && !kit.exists(bl_wait_done.clone())
+                    }
+                }
                 db.rollback()?
             }
-            let held = (std.sys.Clock.now() - t0) / 1_000_000
-            assert held >= 1400 && held <= 1700
-            let waited: u64 = 0
-            while waited < 5000 && !kit.exists("$dir/reads") { std.sys.Clock.sleep(std.time.millis(20)); waited += 20 }
-            let body = std.sys.Fs.read_text("$dir/reads") catch { _ => "".clone() }
-            let parts = body.split(" ")
-            assert parts.len() == 3
-            let win = std.num.parse_u64(parts[0]) ?? 0
-            let win_fails = std.num.parse_u64(parts[1]) ?? 1
-            let total = std.num.parse_u64(parts[2]) ?? 0
-            std.sys.Stdio.eprintln("${mode}: in-window reads ${win}, in-window failures ${win_fails}, total ${total}, held ${held} ms")
-            assert win_fails == 0 && total > 0
-            if mode == "wal" {
-                // Thousands of reads fit in the window; a blocked reader would show none.
-                assert win > 100
-            } else {
-                // Rollback-journal mode: the writer excludes every reader for the whole transaction.
-                assert win == 0
+            std.sys.Stdio.eprintln("${mode}: reader in Blood write transaction: ${body}")
+            if mode == "delete" {
+                let wait_finished = wait_for(bl_wait_done.clone(), 10_000)
+                let wait_body = std.sys.Fs.read_text(bl_wait_out.clone()) catch { _ => "missing".clone() }
+                assert wait_launch_ok && wait_started && wait_pending
+                assert wait_finished && wait_body == "ok 1"
             }
-            std.sys.Fs.remove("$dir/reads") catch { _ => () }
-            // The next iteration starts from the same table; keep the counter value irrelevant (it is only read).
+            // A read with a busy timeout after the transaction ends succeeds in both modes.
+            let waited = kit.run(["python3", "$dir/waited.py", path.clone()], 20)?
+            let expected = if mode == "wal" { "ok 2" } else { "ok 1" }
+            assert waited.code == 0 && waited.stdout.trim() == expected
+            assert body_ok
         }
     }
 }

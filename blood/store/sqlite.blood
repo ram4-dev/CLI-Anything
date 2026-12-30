@@ -234,6 +234,15 @@ priv fn open_failure(path: str, e: bsqlite.Error, opening: bool) -> Error needs 
     open_error_at(path, e, opening)
 }
 
+/// Whether a sidecar is writable, or missing (so a writable main file can create it). A sidecar
+/// that vanishes between the open attempt and the check is missing: retrying is always safe.
+priv fn sidecar_writable_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .WriteOnly)) {
+        .Ok(fd) => { std.sys.close_quiet(move fd); true },
+        .Err(e) => e.kind is .NotFound,
+    }
+}
+
 /// A WAL database whose main file cannot be written and that has no live writable `-wal`/`-shm`
 /// pair: `bsqlite` reports a busy lock while it tries to rebuild the index it cannot write. That
 /// is not a writer another process holds, so it must not wait the busy timeout; a writable WAL
@@ -242,13 +251,14 @@ priv fn wal_index_not_writable(path: str) -> bool needs { std.sys.Fs } {
     if !header_is_wal(path) { return false }
     let wal_path = "${path}-wal"
     let shm_path = "${path}-shm"
-    let wal_ok = existing_file_writable(wal_path.clone())
-    let shm_ok = existing_file_writable(shm_path.clone())
-    if wal_ok && shm_ok { return false }
-    // A writable main file can create a missing pair, and a sidecar being created is writable
-    // already; only an existing sidecar that cannot be opened for writing is stuck.
-    if !existing_file_writable(path.clone()) { return true }
-    (kit.is_file(wal_path) && !wal_ok) || (kit.is_file(shm_path) && !shm_ok)
+    if !existing_file_writable(path.clone()) {
+        // A read-only main file needs a live pair of writable sidecars.
+        return !(existing_file_writable(wal_path) && existing_file_writable(shm_path))
+    }
+    // A writable main file can create a missing pair; only an existing sidecar that cannot be
+    // opened for writing is stuck. Creation or removal by another connection is not stuck:
+    // another writer that is just creating the index must be waited for, not called read-only.
+    !sidecar_writable_or_missing(wal_path) || !sidecar_writable_or_missing(shm_path)
 }
 
 /// Opens (or creates) a writable database, waiting up to `timeout_ms` for another writer to let go.

@@ -90,7 +90,7 @@ fn render_clip(input: str, output: str, c: Clip) needs { std.sys.Fs, std.sys.Env
 /// Joins the clips without encoding them again. The list goes next to them.
 fn concat(clips: Vec<str>, dir: str, output: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     let listing = "$dir/clips.txt"
-    write(listing, "${std.text.join(clips.map({ c => "file '$c'" }), "\n")}\n")?
+    write(listing, "${std.text.join(clips.map({ c => "file '$c'" }), "\n")}\n", false)?
     let ran = call([find_tool("ffmpeg")?, "-y", "-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", output.clone()], 300)?
     if ran.code != 0 { fail kit.runtime_error("ffmpeg concat failed: ${kit.last_chars(ran.stderr, 500)}") }
 }

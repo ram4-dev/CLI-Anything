@@ -1,0 +1,851 @@
+/// cli-anything-quietshrink: wraps the quietshrink bash CLI and ffprobe/ffmpeg for screen recordings.
+namespace quietshrink
+
+const VERSION: str = "1.0.0"
+/// Fixed folder for this user's compress lock files, independent of HOME and TMPDIR.
+const LOCK_ROOT: str = "/tmp"
+const BASH_MISSING: str = "quietshrink bash CLI not found on $$PATH. Install it with:\n  curl -fsSL https://raw.githubusercontent.com/achiya-automation/quietshrink/main/install.sh | bash\nOr download a release from https://github.com/achiya-automation/quietshrink/releases"
+
+/// A child process the harness ran and captured.
+struct Ran { code: i64, out: Vec<u8>, err: Vec<u8> }
+/// Ctrl-C reached Click, which prints `\nAborted!` and leaves with 1.
+struct Aborted {}
+
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
+}
+
+/// `str(Path(s))` for a POSIX path: doubled slashes and `.` parts go, `..` stays.
+fn posix_path(s: str) -> str {
+    if s.is_empty() { return "." }
+    let absolute = s.starts_with("/")
+    let doubled = s.starts_with("//") && !s.starts_with("///")
+    let parts: Vec<str> = []
+    for p in s.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+fn close_watch(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match w { .Some(x) => { let _ = try std.sys.Signals.close(move x) }, .None => {} }
+}
+
+fn caught_signal(w: Option<std.sys.SignalWatcher>) -> Option<i32> needs { std.sys.Signals } {
+    match w {
+        .Some(x) => match std.sys.Signals.try_recv(x) catch { _ => .None } {
+            .Some(s) => .Some(std.sys.Signal.number(s)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// True when this signal arrived ignored (nohup ignores SIGHUP, a background shell command ignores SIGINT); it must
+/// stay ignored. Checked once before the child starts; the probe restores any other disposition.
+fn signal_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(sig, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(sig, old) }
+    old == std.sys.SIG_IGN
+}
+
+fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// A private temp file for stderr, opened for reading and writing and kept for reading after it is unlinked; falls back to /tmp when TMPDIR has no usable folder.
+fn private_temp_file() -> (str, std.os.Fd) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("")
+    let name = "cli-anything-quietshrink-${pid}-${nonce}.err"
+    let first = "${std.sys.temp_dir()}/$name"
+    let made = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .ReadWriteCreateNew, 0o600) catch {
+        _ => {
+            let second = "/tmp/$name"
+            let fallback = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(second), .ReadWriteCreateNew, 0o600)?
+            return (second, fallback)
+        }
+    }
+    (first, made)
+}
+
+fn child_exited(pid: u32) -> bool needs { std.sys.ProcSys } {
+    let got = std.sys.peek_child_exit(pid.to_i32()) catch { _ => return true }
+    got is .Some(_)
+}
+
+/// Gives the child up to 0.25 s to finish after Ctrl-C, as Python's `subprocess.run` does.
+fn grace_raw(pid: u32) needs { std.sys.ProcSys, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 250_000_000
+    while std.sys.Clock.now() < until {
+        if child_exited(pid) { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+fn spawn_fail(e: std.sys.IoError, display: str) -> kit.Fail {
+    match e.kind {
+        .Other { code: 8 } => kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(display)}" },
+        .NotFound => kit.Fail { kind: "FileNotFoundError", message: "[Errno 2] No such file or directory: ${kit.str_repr(display)}" },
+        .Denied | .NotPermitted => kit.Fail { kind: "PermissionError", message: "[Errno 13] Permission denied: ${kit.str_repr(display)}" },
+        _ => kit.os_fail(std.sys.IoError { kind: e.kind, path: display.clone() }),
+    }
+}
+
+fn exec_format(display: str) -> kit.Fail {
+    kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(display)}" }
+}
+
+fn read_head(path: str, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let opened: Option<u64> = try {
+        let fd = std.sys.Fs.open(path.clone(), .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let total: u64 = 0
+        while total < want {
+            let chunk = std.bytes.Bytes.with_capacity(want - total)
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+            total += n
+        }
+        .Some(total)
+    } catch { _ => .None }
+    if opened is .None { return .None }
+    .Some(out.into_vec())
+}
+
+fn starts_with_bytes(head: Vec<u8>, magic: [u8]) -> bool {
+    if head.len() < magic.len() { return false }
+    for i in 0..magic.len() { if head[i] != magic[i] { return false } }
+    true
+}
+
+/// On macOS and Linux the spawn falls back to `/bin/sh` for a file that is neither a real binary nor a `#!`
+/// script; CPython's fork+exec refuses it with the OSError below, so refuse it the same way here.
+fn exec_refusal(program: str, display: str) -> Option<kit.Fail> needs { std.sys.Fs } {
+    let head = match read_head(program.clone(), 512) { .Some(h) => h, .None => return .None }
+    if head.is_empty() { return .Some(exec_format(display)) }
+    if std.os.target() is .MacOs {
+        // Mach-O thin and fat, either byte order.
+        for magic in [[0xcfu8, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xce], [0xfe, 0xed, 0xfa, 0xcf],
+            [0xca, 0xfe, 0xba, 0xbe], [0xbe, 0xba, 0xfe, 0xca], [0xca, 0xfe, 0xba, 0xbf], [0xbf, 0xba, 0xfe, 0xca]] {
+            if starts_with_bytes(head.clone(), magic) { return .None }
+        }
+    } else if std.os.target() is .Linux {
+        if starts_with_bytes(head.clone(), [0x7f, 'E', 'L', 'F']) { return .None }
+    }
+    if head.len() >= 2 && head[0] == '#' && head[1] == '!' {
+        let at: u64 = 2
+        while at < head.len() && (head[at] == ' ' || head[at] == '\t') { at += 1 }
+        let start = at
+        while at < head.len() && head[at] != ' ' && head[at] != '\t' && head[at] != '\n' && head[at] != '\r' { at += 1 }
+        if at == start { return .Some(exec_format(display)) }
+        let interp = std.text.from_utf8_slice(head[start..at].clone()) catch { _ => return .Some(exec_format(display)) }
+        let interp = interp.clone()
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(interp)) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Some(kit.Fail { kind: "FileNotFoundError", message: "[Errno 2] No such file or directory: ${kit.str_repr(display)}" }),
+            _ => return .None,
+        }
+        if st.kind is .Dir || (st.mode & 0o111) == 0 {
+            return .Some(kit.Fail { kind: "PermissionError", message: "[Errno 13] Permission denied: ${kit.str_repr(display)}" })
+        }
+        return .None
+    }
+    .Some(exec_format(display))
+}
+
+/// Runs `program` (already looked up on PATH) with the environment snapshot, capturing stdout and stderr as
+/// Python's `subprocess.run(capture_output=True, text=True, check=True)` does; Ctrl-C kills the direct child like
+/// `subprocess.run` and reports how Click aborts. The child stays in the wrapper's process group, as Python's does,
+/// so a program that uses the terminal (ffmpeg's tcsetattr) is in the foreground too.
+fn run_program(program: str, display: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+    if exec_refusal(program.clone(), display.clone()) is .Some(f) { fail f }
+    // Only SIGINT is watched (Click's Aborted!); TERM and HUP stay with the inherited disposition. A signal that
+    // arrived ignored, from nohup or a background shell command, is left ignored instead of watched.
+    let watch: Option<std.sys.SignalWatcher> = if signal_ignored(2) { .None } else { .Some(std.sys.Signals.open([.Int]) catch { e => fail spawn_fail(e, display) }) }
+    let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail spawn_fail(e, display) } }
+    let argv: Vec<std.bytes.Bytes> = [encode(program.clone())]
+    for a in args { argv.push(encode(a)) }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(std.sys.Env.snapshot())
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .File { path: err_path.clone(), append: false }, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); discard(err_path); fail spawn_fail(e, display) } }
+    discard(err_path)
+    let pid = std.sys.ReadPipeChild.pid(child)
+    let out = std.bytes.Bytes.new()
+    let done = false
+    let stop_sig: Option<i32> = .None
+    while !done && stop_sig is .None {
+        if caught_signal(watch) is .Some(s) { stop_sig = .Some(s); break }
+        let timed = false
+        let failure: Option<std.sys.IoError> = .None
+        let n: u64 = std.sys.ReadPipeChild.read_within(mut child, mut out, 50_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => { timed = true; 0 }
+            e => { failure = .Some(e); 0 }
+        }
+        if failure is .Some(e) { let _ = std.sys.ProcSys.kill(pid.to_i32(), 9); std.sys.ReadPipeChild.abort(move child); close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); fail spawn_fail(e, display) }
+        if timed { continue }
+        if n == 0 { done = true }
+    }
+    // stdout reached EOF; wait for the child without blocking signals (it may close stdout and stay alive).
+    let exited = false
+    while done && stop_sig is .None && !exited {
+        if caught_signal(watch) is .Some(s) { stop_sig = .Some(s); break }
+        if child_exited(pid) { exited = true } else { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+    }
+    if stop_sig is .None { if caught_signal(watch) is .Some(s) { stop_sig = .Some(s) } }
+    if stop_sig is .Some(sig) {
+        // Like subprocess.run: let a child that caught SIGINT finish its cleanup briefly, then SIGKILL the direct
+        // child. Its own children (ffmpeg) stay in the same group and keep the inherited compress locks.
+        if sig == 2 { grace_raw(pid) }
+        let _ = std.sys.ProcSys.kill(pid.to_i32(), 9)
+        std.sys.ReadPipeChild.abort(move child)
+        close_watch(move watch)
+        std.sys.Fs.close_quiet(move err_fd)
+        fail Aborted {}
+    }
+    let status = std.sys.ReadPipeChild.close(move child) catch { e => { close_watch(move watch); std.sys.Fs.close_quiet(move err_fd); fail spawn_fail(e, display) } }
+    let err_buf = std.sys.Fs.read_regular_bounded_fd(err_fd, std.sys.MAX_FILE_LEN) catch { _ => std.bytes.Bytes.new() }
+    std.sys.Fs.close_quiet(move err_fd)
+    close_watch(move watch)
+    let code: i64 = match status { .Code { code } => code.to_i64(), .Signal { number } => -(number.to_i64()), .Unknown => -1 }
+    Ran { code, out: out.into_vec(), err: err_buf.into_vec() }
+}
+
+fn decode_fail(byte: u8, start: u64, end: u64, why: str) -> kit.Fail {
+    let hex = std.text.to_hex([byte])
+    let where = if end <= start + 1 { "byte 0x$hex in position $start" } else { "bytes in position $start-${end - 1}" }
+    kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode $where: $why" }
+}
+
+/// `bytes.decode("utf-8")` strict, with CPython's message on a cut character, then universal newlines.
+fn decode(input: Vec<u8>) -> str fails { kit.Fail } {
+    let n = input.len()
+    let at: u64 = 0
+    while at < n {
+        let b = input[at]
+        if b < 0x80 { at += 1; continue }
+        let need: u64 = if b >= 0xc2 && b <= 0xdf { 1 } else if b >= 0xe0 && b <= 0xef { 2 } else if b >= 0xf0 && b <= 0xf4 { 3 } else { fail decode_fail(b, at, at + 1, "invalid start byte") }
+        let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        let k: u64 = 1
+        while k <= need {
+            if at + k >= n { fail decode_fail(b, at, n, "unexpected end of data") }
+            let c = input[at + k]
+            let low = if k == 1 { lo } else { 0x80u8 }
+            let high = if k == 1 { hi } else { 0xbfu8 }
+            if c < low || c > high { fail decode_fail(b, at, at + k, "invalid continuation byte") }
+            k += 1
+        }
+        at += need + 1
+    }
+    let text = std.bytes.Bytes.from_vec(input.clone()).into_str() catch { _ => fail kit.Fail { kind: "UnicodeDecodeError", message: "bad utf-8" } }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn emit(v: kit.Value, json: bool) -> str fails { kit.Fail } {
+    if json { return "${kit.dumps(v, .{ indent: 2 })}\n" }
+    let .Dict(d) = v else { fail kit.no_attribute(v, "items") }
+    let out = ""
+    for i in 0..d.len() { out.push("${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+    out
+}
+
+fn find_bash_cli() -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if kit.which("quietshrink") is .Some(p) { return p.clone() }
+    fail kit.Fail { kind: "ClickException", message: BASH_MISSING.clone() }
+}
+
+/// The path the bash script will write: the given output, or its default name, and `.mov` appended unless it already
+/// ends in `.mov` or `.mp4` (the script's own rules).
+fn script_output(input: str, given: Option<str>, replace: bool) -> str {
+    let out = match given {
+        .Some(p) => p.clone(),
+        .None => {
+            if replace {
+                let base = if input.ends_with(".mov") { input[0..input.len() - 4].clone() } else { input.clone() }
+                "$base.quietshrink.mov"
+            } else {
+                let dot: Option<u64> = .None
+                let at: u64 = 0
+                for c in input.chars() {
+                    if c == 46 { dot = .Some(at) }
+                    at += std.text.from_scalar(c).len()
+                }
+                match dot {
+                    .Some(i) => "${input[0..i]}_compressed.${input[i + 1..input.len()]}",
+                    .None => "${input}_compressed.$input",
+                }
+            }
+        },
+    }
+    if out.ends_with(".mov") || out.ends_with(".mp4") { out } else { "$out.mov" }
+}
+
+/// A positional path that would look like an option to the bash script is passed as `./name` instead.
+fn script_path(p: str) -> str {
+    if p.starts_with("-") { "./$p" } else { p.clone() }
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    sa.dev == sb.dev && sa.inode == sb.inode
+}
+
+/// Any entry at `path`, a link or folder included: `lstat`, so even a link with no target counts.
+fn entry_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path.clone()) catch { _ => return false }
+    let _ = st
+    true
+}
+
+/// Resolves `path` like the kernel, following a final symlink even when its target does not exist yet (a broken
+/// link), without expanding a leading `~`. Stops after 40 links.
+fn resolve_target(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let current = resolve_plain(path.clone())
+    let at: u64 = 0
+    while at < 40 {
+        let st = std.sys.Fs.lstat(current.clone()) catch { _ => return current }
+        if !(st.kind is .Symlink) { return current }
+        let target = std.sys.Fs.read_link(current.clone()) catch { _ => return current }
+        current = if target.starts_with("/") { resolve_plain(target.clone()) } else {
+            let dir = kit.parent(current.clone())
+            resolve_plain(if dir == "/" { "/$target" } else { "$dir/$target" })
+        }
+        at += 1
+    }
+    current
+}
+
+/// Files the bash script writes, moves or removes, checked before it runs: the output it writes
+/// (`ffmpeg ... "$OUTPUT" -y`, the given path, or its default name, or `<input>.quietshrink.mov` with `--replace`),
+/// the input it moves onto `<input>.quietshrink_backup` and then removes with `--replace`, and the input itself,
+/// which `--replace` overwrites. Refuses an output that is the input file itself (same path, link or hard link),
+/// one that already exists unless `--overwrite` is given, and an existing backup whenever `--replace` would use it.
+fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = kit.abspath(output.clone())
+    if same_file(input, output.clone()) {
+        fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the input file: $shown. Choose a different output path." }
+    }
+    if !overwrite && entry_exists(output.clone()) {
+        fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $shown. Use --overwrite to replace." }
+    }
+    if replace {
+        let backup = "${input}.quietshrink_backup"
+        if entry_exists(backup.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Backup file already exists: ${kit.abspath(backup)}. It may be the only copy of the original; remove it first or compress without --replace." }
+        }
+        if resolve_target(output.clone()) == resolve_target(backup.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the backup file: ${kit.abspath(output)}. Choose a different output path." }
+        }
+    }
+}
+
+fn lock_folder_bad(dir: str) -> kit.Fail {
+    kit.Fail { kind: "FileExistsError", message: "Lock folder cannot be used: $dir. It must be a folder you own with mode 0700, not a link; remove it or fix its ownership and mode." }
+}
+
+fn lock_file_bad(path: str) -> kit.Fail {
+    kit.Fail { kind: "FileExistsError", message: "Lock file cannot be used: $path. It must be a regular file you own with mode 0600, not a link." }
+}
+
+/// Per-path lock files live in one hidden folder per user under LOCK_ROOT, independent of HOME and TMPDIR. The
+/// files are unlinked under a short directory mutex when released; if a process dies its flock is released by the
+/// kernel and a later run reuses and unlinks the sentinel.
+fn lock_dir() -> str needs { std.os.Libc } {
+    let uid = std.os.current_euid() ?? 4294967295u32
+    "$LOCK_ROOT/.cli-anything-quietshrink-locks-$uid"
+}
+
+enum LockDirOpen { Ready(std.os.DirFd), Invalid, Unusable(str) }
+enum LockFileOpen { Ready(std.os.Fd), Invalid, Unusable(str) }
+enum LockAttempt { Done(PathLocks), Fatal(kit.Fail), Unusable(str) }
+
+fn unwritable_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true,
+        .NotPermitted => true,
+        .NotFound => true,
+        .Other { code } => code == 30,
+        _ => false,
+    }
+}
+
+/// Creates the lock folder if needed and verifies the opened folder itself by its descriptor (no link followed):
+/// it must be a folder owned by this user with mode 0700. Returns the open folder, whose flock is the directory
+/// mutex.
+fn try_open_lock_dir(dir: str) -> LockDirOpen needs { std.sys.Fs, std.os.Libc } {
+    try { std.sys.Fs.create_dir_mode(dir.clone(), 0o700)? } catch { e => {
+        if !(e.kind is .Exists) { return .Unusable("cannot create the lock folder (${e.kind.message()})") }
+    } }
+    let opened = std.os.DirFd.open_dir_nofollow(dir.clone()) catch { _ => return .Invalid }
+    let st = opened.borrow().fstat() catch { _ => { opened.close_quiet(); return .Invalid } }
+    let mode = std.sys.stat_mode(st)
+    let uid = std.sys.stat_uid(st)
+    let euid = std.os.current_euid() ?? 4294967295u32
+    if (mode & 0o170000) != 0o040000 || uid != euid || (mode & 0o777) != 0o700 {
+        opened.close_quiet()
+        return .Invalid
+    }
+    .Ready(opened)
+}
+
+fn try_open_lock_file(path: str) -> LockFileOpen needs { std.sys.Fs, std.os.Libc } {
+    let existed = entry_exists(path.clone())
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNoFollow, 0o600)?) } catch { e => .Err(e) }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => {
+            if !existed && unwritable_kind(e.kind) { return .Unusable("cannot create a lock file (${e.kind.message()})") }
+            return .Invalid
+        },
+    }
+    let st = fd.borrow().fstat() catch { _ => { std.sys.Fs.close_quiet(move fd); return .Invalid } }
+    let mode = std.sys.stat_mode(st)
+    let uid = std.sys.stat_uid(st)
+    let euid = std.os.current_euid() ?? 4294967295u32
+    if (mode & 0o170000) != 0o100000 || uid != euid || (mode & 0o777) != 0o600 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Invalid
+    }
+    .Ready(fd)
+}
+
+fn open_lock_dir_quiet(dir: str) -> Option<std.os.DirFd> needs { std.sys.Fs, std.os.Libc } {
+    let opened = std.os.DirFd.open_dir_nofollow(dir.clone()) catch { _ => return .None }
+    let st = opened.borrow().fstat() catch { _ => { opened.close_quiet(); return .None } }
+    let mode = std.sys.stat_mode(st)
+    let uid = std.sys.stat_uid(st)
+    let euid = std.os.current_euid() ?? 4294967295u32
+    if (mode & 0o170000) != 0o040000 || uid != euid || (mode & 0o777) != 0o700 {
+        opened.close_quiet()
+        return .None
+    }
+    .Some(opened)
+}
+
+/// Takes the directory mutex (an flock on the opened folder) without waiting forever: short retries up to a limit.
+fn flock_dir_within(raw: i32, budget_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + budget_ns
+    let flags = std.os.flock_flags(.ExclusiveNonBlocking)
+    while true {
+        let state: i64 = try { let _ = std.os.Libc.flock(raw, flags)?; 0i64 } catch { e => if e.code == std.os.EAGAIN { 1i64 } else { 2i64 } }
+        if state == 0 { return true }
+        if state == 2 { return false }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+/// Follows links as far as the path exists, without expanding a leading `~` (the script never expands it).
+fn resolve_plain(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = kit.abspath(path.clone())
+    let head = full.clone()
+    let tail = ""
+    while true {
+        let found: Option<str> = try std.sys.Fs.resolve(head)
+        if found is .Some(real) { return if tail.is_empty() { real.clone() } else if real == "/" { tail } else { "$real$tail" } }
+        if head == "/" { return full }
+        tail = "/${kit.basename(head)}$tail"
+        head = kit.parent(head)
+    }
+    full
+}
+
+/// The path the kernel resolves, following links before `..`; falls back to the text form only if resolving fails.
+fn lock_key(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    std.path.resolve(path.clone()) catch { _ => resolve_plain(path) }
+}
+
+fn lock_file_path(dir: str, key: str) -> str {
+    let bytes = std.text.into_bytes(key.clone())
+    let digest = std.hash.blake3(bytes.view_of())
+    "$dir/${std.text.to_hex(std.slice.to_vec(digest.clone()))}.lock"
+}
+
+struct HeldLock { fd: Option<std.os.Fd>, file: str }
+struct PathLocks { dir: str, held: Vec<HeldLock> }
+
+fn drop_held(move held: Vec<HeldLock>, unlink: bool) needs { std.sys.Fs } {
+    for h in move held {
+        let HeldLock { fd, file } = move h
+        match fd {
+            .Some(f) => {
+                std.sys.Fs.close_quiet(move f)
+                if unlink { discard(file) }
+            },
+            .None => { if unlink { discard(file) } },
+        }
+    }
+}
+
+/// Removes a lock file only when no other holder has it: after closing our descriptor, a child that inherited it
+/// (a script or ffmpeg still writing after the wrapper aborted) keeps the shared flock, so a new open cannot lock it.
+fn discard_if_free(path: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteNoFollow, 0o600) catch { _ => return }
+    let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if free { discard(path) }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn release_locks(move locks: PathLocks) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let PathLocks { dir, held } = move locks
+    if held.len_linear() == 0 { drop_held(move held, false); return }
+    let unlink = false
+    match open_lock_dir_quiet(dir.clone()) {
+        .Some(d) => {
+            unlink = flock_dir_within(d.raw_fd(), 200_000_000)
+            for h in move held {
+                let HeldLock { fd, file } = move h
+                match fd {
+                    .Some(f) => std.sys.Fs.close_quiet(move f),
+                    .None => {},
+                }
+                if unlink { discard_if_free(file) }
+            }
+            d.close_quiet()
+        },
+        .None => drop_held(move held, false),
+    }
+}
+
+/// Removes `.lock` files left by a killed wrapper: while the directory mutex is held, a lock file that can be
+/// locked without waiting has no holder left. Live ones (a child inherited the descriptor) are left alone.
+fn sweep_stale_locks(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in entries {
+        if !e.name.ends_with(".lock") { continue }
+        let path = "$dir/${e.name}"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteNoFollow, 0o600) catch { _ => continue }
+        let st = fd.borrow().fstat() catch { _ => { std.sys.Fs.close_quiet(move fd); continue } }
+        let mode = std.sys.stat_mode(st)
+        let uid = std.sys.stat_uid(st)
+        let euid = std.os.current_euid() ?? 4294967295u32
+        let usable = (mode & 0o170000) == 0o100000 && uid == euid && (mode & 0o777) == 0o600
+        if !usable {
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+        if locked { discard(path) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+fn busy_fail(role: str, shown: str) -> kit.Fail {
+    kit.Fail { kind: "FileExistsError", message: "Another compress is running on the $role file: $shown. Wait for it to finish and try again." }
+}
+
+/// Takes locks for one lock folder. Unsafe folders/files and a busy mutex are Fatal; a folder or lock file that
+/// cannot be created because the location is not writable is Unusable.
+/// Takes a non-blocking flock for each resolved path the run will write (input, real output and backup, duplicates
+/// once) before the guard checks, in resolved-path order input, output, backup. Holds all of them until the script
+/// finishes. A lock folder that is not safe or a busy directory mutex fails before anything else is touched.
+fn try_acquire_in(dir: str, input: str, output: str, backup: str) -> LockAttempt needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let opened_dir = try_open_lock_dir(dir.clone())
+    let dirfd = match opened_dir {
+        .Ready(d) => d,
+        .Invalid => return .Fatal(lock_folder_bad(dir)),
+        .Unusable(why) => return .Unusable(why),
+    }
+    if !flock_dir_within(dirfd.raw_fd(), 500_000_000) {
+        dirfd.close_quiet()
+        return .Fatal(kit.Fail { kind: "FileExistsError", message: "Lock folder is busy: $dir. Try again." })
+    }
+    defer { dirfd.close_quiet() }
+    sweep_stale_locks(dir.clone())
+    let specs: Vec<(str, str, str)> = []
+    for pair in [(input.clone(), "input".clone()), (output.clone(), "output".clone()), (backup.clone(), "backup".clone())] {
+        let key = lock_key(pair.0.clone())
+        let seen = false
+        for s in specs { if s.0 == key { seen = true } }
+        if !seen { specs.push((key, pair.1.clone(), kit.abspath(pair.0.clone()))) }
+    }
+    let held: Vec<HeldLock> = Vec.new_linear<HeldLock>()
+    let busy = false
+    let busy_role = ""
+    let busy_shown = ""
+    let unsafe = false
+    let unsafe_file = ""
+    for spec in specs {
+        if busy || unsafe { continue }
+        let file = lock_file_path(dir.clone(), spec.0.clone())
+        let fd = match try_open_lock_file(file.clone()) {
+            .Ready(f) => f,
+            .Invalid => { drop_held(move held, true); return .Fatal(lock_file_bad(file)) },
+            .Unusable(why) => { let _ = file; drop_held(move held, true); return .Unusable(why) },
+        }
+        let state: i64 = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; 0i64 } catch { e => if e.kind is .WouldBlock { 1i64 } else { 2i64 } }
+        if state == 0 {
+            let raw = fd.borrow().raw_fd()
+            let inheritable = try { std.os.Libc.fcntl(raw, std.os.F_SETFD, 0)?; true } catch { _ => false }
+            if inheritable {
+                held.push_linear(HeldLock { fd: .Some(fd), file: file.clone() })
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                unsafe = true
+                unsafe_file = file.clone()
+            }
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+            if state == 1 { busy = true; busy_role = spec.1.clone(); busy_shown = spec.2.clone() }
+            else { unsafe = true; unsafe_file = file.clone() }
+        }
+    }
+    if busy {
+        drop_held(move held, true)
+        return .Fatal(busy_fail(busy_role, busy_shown))
+    }
+    if unsafe {
+        drop_held(move held, true)
+        return .Fatal(lock_file_bad(unsafe_file))
+    }
+    .Done(PathLocks { dir: dir.clone(), held })
+}
+
+fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } fails { kit.Fail } {
+    let dir = lock_dir()
+    match try_acquire_in(dir.clone(), input, output, backup) {
+        .Done(locks) => locks,
+        .Fatal(f) => fail f,
+        .Unusable(why) => fail kit.Fail { kind: "FileExistsError", message: "Cannot keep compress locks in $dir: $why. It must be a folder you own with mode 0700, not a link; create it as your user with mode 0700 or remove the entry." },
+    }
+}
+
+fn compress(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { kit.Fail, Aborted } {
+    let bash_cli = find_bash_cli()?
+    let quality = inv.text("quality")
+    let gop = inv.args.at("gop")
+    let audio = inv.text("audio")
+    let input = posix_path(inv.text("input_path"))
+    let replace = inv.flag("replace")
+    let given_out: Option<str> = match inv.opt_text("output_path") { .Some(p) => .Some(posix_path(p)), .None => .None }
+    let script_input = script_path(input.clone())
+    let script_given: Option<str> = match given_out.clone() { .Some(p) => .Some(script_path(p)), .None => .None }
+    let actual = script_output(script_input.clone(), script_given.clone(), replace)
+    let backup = "${script_input}.quietshrink_backup"
+    let locks = acquire_locks(input.clone(), actual.clone(), backup)?
+    defer release_locks(move locks)
+    output_guard(input.clone(), actual, replace, inv.flag("overwrite"))?
+    let args: Vec<str> = ["--quality", quality, "--gop", kit.show(gop), "--audio", audio, "--json"]
+    if replace { args.push("--replace") }
+    args.push(script_input)
+    if script_given is .Some(p) { args.push(p) }
+    let ran = run_program(bash_cli.clone(), bash_cli, args)?
+    let stdout = decode(ran.out)?
+    let stderr = decode(ran.err)?
+    if ran.code != 0 {
+        let payload = emit(kit.dict([("error", kit.text("compression_failed")), ("stderr", kit.text(kit.strip(stderr)))]), json)?
+        return .Done { out: payload, code: 1 }
+    }
+    let data = kit.loads(stdout) catch { kit.BadJson { message } => {
+        let payload = emit(kit.dict([("error", kit.text("invalid_output")), ("raw", kit.text(stdout.clone())), ("detail", kit.text(message.clone()))]), json)?
+        return .Done { out: payload, code: 1 }
+    } }
+    .Done { out: emit(data, json)? }
+}
+
+fn file_size(path: str) -> i64 needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) catch {
+        e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }),
+    }
+    st.len.to_i64()
+}
+
+/// Looks for `ffprobe` in the folders `PATH` names, skipping entries that can't start (empty, text, missing or
+/// broken `#!`) and trying the next one as Python's exec search does; if none can start, returns the first broken
+/// one so it fails with its error.
+fn which_ffprobe() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let first_bad: Option<str> = .None
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.is_empty() { continue }
+        let cand = "$dir/ffprobe"
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand.clone())) catch { _ => continue }
+        if st.kind is .Dir || (st.mode & 0o111) == 0 { continue }
+        if exec_refusal(cand.clone(), "ffprobe") is .None { return .Some(cand) }
+        if first_bad is .None { first_bad = .Some(cand) }
+    }
+    first_bad
+}
+
+fn probe(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+    let path = posix_path(inv.text("input_path"))
+    let ffprobe = match which_ffprobe() {
+        .Some(p) => p,
+        .None => {
+            let payload = emit(kit.dict([("error", kit.text("ffprobe not found")), ("hint", kit.text("brew install ffmpeg"))]), json)?
+            return .Done { out: payload, code: 2 }
+        },
+    }
+    let args: Vec<str> = ["-v", "error", "-show_entries", "stream=codec_name,width,height,r_frame_rate",
+        "-show_entries", "format=duration,bit_rate,size", "-of", "json", path.clone()]
+    let ran = run_program(ffprobe, "ffprobe", args)?
+    let stdout = decode(ran.out)?
+    let stderr = decode(ran.err)?
+    if ran.code != 0 {
+        let payload = emit(kit.dict([("error", kit.text("probe_failed")), ("stderr", kit.text(kit.strip(stderr)))]), json)?
+        return .Done { out: payload, code: 1 }
+    }
+    let probe_data = kit.loads(stdout) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    let size = file_size(path.clone())?
+    let streams = kit.get(probe_data, "streams", kit.list([]))?
+    let video = kit.dict([])
+    let picked = false
+    for s in kit.each(streams)? {
+        if picked { continue }
+        let codec = kit.get(s, "codec_name")?
+        if !(kit.equal(codec, kit.text("aac")) || kit.equal(codec, kit.text("mp3"))) { video = s.clone(); picked = true }
+    }
+    let format = kit.get(probe_data, "format", kit.dict([]))?
+    let duration = kit.to_float(kit.get(format, "duration", kit.int(0))?)?
+    let info = kit.dict([
+        ("path", kit.text(path)),
+        ("size_bytes", kit.int(size)),
+        ("size_mb", kit.float(kit.round(size.to_f64() / 1024.0 / 1024.0, 2))),
+        ("codec", kit.get(video, "codec_name")?),
+        ("width", kit.get(video, "width")?),
+        ("height", kit.get(video, "height")?),
+        ("framerate", kit.get(video, "r_frame_rate")?),
+        ("duration_seconds", kit.float(kit.round(duration, 2))),
+    ])
+    .Done { out: emit(info, json)? }
+}
+
+fn pad(s: str, width: u64) -> str {
+    if s.len() >= width { s.clone() } else { "${s}${std.text.repeat(" ", width - s.len())}" }
+}
+
+fn presets(json: bool) -> str {
+    let items: Vec<kit.Value> = [
+        kit.dict([("name", kit.text("tiny")), ("q_value", kit.int(50)), ("typical_reduction", kit.text("~90%")), ("ssim", kit.text("~0.95")), ("use_case", kit.text("chat / email"))]),
+        kit.dict([("name", kit.text("balanced")), ("q_value", kit.int(55)), ("typical_reduction", kit.text("~88%")), ("ssim", kit.text("~0.99")), ("use_case", kit.text("docs / sharing"))]),
+        kit.dict([("name", kit.text("transparent")), ("q_value", kit.int(60)), ("typical_reduction", kit.text("~87%")), ("ssim", kit.text("~0.99+")), ("use_case", kit.text("default — visually lossless"))]),
+        kit.dict([("name", kit.text("pristine")), ("q_value", kit.int(70)), ("typical_reduction", kit.text("~84%")), ("ssim", kit.text("~0.997")), ("use_case", kit.text("archival / editing"))]),
+    ]
+    if json { return "${kit.dumps(kit.dict([("presets", kit.list(items))]), .{ indent: 2 })}\n" }
+    let out = ""
+    for p in items {
+        out.push("  ${pad(p.at("name").as_text(), 13)} q=${pad(kit.show(p.at("q_value")), 3)} ${pad(p.at("typical_reduction").as_text(), 6)} ssim=${pad(p.at("ssim").as_text(), 8)} — ${p.at("use_case").as_text()}\n")
+    }
+    out
+}
+
+fn doctor(json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
+    let checks: Vec<kit.Value> = []
+    let ffmpeg = kit.which("ffmpeg")
+    checks.push(kit.dict([
+        ("check", kit.text("ffmpeg installed")),
+        ("ok", kit.boolean(ffmpeg.is_some())),
+        ("path", kit.text(match ffmpeg { .Some(p) => p.clone(), .None => "not found".clone() })),
+    ]))
+    if ffmpeg is .Some(exe) {
+        let ran = run_program(exe.clone(), exe, ["-hide_banner", "-encoders"])?
+        let stdout = decode(ran.out)?
+        let _stderr = decode(ran.err)?
+        let has_vt = ran.code == 0 && stdout.contains("hevc_videotoolbox")
+        checks.push(kit.dict([("check", kit.text("hevc_videotoolbox available")), ("ok", kit.boolean(has_vt))]))
+    }
+    checks.push(kit.dict([("check", kit.text("quietshrink bash CLI")), ("ok", kit.boolean(kit.which("quietshrink").is_some()))]))
+    let is_mac = std.os.target() is .MacOs
+    let is_arm = std.os.host_arch() is .Some(.Aarch64)
+    checks.push(kit.dict([("check", kit.text("Apple Silicon Mac")), ("ok", kit.boolean(is_mac && is_arm))]))
+    let all_ok = true
+    for c in checks { if !c.at("ok").truthy() { all_ok = false } }
+    let out = ""
+    if json { out.push("${kit.dumps(kit.dict([("checks", kit.list(checks)), ("ready", kit.boolean(all_ok))]), .{ indent: 2 })}\n") }
+    else {
+        for c in checks {
+            out.push("  ${if c.at("ok").truthy() { "✓" } else { "✗" }} ${c.at("check").as_text()}\n")
+        }
+        out.push("\n")
+        out.push(if all_ok { "Ready\n" } else { "Setup incomplete\n" })
+    }
+    .Done { out, code: if all_ok { 0 } else { 1 } }
+}
+
+fn root_help() -> str {
+    let spec = std.json.decode<kit.Spec>(SPEC) catch { std.json.Bad { .. } => return "" }
+    spec.nodes[0].help_text.clone()
+}
+
+fn run(inv: kit.Invocation, json: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } fails { kit.Fail, Aborted, kit.Exit } {
+    match inv.path {
+        "" => .Done { out: "${root_help()}\n" },
+        "compress" => compress(inv, json)?,
+        "probe" => probe(inv, json)?,
+        "presets" => .Done { out: presets(json) },
+        "doctor" => doctor(json)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "json_mode", keep: ["ClickException", "FileExistsError"], traceback: true }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.ProcSys, std.os.Libc } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-quietshrink, version $VERSION\n" }) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let json = inv.flag("json_mode")
+    try { .Ok(run(inv, json)?) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        Aborted {} => .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }),
+    }
+}
+
+fn option_like(s: str) -> bool { s.starts_with("-") && s.len() > 1 && s != "--" }
+
+/// Click handles `--version` and `--help` eagerly, in the order they appear, before it looks for a command or
+/// checks a subcommand's arguments; and after a leading `--` it parses the rest again when it looks like an
+/// option. 0 means let the common startup parse; 1 is the version; 2 is the root help.
+fn eager(args: Vec<str>) -> u8 {
+    let version_at: Option<u64> = .None
+    let help_at: Option<u64> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let a = args[at].clone()
+        if a == "--version" { if version_at is .None { version_at = .Some(at) }; at += 1; continue }
+        if a == "--help" { if help_at is .None { help_at = .Some(at) }; at += 1; continue }
+        if a == "--" {
+            if at + 1 < args.len() && option_like(args[at + 1].clone()) {
+                if version_at is .Some(v) { return if help_at is .Some(h) { if v < h { 1 } else { 2 } } else { 1 } }
+                if help_at is .Some(_) { return 2 }
+                return eager(args.slice(at + 1, args.len()))
+            }
+            break
+        }
+        if option_like(a) { return 0 }
+        break
+    }
+    if version_at is .Some(v) {
+        if help_at is .Some(h) { return if v < h { 1 } else { 2 } }
+        return 1
+    }
+    if help_at is .Some(_) { return 2 }
+    0
+}
+
+/// The generated spec plus the Blood-only `--overwrite` option on `compress` (the script has no such option;
+/// it is handled here and never passed on, and `--help` keeps Python's text).
+const REPLACE_PARAM: str = r#""flag":"--replace","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Replace input file with compressed version","hint":"'--replace'","missing":"Missing option '--replace'."},"#
+const REPLACE_HELP_BLOCK: str = "  --replace                       Replace input file with compressed version\\n  --json                          JSON output\\n"
+const REPLACE_HELP_OVERWRITE: str = "  --replace                       Replace input file with compressed version\\n  --overwrite                     Overwrite an existing output file\\n  --json                          JSON output\\n"
+const OVERWRITE_PARAM: str = r#"{"name":"overwrite","kind":"option","opts":["--overwrite"],"off":[],"flag":"--overwrite","ty":"Bool","required":false,"default":"false","multiple":false,"nargs":1,"is_flag":true,"count":false,"help":"Overwrite an existing output file","hint":"'--overwrite'","missing":"Missing option '--overwrite'."},"#
+
+fn spec_with_overwrite() -> str {
+    SPEC.replace(REPLACE_HELP_BLOCK.clone(), REPLACE_HELP_OVERWRITE.clone()).replace(REPLACE_PARAM.clone(), "${REPLACE_PARAM}${OVERWRITE_PARAM}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        match eager(std.os.args()) {
+            1 => return kit.leave(kit.Exit { code: 0, out: "cli-anything-quietshrink, version $VERSION\n" }),
+            2 => return kit.leave(kit.Exit { code: 0, out: "${root_help()}\n" }),
+            _ => {},
+        }
+        kit.start(spec_with_overwrite(), naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

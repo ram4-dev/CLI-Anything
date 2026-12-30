@@ -1,0 +1,343 @@
+namespace kit
+
+fn bundle_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${std.sys.temp_dir()}/kit-bundle-$name-${uuid_hex()?}"
+    make_dirs(dir)?
+    dir
+}
+fn bundle_discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+fn bundle_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, mode)?
+}
+fn bundle_mode(path: str) -> u32 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.mode.to_u32() & 0o777 } else { 0 } }
+fn bundle_mtime(path: str) -> i64 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.modified.ns } else { 0 } }
+fn bundle_is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if st is .Some(s) { s.kind is .Symlink } else { false }
+}
+fn bundle_manifest() -> Value {
+    dict([
+        ("bundle_id", text("20260101T000000Z_00000000_quick")), ("_bundle_dir", text("/preview/b")),
+        ("_manifest_path", text("/preview/b/manifest.json")), ("_summary_path", text("/preview/b/summary.json")),
+        ("created_at", text("2026-01-01T00:00:00Z")), ("status", text("ok")), ("cached", boolean(false)),
+        ("generator", dict([("command", text("cli-anything-test"))])), ("source", dict([])),
+    ])
+}
+fn bundle_info() -> SessionInfo {
+    SessionInfo { software: "test", recipe: "quick", project_name: text("scene.json"), session_name: text("sesion") }
+}
+fn bundle_step(reason: str) -> Step {
+    Step { reason: text(reason), command: text("cli-anything-test preview capture"), started_at: text("2026-01-01T00:00:00Z"), finished_at: text("2026-01-01T00:00:01Z") }
+}
+
+fn load_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = load_trajectory(dir)?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+fn append_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    try { let _ = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("x"))?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+fn summary_kind(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = summarize_trajectory(load_trajectory(dir)?)?; "ok" } catch { Fail { kind, .. } => kind.clone() }
+}
+
+test "reading and appending trajectories follow Python for broken, empty and wrong shapes" {
+    provide { std.sys.Host } {
+        let dir = bundle_folder("broken")?
+        defer bundle_discard(dir)
+        let path = "$dir/trajectory.json"
+        write_text(path, "{")?
+        let open_load = load_kind(dir); let open_append = append_kind(dir); let open_kept = read_text(path)?
+        write_text(path, "")?
+        let empty_load = load_kind(dir); let empty_append = append_kind(dir)
+        write_text(path, "[]")?
+        let list_load = load_trajectory(dir)?.truthy(); let list_append = append_kind(dir); let list_kept = read_text(path)?
+        write_text(path, "null")?
+        let null_load = load_trajectory(dir)?.truthy(); let null_append = append_kind(dir); let null_kept = read_text(path)?
+        write_text(path, "0")?
+        let zero_load = load_trajectory(dir)?.truthy(); let zero_append = append_kind(dir)
+        write_text(path, "\"\"")?
+        let str0_load = load_trajectory(dir)?.truthy(); let str0_append = append_kind(dir)
+        write_text(path, "true")?
+        let true_load = load_kind(dir); let true_append = append_kind(dir)
+        write_text(path, "\"x\"")?
+        let str_load = load_kind(dir); let str_append = append_kind(dir)
+        write_text(path, "5")?
+        let num_load = load_kind(dir); let num_append = append_kind(dir)
+        let bad_steps = r#"{"steps": 5, "keep": "me"}"#
+        write_text(path, bad_steps)?
+        let steps_load = load_trajectory(dir)?.truthy()
+        let steps_summary = summary_kind(dir)
+        let steps_append = append_kind(dir); let steps_kept = read_text(path)?
+        let bad_dict = r#"{"steps": {"a": {}}, "keep": "me"}"#
+        write_text(path, bad_dict)?
+        let dict_append = append_kind(dir); let dict_kept = read_text(path)?
+        let bad_text = r#"{"steps": "ab", "keep": "me"}"#
+        write_text(path, bad_text)?
+        let text_append = append_kind(dir); let text_kept = read_text(path)?
+        bundle_discard(dir)
+        assert open_load == "JSONDecodeError" && open_append == "JSONDecodeError" && open_kept == "{"
+        assert empty_load == "JSONDecodeError" && empty_append == "JSONDecodeError"
+        assert !list_load && list_append == "AttributeError" && list_kept == "[]"
+        assert !null_load && null_append == "AttributeError" && null_kept == "null"
+        assert !zero_load && zero_append == "AttributeError"
+        assert !str0_load && str0_append == "AttributeError"
+        assert true_load == "AttributeError" && true_append == "AttributeError"
+        assert str_load == "AttributeError" && str_append == "AttributeError"
+        assert num_load == "AttributeError" && num_append == "AttributeError"
+        assert steps_load && steps_summary == "TypeError" && steps_append == "TypeError" && steps_kept == bad_steps
+        assert dict_append == "AttributeError" && dict_kept == bad_dict
+        assert text_append == "AttributeError" && text_kept == bad_text
+    }
+}
+
+test "a trajectory appends steps atomically whether it is missing or valid" {
+    provide { std.sys.Host } {
+        let dir = bundle_folder("valid")?
+        defer bundle_discard(dir)
+        let missing = load_trajectory(dir)?
+        let one = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("start"))?
+        let fresh_mode = bundle_mode("$dir/trajectory.json")
+        let inode_one = std.sys.Fs.stat("$dir/trajectory.json")?.inode
+        bundle_chmod("$dir/trajectory.json", 0o600)?
+        let two = append_trajectory(dir, bundle_info(), bundle_manifest(), bundle_step("push"))?
+        let inode_two = std.sys.Fs.stat("$dir/trajectory.json")?.inode
+        let replaced = inode_one != inode_two && fresh_mode != 0o600 && (fresh_mode & 0o600) == 0o600 && bundle_mode("$dir/trajectory.json") == 0o600
+        let count = two.at("step_count").as_i64()
+        let current = two.at("current_step_id").as_text()
+        let latest = two.at("latest_step").at("publish_reason").as_text()
+        let exists = is_file("$dir/trajectory.json")
+        bundle_discard(dir)
+        assert !missing.truthy()
+        assert one.at("step_count").as_i64() == 1
+        assert replaced && count == 2 && current == "step-0002" && latest == "push" && exists
+    }
+}
+
+test "ten or more captures in the same second get different folders and latest picks the last" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live } {
+        let dir = bundle_folder("same-second")?
+        defer bundle_discard(dir)
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "source", options: dict([]), version: "1.0.0", root: .Some(dir.clone()) }
+        let first_id = ""
+        let last_id = ""
+        for i in 1..=12 {
+            let made = prepare_bundle(k.clone(), true)?
+            let id = made.at("bundle_id").as_text()
+            if i == 1 { first_id = id.clone() }
+            last_id = id.clone()
+            let manifest = dict([("bundle_id", kit.text(id)), ("software", kit.text("test")), ("recipe", kit.text("quick")), ("bundle_kind", kit.text("capture")), ("status", kit.text("ok")), ("summary_path", kit.text("summary.json"))])
+            write_json_file("${made.at("bundle_dir").as_text()}/manifest.json", manifest)?
+        }
+        let latest = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(dir.clone()))
+        let got = if latest.is_null() { "" } else { latest.at("bundle_id").as_text() }
+        let same_second = first_id.starts_with("19700101T000000Z_") && last_id.starts_with("19700101T000000Z_")
+        bundle_discard(dir)
+        assert same_second && first_id != last_id && got == last_id
+    }
+}
+
+const BUNDLE_MARK: str = "marca-secreta-bundle-7b31"
+
+fn bundle_seed(path: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    write_text(path, "{\"marca\": \"$BUNDLE_MARK\"}\n")?
+}
+
+fn bundle_make_link(kind: str, dir: str, path: str, target: str, tag: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind == "direct" { std.sys.Fs.symlink(target, path)? }
+    else if kind == "chain" {
+        let mid = "$dir/mid-$tag.json"
+        std.sys.Fs.symlink(target, mid)?
+        std.sys.Fs.symlink(mid, path)?
+    } else {
+        std.sys.Fs.symlink("$dir/never-$tag.json", path)?
+    }
+}
+
+fn bundle_finish_sample(prepared: Value) -> Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let summary = dict([("headline", text("resumen exacto")), ("facts", dict([("n", int(1))]))])
+    finish_bundle(Finish {
+        prepared: prepared.clone(), kind: "capture", software: "test", recipe: "quick",
+        source: dict([("project_name", text("x"))]), artifacts: list([]), summary, generator: dict([("command", text("cli-anything-test"))]),
+    })?
+}
+
+test "folder links are followed and bundles read and write through them" {
+    provide { std.sys.Host } {
+        let base = bundle_folder("links")?
+        defer bundle_discard(base)
+        let store = "$base/store"
+        make_dirs(store)?
+        let project = "$base/proj"
+        make_dirs(project)?
+        write_text("$project/p.json", "{}")?
+        std.sys.Fs.symlink(store, "$project/.cli-anything")?
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s", options: dict([]), version: "1.0.0", project: .Some("$project/p.json"), root: .None }
+        let made = prepare_bundle(k.clone(), true)?
+        let bdir = made.at("bundle_dir").as_text()
+        let store_real: Option<str> = try std.sys.Fs.resolve(store)
+        let linked_ok = is_dir(bdir) && (if store_real is .Some(real) { bdir.starts_with("$real/") } else { false })
+        let _ = bundle_finish_sample(made.clone())?
+        let latest = latest_bundle("test", .Some("quick"), .Some("capture"), .Some("$project/p.json"), .None)
+        let found_ok = !latest.is_null() && latest.at("bundle_id").as_text() == made.at("bundle_id").as_text()
+
+        let outside = "$base/previews-outside"
+        make_dirs(outside)?
+        let project2 = "$base/proj2"
+        make_dirs("$project2/.cli-anything")?
+        write_text("$project2/p.json", "{}")?
+        std.sys.Fs.symlink(outside, "$project2/.cli-anything/previews")?
+        let k2 = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s2", options: dict([]), version: "1.0.0", project: .Some("$project2/p.json"), root: .None }
+        let made2 = prepare_bundle(k2, true)?
+        let outside_real: Option<str> = try std.sys.Fs.resolve(outside)
+        let bdir2 = made2.at("bundle_dir").as_text()
+        let previews_ok = is_dir(bdir2) && (if outside_real is .Some(real) { bdir2.starts_with("$real/") } else { false })
+
+        let disk = "$base/diskroot"
+        make_dirs(disk)?
+        std.sys.Fs.symlink(disk, "$base/rootlink")?
+        let kr = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s3", options: dict([]), version: "1.0.0", project: .None, root: .Some("$base/rootlink") }
+        let made_r = prepare_bundle(kr, true)?
+        let disk_real: Option<str> = try std.sys.Fs.resolve(disk)
+        let bdir_r = made_r.at("bundle_dir").as_text()
+        let root_ok = is_dir(bdir_r) && (if disk_real is .Some(real) { bdir_r.starts_with("$real/") } else { false })
+
+        let session_real = "$base/disk/sesion"
+        make_dirs(session_real)?
+        std.sys.Fs.symlink(session_real, "$base/session-link")?
+        let t = append_trajectory("$base/session-link", bundle_info(), bundle_manifest(), bundle_step("x"))?
+        let session_ok = t.at("step_count").as_i64() == 1 && is_file("$session_real/trajectory.json")
+        assert linked_ok && found_ok && previews_ok && root_ok && session_ok
+    }
+}
+
+test "manifest and summary links are absent to reads and replaced whole on write" {
+    provide { std.sys.Host } {
+        for kind in ["direct", "chain", "broken"] {
+            let base = bundle_folder("meta-$kind")?
+            defer bundle_discard(base)
+            let root = "$base/root"
+            make_dirs(root)?
+            let outside = "$base/outside.json"
+            bundle_seed(outside)?
+            bundle_chmod(outside, 0o600)?
+            let before_text = read_text(outside)?
+            let before_mode = bundle_mode(outside)
+            let before_time = bundle_mtime(outside)
+            let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s", options: dict([]), version: "1.0.0", root: .Some(root.clone()) }
+            let made = prepare_bundle(k, true)?
+            let bdir = made.at("bundle_dir").as_text()
+            make_dirs(bdir)?
+            bundle_make_link(kind, base, "$bdir/summary.json", outside, "summary")?
+            bundle_make_link(kind, base, "$bdir/manifest.json", outside, "manifest")?
+            let m = bundle_finish_sample(made.clone())?
+            let summary_text = read_text("$bdir/summary.json")?
+            let manifest_text = read_text("$bdir/manifest.json")?
+            let expected_summary = "${dumps(dict([("headline", text("resumen exacto")), ("facts", dict([("n", int(1))]))]), .{ indent: 2, ascii: false })}\n"
+            let own_ok = !bundle_is_link("$bdir/summary.json") && !bundle_is_link("$bdir/manifest.json") && summary_text == expected_summary && !summary_text.contains(BUNDLE_MARK) && !manifest_text.contains(BUNDLE_MARK)
+            let parsed = loads(manifest_text) catch { _ => .Null }
+            let manifest_ok = parsed.at("bundle_id").as_text() == m.at("bundle_id").as_text() && parsed.at("status").as_text() == "ok" && parsed.at("summary_path").as_text() == "summary.json"
+            let outside_kept = read_text(outside)? == before_text && bundle_mode(outside) == before_mode && bundle_mtime(outside) == before_time
+            let missing_target = kind != "broken" || !exists("$base/never-summary.json")
+            assert own_ok && manifest_ok && outside_kept && missing_target
+        }
+        let base = bundle_folder("manifest-read")?
+        defer bundle_discard(base)
+        let root = "$base/root"
+        make_dirs(root)?
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s", options: dict([]), version: "1.0.0", root: .Some(root.clone()) }
+        let made = prepare_bundle(k.clone(), true)?
+        let bdir = made.at("bundle_dir").as_text()
+        let _ = bundle_finish_sample(made.clone())?
+        let outside = "$base/outside.json"
+        bundle_seed(outside)?
+        bundle_chmod(outside, 0o600)?
+        let before_text = read_text(outside)?
+        let before_mode = bundle_mode(outside)
+        let before_time = bundle_mtime(outside)
+        std.sys.Fs.remove("$bdir/manifest.json")?
+        bundle_make_link("chain", base, "$bdir/manifest.json", outside, "read")?
+        let latest = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(root.clone()))
+        let absent = latest.is_null()
+        let kept = read_text(outside)? == before_text && bundle_mode(outside) == before_mode && bundle_mtime(outside) == before_time
+        assert absent && kept
+    }
+}
+
+test "trajectory links are absent to reads and replaced whole on write" {
+    provide { std.sys.Host } {
+        for kind in ["direct", "chain", "broken"] {
+            let base = bundle_folder("traj-$kind")?
+            defer bundle_discard(base)
+            let sdir = "$base/traj"
+            make_dirs(sdir)?
+            let outside = "$base/outside.json"
+            bundle_seed(outside)?
+            bundle_chmod(outside, 0o600)?
+            let before_text = read_text(outside)?
+            let before_mode = bundle_mode(outside)
+            let before_time = bundle_mtime(outside)
+            let path = "$sdir/trajectory.json"
+            bundle_make_link(kind, base, path, outside, "traj")?
+            let absent = !load_trajectory(sdir)?.truthy()
+            let t = append_trajectory(sdir, bundle_info(), bundle_manifest(), bundle_step("x"))?
+            let content = read_text(path)?
+            let parsed = loads(content) catch { _ => .Null }
+            let own = !bundle_is_link(path) && !content.contains(BUNDLE_MARK) && t.at("step_count").as_i64() == 1 && parsed.at("step_count").as_i64() == 1 && parsed.at("steps").items().len() == 1
+            let outside_kept = read_text(outside)? == before_text && bundle_mode(outside) == before_mode && bundle_mtime(outside) == before_time
+            let missing_target = kind != "broken" || !exists("$base/never-traj.json")
+            assert absent && own && outside_kept && missing_target
+        }
+    }
+}
+
+test "same-second bundles compare suffixes numerically and other names lexicographically" {
+    let a = "/b/20260101T000000Z_00000000_quick_9/manifest.json"
+    let b = "/b/20260101T000000Z_00000000_quick_10/manifest.json"
+    let c = "/b/20260101T000000Z_9a000000_quick/manifest.json"
+    let d = "/b/20260101T000000Z_10a00000_quick/manifest.json"
+    assert natural_cmp(a, b) is .Less
+    assert natural_cmp(c, d) is .Greater
+}
+
+fn bundle_write_manifest(dir: str, id: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let manifest = dict([("bundle_id", text(id)), ("software", text("test")), ("recipe", text("quick")), ("bundle_kind", text("capture")), ("status", text("ok")), ("summary_path", text("summary.json"))])
+    make_dirs(dir)?
+    write_json_file("$dir/manifest.json", manifest)?
+}
+
+test "bundle search does not enter linked folders" {
+    provide { std.sys.Host } {
+        let arch_base = bundle_folder("walk-arch")?
+        defer bundle_discard(arch_base)
+        let arch_root = "$arch_base/root"
+        bundle_write_manifest("$arch_root/test/otra/b1", "otra-arch")?
+        make_dirs("$arch_root/test/quick")?
+        std.sys.Fs.symlink("../otra", "$arch_root/test/quick/arch")?
+        let arch_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(arch_root.clone()))
+        let arch_ok = arch_found.is_null()
+
+        let single_base = bundle_folder("walk-single")?
+        defer bundle_discard(single_base)
+        let single_root = "$single_base/root"
+        bundle_write_manifest("$single_root/test/otra/b1", "otra-single")?
+        make_dirs("$single_root/test/quick")?
+        std.sys.Fs.symlink("..", "$single_root/test/quick/loop")?
+        let single_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(single_root.clone()))
+        let single_ok = single_found.is_null()
+
+        let loop_base = bundle_folder("walk-loop")?
+        defer bundle_discard(loop_base)
+        let loop_root = "$loop_base/root"
+        let k = BundleKey { software: "test", recipe: "quick", kind: "capture", source: "s", options: dict([]), version: "1.0.0", root: .Some(loop_root.clone()) }
+        let made = prepare_bundle(k, true)?
+        let _ = bundle_finish_sample(made.clone())?
+        let quick = "$loop_root/test/quick"
+        std.sys.Fs.symlink("..", "$quick/loop")?
+        std.sys.Fs.symlink("..", "$quick/loop2")?
+        let loop_found = latest_bundle("test", .Some("quick"), .Some("capture"), .None, .Some(loop_root.clone()))
+        let loop_ok = !loop_found.is_null() && loop_found.at("bundle_id").as_text() == made.at("bundle_id").as_text()
+        assert arch_ok && single_ok && loop_ok
+    }
+}

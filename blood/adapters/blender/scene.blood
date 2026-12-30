@@ -33,7 +33,7 @@ fn save_project(mut p: kit.Value, path: str, sorted: bool) needs { std.sys.Fs, s
     kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
     p.set("metadata", move meta)
     if kit.is_dir(path) { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
-    kit.save_project(kit.abspath(path), kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail kit.os_fail(e) }
+    kit.save_project(path, kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail kit.os_fail(e) }
 }
 /// `save_session`: to `path`, or where the project came from.
 fn Session.save(mut s: Session, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {

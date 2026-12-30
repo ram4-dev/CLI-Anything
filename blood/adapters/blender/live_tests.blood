@@ -1,0 +1,103 @@
+namespace blender
+
+fn test_dir(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${std.sys.temp_dir()}/blender-live-$name-${kit.uuid_hex()?}"
+    kit.make_dirs(dir)?
+    dir
+}
+fn remove_dir(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+test "a heartbeat from another pid writes its own pid and process start together" {
+    provide { std.sys.Host } {
+        let dir = test_dir("heartbeat")?
+        defer remove_dir(dir)
+        let old = kit.dict([("protocol_version", kit.text("preview-live/v1")), ("status", kit.text("active")), ("live_mode", kit.text("poll")),
+            ("source_poll_ms", kit.int(250)), ("project_path", kit.text("$dir/missing.json")),
+            ("poller", kit.dict([("pid", kit.uint(999999)), ("running", kit.boolean(false)), ("process_start", kit.text("old-start")), ("command", kit.texts(["old"]))]))])
+        kit.write_session(dir, old)?
+        let action = poll_once(dir)?
+        let saved = kit.load_session(dir)?
+        let poller = saved.at("poller")
+        let current = std.sys.Process.pid().to_u64()
+        let pid_ok = poller.at("pid").as_i64() == current.to_i64()
+        let start_ok = poller.at("process_start").as_text() == kit.self_start() && poller.at("process_start").as_text() != "old-start"
+        let marker_pid_ok = kit.process_id(poller.at("process_start_pid")) == .Some(current) && (kit.process_state(poller) is .Ours)
+        let missing_project = action.at("action").as_text() == "idle"
+        remove_dir(dir)
+        assert pid_ok && start_ok && marker_pid_ok && missing_project
+    }
+}
+
+test "the four poller states" {
+    provide { std.sys.Host } {
+        let id = std.sys.Process.pid().to_u64()
+        let pid = kit.uint(id)
+        let dead_id = 2147483646
+        let ours = kit.dict([("pid", pid.clone()), ("process_start", kit.text(kit.start_of(id) ?? "")), ("process_start_pid", pid.clone())])
+        let bare = kit.dict([("pid", pid.clone()), ("command", kit.texts(["/bin/true"]))])
+        let other = kit.dict([("pid", pid.clone()), ("process_start", kit.text("another-start")), ("process_start_pid", kit.uint(id + 1))])
+        let stale = kit.dict([("pid", pid), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(id))])
+        let dead = kit.dict([("pid", kit.uint(dead_id)), ("process_start", kit.text("x")), ("process_start_pid", kit.texts([]))])
+        assert kit.process_state(ours, "") is .Ours && poller_running(ours, "") && poller_busy(ours, "")
+        assert kit.process_state(bare, "") is .Unmarked && !poller_running(bare, "") && poller_busy(bare, "")
+        assert kit.process_state(other, "") is .Unmarked && !poller_running(other, "") && poller_busy(other, "") && kit.child_of(other).is_none()
+        assert kit.process_state(stale, "") is .Reused && !poller_running(stale, "") && !poller_busy(stale, "") && kit.child_of(stale).is_some()
+        assert kit.process_state(dead, "") is .Dead && !poller_running(dead, "") && !poller_busy(dead, "")
+    }
+}
+
+test "an auto-poll publish can't turn a stopped session active again" {
+    provide { std.sys.Host } {
+        let root = test_dir("guard")?
+        defer remove_dir(root)
+        let s = Session { project: kit.dict([("name", kit.text("Guardada")), ("metadata", kit.dict([("created", kit.text("2026-01-01T00:00:00Z"))]))]), path: .None }
+        let dir = live_dir(s, "quick", .Some(root.clone()))?
+        kit.make_dirs(dir)?
+        kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
+            ("status", kit.text("stopped")), ("live_mode", kit.text("poll")), ("poller", kit.dict([]))]))?
+        let live = Live { recipe: "quick", root: .Some(root.clone()), force: false, refresh: .Null, mode: "poll", poll: .Null, command: "blender preview capture", reason: "auto-poll" }
+        let kind = try { let _ = publish(s, kit.dict([]), live)?; "" } catch { kit.Fail { kind, .. } => kind.clone() }
+        let status = kit.load_session(dir)?.at("status").as_text()
+        remove_dir(root)
+        assert kind == "RuntimeError" && status == "stopped"
+    }
+}
+
+test "stopping a session with another program's pid doesn't signal it and warns only when Linux can't rule it out" {
+    provide { std.sys.Host } {
+        let root = test_dir("warning")?
+        defer remove_dir(root)
+        let s = Session { project: kit.dict([("name", kit.text("Aviso")), ("metadata", kit.dict([("created", kit.text("2026-01-01T00:00:00Z"))]))]), path: .None }
+        let dir = live_dir(s, "quick", .Some(root.clone()))?
+        kit.make_dirs(dir)?
+        // This test process itself is alive, but its command line is not `preview live monitor --session-dir <dir>`.
+        kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
+            ("status", kit.text("active")), ("live_mode", kit.text("poll")),
+            ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(true)), ("command", kit.texts(["foreign"]))]))]))?
+        let stopped = live_stop(s, "quick", .Some(root.clone()))?
+        let warning = stopped.has("warning") && stopped.at("warning").as_text().contains("not signalled")
+        let expected = if std.os.linux() { !stopped.has("warning") } else { warning }
+        let not_terminated = !stopped.at("poller").at("terminated").truthy()
+        let status = stopped.at("status").as_text()
+        remove_dir(root)
+        assert expected && not_terminated && status == "stopped"
+    }
+}
+
+test "stopping with a mismatched start leaves no false warning" {
+    provide { std.sys.Host } {
+        let root = test_dir("stale")?
+        defer remove_dir(root)
+        let s = Session { project: kit.dict([("name", kit.text("Vieja")), ("metadata", kit.dict([("created", kit.text("2026-01-01T00:00:00Z"))]))]), path: .None }
+        let dir = live_dir(s, "quick", .Some(root.clone()))?
+        kit.make_dirs(dir)?
+        kit.write_session(dir, kit.dict([("protocol_version", kit.text("preview-live/v1")), ("software", kit.text("blender")), ("recipe", kit.text("quick")),
+            ("status", kit.text("active")), ("live_mode", kit.text("poll")),
+            ("poller", kit.dict([("pid", kit.uint(std.sys.Process.pid().to_u64())), ("running", kit.boolean(false)), ("process_start", kit.text("not-this-start")), ("process_start_pid", kit.uint(std.sys.Process.pid().to_u64())), ("command", kit.texts(["foreign"]))]))]))?
+        let stopped = live_stop(s, "quick", .Some(root.clone()))?
+        let warned = stopped.has("warning")
+        let not_terminated = !stopped.at("poller").at("terminated").truthy()
+        remove_dir(root)
+        assert !warned && not_terminated
+    }
+}

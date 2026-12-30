@@ -1,5 +1,5 @@
 """Projects are JSON, so most cases leave one behind to compare. Video cases render real clips from synthetic ones."""
-import atexit, json, pathlib, shutil, subprocess, sys, tempfile
+import atexit, json, pathlib, re, shutil, subprocess, sys, tempfile
 from tmpdir import mkdtemp
 
 V = pathlib.Path(mkdtemp("openscreen-media-")).resolve(); atexit.register(shutil.rmtree, V, True)
@@ -108,6 +108,13 @@ CASES = [
     ("preview", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "demo.v1.openscreen"]] + [["--session", "fija", "--project", "demo.v1.openscreen", *a] for a in (["preview", "capture"], ["--json", "preview", "capture"], ["preview", "latest"], ["--json", "preview", "latest", "--recipe", "quick"], ["preview", "latest", "--recipe", "otra"], ["--json", "preview", "capture", "--root-dir", "aparte/é"], ["--json", "preview", "latest", "--root-dir", "aparte/é"])]
         + [["-s", "--project", "demo.v1.openscreen", "project", "set", "padding", "10"], NEXT_SECOND, ["--json", "--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture"], NEXT_SECOND, ["--session", "fija", "--project", "demo.v1.openscreen", "preview", "capture", "--force"], ["--json", "--project", "demo.v1.openscreen", "preview", "latest"]]),
     ("preview refuses", [NEW, MEDIA, P + ["preview", "capture"], NEXT_SECOND, ["--json", *P, "preview", "capture"]] + on("preview", "capture", "--recipe", "it's") + on("preview", "capture", "--recipe", "") + on("preview", "latest") + both("preview", "latest") + both("preview", "latest", "--root-dir", "x") + [movie("roto.mp4"), P + ["preview", "capture", "--root-dir", "r"], NEXT_SECOND, ["--json", *P, "preview", "capture", "--root-dir", "r"]] + on("preview", "latest", "--root-dir", "r")),
+    ("read-only trajectory", [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"],
+        ("sh", "chmod 444 .cli-anything/previews/openscreen/quick/trajectory.json"),
+        NEXT_SECOND, ["--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"],
+        NEXT_SECOND, ["--json", "--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"],
+        ("sh", "chmod 644 .cli-anything/previews/openscreen/quick/trajectory.json"),
+        NEXT_SECOND, ["--session", "fija", "--project", "p.openscreen", "preview", "capture", "--force"]]),
 ]
 
 def shared_bundle():
@@ -144,3 +151,237 @@ ACCEPTED = {
 }
 
 IO = {"plain": ["export", "presets"], "json": ["--json", "export", "presets"], "bad": ["nope"]}
+
+# Trajectory files the harness owns: a direct, chained or broken link counts as absent and is replaced whole on write.
+TRAJ = ".cli-anything/previews/openscreen/quick/trajectory.json"
+OS_MARK = "marca-secreta-openscreen-2e7c"
+OS_SEED = '{"marca": "marca-secreta-openscreen-2e7c"}'
+
+OS_TRAJ_EXPECTED = """{
+  "protocol_version": "preview-trajectory/v1",
+  "software": "openscreen",
+  "recipe": "quick",
+  "session_name": "p-quick",
+  "project_path": "<WORK>/p.openscreen",
+  "project_name": "p.openscreen",
+  "created_at": "<TIME>",
+  "updated_at": "<TIME>",
+  "step_count": 1,
+  "current_step_id": "step-0001",
+  "steps": [
+    {
+      "step_id": "step-0001",
+      "step_index": 1,
+      "bundle_id": "<TIME>_<SHA>_quick",
+      "bundle_dir": "<WORK>/.cli-anything/previews/openscreen/quick/<TIME>_<SHA>_quick",
+      "manifest_path": "<WORK>/.cli-anything/previews/openscreen/quick/<TIME>_<SHA>_quick/manifest.json",
+      "summary_path": "<WORK>/.cli-anything/previews/openscreen/quick/<TIME>_<SHA>_quick/summary.json",
+      "created_at": "<TIME>",
+      "status": "ok",
+      "cached": false,
+      "publish_reason": "capture",
+      "command": "cli-anything-openscreen --project <WORK>/p.openscreen preview capture --recipe quick",
+      "command_started_at": "<TIME>",
+      "command_finished_at": "<TIME>",
+      "source_fingerprint": "<SHA>",
+      "stage_label": "preview-capture"
+    }
+  ]
+}
+"""
+
+def _os_link_steps(kind):
+    if kind == "broken":
+        setup = 'mkdir -p "$HOME/roto"; rm -f "$HOME/roto/trajectory.json"; target="$HOME/roto/trajectory.json"'
+    else:
+        setup = 'mkdir -p "$HOME/fuera"; printf \'%s\\n\' \'' + OS_SEED + '\' > "$HOME/fuera/trajectory.json"; chmod 600 "$HOME/fuera/trajectory.json"; touch -t 200101010000 "$HOME/fuera/trajectory.json"; target="$HOME/fuera/trajectory.json"'
+        if kind == "chain":
+            setup += '; rm -f "$HOME/fuera/mid.json"; ln -s "$HOME/fuera/trajectory.json" "$HOME/fuera/mid.json"; target="$HOME/fuera/mid.json"'
+    before = (setup + '; S=' + TRAJ + '; mkdir -p "$(dirname "$S")"; rm -f "$S"; ln -s "$target" "$S"; '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e "$HOME/fuera/trajectory.json" ]; then cat "$HOME/fuera/trajectory.json" > antes.txt; meta "$HOME/fuera/trajectory.json" > antes-meta.txt; else echo AUSENTE > antes.txt; echo AUSENTE > antes-meta.txt; fi; '
+        '(test -L "$S" && echo ENLACE || echo ARCHIVO) > forma-antes.txt')
+    after = ('if [ -e "$HOME/fuera/trajectory.json" ]; then cat "$HOME/fuera/trajectory.json" > despues.txt; '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; meta "$HOME/fuera/trajectory.json" > despues-meta.txt; '
+        'else echo AUSENTE > despues.txt; echo AUSENTE > despues-meta.txt; fi; '
+        '(test -L ' + TRAJ + ' && echo ENLACE > forma.txt || echo ARCHIVO > forma.txt); '
+        'if [ -L ' + TRAJ + ' ]; then echo ENLACE > local.txt; else cat ' + TRAJ + ' > local.txt; fi')
+    return [MEDIA,
+        ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ("sh", before),
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"],
+        ("sh", after)]
+
+def _os_fields(text):
+    out = {}
+    for line in text.splitlines():
+        s = line.strip().rstrip(",")
+        if ":" not in s: continue
+        k, v = s.split(":", 1)
+        k = k.strip().strip('"')
+        if not k or " " in k: continue
+        out.setdefault(k, []).append(v.strip().strip('"'))
+    return out
+
+def _os_logs_done(pl, blg):
+    return (len(pl) == len(blg) and
+        all(pa == ba and pc == 0 for (pa, pc, _, _), (ba, _, _, _) in zip(pl, blg)) and
+        all(bc == 0 for _, bc, _, _ in blg))
+
+def _os_link_norm(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        if re.match(r'^\s*_trajectory_path:', line):
+            line = re.sub(r'^(\s*_trajectory_path:)[^\r\n]*', r'\1 <PATH>', line)
+        out.append(line)
+    return ''.join(out)
+
+def _os_link_check(kind, py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and _os_link_norm(po) == _os_link_norm(bo) and _os_link_norm(pe) == _os_link_norm(be)
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    bundle_dirs = sorted({k[:-len("/manifest.json")] for k in bf if k.startswith("<WORK>/.cli-anything/previews/openscreen/quick/") and k.endswith("/manifest.json")})
+    local_traj = f"<WORK>/{TRAJ}"
+    if len(bundle_dirs) != 1: return False
+    bdir = bundle_dirs[0]
+    for i, (_, _, out, err) in enumerate(blg):
+        text = out + err
+        if OS_MARK in text or "/home/fuera/" in text or "/home/roto/" in text: return False
+        f = _os_fields(text)
+        if i == 1:
+            if f.get("_manifest_path") != [f"{bdir}/manifest.json"]: return False
+            if f.get("_bundle_dir") != [bdir]: return False
+            if f.get("_summary_path") != [f"{bdir}/summary.json"]: return False
+            if f.get("_trajectory_path") != [local_traj]: return False
+            if f.get("trajectory_path") != ["../trajectory.json"]: return False
+    target_key = {"direct": "<BOX>/home/fuera/trajectory.json", "chain": "<BOX>/home/fuera/trajectory.json", "broken": "<BOX>/home/roto/trajectory.json"}[kind]
+    expected_seed = (OS_SEED + "\n") if kind != "broken" else None
+    expected_mark = "AUSENTE\n" if expected_seed is None else expected_seed
+    meta_ok = (pf.get("<WORK>/antes.txt") == bf.get("<WORK>/antes.txt") == expected_mark and
+        pf.get("<WORK>/antes-meta.txt") == bf.get("<WORK>/antes-meta.txt") and
+        pf.get("<WORK>/forma-antes.txt") == bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and
+        bf.get("<WORK>/despues.txt") == expected_mark and bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
+    if kind != "broken":
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ")
+    else:
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n"
+    blood_keep = (bf.get(target_key) == expected_seed) if kind != "broken" else (target_key not in bf)
+    local_key = f"<WORK>/{TRAJ}"
+    blood_form = bf.get("<WORK>/forma.txt") == "ARCHIVO\n" and not bf.get(local_key, "").startswith("-> ")
+    blood_exact = bf.get(local_key) == OS_TRAJ_EXPECTED and bf.get("<WORK>/local.txt") == OS_TRAJ_EXPECTED
+    book = {f"<WORK>/{n}" for n in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt", "forma.txt", "forma-antes.txt", "local.txt")}
+    mark_ok = not any(OS_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book)
+    known = {target_key, local_key} | book
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and meta_ok and blood_keep and blood_form and blood_exact and mark_ok and rest_ok
+
+for _kind, _title in (("direct", "preview trajectory direct link"),
+                      ("chain", "preview trajectory chained link"),
+                      ("broken", "preview trajectory broken link")):
+    CASES.append((_title, _os_link_steps(_kind)))
+    ACCEPTED[_title] = ("Blood replaces the trajectory link and leaves its target alone",
+                        (lambda k: lambda py, bl: _os_link_check(k, py, bl))(_kind))
+
+def _os_folder_steps():
+    return [MEDIA,
+        ["project", "new", "-v", "v.mp4", "-o", "p/p.openscreen"],
+        ("sh", 'mkdir -p disk1/.cli-anything disk2/previews sesiones; ln -s "$PWD/disk1/.cli-anything" p/.cli-anything; ln -s "$PWD/disk2/previews" disk1/.cli-anything/previews; ln -s "$PWD/sesiones" "$HOME/.openscreen-cli"'),
+        ["--session", "fija", "--project", "p/p.openscreen", "preview", "capture"],
+        ["--session", "fija", "--project", "p/p.openscreen", "preview", "latest"],
+        ["--session", "fija", "--project", "p/p.openscreen", "session", "save"]]
+CASES.append(("linked preview and session folders", _os_folder_steps()))
+CASES.append(("session record path under a file", [
+    ("sh", "mkdir -p ../home/.openscreen-cli/sessions; echo '{}' > ../home/.openscreen-cli/sessions/foo.json"),
+    ["--session", "foo.json/bar", "session", "save"],
+    ["--json", "--session", "foo.json/bar", "session", "save"]]))
+
+
+# A link in the folder tree is skipped by Blood when it looks for a bundle.
+def _os_preview_link_steps(kind):
+    q = ".cli-anything/previews/openscreen/quick"
+    if kind == "twoloop":
+        setup = f'ln -s .. {q}/loop; ln -s .. {q}/loop2'
+    elif kind == "single":
+        setup = f'mkdir -p .cli-anything/previews/openscreen/otra; mv {q}/*_quick .cli-anything/previews/openscreen/otra/; ln -s .. {q}/loop'
+    else:
+        setup = f'mkdir -p .cli-anything/previews/openscreen/otra; mv {q}/*_quick .cli-anything/previews/openscreen/otra/; ln -s ../otra {q}/arch'
+    return [MEDIA, ["project", "new", "-v", "v.mp4", "-o", "p.openscreen"],
+        ["--session", "fija", "--project", "p.openscreen", "preview", "capture"], ("sh", setup),
+        ["--session", "fija", "--project", "p.openscreen", "preview", "latest"]]
+
+for _kind, _title in (("twoloop", "preview latest with two links to a parent folder"),
+                      ("single", "preview latest with one link to a parent folder"),
+                      ("arch", "preview latest with a linked folder next to quick")):
+    CASES.append((_title, _os_preview_link_steps(_kind)))
+
+# Session records the harness owns: a direct, chained or broken link counts as absent and is replaced whole on write.
+OS_RECORD_MARK = "marca-secreta-openscreen-record-3d6e"
+OS_RECORD_SEED = '{"marca": "marca-secreta-openscreen-record-3d6e"}'
+OS_RECORD_EXPECTED = """{
+  "metadata": {},
+  "modified": false,
+  "project_path": null,
+  "redo_depth": 0,
+  "session_id": "fija",
+  "timestamp": <TIME>,
+  "undo_depth": 0
+}"""
+
+def _os_record_steps(kind):
+    if kind == "broken":
+        setup = 'mkdir -p "$HOME/roto"; rm -f "$HOME/roto/record-fija.json"; target="$HOME/roto/record-fija.json"'
+    else:
+        setup = 'mkdir -p "$HOME/fuera"; printf \'%s\\n\' \'' + OS_RECORD_SEED + '\' > "$HOME/fuera/record-fija.json"; chmod 600 "$HOME/fuera/record-fija.json"; touch -t 200101010000 "$HOME/fuera/record-fija.json"; target="$HOME/fuera/record-fija.json"'
+        if kind == "chain":
+            setup += '; rm -f "$HOME/fuera/mid-record.json"; ln -s "$HOME/fuera/record-fija.json" "$HOME/fuera/mid-record.json"; target="$HOME/fuera/mid-record.json"'
+    before = (setup + '; R="$HOME/.openscreen-cli/sessions/fija.json"; mkdir -p "$(dirname "$R")"; rm -f "$R"; ln -s "$target" "$R"; '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e "$HOME/fuera/record-fija.json" ]; then cat "$HOME/fuera/record-fija.json" > antes.txt; meta "$HOME/fuera/record-fija.json" > antes-meta.txt; else echo AUSENTE > antes.txt; echo AUSENTE > antes-meta.txt; fi; '
+        '(test -L "$R" && echo ENLACE || echo ARCHIVO) > forma-antes.txt')
+    after = ('R="$HOME/.openscreen-cli/sessions/fija.json"; '
+        'meta() { stat -c \'%a %Y\' "$1" 2>/dev/null || stat -f \'%Lp %m\' "$1"; }; '
+        'if [ -e "$HOME/fuera/record-fija.json" ]; then cat "$HOME/fuera/record-fija.json" > despues.txt; meta "$HOME/fuera/record-fija.json" > despues-meta.txt; else echo AUSENTE > despues.txt; echo AUSENTE > despues-meta.txt; fi; '
+        '(test -L "$R" && echo ENLACE > forma.txt || echo ARCHIVO > forma.txt); '
+        'if [ -L "$R" ]; then echo ENLACE > local.txt; else cat "$R" > local.txt; fi')
+    return [("sh", before),
+        ["--session", "fija", "session", "save"],
+        ("sh", after)]
+
+def _os_record_check(kind, py, bl):
+    (pl, pf), (blg, bf) = py, bl
+    logs_ok = len(pl) == len(blg) and all(
+        pa == ba and pc == bc and bc == 0 and po == bo and pe == be
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, blg))
+    target_key = {"direct": "<BOX>/home/fuera/record-fija.json", "chain": "<BOX>/home/fuera/record-fija.json", "broken": "<BOX>/home/roto/record-fija.json"}[kind]
+    local_key = "<BOX>/home/.openscreen-cli/sessions/fija.json"
+    expected_seed = (OS_RECORD_SEED + "\n") if kind != "broken" else None
+    expected_mark = "AUSENTE\n" if expected_seed is None else expected_seed
+    text = "".join(out + err for _, _, out, err in blg)
+    if OS_RECORD_MARK in text or "/home/fuera/" in text or "/home/roto/" in text: return False
+    f = _os_fields(text)
+    if f.get("path") != [local_key] or f.get("status") != ["saved"]: return False
+    meta_ok = (pf.get("<WORK>/antes.txt") == bf.get("<WORK>/antes.txt") == expected_mark and
+        pf.get("<WORK>/antes-meta.txt") == bf.get("<WORK>/antes-meta.txt") and
+        pf.get("<WORK>/forma-antes.txt") == bf.get("<WORK>/forma-antes.txt") == "ENLACE\n" and
+        bf.get("<WORK>/despues.txt") == expected_mark and bf.get("<WORK>/despues-meta.txt") == bf.get("<WORK>/antes-meta.txt"))
+    if kind != "broken":
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt", "").startswith("600 ")
+    else:
+        meta_ok = meta_ok and bf.get("<WORK>/antes-meta.txt") == "AUSENTE\n"
+    blood_keep = (bf.get(target_key) == expected_seed) if kind != "broken" else (target_key not in bf)
+    blood_form = bf.get("<WORK>/forma.txt") == "ARCHIVO\n" and not bf.get(local_key, "").startswith("-> ")
+    blood_exact = bf.get(local_key) == OS_RECORD_EXPECTED and bf.get("<WORK>/local.txt") == OS_RECORD_EXPECTED
+    book = {f"<WORK>/{n}" for n in ("antes.txt", "despues.txt", "antes-meta.txt", "despues-meta.txt", "forma.txt", "forma-antes.txt", "local.txt")}
+    mark_ok = not any(OS_RECORD_MARK in v for k, v in bf.items() if isinstance(v, str) and k.startswith("<WORK>/") and k not in book)
+    mark_ok = mark_ok and OS_RECORD_MARK not in bf.get(local_key, "")
+    known = {target_key, local_key} | book
+    rest_ok = all(pf.get(f) == bf.get(f) for f in (set(pf) | set(bf)) - known)
+    return logs_ok and meta_ok and blood_keep and blood_form and blood_exact and mark_ok and rest_ok
+
+for _kind, _title in (("direct", "session record direct link"),
+                      ("chain", "session record chained link"),
+                      ("broken", "session record broken link")):
+    CASES.append((_title, _os_record_steps(_kind)))
+    ACCEPTED[_title] = ("Blood replaces the session record link and leaves its target alone",
+                        (lambda k: lambda py, bl: _os_record_check(k, py, bl))(_kind))
