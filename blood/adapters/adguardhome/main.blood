@@ -7,7 +7,7 @@ namespace adguardhome
 /// The commands, the common startup and main of cli-anything-adguardhome.
 namespace adguardhome
 
-fn run(inv: kit.Invocation, st: Settings) -> str needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, st: Settings) -> str needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
     let js = st.as_json
     match inv.path {
         "config show" => {
@@ -203,13 +203,7 @@ fn reported(message: str, raw_json: bool) -> kit.Outcome {
     else { kit.Outcome.Done { err: "$message\n", code: 1 } }
 }
 
-fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
-fn interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
-    let got = std.sys.Signals.try_recv(w) catch { _ => .None }
-    got is .Some(.Int)
-}
-
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
     let raw_json = json_in_argv()
     let given_config = inv.root.at("config_path")
     let config_path: Option<str> = if given_config is .Str(given) { if given.is_empty() { .None } else { .Some(path_str(given.clone())) } } else { .None }
@@ -229,12 +223,13 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         password: kit.or_value(inv.root.at("password"), cfg.at("password")),
         use_https, as_json: js, config_path,
     }
-    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
-    let outcome: Result<kit.Outcome, kit.Fail> = try {
-        .Ok(kit.Outcome.Done { out: run(inv, st)? })
+    try {
+        .Ok(finish_stdout(run(inv, st)?))
     } catch {
         kit.Fail { kind, message } => {
-            if kind == "RuntimeError" || kind == "HTTPError" || kind == "RequestException" {
+            if kind == "__aborted" {
+                .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 })
+            } else if kind == "RuntimeError" || kind == "HTTPError" || kind == "RequestException" {
                 .Ok(reported(message, raw_json))
             } else {
                 .Err(kit.Fail { kind, message })
@@ -242,14 +237,10 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
     }
-    let cut = interrupted(watch)
-    close_watch(move watch)
-    if cut { return .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }) }
-    outcome
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

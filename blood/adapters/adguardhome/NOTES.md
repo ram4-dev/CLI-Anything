@@ -9,10 +9,16 @@
 | server unreachable | the last line is requests' `HTTPConnectionPool(...)` text | the last line is `net`'s detail (`Connection refused`, ...); the rest of the message, exit code 1 and the `--json` envelope are the same |
 | request times out | requests' `Read timed out` text | `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
-| Ctrl-C while a request is in flight | Click prints `Aborted!` and exits 1 as soon as SIGINT arrives | prints `Aborted!` and exits 1 once the request finishes or hits the 10 s timeout, then closes the signal watcher |
 | a usage error | Click's hint says `Try 'cli-anything-adguardhome -h' for help.` (this harness defines `-h`) | `Try 'cli-anything-adguardhome --help' for help.` (shared `kit` always writes `--help`) |
 | interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
 | `--describe` | does not exist | Blood's own description |
+
+## Signals
+
+Ctrl-C while a request waits for headers or a slow body cancels it at once and prints `\nAborted!\n` on stderr, exit 1,
+like Click in Python (plain and `--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and
+exits 1 (stdout is written in chunks when poll says it is writable, watching SIGINT). When SIGINT was already ignored when
+the process started, it is not watched and the request runs to its answer.
 
 `--json` errors from `main` are Python's: `{"error": "..."}` on stdout with exit 1 (no `type` key), or the bare message on stderr without `--json`. Like Python, `main` decides JSON by looking for the exact argument `--json` anywhere in `argv`, even when Click took it as an option's value.
 
