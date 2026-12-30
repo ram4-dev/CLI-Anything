@@ -472,6 +472,8 @@ test "read_with checks the archive size before reading a multi-GB file" {
         let fd = std.sys.Fs.open(huge.clone(), .ReadWriteCreate) catch { e => fail std.sys.io(e.kind, huge) }
         std.sys.Fs.truncate(fd, 3_000_000_000) catch { e => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(e.kind, huge) } }
         std.sys.Fs.close_quiet(move fd)
+        // 000 permissions: a read would fail, so only the size check before reading can report this.
+        zchmod(huge.clone(), 0o000)?
         match (try read(huge.clone())) {
             .Ok(_) => assert false,
             .Err(e) => assert e.kind == "LargeZipFile" && e.message == "ZIP is 3000000000 bytes; pkg/zip reads at most 536870912",
