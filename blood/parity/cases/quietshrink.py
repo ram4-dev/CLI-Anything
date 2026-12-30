@@ -802,6 +802,66 @@ CASES.append(("compress lock folder security", [
     ("write", "lock_dir.py", LOCK_DIR),
     ("sh", f'"{sys.executable}" lock_dir.py'),
 ]))
+
+SYMLINK_KEY_SRC = r"""import json, os, pathlib, signal, subprocess, sys, time
+RUN = __RUN__
+SLOW = __SLOW__
+FAST = __FAST__
+work = pathlib.Path.cwd()
+
+def env_for(pathdir, tag):
+    env = dict(os.environ)
+    env["PATH"] = str(pathdir) + ":" + env.get("PATH", "")
+    env["SLOW_PARENT"] = f"p-{tag}"
+    env["SLOW_CHILD"] = f"c-{tag}"
+    env["SLOW_SECS"] = "2"
+    return env
+
+def read_pid(name, deadline=5):
+    end = time.time() + deadline
+    while time.time() < end:
+        p = work / name
+        if p.exists() and p.read_text().strip():
+            return int(p.read_text().strip())
+        time.sleep(0.02)
+    return None
+
+def state(pid):
+    try:
+        st = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return "gone"
+    return st.rsplit(")", 1)[1].split()[0]
+
+def alive(pid):
+    return pid is not None and state(pid) not in ("gone", "Z")
+
+(work / "sub" / "deep").mkdir(parents=True)
+os.symlink("sub/deep", str(work / "lnk"))
+(work / "a.mov").write_text("A\n")
+(work / "c.mov").write_text("C\n")
+proc = subprocess.Popen([RUN, "compress", "a.mov", "lnk/../o.mov"], cwd=work, env=env_for(SLOW, "sym"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+ppid = read_pid("p-sym"); cpid = read_pid("c-sym")
+try:
+    p = subprocess.run([RUN, "compress", "c.mov", "sub/o.mov"], cwd=work, env=env_for(FAST, "fast"), capture_output=True, text=True, timeout=4)
+    second = {"rc": p.returncode, "out": p.stdout, "err": p.stderr}
+except subprocess.TimeoutExpired:
+    second = {"rc": None, "out": "", "err": "TIMEOUT"}
+for pid in (ppid, cpid):
+    if pid:
+        try: os.kill(pid, signal.SIGKILL)
+        except OSError: pass
+try: os.killpg(proc.pid, signal.SIGKILL)
+except OSError: pass
+try: proc.wait(timeout=3)
+except Exception: proc.kill()
+pathlib.Path("result.txt").write_text(json.dumps({"second": second}))
+"""
+SYMLINK_KEY = SYMLINK_KEY_SRC.replace("__RUN__", repr(str(RUN))).replace("__SLOW__", repr(str(SLOW))).replace("__FAST__", repr(str(FAST)))
+CASES.append(("two compress runs through a link and dot-dot", [
+    ("write", "symlink_key.py", SYMLINK_KEY),
+    ("sh", f'"{sys.executable}" symlink_key.py'),
+]))
 CASES.append(("terminate and hangup leave no stderr temp file", [
     ("write", "in.mov", "x\n"), ("write", "term.py", TERM),
     ("env", {"QS_OP": "sleep", "QS_MARKER": "started-term", "QS_SLEEP": "30", "QS_IGNORE_INT": "1", "QS_TRAP_INT": ""}),
@@ -1207,6 +1267,16 @@ def lock_dir_ok(python, blood):
         return False
     return True
 
+def symlink_key_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        br = json.loads(bf.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return False
+    s = br.get("second") or {}
+    err = s.get("err", "")
+    return s.get("rc") == 1 and s.get("out") == "" and err == "Error: Another compress is running on the output file: <WORK>/sub/o.mov. Wait for it to finish and try again.\n"
+
 def refuses_broken_link(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or any(p[0] != b[0] for p, b in zip(pl, bl)):
@@ -1244,6 +1314,7 @@ ACCEPTED = {
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "child group signals and lock lifetime": ("Blood kills the child group on signals, its locks live with the child and a killed wrapper keeps them", signal_lock_ok),
     "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME and checks owner, mode and links", lock_dir_ok),
+    "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
 }
 
 IO = {

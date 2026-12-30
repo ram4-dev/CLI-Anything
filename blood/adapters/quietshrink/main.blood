@@ -389,6 +389,12 @@ fn flock_dir_within(raw: i32, budget_ns: u64) -> bool needs { std.os.Libc, std.s
     false
 }
 
+/// The path the kernel resolves, following links before `..`; falls back to the text form only if resolving fails.
+fn lock_key(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let expanded = if path == "~" || path.starts_with("~/") { "${std.sys.Env.var("HOME") ?? "~"}${path[1..path.len()]}" } else { path.clone() }
+    std.path.resolve(expanded) catch { _ => kit.resolve(path) }
+}
+
 fn lock_file_path(dir: str, key: str) -> str {
     let bytes = std.text.into_bytes(key.clone())
     let digest = std.hash.blake3(bytes.view_of())
@@ -443,7 +449,7 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
     defer { dirfd.close_quiet() }
     let specs: Vec<(str, str, str)> = []
     for pair in [(input.clone(), "input".clone()), (output.clone(), "output".clone()), (backup.clone(), "backup".clone())] {
-        let key = kit.resolve(pair.0.clone())
+        let key = lock_key(pair.0.clone())
         let seen = false
         for s in specs { if s.0 == key { seen = true } }
         if !seen { specs.push((key, pair.1.clone(), kit.abspath(pair.0.clone()))) }
