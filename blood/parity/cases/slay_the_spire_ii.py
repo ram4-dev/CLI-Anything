@@ -49,7 +49,11 @@ marker = Path("arrived").resolve()
 try: marker.unlink()
 except FileNotFoundError: pass
 base = "http://127.0.0.1:__PORT__/delay" + ("5000" if mode == "abort" else "800") + "/" + str(marker)
-pre = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if mode == "ignored" else None
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def ignore_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+pre = ignore_sigint if mode == "ignored" else default_sigint
 proc = subprocess.Popen([__RUN__, "--base-url", base, "raw-state"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, preexec_fn=pre)
 deadline = time.time() + 15
 while not marker.exists() and time.time() < deadline: time.sleep(0.02)
