@@ -163,10 +163,7 @@ fn path_readable_raw(raw: [u8]) -> bool needs { std.os.Libc } {
 fn default_config_path_bytes() -> Option<std.bytes.Bytes> needs { std.sys.Env } {
     let home: Option<std.bytes.Bytes> = match std.sys.Env.var_bytes("HOME") {
         .Some(b) => if b.view_of().len() == 0 { .Some(bytes_from_str("/")) } else { .Some(b) },
-        .None => match std.sys.home_dir() {
-            .Some(h) => if h.is_empty() { .None } else { .Some(bytes_from_str(h)) },
-            .None => .None,
-        },
+        .None => .None,
     }
     match home {
         .Some(h) => {
@@ -213,7 +210,7 @@ fn load_config(config_path: Option<ConfigPath>) -> kit.Value needs { std.sys.Fs,
     } else {
         match default_config_path_bytes() {
             .Some(raw) => apply_config_file(mut config, raw.view_of())?,
-            .None => {},
+            .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
         }
     }
     if env_bytes("AGH_HOST") is .Some(b) { config.set("host", kit.text(std.text.from_utf8_lossy(b.view_of()))) }

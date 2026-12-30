@@ -517,14 +517,27 @@ def home_unset_check(python, blood):
     pr, br = load(pf), load(bf)
     if pr is None or br is None: return False
     nl = chr(10)
-    if pr["show"] != {"rc": 0, "out": "host: fakepasswd" + nl + "port: 3000" + nl + "username: " + nl + "password: " + nl, "err": ""}: return False
+    message = "HOME is not set and no home directory is available"
+    show = "host: 127.0.0.1" + nl + "port: <PORT>" + nl + "username: eu" + nl + "password: ***" + nl
+    if pr["show"] != {"rc": 0, "out": show, "err": "", "hits": 0}: return False
+    if pr["showjson"]["rc"] != 0 or pr["status"]["hits"] != 1 or pr["statusjson"]["hits"] != 1 or pr["test"]["hits"] != 1: return False
+    if pr["nohome_hits"] != 3: return False
     if pr["save"]["rc"] != 0 or pr["save"]["err"] != "" or not pr["save"]["out"].startswith("saved: <BOX>/fake-passwd-home/.config/cli-anything-adguardhome.json" + nl): return False
-    if pr["savejson"]["rc"] != 0 or pr["savejson"]["err"] != "" or '"saved": "<BOX>/fake-passwd-home/.config/cli-anything-adguardhome.json"' not in pr["savejson"]["out"]: return False
-    if '"host": "h"' not in pr["fake_config"]: return False
-    if br["show"] != {"rc": 0, "out": "host: localhost" + nl + "port: 3000" + nl + "username: " + nl + "password: " + nl, "err": ""}: return False
-    if br["save"] != {"rc": 1, "out": "", "err": "HOME is not set and no home directory is available" + nl}: return False
-    if br["savejson"]["rc"] != 1 or br["savejson"]["err"] != "" or json.loads(br["savejson"]["out"]) != {"error": "HOME is not set and no home directory is available"}: return False
-    if br["fake_config"] != '{"host": "fakepasswd", "port": 3000}': return False
+    if pr["savejson"]["rc"] != 0 or pr["savejson"]["err"] != "": return False
+    if '"host": "h"' not in pr["fake_config_after"] or '"username": "eu"' not in pr["fake_config_after"]: return False
+    if pr["fake_config_after"] == pr["fake_config_before"]: return False
+    for key in ("show", "showjson", "status", "statusjson", "test", "save", "savejson"):
+        if br[key]["rc"] != 1 or br[key]["hits"] != 0: return False
+        if key.endswith("json"):
+            if br[key]["err"] != "" or br[key]["out"] != json.dumps({"error": message}) + nl: return False
+        else:
+            if br[key]["out"] != "" or br[key]["err"] != message + nl: return False
+    if br["nohome_hits"] != 0: return False
+    if br["fake_config_after"] != br["fake_config_before"]: return False
+    cfgshow_out = "host: 127.0.0.1" + nl + "port: <PORT>" + nl + "username: " + nl + "password: " + nl
+    if br["cfgshow"] != {"rc": 0, "out": cfgshow_out, "err": "", "hits": 0}: return False
+    if br["cfgstatus"]["rc"] != 0 or br["cfgstatusjson"]["rc"] != 0 or br["cfgstatus"]["hits"] != 1 or br["cfgstatusjson"]["hits"] != 1: return False
+    if br["cfg_hits"] != 2 or pr["cfg_hits"] != 2: return False
     if br["work_files"] != pr["work_files"] or br["fake_files"] != pr["fake_files"]: return False
     return True
 
@@ -582,41 +595,80 @@ def bytes_save_crash(python, blood):
             return False
     return plain_saves > 0
 
-UNSET_HOME_SRC = r'''import json, os, pathlib, shutil, subprocess, sys
+UNSET_HOME_SRC = r'''import http.server, json, os, pathlib, shutil, subprocess, sys, threading
 from pathlib import Path
 work = Path.cwd()
 fake = Path(os.environ["TMPDIR"]) / "fake-passwd-home"
 if fake.exists(): shutil.rmtree(fake)
 (fake / ".config").mkdir(parents=True)
-(fake / ".config" / "cli-anything-adguardhome.json").write_text('{"host": "fakepasswd", "port": 3000}')
-env = dict(os.environ)
-env.pop("HOME", None)
+original = '{"host": "127.0.0.1", "port": 0}'
+count = {"n": 0}
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def out(self):
+        count["n"] += 1
+        b = b'{"version": "v-test", "running": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    do_GET = do_POST = out
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+def norm(x): return x.replace(str(port), "<PORT>")
+fake_cfg = fake / ".config" / "cli-anything-adguardhome.json"
+fake_cfg.write_text(json.dumps({"host": "127.0.0.1", "port": port}))
 res = {}
-commands = [("show", ["config", "show"]), ("save", ["--host", "h", "config", "save"]), ("savejson", ["--json", "--host", "h", "config", "save"])]
-for label, args in commands:
+work_cfg = work / "cfg.json"
+work_cfg.write_text(json.dumps({"host": "127.0.0.1", "port": port}))
+def py_cmd(args):
+    code = chr(10).join([
+        "import os, pwd, sys",
+        "fake = os.environ.pop('FAKE_PASSWD_HOME')",
+        "import pwd as _pwd",
+        "def getpwuid(uid):",
+        "    return _pwd.struct_passwd(('u','x',uid,uid,'',fake,'/bin/sh'))",
+        "pwd.getpwuid = getpwuid",
+        "sys.argv = ['cli-anything-adguardhome'] + sys.argv[1:]",
+        "from cli_anything.adguardhome.adguardhome_cli import main",
+        "main()",
+    ])
+    return [sys.executable, "-c", code, *args]
+def run(label, args, with_env):
+    e = dict(os.environ)
+    e.pop("HOME", None)
+    if with_env:
+        e.update({"AGH_HOST": "127.0.0.1", "AGH_PORT": str(port), "AGH_USERNAME": "eu", "AGH_PASSWORD": "ep"})
     if os.environ.get("PYTHONPATH"):
-        code = chr(10).join([
-            "import os, pwd, sys",
-            "fake = os.environ.pop('FAKE_PASSWD_HOME')",
-            "import pwd as _pwd",
-            "def getpwuid(uid):",
-            "    return _pwd.struct_passwd(('u','x',uid,uid,'',fake,'/bin/sh'))",
-            "pwd.getpwuid = getpwuid",
-            "sys.argv = ['cli-anything-adguardhome'] + sys.argv[1:]",
-            "from cli_anything.adguardhome.adguardhome_cli import main",
-            "main()",
-        ])
-        e = dict(env)
         e["FAKE_PASSWD_HOME"] = str(fake)
-        cmd = [sys.executable, "-c", code, *args]
+        cmd = py_cmd(args)
     else:
-        e = env
         cmd = [__RUN__, *args]
+    before = count["n"]
     p = subprocess.run(cmd, cwd=work, env=e, capture_output=True)
-    res[label] = {"rc": p.returncode, "out": p.stdout.decode("utf8", "replace"), "err": p.stderr.decode("utf8", "replace")}
+    after = count["n"]
+    res[label] = {"rc": p.returncode, "out": norm(p.stdout.decode("utf8", "replace")), "err": norm(p.stderr.decode("utf8", "replace")), "hits": after - before}
+nohome = [("show", ["config", "show"]), ("showjson", ["--json", "config", "show"]),
+          ("status", ["server", "status"]), ("statusjson", ["--json", "server", "status"]),
+          ("test", ["config", "test"]), ("save", ["--host", "h", "config", "save"]),
+          ("savejson", ["--json", "--host", "h", "config", "save"])]
+for label, args in nohome:
+    run(label, args, True)
+res["nohome_hits"] = sum(res[k]["hits"] for k, _ in nohome)
+withcfg = [("cfgshow", ["--config", "cfg.json", "config", "show"]),
+           ("cfgstatus", ["--config", "cfg.json", "server", "status"]),
+           ("cfgstatusjson", ["--json", "--config", "cfg.json", "server", "status"])]
+for label, args in withcfg:
+    run(label, args, False)
+res["cfg_hits"] = sum(res[k]["hits"] for k, _ in withcfg)
+res["fake_config_before"] = '{"host": "127.0.0.1", "port": <PORT>}'
+res["fake_config_after"] = norm(fake_cfg.read_text())
 res["work_files"] = sorted(str(x.relative_to(work)) for x in work.rglob("*"))
 res["fake_files"] = sorted(str(x.relative_to(fake)) for x in fake.rglob("*"))
-res["fake_config"] = (fake / ".config" / "cli-anything-adguardhome.json").read_text()
+fake_cfg.write_text(original)
+work_cfg.write_text(original)
 Path("home-unset.json").write_text(json.dumps(res, indent=2, sort_keys=True))
 '''
 CASES.append(("HOME unset fails clearly on save", [
@@ -791,7 +843,7 @@ ACCEPTED = {
     "server answers something that is not HTTP": ("Python reports requests' BadStatusLine detail; Blood reports net's detail inside the same message", connection_failure("BadStatusLine", "malformed response: bad reply at byte 0")),
     "server resets the connection": ("Python reports requests' ConnectionResetError detail; Blood reports net's detail inside the same message", connection_failure("ConnectionResetError", "connection lost: Connection reset by peer")),
     "body times out at 10 s": ("Python reports requests' read timeout detail; Blood reports its read timeout detail inside the same message", connection_failure("Read timed out.", "HTTPConnectionPool(host='127.0.0.1', port=" + str(PORT) + "): Read timed out. (read timeout=10)")),
-    "HOME unset fails clearly on save": ("Python uses the system user's home (faked in the case); Blood refuses without touching another folder", home_unset_check),
+    "HOME unset fails clearly on save": ("Python uses the system user's home (faked in the case); Blood refuses before any request or file change, and works with --config", home_unset_check),
     "non-UTF-8 --config names the same file": ("Both touch the exact raw file; Python's plain save crashes printing the surrogate where Blood prints the lossy path; JSON matches", bytes_save_crash),
     "non-UTF-8 HOME names the same folder": ("Both touch the exact raw folder; Python's plain save crashes printing the surrogate where Blood prints the lossy path; JSON matches", bytes_save_crash),
     "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
