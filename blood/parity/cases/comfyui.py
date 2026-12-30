@@ -1,4 +1,4 @@
-import atexit, json, pathlib, shutil, subprocess, sys
+import atexit, json, pathlib, re, shutil, subprocess, sys
 from _server import start
 from _checks import answers_describe, interactive_not_ported
 from tmpdir import mkdtemp
@@ -151,6 +151,30 @@ def both(*a):
 
 WF = '{"1": {"class_type": "KSampler", "inputs": {"seed": 1}}, "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "hola ñ 🗺️"}}}'
 
+URL_FORMS = [
+    "http://127.0.0.1:1",
+    "http://user:hunter2@127.0.0.1:1",
+    "http://user:hunter2@",
+    "http://user:hunter2@:bad/queue",
+    "http://user:hunter2@:8188",
+    "user:hunter2@host",
+    "",
+    "notaurl",
+    "ftp://x/queue",
+    "http://admin:pa/ss@127.0.0.1:1",
+    "http://admin:pa?ss@127.0.0.1:1",
+    "http://admin:pa#ss@127.0.0.1:1",
+    "http://admin:p@ss@127.0.0.1:1",
+    "http://admin:pa%20ss@127.0.0.1:1",
+    "http://admin:pa\\ss@127.0.0.1:1",
+    "http://admin:pa ss@127.0.0.1:1",
+    "http://admin:cGE+c3M=@127.0.0.1:1",
+    "http://admin:pa@127.0.0.1:999999",
+    "http://user:hunter2@127.0.0.1:1/extra",
+    "http://@127.0.0.1:1",
+    "ftp://user:hunter2@127.0.0.1:1/queue",
+]
+
 CASES = [
     ("help everywhere", [["--help"], ["workflow", "--help"], ["workflow", "list", "--help"], ["workflow", "load", "--help"],
         ["workflow", "validate", "--help"], ["queue", "--help"], ["queue", "prompt", "--help"], ["queue", "status", "--help"],
@@ -252,12 +276,10 @@ CASES = [
         [ "--url", f"{BASE}/e500", "system", "info"],
     ]),
     ("connection errors", [
-        ["--url", "http://127.0.0.1:1", "system", "stats"], ["--url", "http://127.0.0.1:1", "--json", "system", "stats"],
-        ["--url", "http://user:hunter2@127.0.0.1:1", "system", "info"],
-        ["--url", "http://user:hunter2@127.0.0.1:1", "--json", "system", "stats"],
-        ["--url", "http://user:hunter2@", "system", "stats"], ["--url", "http://user:hunter2@:bad/queue", "system", "stats"],
-        ["--url", "user:hunter2@host", "system", "stats"], ["--url", "", "system", "stats"],
-        ["--url", "notaurl", "system", "stats"], ["--url", "ftp://x/queue", "system", "stats"],
+        step for u in URL_FORMS for step in (
+            ["--url", u, "system", "stats"],
+            ["--url", u, "--json", "system", "stats"],
+        )
     ]),
     ("usage errors", [
         ["--url", BASE, "workflow", "load"], ["--url", BASE, "workflow", "list", "a", "b"],
@@ -439,21 +461,45 @@ def interactive_comfyui(python, blood):
             if po != want_out or pe != "Error: \n": return False
     return True
 
+def _safe_url(raw):
+    if "://" in raw:
+        pre, rest = raw.split("://", 1)
+        if "@" in rest:
+            return pre + "://" + rest.rsplit("@", 1)[1]
+        return raw
+    head, sep, tail = raw.partition("/")
+    if "@" in head:
+        return head.rsplit("@", 1)[1] + sep + tail
+    return raw
+
+def _safe_authority(safe):
+    if "://" not in safe:
+        return ""
+    return re.split(r"[/?#]", safe.split("://", 1)[1], 1)[0]
+
+def _clean_error(msg, raw_url):
+    safe = _safe_url(raw_url)
+    out = msg.replace(raw_url, safe)
+    authority = _safe_authority(safe)
+    return re.sub(r"Failed to parse: '[^']*' is not a valid host or port",
+                  lambda m: f"Failed to parse: '{authority}' is not a valid host or port", out)
+
 def userinfo_redacted(python, blood):
-    """The port never shows the URL's userinfo in an error."""
+    """Every character of stdout and stderr matches Python's with the userinfo between :// and the last @
+    removed (a host/port token from Python's parse error becomes the safe authority); no credential shows."""
     (pl, pf), (bl, bf) = python, blood
-    if pf != bf or len(pl) != len(bl): return False
-    seen = 0
+    if pf != bf or len(pl) != len(bl) or len(pl) != 2 * len(URL_FORMS): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba: return False
-        if any("hunter2" in str(x) for x in pa):
-            seen += 1
-            if "hunter2" in bo + be or "hunter2" in bo or "hunter2" in be: return False
-            if bc != 1: return False
-            if "--json" in pa and bc == pc and bo != po and json.loads(bo).get("type") != "MissingSchema" and "Cannot connect" not in bo: return False
-        elif (pc, po, pe) != (bc, bo, be):
-            return False
-    return seen == 5
+        if "--url" not in pa: return False
+        raw = pa[pa.index("--url") + 1]
+        if "--json" in pa:
+            pj = json.loads(po)
+            want = json.dumps({"error": _clean_error(pj["error"], raw), "type": pj["type"]}) + "\n"
+            if (bc, bo, be) != (pc, want, ""): return False
+        else:
+            if (bc, bo, be) != (pc, "", _clean_error(pe, raw)): return False
+    return True
 
 def pct_segment(s):
     dots = s in (".", "..")

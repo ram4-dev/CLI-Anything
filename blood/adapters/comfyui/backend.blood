@@ -43,27 +43,61 @@ fn path_segment(s: str) -> str {
     out
 }
 
-/// The base URL without userinfo, so credentials in it never reach an error message.
-fn safe_base(base: str) -> str {
-    let at = base.find("://") catch { std.NotFound { .. } => return base.clone() }
+/// Everything between "://" and the last "@" of the whole address is masked, even with "/", "?" or "#" in it.
+fn redact_userinfo(s: str) -> str {
+    let at = s.find("://") catch { std.NotFound { .. } => return s.clone() }
     let start = at + 3u64
-    let rest = base[start..base.len].clone()
-    let end = rest.find("/") catch { std.NotFound { .. } => rest.len }
-    let authority = rest[0..end].clone()
-    let ua = authority.rfind("@") catch { std.NotFound { .. } => return base.clone() }
-    let clean = authority[ua + 1u64..authority.len].clone()
-    let tail = rest[end..rest.len].clone()
-    "${base[0..start].clone()}$clean$tail"
+    let rest = s[start..s.len].clone()
+    let ua = rest.rfind("@") catch { std.NotFound { .. } => return s.clone() }
+    "${s[0..start].clone()}${rest[ua + 1u64..rest.len].clone()}"
 }
+
+/// The base URL without userinfo, so credentials in it never reach an error message.
+fn safe_base(base: str) -> str { redact_userinfo(base) }
 
 /// A URL without userinfo or password, for any message.
 fn safe_url(url: str) -> str {
-    let u = safe_base(url)
+    let u = redact_userinfo(url)
     if u.contains("://") { return u }
     let slash = u.find("/") catch { std.NotFound { .. } => u.len }
     let head = u[0..slash].clone()
     let at = head.rfind("@") catch { std.NotFound { .. } => return u.clone() }
     "${head[at + 1u64..head.len].clone()}${u[slash..u.len].clone()}"
+}
+
+/// The host and port part of a safe URL: after "://" up to "/", "?" or "#".
+fn url_authority(url: str) -> str {
+    let at = url.find("://") catch { std.NotFound { .. } => return "".clone() }
+    let rest = url[at + 3u64..url.len].clone()
+    let end = rest.len
+    let a = rest.find("/") catch { _ => rest.len }
+    if a < end { end = a }
+    let b = rest.find("?") catch { _ => rest.len }
+    if b < end { end = b }
+    let c = rest.find("#") catch { _ => rest.len }
+    if c < end { end = c }
+    rest[0..end].clone()
+}
+
+fn bad_port(authority: str) -> bool {
+    let at = authority.rfind(":") catch { std.NotFound { .. } => return false }
+    let port = authority[at + 1u64..authority.len].clone()
+    if port.is_empty() { return false }
+    for i in 0..port.len {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return true }
+    }
+    let n = (kit.parse_int(port) ?? kit.int(0)).as_i64()
+    n > 65535i64
+}
+
+/// requests fails on a backslash inside userinfo that has a colon, while net accepts it.
+fn invalid_backslash(url: str) -> bool {
+    let at = url.find("://") catch { std.NotFound { .. } => return false }
+    let rest = url[at + 3u64..url.len].clone()
+    let ua = rest.rfind("@") catch { std.NotFound { .. } => return false }
+    let info = rest[0..ua].clone()
+    info.contains("\\") && info.contains(":")
 }
 
 fn connect_fail(base: str) -> kit.Fail {
@@ -73,13 +107,18 @@ fn connect_fail(base: str) -> kit.Fail {
 fn other_fail(detail: str, base: str, url: str) -> kit.Fail {
     let shown = safe_url(url)
     if detail == "invalid URL: no host" {
+        let authority = url_authority(shown.clone())
+        if authority.starts_with(":") && bad_port(authority.clone()) {
+            return kit.Fail { kind: "InvalidURL", message: "Failed to parse: '$authority' is not a valid host or port" }
+        }
         return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(shown.clone())}: No host supplied" }
     }
     if detail == "invalid URL: only http and https" {
         return kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(shown.clone())}" }
     }
     if detail == "invalid URL: bad port" || detail == "invalid URL: invalid character in host" || detail == "invalid URL: invalid host name" {
-        return kit.Fail { kind: "InvalidURL", message: "Failed to parse: $shown" }
+        let authority = url_authority(shown.clone())
+        return kit.Fail { kind: "InvalidURL", message: "Failed to parse: '$authority' is not a valid host or port" }
     }
     if detail == "invalid URL" {
         return kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(shown.clone())}: No scheme supplied. Perhaps you meant https://$shown?" }
@@ -100,6 +139,10 @@ fn map_net(e: net.Error, base: str, method: str, shown: str, url: str) -> kit.Fa
 
 fn send_once(req: net.Request, base: str, method: str, shown: str) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
     let url = req.url.clone()
+    if invalid_backslash(url.clone()) {
+        let authority = url_authority(safe_url(url))
+        return .Err(kit.Fail { kind: "InvalidURL", message: "Failed to parse: '$authority' is not a valid host or port" })
+    }
     let r = net.send(req) catch { e => return .Err(map_net(e, base.clone(), method.clone(), shown.clone(), url.clone())) }
     .Ok(r)
 }
