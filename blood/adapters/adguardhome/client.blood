@@ -34,6 +34,15 @@ enum HttpResult { Reply { reply: net.Reply }, Failed { error: net.Error }, Abort
 
 fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
 
+/// net details that requests wraps in ConnectionError (the harness shows its "Cannot connect" message).
+fn is_connection_detail(detail: str) -> bool {
+    detail.starts_with("connection closed before the response ended") || detail.starts_with("malformed response: ") || detail.starts_with("connection lost: ")
+}
+
+fn timeout_detail(c: Client) -> str {
+    "HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"
+}
+
 /// Runs one request in a task scope; the run's single Ctrl-C watcher cancels it at once.
 /// When SIGINT was already ignored at start it is not watched, so the request runs to its answer.
 fn send_interruptible(mut c: Client, req: net.Request) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } {
@@ -90,8 +99,8 @@ fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value
         .Aborted => fail abort_fail(),
         .Failed { error } => match error {
             net.Error.Connect { detail } => fail connection_error(c, detail),
-            net.Error.Timeout => fail kit.runtime_error("HTTPConnectionPool(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"),
-            net.Error.Other { detail } => fail kit.runtime_error(detail),
+            net.Error.Timeout => fail connection_error(c, timeout_detail(c)),
+            net.Error.Other { detail } => if is_connection_detail(detail) { fail connection_error(c, detail) } else { fail kit.runtime_error(detail) },
         },
     }
     if ctrl_interrupted(c.ctrl) { fail abort_fail() }

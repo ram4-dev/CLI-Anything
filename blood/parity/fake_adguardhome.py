@@ -1,7 +1,7 @@
 """A deterministic stand-in for AdGuardHome's REST API, so both implementations see the same answers.
 Control endpoints (not recorded, no auth): /_reset clears hits and mode, /_mode?k=v sets behavior,
 /_hits returns what was received (method, path, query, body, auth, cookie, content-type)."""
-import base64, http.server, json, sys, time, urllib.parse
+import base64, http.server, json, socket, struct, sys, time, urllib.parse
 
 MODE = {}
 HITS = []
@@ -37,6 +37,37 @@ class H(http.server.BaseHTTPRequestHandler):
         })
         if not p.startswith("/control/"):
             return self.out(404, {"message": "Not Found"})
+        rawmode = MODE.get("raw", "")
+        if rawmode == "close":
+            self.close_connection = True
+            try: self.connection.close()
+            except OSError: pass
+            return
+        if rawmode == "garbage":
+            try:
+                self.wfile.write(bytes([78,79,84,32,72,84,84,80,32,65,84,32,65,76,76,13,10,13,10]))
+                self.wfile.flush()
+            except OSError: pass
+            self.close_connection = True
+            return
+        if rawmode == "reset":
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+            except OSError: pass
+            self.close_connection = True
+            return
+        if rawmode == "hang_body":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "40")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"a": '); self.wfile.flush()
+                time.sleep(float(MODE.get("seconds", "12")))
+            except OSError: pass
+            self.close_connection = True
+            return
         want = MODE.get("auth")
         if want:
             good = "Basic " + base64.b64encode(want.encode()).decode()

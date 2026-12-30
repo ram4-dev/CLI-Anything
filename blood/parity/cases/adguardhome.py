@@ -457,6 +457,46 @@ CASES.append(("server down", [RESET,
     ["--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "config", "test"],
     ["--json", "--host", "127.0.0.1", "--port", "1", "--password", "s3cr3t", "filter", "list"]]))
 
+def connection_failure(py_marker, blood_detail):
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
+        if pf != bf: return False
+        prefix = ("Cannot connect to AdGuardHome at http://127.0.0.1:" + str(PORT) + "/control.\n"
+                  "Ensure AdGuardHome is running and accessible.\n"
+                  "Install: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\n"
+                  "Or Docker: docker run --name adguardhome -p " + str(PORT) + ":3000 adguard/adguardhome\n"
+                  "(the container serves its web interface on port 3000 - keep that port in the setup wizard)\n"
+                  "Error: ")
+        for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+            if pcode != 1 or bcode != 1: return False
+            if "s3cr3t" in pout + perr + bout + berr: return False
+            if "--json" in args:
+                if perr != "" or berr != "": return False
+                try: pj, bj = json.loads(pout), json.loads(bout)
+                except ValueError: return False
+                if set(pj) != {"error"} or set(bj) != {"error"}: return False
+                pe, be = pj["error"], bj["error"]
+            else:
+                if pout != "" or bout != "": return False
+                pe, be = perr, berr
+                if not pe.endswith("\n") or not be.endswith("\n"): return False
+                pe, be = pe[:-1], be[:-1]
+            if not pe.startswith(prefix) or not be.startswith(prefix): return False
+            pd, bd = pe[len(prefix):], be[len(prefix):]
+            if py_marker not in pd or bd != blood_detail: return False
+        return True
+    return check
+
+CASES.append(("server closes without an answer", [RESET, mode(raw="close"),
+    *aboth("server", "status"), *aboth("filter", "list")]))
+CASES.append(("server answers something that is not HTTP", [RESET, mode(raw="garbage"),
+    *aboth("server", "status")]))
+CASES.append(("server resets the connection", [RESET, mode(raw="reset"),
+    *aboth("server", "status")]))
+CASES.append(("body times out at 10 s", [RESET, mode(raw="hang_body", seconds="12"),
+    *aboth("server", "status")]))
+
 def nonutf8_host(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
@@ -551,6 +591,10 @@ ACCEPTED = {
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-adguardhome", CMDS)),
     "config save new file mode": ("Blood creates new config files 0600", config_mode),
     "server down": ("Python reports requests' connection-error detail; Blood reports net's detail", server_down),
+    "server closes without an answer": ("Python reports requests' RemoteDisconnected detail; Blood reports net's detail inside the same message", connection_failure("RemoteDisconnected", "connection closed before the response ended")),
+    "server answers something that is not HTTP": ("Python reports requests' BadStatusLine detail; Blood reports net's detail inside the same message", connection_failure("BadStatusLine", "malformed response: bad reply at byte 0")),
+    "server resets the connection": ("Python reports requests' ConnectionResetError detail; Blood reports net's detail inside the same message", connection_failure("ConnectionResetError", "connection lost: Connection reset by peer")),
+    "body times out at 10 s": ("Python reports requests' read timeout detail; Blood reports its read timeout detail inside the same message", connection_failure("Read timed out.", "HTTPConnectionPool(host='127.0.0.1', port=" + str(PORT) + "): Read timed out. (read timeout=10)")),
     "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
     "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),

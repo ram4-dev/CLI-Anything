@@ -6,8 +6,8 @@
 |---|---|---|
 | `config save` with a new file | — | creates it 0600; an existing file keeps its permissions |
 | `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place), and refuses a read-only file or a folder with the same error |
-| server unreachable | the last line is requests' `HTTPConnectionPool(...)` text | the last line is `net`'s detail (`Connection refused`, ...); the rest of the message, exit code 1 and the `--json` envelope are the same |
-| request times out | requests' `Read timed out` text | `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` |
+| server unreachable, closed, reset or answering garbage | the last line is requests' `ConnectionError` detail | the same `Cannot connect to AdGuardHome at ...` message; the last line is `net`'s detail (`Connection refused`, `connection closed before the response ended`, `malformed response: ...`, `connection lost: ...`); exit code 1 and the `--json` envelope are the same |
+| request times out | the same `Cannot connect` message; its last line is requests' `HTTPConnectionPool(...): Read timed out.` text | the same message with `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` as its last line |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
 | a usage error | Click's hint says `Try 'cli-anything-adguardhome -h' for help.` (this harness defines `-h`) | `Try 'cli-anything-adguardhome --help' for help.` (shared `kit` always writes `--help`) |
 | interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
@@ -41,13 +41,13 @@ is not watched and the request runs to its answer.
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
 - No `Request.own_headers` are needed: the only credential header is Basic `Authorization`, which `net` already drops on a redirect to another server; cookies from `Set-Cookie` stay in the session.
-- The 10 s request timeout is Python's; the timeout error text follows requests' read-timeout wording, but a request actually timing out at 10 s was not run in the parity cases.
+- The 10 s request timeout is Python's; its read-timeout detail keeps requests' `(read timeout=10)` suffix, and the timeout was run in the parity cases against a stalled body.
 
 ## Tried on the real thing
 
 Every command, its `--json` form, its request method/path/query/body, Basic auth, cookies, redirects, non-JSON/empty/error
 answers, config files (load/save, links, read-only, folders, bad types, an unreadable `--config` and default file), environment overrides (including non-UTF-8 bytes
-and non-Latin-1 passwords), connection refused, Ctrl-C during a delayed request and the stand-in's hit log are covered
+and non-Latin-1 passwords), connection refused, a server that closes without answering, answers something that is not HTTP, resets the connection or stalls a body past 10 s (plain and `--json`), Ctrl-C during a delayed request and the stand-in's hit log are covered
 against `parity/fake_adguardhome.py` in `parity/cases/adguardhome.py`. `config save` was also checked for file modes
 (new 0600, existing 0600 kept).
 
