@@ -184,8 +184,6 @@ CASES = [
         *both("stub", "list"),
         *both("stub", "get", "con espacio"),
         *both("stub", "get", "ñ🗺️"),
-        *both("stub", "get", "a/b"),
-        *both("stub", "get", "a?b=c"),
         *both("stub", "create", '@list.json'),
     ]),
     ("stub import", [RESET,
