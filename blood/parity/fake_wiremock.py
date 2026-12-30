@@ -8,6 +8,7 @@ def fresh():
     return {"stubs": [], "requests": [], "unmatched": [], "scenarios": [
         {"id": "s1", "name": "Tienda", "state": "Started", "possibleStates": ["Started", "carrito", "pagado"]},
         {"id": "s2", "name": "Otra", "state": "Started", "possibleStates": ["Started", "final"]},
+        {"id": "s3", "name": "a/b ñ?&#", "state": "Started", "possibleStates": []},
     ], "settings": {"fixedDelay": 0, "proxyPass": None, "extra": 1.5},
         "recording": {"status": "NeverStarted"}, "next": 1, "hits": []}
 
@@ -65,6 +66,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 if isinstance(body, dict): st["settings"].update(body)
                 return self.out(200, st["settings"])
         if rest == "/mappings" and self.command == "GET":
+            if q.get("limit", [None])[0] == "999":
+                import time; time.sleep(6)
             items = st["stubs"]
             total = len(items)
             off = int(q.get("offset", ["0"])[0] or 0)
@@ -75,7 +78,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if rest == "/mappings" and self.command == "POST":
             if body == {"__badjson": True}: return self.out(200, raw=b"not json", kind="text/plain")
             if not isinstance(body, dict): return self.out(400, {"errors": [{"code": 10}]})
-            m = dict(body); m["id"] = m.get("id") or self.id_for(); m.setdefault("name", "stub " + m["id"][:8])
+            m = dict(body); m["id"] = m.get("id") or self.id_for(); m.setdefault("name", "stub " + str(m["id"])[:8])
             st["stubs"].append(m); return self.out(201, m)
         if rest == "/mappings/reset" and self.command == "POST":
             st["stubs"] = []; return self.out(200, {})
