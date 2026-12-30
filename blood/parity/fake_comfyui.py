@@ -40,6 +40,10 @@ HISTORY = {
     "escape": {"outputs": {"1": {"images": [{"filename": "../escape.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
     "escape2": {"outputs": {"1": {"images": [{"filename": "a/../../escape2.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
     "mixed": {"outputs": {"1": {"images": [{"filename": "ok.png", "subfolder": "", "type": "output"}, {"filename": "sub/inner.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
+    "oddsub": {"outputs": {"1": {"images": [{"filename": "echo.png", "subfolder": 5, "type": ["a"]}]}}, "status": {"status_str": "success", "completed": True}},
+    "oddnulls": {"outputs": {"1": {"images": [{"filename": "echo.png", "subfolder": None, "type": None}]}}, "status": {"status_str": "success", "completed": True}},
+    "oddlist": {"outputs": {"1": {"images": [{"filename": "echo.png", "subfolder": ["s", None, "t"], "type": {"k": 1}}]}}, "status": {"status_str": "success", "completed": True}},
+    "oddname": {"outputs": {"1": {"images": [{"filename": None, "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
 }
 
 IMG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")

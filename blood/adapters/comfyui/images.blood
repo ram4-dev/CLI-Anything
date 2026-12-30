@@ -24,13 +24,13 @@ fn list_output_images(base: str, prompt_id: str) -> kit.Value needs { http.Clien
     outputs
 }
 
-fn download_image(base: str, filename: str, output_path: str, subfolder: str, image_type: str, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn download_image(base: str, filename: str, output_path: str, subfolder: kit.Value, image_type: kit.Value, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let dest = py_path(output_path)
     if kit.exists(dest) && !overwrite {
         fail kit.runtime_error("Output file already exists: $output_path. Use overwrite=True to replace it.")
     }
-    let params = kit.dict([("filename", kit.text(filename.clone())), ("type", kit.text(image_type.clone()))])
-    if !subfolder.is_empty() { params.set("subfolder", kit.text(subfolder.clone())) }
+    let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
+    if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
     let image_bytes = api_get_raw(base, "/view", params)?
     let parent = py_parent(dest)
     kit.make_dirs(parent) catch { e => fail kit.os_fail(e) }
@@ -146,7 +146,8 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
     let images = list_output_images(base, prompt_id)?
     if !images.truthy() { fail kit.runtime_error("No output images found for prompt: $prompt_id") }
     for img in kit.each(images.clone())? {
-        let name = kit.member(img, "filename")?.as_text()
+        let name_val = kit.member(img, "filename")?
+        let .Str(name) = name_val else { continue }
         if !safe_image_name(name) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $name")
         }
@@ -157,8 +158,10 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
     // Check every destination before downloading the first image: its real folder must stay under the output folder
     // and its last part must not be a link.
     for img in kit.each(images.clone())? {
-        let filename = kit.member(img, "filename")?.as_text()
+        let name_val = kit.member(img, "filename")?
+        let .Str(filename) = name_val else { continue }
         let dest = py_join(out_dir, filename)
+        if dest == out_dir { continue }
         let parent_real = resolve_any(py_parent(dest))
         if !is_within(parent_real, out_real) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
@@ -167,21 +170,27 @@ fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite:
     }
     let results: Vec<kit.Value> = []
     for img in kit.each(images)? {
-        let filename = kit.member(img, "filename")?.as_text()
-        let subfolder = dict_get(img, "subfolder", kit.text(""))?.as_text()
-        let image_type = dict_get(img, "type", kit.text("output"))?.as_text()
+        let name_val = kit.member(img, "filename")?
+        let .Str(filename) = name_val else {
+            fail kit.type_error("unsupported operand type(s) for /: 'PosixPath' and '${kit.type_name(name_val)}'")
+        }
+        let subfolder = dict_get(img, "subfolder", kit.text(""))?
+        let image_type = dict_get(img, "type", kit.text("output"))?
         let dest = py_join(out_dir, filename)
         if kit.exists(dest) && !overwrite {
             fail kit.runtime_error("Output file already exists: $dest. Use overwrite=True to replace it.")
         }
-        let params = kit.dict([("filename", kit.text(filename.clone())), ("type", kit.text(image_type.clone()))])
-        if !subfolder.is_empty() { params.set("subfolder", kit.text(subfolder.clone())) }
+        let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
+        if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
         let image_bytes = api_get_raw(base, "/view", params)?
+        let rel = py_path(filename)
+        if rel == "." {
+            fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: dest.clone() })
+        }
         let parent_real = resolve_any(py_parent(dest))
         if !is_within(parent_real, out_real) {
             fail kit.runtime_error("Refusing image filename outside the output directory: $filename")
         }
-        let rel = py_path(filename)
         let slash = rel.rfind("/") catch { std.NotFound { .. } => rel.len }
         let leaf = if slash < rel.len { rel[slash + 1u64..rel.len].clone() } else { rel.clone() }
         if slash < rel.len && slash == 0u64 { fail kit.runtime_error("Refusing image filename outside the output directory: $filename") }

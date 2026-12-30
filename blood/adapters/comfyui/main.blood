@@ -234,7 +234,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         },
         "images download" => {
             let output_path = inv.text("output_path")
-            let result = download_image(base, inv.text("filename"), output_path, inv.text("subfolder"), inv.text("image_type"), inv.flag("overwrite"))?
+            let result = download_image(base, inv.text("filename"), output_path, kit.text(inv.text("subfolder")), kit.text(inv.text("image_type")), inv.flag("overwrite"))?
             done_render(result, "Downloaded: $output_path", js)
         },
         "images download-all" => {

@@ -394,6 +394,12 @@ CASES = [
         *[step for s in ["e401", "n204", "empty", "badjson", "text"] for step in
           ([["--url", f"{BASE}/{s}", "queue", "prompt", "-w", "wf.json", "--client-id", "x"], ["--url", f"{BASE}/{s}", "--json", "queue", "prompt", "-w", "wf.json", "--client-id", "x"]])],
     ]),
+    ("server history non-text fields", [
+        *[step for pid in ["oddsub", "oddnulls", "oddlist", "oddname", "oddvalues", "unknownshape"] for step in (
+            ["--url", BASE, "images", "download-all", "--prompt-id", pid, "--output-dir", f"d-{pid}-p"],
+            ["--url", BASE, "--json", "images", "download-all", "--prompt-id", pid, "--output-dir", f"d-{pid}-j"],
+        )],
+    ]),
     ("damaged model shapes", [
         *[step for s in SHAPES for step in
           ([["--url", f"{BASE}/{s}", "models", "checkpoints"], ["--url", f"{BASE}/{s}", "--json", "models", "checkpoints"],
