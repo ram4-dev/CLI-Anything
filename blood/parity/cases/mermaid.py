@@ -93,6 +93,19 @@ with open("fifo-reader.txt", "w") as fh:
 os.unlink(fifo)
 """
 
+STEP_TAGS = {"write", "env", "sh", "stdin", "call"}
+def _check_steps(cases):
+    """Every case step is a list of string arguments or a tagged tuple, never loose text or nested list."""
+    for title, steps in cases:
+        if not isinstance(title, str) or not isinstance(steps, list):
+            raise ValueError(f"case entry must be (title, steps): {title!r}")
+        for i, step in enumerate(steps):
+            if isinstance(step, list):
+                if not all(isinstance(x, str) for x in step):
+                    raise ValueError(f"case {title!r} step {i} is not a flat list of arguments: {step!r}")
+            elif not (isinstance(step, tuple) and len(step) >= 2 and step[0] in STEP_TAGS):
+                raise ValueError(f"case {title!r} step {i} is loose text or an unknown step: {step!r}")
+
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(URL))
 
 both = lambda *a: [list(a), ["--json", *a]]
@@ -136,7 +149,7 @@ CASES = [
     ]),
     ("project open and save", [["project", "new", "-o", "d.json"]] + both("project", "open", "d.json") + both("project", "open", "nada.json")
         + pr("d.json", "project", "info") + pr("d.json", "project", "save") + pr("d.json", "project", "save", "copia/otro.json")
-        + ["--json", "--project", "copia/otro.json", "project", "info"]
+        + [["--json", "--project", "copia/otro.json", "project", "info"]]
         + [("write", "dir/x", "x"), ("write", "roto.json", "{"), ("write", "lista.json", "[]"), ("write", "vac.json", "")]
         + both("project", "open", "roto.json") + both("project", "open", "dir") + both("project", "open", "")
         + pr("roto.json", "project", "info") + pr("lista.json", "project", "info") + pr("vac.json", "project", "info")
@@ -156,7 +169,7 @@ CASES = [
     ("dry run and autosave", [["project", "new", "-o", "d.json"]] + [["--dry-run", "--project", "d.json", "diagram", "set", "--text", "cambio"]]
         + pr("d.json", "diagram", "show") + pr("d.json", "diagram", "set", "--text", "guardado") + pr("d.json", "project", "info")
         + [["--project", "d.json", "diagram", "set", "--text", "antes de fallo"], ["--project", "d.json", "diagram", "set"],
-        ["--project", "d.json", "session", "status"], ["--project", "d.json", "project", "save", "s2.json"], pr("s2.json", "diagram", "show")]),
+        ["--project", "d.json", "session", "status"], ["--project", "d.json", "project", "save", "s2.json"], *pr("s2.json", "diagram", "show")]),
     ("export share", [["project", "new", "-o", "d.json"]] + pr("d.json", "export", "share") + pr("d.json", "export", "share", "--mode", "view")
         + pr("d.json", "export", "share", "--mode", "edit") + pr("d.json", "diagram", "set", "--text", "graph TD; ñ --> 🗺")
         + pr("d.json", "export", "share", "--mode", "view")),
@@ -324,6 +337,8 @@ CASES = [
     ]),
     ("interactive mode", [[], ["--json"], ["repl"]]),
 ]
+
+_check_steps(CASES)
 
 def interactive_check(python, blood):
     """Python opens the REPL; with stdin at /dev/null it prints the banner and, when prompt_toolkit reads EOF,
