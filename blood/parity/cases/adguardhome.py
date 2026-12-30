@@ -245,7 +245,7 @@ for name, extra in (("plain", []), ("json", ["--json"])):
     CASES.append((f"ctrl-c mid request {name}", [RESET, mode(respond="delay", seconds="1.5"),
         ("write", f"ctrl-{name}.py", code), ("sh", shlex.quote(sys.executable) + f" ctrl-{name}.py out-{name}.txt")]))
 
-# New config files are 0600 in Blood (they can hold a password), where Python uses the umask's default.
+# New config files are created 0600.
 def config_mode(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if pl != bl: return False
@@ -388,7 +388,7 @@ ACCEPTED = {
     "usage errors": ("Click suggests '-h' as the help option; Blood's usage hint always says --help", usage_hint),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-adguardhome")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-adguardhome", CMDS)),
-    "config save new file mode": ("Blood creates the config file 0600 because it holds a password; Python uses the umask's 0666", config_mode),
+    "config save new file mode": ("Blood creates new config files 0600", config_mode),
     "server down": ("Python reports requests' connection-error detail; Blood reports net's detail", server_down),
     "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
     "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),

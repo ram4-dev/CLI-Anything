@@ -4,7 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
-| `config save` with a new file | creates it with the umask's default mode (usually 0644) | creates it 0600, because it holds the password; an existing file keeps its permissions |
+| `config save` with a new file | — | creates it 0600; an existing file keeps its permissions |
 | `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place), and refuses a read-only file or a folder with the same error |
 | server unreachable | the last line is requests' `HTTPConnectionPool(...)` text | the last line is `net`'s detail (`Connection refused`, ...); the rest of the message, exit code 1 and the `--json` envelope are the same |
 | request times out | requests' `Read timed out` text | `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` |
@@ -28,7 +28,7 @@
 - `config save` overwrites an existing config file, replacing unknown keys with the five it knows.
 - `--config` pointing to a link writes through it (the link stays and its target changes).
 - A config file that is not valid JSON or can't be opened is silently ignored and defaults apply; a non-UTF-8 config file crashes.
-- `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600 here).
+- `config show` only hides the password (`***` when set); the password is stored in plain text in the config file (new files are 0600).
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
 - No `Request.own_headers` are needed: the only credential header is Basic `Authorization`, which `net` already drops on a redirect to another server; cookies from `Set-Cookie` stay in the session.
