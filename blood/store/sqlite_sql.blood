@@ -389,6 +389,34 @@ priv fn same_set(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
+/// Whether every key column of an index compares with BINARY, as the store's probe query does.
+priv fn index_probeable(mut db: Db, ix: str) -> bool needs { std.sys.Fs } {
+    let xinfo = raw_rows(mut db, "PRAGMA index_xinfo(${quote_ident(ix)})")
+    let any_key = false
+    for ir in xinfo {
+        if ir.len() < 5 { continue }
+        if ir.len() >= 6 && (ir[5].as_i64() ?? 1) == 0 { continue }
+        any_key = true
+        let coll = std.text.upper(ir[4].as_str() ?? "BINARY")
+        if coll != "BINARY" { return false }
+    }
+    any_key
+}
+
+/// Whether the table has a unique index the probe query cannot decide: a partial index or one
+/// whose collation is not BINARY. Naming any column when such an index exists risks naming the
+/// wrong one, so the error carries no column.
+priv fn has_unprobeable_unique(mut db: Db, t: TableCols) -> bool needs { std.sys.Fs } {
+    let idx = raw_rows(mut db, "PRAGMA index_list(${quote_ident(t.name)})")
+    for r in idx {
+        if r.len() < 3 || (r[2].as_i64() ?? 0) == 0 { continue }
+        if r.len() >= 5 && (r[4].as_i64() ?? 0) != 0 { return true }
+        let .Some(ix) = r[1].as_str() else { continue }
+        if !index_probeable(mut db, ix) { return true }
+    }
+    false
+}
+
 priv fn unique_sets(mut db: Db, t: TableCols) -> Vec<Vec<str>> needs { std.sys.Fs } {
     let out: Vec<Vec<str>> = []
     let maxpk: u64 = 0
@@ -406,7 +434,9 @@ priv fn unique_sets(mut db: Db, t: TableCols) -> Vec<Vec<str>> needs { std.sys.F
     for r in idx {
         if r.len() < 3 { continue }
         if (r[2].as_i64() ?? 0) == 0 { continue }
+        if r.len() >= 5 && (r[4].as_i64() ?? 0) != 0 { continue }
         let .Some(ix) = r[1].as_str() else { continue }
+        if !index_probeable(mut db, ix.clone()) { continue }
         let info = raw_rows(mut db, "PRAGMA index_info(${quote_ident(ix)})")
         let cols: Vec<str> = []
         for ir in info {
