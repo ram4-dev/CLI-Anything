@@ -175,6 +175,44 @@ CASES = [
         ["--project", "p.json", "project", "new", "-o", "p.json"],
         ["--json", "--project", "p.json", "project", "new", "-o", "p.json"],
     ]),
+    ("credentials in every URL form", [
+        ("env", {"MERMAID_LIVE_URL": "HTTP://alice:s3cret@127.0.0.1:1/live"}), ["project", "new", "-o", "d.json"],
+        *pr("d.json", "export", "share"), *pr("d.json", "export", "share", "--mode", "view"),
+        ("env", {"MERMAID_LIVE_URL": "  http://alice:s3cret@127.0.0.1:1/live  "}), *pr("d.json", "export", "share"),
+        ("env", {"MERMAID_LIVE_URL": "//alice:s3cret@127.0.0.1:1/live"}), *pr("d.json", "export", "share"),
+        ("env", {"MERMAID_RENDERER_URL": "HTTP://alice:s3cret@127.0.0.1:1"}), *pr("d.json", "export", "render", "o.svg"),
+        ("env", {"MERMAID_RENDERER_URL": "  http://alice:s3cret@127.0.0.1:1  "}), *pr("d.json", "export", "render", "o.svg"),
+        ("env", {"MERMAID_RENDERER_URL": "//alice:s3cret@127.0.0.1:1"}), *pr("d.json", "export", "render", "o.svg"),
+    ]),
+    ("3xx responses are HTTP errors", [
+        ["project", "new", "-o", "d.json"], ("write", "old.svg", "viejo"),
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/s300"}),
+        ["--project", "d.json", "export", "render", "o300.svg"],
+        ["--json", "--project", "d.json", "export", "render", "o300.svg"],
+        ["--project", "d.json", "export", "render", "old.svg", "--overwrite"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/s304"}),
+        ["--project", "d.json", "export", "render", "o304.svg"],
+        ["--json", "--project", "d.json", "export", "render", "o304.svg"],
+        ["--project", "d.json", "export", "render", "old.svg", "--overwrite"],
+        ("env", {"MERMAID_RENDERER_URL": f"{URL}/s399"}),
+        ["--project", "d.json", "export", "render", "o399.svg"],
+        ["--json", "--project", "d.json", "export", "render", "o399.svg"],
+        ["--project", "d.json", "export", "render", "old.svg", "--overwrite"],
+    ]),
+    ("renderer url with uppercase scheme or spaces", [
+        ["project", "new", "-o", "d.json"],
+        ("env", {"MERMAID_RENDERER_URL": f"HTTP://127.0.0.1:{PORT}"}),
+        ["--project", "d.json", "export", "render", "u.svg"],
+        ["--json", "--project", "d.json", "export", "render", "u2.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"  http://127.0.0.1:{PORT}  "}),
+        ["--project", "d.json", "export", "render", "s.svg"],
+        ["--json", "--project", "d.json", "export", "render", "s2.svg"],
+        ("env", {"MERMAID_RENDERER_URL": f"  HTTP://127.0.0.1:{PORT}  "}),
+        ["--project", "d.json", "export", "render", "both.svg"],
+        ("env", {"MERMAID_LIVE_URL": f"  HTTP://127.0.0.1:{PORT}/live  "}),
+        ["--project", "d.json", "export", "share"],
+        ["--json", "--project", "d.json", "export", "share", "--mode", "view"],
+    ]),
     ("interactive mode", [[], ["--json"], ["repl"]]),
 ]
 
@@ -303,9 +341,31 @@ def pako_same_check(python, blood):
         elif x != y: return False
     return True
 
+def _without_creds(s):
+    return s.replace("alice:s3cret@", "").replace("alice", "").replace("s3cret", "")
+
+def creds_variants_check(python, blood):
+    """Blood prints no userinfo; Python does, and the pako streams decode to the same state."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or set(pf) != set(bf): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc: return False
+        for text in (bo, be):
+            if "alice" in text or "s3cret" in text: return False
+        if _decoded_pako(_without_creds(po)) != _decoded_pako(bo): return False
+        if _decoded_pako(_without_creds(pe)) != _decoded_pako(be): return False
+    for name in pf:
+        x, y = pf[name], bf[name]
+        if isinstance(x, str) and isinstance(y, str):
+            if "alice" in y or "s3cret" in y: return False
+            if _decoded_pako(_without_creds(x)) != _decoded_pako(y): return False
+        elif x != y: return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
+    "credentials in every URL form": ("URLs have no userinfo and the same decompressed state", creds_variants_check),
     "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
     "project new refuses an existing default project": ("Blood refuses project new when diagram.mermaid.json exists", new_default_refused_check),
     "project new does not create a default project": ("Blood does not auto-save a default project after project new", new_no_default_check),
@@ -314,6 +374,7 @@ ACCEPTED = {
     "render": ("the renderer URL carries a different zlib stream for the same state", pako_same_check),
     "renderer url is not a url": ("the reported bad URL carries a different zlib stream for the same state", pako_same_check),
     "ctrl-c aborts a render": ("the completed render's URL carries a different zlib stream for the same state", pako_same_check),
+    "renderer url with uppercase scheme or spaces": ("the URLs carry a different zlib stream for the same state", pako_same_check),
 }
 
 IO = {"plain": ["project", "samples"], "json": ["--json", "project", "samples"], "bad": ["nope"]}

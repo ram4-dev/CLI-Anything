@@ -161,9 +161,11 @@ fn base_of(name: str, fallback: str) -> str needs { std.sys.Env } fails { kit.Fa
 }
 
 /// urllib's own checks before dialing: a bare path is a ValueError, a scheme other than http/https or a
-/// missing host a URLError, as `urllib.request.urlopen` reports them.
-fn urlopen_check(url: str) fails { kit.Fail } {
-    // urllib's splittype: `^[a-zA-Z][a-zA-Z0-9+.-]*:`
+/// missing host a URLError, as `urllib.request.urlopen` reports them. Returns the URL to dial after the
+/// whitespace and scheme-case cleanup urllib's Request applies.
+fn urlopen_check(raw_url: str) -> str fails { kit.Fail } {
+    // urllib's unwrap: `str(url).strip()`, then its splittype lowercases the scheme.
+    let url = std.text.trim(raw_url)
     let colon: i64 = -1
     let i: u64 = 0
     for c in url.chars() {
@@ -173,9 +175,9 @@ fn urlopen_check(url: str) fails { kit.Fail } {
         if i == 0 { if !letter { break } } else if !(letter || digit || c == '+' || c == '-' || c == '.') { break }
         i += 1
     }
-    if colon <= 0 { fail kit.value_error("unknown url type: '${url}'") }
+    if colon <= 0 { fail kit.value_error("unknown url type: '${redact_url(url.clone())}'") }
     let at = colon.to_u64()
-    let scheme = url[0..at].clone()
+    let scheme = std.text.ascii_lower_str(url[0..at].clone())
     if !(scheme == "http" || scheme == "https") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error unknown url type: ${scheme}>" } }
     let rest = url[at + 1..url.len()].clone()
     if !rest.starts_with("//") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
@@ -184,8 +186,29 @@ fn urlopen_check(url: str) fails { kit.Fail } {
     if (try after.split_once("/")) is .Ok(p) { host = p.before.clone() }
     if host.is_empty() { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error no host given>" } }
     // `urllib` takes `user:pass@host` for a host name: it never authenticates, and fails resolving it.
-    let authority = authority_of(url)
+    let authority = authority_of(url.clone())
     if authority.contains("@") { fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error [Errno -2] Name or service not known>" } }
+    dialable_url(url)
+}
+
+/// urllib strips outside whitespace; its HTTPConnection parses the port with int(), which also drops trailing
+/// whitespace, so `  http://host:port  ` reaches the same request.
+fn dialable_url(url: str) -> str {
+    let sep = url.find("://") catch { std.NotFound { .. } => return url.clone() }
+    let start = sep + 3
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = url[start..end].clone()
+    let trimmed = std.text.trim_end(authority.clone())
+    if trimmed.len() == authority.len() { return url.clone() }
+    let colon = trimmed.rfind(":") catch { std.NotFound { .. } => return url.clone() }
+    let port = trimmed[colon + 1..trimmed.len()].clone()
+    if port.is_empty() { return url.clone() }
+    for i in 0..port.len() { let b = port.byte(i); if b < '0' || b > '9' { return url.clone() } }
+    "${url[0..start]}${trimmed}${url[end..url.len()]}"
 }
 
 /// The `scheme://authority` authority of a URL, without path, query or fragment.
@@ -202,8 +225,13 @@ fn authority_of(url: str) -> str {
 
 /// The URL without any `user:pass@` in its authority, so a printed URL never carries credentials.
 fn redact_url(url: str) -> str {
-    let sep = url.find("://") catch { std.NotFound { .. } => return url.clone() }
-    let start = sep + 3
+    let sep = url.find("://") catch { std.NotFound { .. } => {
+        let alt = url.find("//") catch { std.NotFound { .. } => return redact_after(url.clone(), 0) }
+        return redact_after(url.clone(), alt + 2)
+    } }
+    redact_after(url, sep + 3)
+}
+priv fn redact_after(url: str, start: u64) -> str {
     let end = url.len()
     for i in start..url.len() {
         let b = url.byte(i)
@@ -255,6 +283,14 @@ fn urllib_reason(detail: str) -> str {
     if detail.contains("No route to host") { return "[Errno 113] No route to host" }
     if detail.contains("Connection reset") { return "[Errno 104] Connection reset by peer" }
     detail.clone()
+}
+
+fn http_phrase(status: u16) -> str {
+    match status {
+        300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other",
+        304 => "Not Modified", 305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        _ => net.status_phrase(status),
+    }
 }
 
 fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, http.Client } fails { kit.Fail, kit.Exit } {
@@ -326,19 +362,19 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let serialized = serialize_state(st)?
             let base = base_of("MERMAID_RENDERER_URL", RENDER_DEFAULT)?
             let url = render_url(base, serialized, fmt.clone())?
-            urlopen_check(url)?
-            let fetched = fetch_get(url.clone())
+            let dial = urlopen_check(url.clone())?
+            let fetched = fetch_get(dial)
             let reply = match fetched {
                 .Reply(reply) => reply,
                 .Refused(err) => match err {
-                    net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${urllib_reason(detail)}>" },
+                    net.Error.Connect { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: redact_url("<urlopen error ${urllib_reason(detail)}>") },
                     net.Error.Timeout => fail kit.Fail { kind: "TimeoutError", message: "timed out" },
-                    net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: detail },
+                    net.Error.Other { detail } => fail kit.Fail { kind: "urllib.error.URLError", message: redact_url(detail) },
                 },
                 .Interrupted => fail kit.Exit { code: 1, err: "\nAborted!\n" },
             }
-            if reply.status >= 400u16 {
-                fail kit.Fail { kind: "urllib.error.HTTPError", message: "HTTP Error ${reply.status}: ${net.status_phrase(reply.status)}" }
+            if reply.status < 200u16 || reply.status >= 300u16 {
+                fail kit.Fail { kind: "urllib.error.HTTPError", message: "HTTP Error ${reply.status}: ${http_phrase(reply.status)}" }
             }
             let target = kit.abspath(output)
             let parent = kit.parent(target)

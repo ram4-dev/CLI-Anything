@@ -23,6 +23,12 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path); p = u.path
         if p == "/": return self.send(200, b"mermaid fake")
         if p == "/busy": return self.send(200, b"1" if active else b"0")
+        if p.startswith("/s300"):
+            self.send_response(300); self.send_header("Content-Length", "0"); self.end_headers(); return
+        if p.startswith("/s304"):
+            self.send_response(304); self.end_headers(); return
+        if p.startswith("/s399"):
+            self.send_response(399); self.send_header("Content-Length", "0"); self.end_headers(); return
         if p.startswith("/slow"):
             head = p.split("/")[1]
             try: ms = int(head[4:])
