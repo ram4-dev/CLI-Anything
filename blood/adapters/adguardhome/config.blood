@@ -1,6 +1,10 @@
 /// Configuration and settings for cli-anything-adguardhome.
 namespace adguardhome
 
+extern service FileOwner {
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+}
+
 const DEFAULT_HOST: str = "localhost"
 const DEFAULT_PORT: i64 = 3000
 
@@ -349,7 +353,7 @@ struct Settings {
 
 struct SavedPath { raw: std.bytes.Bytes, shown: str }
 
-fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } fails { kit.Fail } {
+fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, adguardhome.FileOwner } fails { kit.Fail } {
     let out = json_body(s)
     if path is .Some(cp) {
         write_person_file_bytes(cp.raw.view_of(), cp.shown.clone(), out, ctrl)?
@@ -415,11 +419,12 @@ fn json_body(s: Settings) -> str {
     kit.dumps(data, .{ indent: 2 })
 }
 
-/// Writes the config whole and replaces the destination in its folder; returns false only when the folder refuses
-/// to create the temporary file. Keeps permissions, refuses a read-only file and a folder. A new file is 0600.
-fn atomic_write(full: [u8], shown: str, body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } fails { kit.Fail } {
+/// Writes the config whole and replaces the destination in its folder; returns false when the folder refuses the
+/// temporary file or its owner or group cannot be restored, so the caller writes in place. The temporary is 0600
+/// until its owner and group are set. A new file is 0600.
+fn atomic_write(full: [u8], shown: str, body: str, mode: u32, uid: u32, gid: u32, exists: bool) -> bool needs { std.sys.Fs, std.os.Libc, adguardhome.FileOwner } fails { kit.Fail } {
     let path = std.path.OsPath.from_bytes(full)
-    let new = std.sys.AtomicFile.create_os(path, mode) catch { e => {
+    let new = std.sys.AtomicFile.create_os(path, 0o600) catch { e => {
         if e.kind is .Denied || e.kind is .NotPermitted { return false }
         fail kit.os_fail(std.sys.io(e.kind, shown))
     } }
@@ -429,7 +434,19 @@ fn atomic_write(full: [u8], shown: str, body: str, mode: u32, exists: bool) -> b
     } }
     if exists {
         let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
-        let _ = try std.sys.set_file_mode(fd, mode)
+        let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+        let owner_failed = false
+        try { let _ = FileOwner.fchown(raw_fd, uid, gid)?; () } catch { _ => { owner_failed = true } }
+        if owner_failed {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_os(temporary)
+            return false
+        }
+        std.sys.set_file_mode(fd, mode) catch { e => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_os(temporary)
+            fail kit.os_fail(std.sys.io(e.kind, shown))
+        } }
         std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.rename_os(temporary, std.path.OsPath.from_bytes(full)) catch { e => {
             let _ = try std.sys.Fs.remove_os(temporary)
@@ -439,6 +456,11 @@ fn atomic_write(full: [u8], shown: str, body: str, mode: u32, exists: bool) -> b
         std.sys.AtomicFile.commit(move new) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     }
     true
+}
+
+fn owner_mode_raw(raw: [u8], shown: str) -> (u32, u32, u32) needs { std.os.Libc } fails { kit.Fail } {
+    let st = std.os.stat_bytes(raw) catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+    (std.sys.stat_uid(st), std.sys.stat_gid(st), std.sys.stat_mode(st).to_u32() & 0o7777)
 }
 
 fn lstat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -577,7 +599,7 @@ fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs }
 }
 
 /// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
-fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
+fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals, adguardhome.FileOwner } fails { kit.Fail } {
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
     let parent = parent_bytes(raw)
     if !parent.is_empty() {
@@ -596,10 +618,11 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         let probe = std.path.OsPath.from_bytes(raw)
         let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
-        let mode: u32 = st.mode.to_u32() & 0o777
+        let _ = st
+        let (uid, gid, mode) = owner_mode_raw(dest.view_of(), shown)?
         let linked = match dest_stat { .Some(ds) => ds.nlink > 1u64, .None => true }
         if !linked {
-            let written = atomic_write(dest.view_of(), shown, body, mode, true)?
+            let written = atomic_write(dest.view_of(), shown, body, mode, uid, gid, true)?
             if written {
                 if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
                 return
@@ -636,7 +659,7 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return
     }
-    let written = atomic_write(dest.view_of(), shown, body, 0o600, false)?
+    let written = atomic_write(dest.view_of(), shown, body, 0o600, 0u32, 0u32, false)?
     if written {
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return

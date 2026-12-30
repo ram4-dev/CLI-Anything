@@ -885,6 +885,174 @@ CASES.append(("config save keeps hard links and refuses a self link", [
     *both("--host", "h", "--config", "self.json", "config", "save"),
 ]))
 
+META_SAVE_SRC = r"""import grp, json, os, subprocess
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+def save(args):
+    p = subprocess.run([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    return p.returncode
+def meta(path):
+    st = os.stat(path)
+    return {"content": Path(path).read_text(), "uid": st.st_uid, "gid": st.st_gid, "mode": format(st.st_mode & 0o7777, "o"), "nlink": st.st_nlink}
+res = {}
+p = WORK / "cfg.json"
+p.write_text('{"old": "meta"}')
+os.chmod(p, 0o664)
+res["common_rc"] = save(["--config", str(p), "--host", "new", "config", "save"])
+res["common"] = meta(p)
+h1 = WORK / "hard1.json"; h2 = WORK / "hard2.json"
+h1.write_text('{"old": "hard"}')
+os.link(h1, h2)
+os.chmod(h1, 0o640)
+res["hard_rc"] = save(["--config", str(h1), "--host", "new", "config", "save"])
+res["hard1"] = meta(h1); res["hard2"] = meta(h2)
+probe = WORK / "probe"
+probe.write_text("x")
+extra = None
+try:
+    for g in grp.getgrall():
+        if g.gr_gid == os.getgid(): continue
+        try:
+            os.chown(probe, -1, g.gr_gid)
+            extra = g.gr_gid
+            break
+        except OSError:
+            pass
+finally:
+    probe.unlink()
+res["extra_gid"] = extra if extra is not None else "skipped"
+if extra is not None:
+    gp = WORK / "group.json"
+    gp.write_text('{"old": "group"}')
+    os.chmod(gp, 0o664)
+    os.chown(gp, -1, extra)
+    res["group_rc"] = save(["--config", str(gp), "--host", "new", "config", "save"])
+    res["group"] = meta(gp)
+res["temps"] = sorted(x.name for x in WORK.iterdir() if "blood-tmp" in x.name)
+Path("meta.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+CASES.append(("config save keeps owner, group, mode and links", [
+    ("write", "meta-save.py", META_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " meta-save.py"),
+]))
+
+TRACE_SAVE_SRC = r"""import ctypes, json, os, signal, subprocess, sys, time
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+ARCH = os.uname().machine
+if ARCH == "x86_64":
+    NR = {"write": 1, "pwrite": 18, "writev": 20, "ftruncate": 77, "flock": 73, "fsync": 74, "fchmod": 91, "fchown": 93, "rename": 82, "renameat": 264, "renameat2": 316, "openat": 257}
+elif ARCH in ("aarch64", "arm64"):
+    NR = {"write": 64, "pwrite": 68, "writev": 66, "ftruncate": 46, "flock": 32, "fsync": 82, "fchmod": 52, "fchown": 55, "renameat": 38, "renameat2": 276, "openat": 56}
+else:
+    NR = {}
+class SyscallInfo(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_uint8), ("pad", ctypes.c_uint8 * 3), ("arch", ctypes.c_uint32),
+                ("ip", ctypes.c_uint64), ("sp", ctypes.c_uint64), ("nr", ctypes.c_uint64),
+                ("args", ctypes.c_uint64 * 6), ("ret", ctypes.c_int64)]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+TRACEME, CONT, SYSCALL, SETOPTIONS, GETINFO = 0, 7, 24, 0x4200, 0x420e
+def read_cstr(pid, addr, n=512):
+    try:
+        fd = os.open("/proc/%d/mem" % pid, os.O_RDONLY)
+        try: data = os.pread(fd, n, addr)
+        finally: os.close(fd)
+        return data.split(b"\0", 1)[0].decode("utf8", "replace")
+    except OSError:
+        return ""
+def rel(p):
+    try: return str(Path(p).resolve().relative_to(WORK.resolve()))
+    except Exception: return p
+def trace(args):
+    def pre():
+        if libc.ptrace(TRACEME, 0, None, None) != 0: os._exit(126)
+    p = subprocess.Popen([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, start_new_session=True)
+    os.waitpid(p.pid, 0)
+    libc.ptrace(SETOPTIONS, p.pid, None, ctypes.c_void_p(1))
+    events = []
+    deadline = time.time() + 20
+    names = {v: k for k, v in NR.items()}
+    while time.time() < deadline:
+        if libc.ptrace(SYSCALL, p.pid, None, None) != 0: break
+        wpid, st = os.waitpid(p.pid, 0)
+        if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
+        if os.WIFSTOPPED(st):
+            info = SyscallInfo()
+            n = libc.ptrace(GETINFO, p.pid, ctypes.c_void_p(ctypes.sizeof(info)), ctypes.byref(info))
+            if n >= 0 and info.op == 1:
+                name = names.get(int(info.nr))
+                if name:
+                    a = info.args
+                    path = ""
+                    if name in ("write", "pwrite", "writev", "ftruncate", "flock", "fsync", "fchmod", "fchown"):
+                        try: path = os.readlink("/proc/%d/fd/%d" % (p.pid, int(a[0])))
+                        except OSError: path = ""
+                    elif name == "rename":
+                        path = read_cstr(p.pid, int(a[0])) + " -> " + read_cstr(p.pid, int(a[1]))
+                    elif name in ("renameat", "renameat2"):
+                        path = read_cstr(p.pid, int(a[1])) + " -> " + read_cstr(p.pid, int(a[3]))
+                    elif name == "openat":
+                        path = read_cstr(p.pid, int(a[1]))
+                        ev = {"i": len(events), "name": name, "path": rel(path), "mode": int(a[3]) & 0o7777, "flags": int(a[2])}
+                        events.append(ev)
+                        continue
+                    ev = {"i": len(events), "name": name, "path": rel(path) if " -> " not in path else " -> ".join(rel(x.strip()) for x in path.split(" -> ", 1))}
+                    if name == "fchown":
+                        ev["uid"] = int(a[1]); ev["gid"] = int(a[2])
+                    if name == "fchmod":
+                        ev["mode"] = int(a[1]) & 0o7777
+                    events.append(ev)
+    try:
+        out, err = p.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); out, err = p.communicate()
+    return p.returncode, events
+cfg = WORK / "cfg.json"
+cfg.write_text('{"old": "trace"}')
+os.chmod(cfg, 0o664)
+st_before = os.stat(cfg)
+rc, events = trace(["--config", str(cfg), "--host", "new", "config", "save"])
+st_after = os.stat(cfg)
+res = {"ran": True, "arch": ARCH, "rc": rc,
+       "uid": st_before.st_uid, "gid": st_before.st_gid, "before_mode": format(st_before.st_mode & 0o7777, "o"),
+       "after_mode": format(st_after.st_mode & 0o7777, "o"), "after_uid": st_after.st_uid, "after_gid": st_after.st_gid,
+       "content_ok": json.loads(cfg.read_text()) == {"host": "new", "port": 3000, "username": "", "password": "", "https": False},
+       "events": events}
+Path("trace.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+def trace_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/trace.json"])
+        br = json.loads(bf["<WORK>/trace.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if not pr.get("ran") or not br.get("ran"): return False
+    if br.get("rc") != 0 or not br.get("content_ok"): return False
+    if br.get("after_uid") != br.get("uid") or br.get("after_gid") != br.get("gid"): return False
+    if br.get("after_mode") != "664" or br.get("before_mode") != "664": return False
+    ev = br.get("events", [])
+    temps = [e for e in ev if e["name"] == "openat" and "blood-tmp" in e.get("path", "")]
+    if not temps or any(e.get("mode") != 0o600 for e in temps): return False
+    owns = [e for e in ev if e["name"] == "fchown" and "blood-tmp" in e.get("path", "")]
+    modes = [e for e in ev if e["name"] == "fchmod" and "blood-tmp" in e.get("path", "")]
+    renames = [e for e in ev if e["name"].startswith("rename") and "blood-tmp" in e.get("path", "") and e.get("path", "").endswith("cfg.json")]
+    if len(owns) != 1 or len(modes) != 1 or len(renames) != 1: return False
+    ow, mo, re = owns[0], modes[0], renames[0]
+    if ow["uid"] != br["uid"] or ow["gid"] != br["gid"]: return False
+    if mo.get("mode") != 0o664: return False
+    if not (ow["i"] < mo["i"] < re["i"]): return False
+    return True
+if sys.platform.startswith("linux"):
+    CASES.append(("config save creates the temporary 0600 and sets its owner before mode", [
+        ("write", "trace-save.py", TRACE_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " trace-save.py"),
+    ]))
+
 ATOMIC_SAVE_SRC = r"""import ctypes, json, os, resource, signal, subprocess, sys
 from pathlib import Path
 RUN = __RUN__
@@ -1208,6 +1376,7 @@ ACCEPTED = {
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
     "credentials in --host stay out of outputs and errors": ("Credentials embedded in --host are left out of the port's output and errors", credentials_hidden),
     "http request timeout waiting for headers": ("The port reports an http header timeout inside the Cannot connect message with the HTTPConnectionPool detail", http_headers_timeout),
+    "config save creates the temporary 0600 and sets its owner before mode": ("The port replaces the config atomically and restores the owner and group before the mode on the temporary file", trace_save_check),
 }
 
 IO = {
