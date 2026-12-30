@@ -437,6 +437,29 @@ fn release_locks(move locks: PathLocks) needs { std.sys.Fs, std.sys.Clock, std.o
     }
 }
 
+/// Removes `.lock` files left by a killed wrapper: while the directory mutex is held, a lock file that can be
+/// locked without waiting has no holder left. Live ones (a child inherited the descriptor) are left alone.
+fn sweep_stale_locks(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in entries {
+        if !e.name.ends_with(".lock") { continue }
+        let path = "$dir/${e.name}"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteNoFollow, 0o600) catch { _ => continue }
+        let st = fd.borrow().fstat() catch { _ => { std.sys.Fs.close_quiet(move fd); continue } }
+        let mode = std.sys.stat_mode(st)
+        let uid = std.sys.stat_uid(st)
+        let euid = std.os.current_euid() ?? 4294967295u32
+        let usable = (mode & 0o170000) == 0o100000 && uid == euid && (mode & 0o777) == 0o600
+        if !usable {
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+        if locked { discard(path) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
 fn busy_fail(role: str, shown: str) -> kit.Fail {
     kit.Fail { kind: "FileExistsError", message: "Another compress is running on the $role file: $shown. Wait for it to finish and try again." }
 }
@@ -452,6 +475,7 @@ fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.
         fail kit.Fail { kind: "FileExistsError", message: "Lock folder is busy: $dir. Try again." }
     }
     defer { dirfd.close_quiet() }
+    sweep_stale_locks(dir.clone())
     let specs: Vec<(str, str, str)> = []
     for pair in [(input.clone(), "input".clone()), (output.clone(), "output".clone()), (backup.clone(), "backup".clone())] {
         let key = lock_key(pair.0.clone())

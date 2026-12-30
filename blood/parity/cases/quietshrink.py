@@ -622,6 +622,12 @@ def run_matrix():
             out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt}
     return out
 
+def lock_files():
+    lockdir = pathlib.Path(os.environ["HOME"]) / ".cli-anything-quietshrink-locks"
+    if not lockdir.is_dir():
+        return []
+    return sorted(p.name for p in lockdir.iterdir() if p.name.endswith(".lock"))
+
 def run_sigkill():
     inp = work / "kill.mov"
     inp.write_text("ORIGINAL\n")
@@ -643,11 +649,18 @@ def run_sigkill():
     finished = not alive(ppid) and not alive(cpid)
     final = inp.read_text()
     backup_gone = not backup.exists()
+    stale = lock_files()
+    other = work / "other.mov"
+    other.write_text("o\n")
+    other_out = subprocess.run([RUN, "compress", other.name, "other_out.mov"], cwd=work, env=env_for(FAST, "other"), capture_output=True, text=True, timeout=5)
+    after_other_locks = lock_files()
     after = subprocess.run([RUN, "compress", "--replace", inp.name], cwd=work, env=env_for(FAST, "after"), capture_output=True, text=True, timeout=5)
     kill_pid(ppid); kill_pid(cpid)
-    return {"wrapper_rc": proc.returncode, "writing": writing, "backup_during": btxt, "retry": argued, "finished": finished, "final": final, "backup_gone": backup_gone, "after_rc": after.returncode}
+    return {"wrapper_rc": proc.returncode, "writing": writing, "backup_during": btxt, "retry": argued, "finished": finished, "final": final, "backup_gone": backup_gone, "stale": stale, "other_rc": other_out.returncode, "after_other_locks": after_other_locks, "after_rc": after.returncode, "lock_files": lock_files()}
 
-result = {"matrix": run_matrix(), "sigkill": run_sigkill()}
+matrix = run_matrix()
+matrix_locks = lock_files()
+result = {"matrix": matrix, "matrix_locks": matrix_locks, "sigkill": run_sigkill()}
 pathlib.Path("result.txt").write_text(json.dumps(result, sort_keys=True))
 """
 SLOW = folder("slow")
@@ -1242,6 +1255,8 @@ def signal_lock_ok(python, blood):
     if not (err.startswith("Error: Another compress is running on the ") and " on the input file: " in err and err.endswith(". Wait for it to finish and try again.\n")):
         return False
     if not s.get("finished") or s.get("final") != "NEW" * 8 or not s.get("backup_gone") or s.get("after_rc") != 0:
+        return False
+    if len(s.get("stale") or []) != 3 or s.get("other_rc") != 0 or s.get("after_other_locks") != [] or s.get("lock_files") != [] or br.get("matrix_locks") != []:
         return False
     return True
 
