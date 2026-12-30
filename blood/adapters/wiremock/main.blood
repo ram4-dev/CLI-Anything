@@ -108,33 +108,76 @@ fn query_suffix(params: kit.Value) -> str {
     ""
 }
 
+/// Whether SIGINT came ignored from the parent shell; Python keeps it ignored, so Ctrl-C must not abort.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(2, old) }
+    old == std.sys.SIG_IGN
+}
+
+enum Wait { Reply { r: net.Reply }, NetErr { e: net.Error }, Aborted, Stopped }
+
+fn http_part(req: net.Request) -> Wait needs { http.Client, std.sys.Clock } {
+    let r = net.send(req) catch { e => return .NetErr { e } }
+    .Reply { r }
+}
+
+/// Waits for Ctrl-C while a request is in flight; the scope cancels it once the request answers.
+fn signal_part() -> Wait needs { std.sys.Signals, std.tasks.Tasks } {
+    let w = std.sys.Signals.open([.Int]) catch { _ => {
+        while true { std.tasks.sleep(std.time.Duration { ns: 50_000_000 }) catch { _ => return .Stopped } }
+        return .Stopped
+    } }
+    let result = Wait.Stopped
+    let done = false
+    while !done {
+        let got = std.sys.Signals.try_recv(w) catch { _ => .None }
+        if got is .Some(.Int) { result = .Aborted; done = true } else {
+            std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) catch { _ => { done = true } }
+        }
+    }
+    let _ = try std.sys.Signals.close(move w)
+    result
+}
+
 /// One admin request, with the Python client's 30 s timeout unless `timeout_ms` says otherwise.
-fn send(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn send(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let shown = "${c.scheme}://${c.host}:${c.port}${ADMIN}$endpoint"
     if c.host.is_empty() { fail kit.runtime_error("Invalid URL '$shown': No host supplied") }
     let low = kit.lower(c.scheme.clone())
     if low != "http" && low != "https" { fail kit.runtime_error("No connection adapters were found for '$shown'") }
     let url = "$low://${c.host}:${c.port}${ADMIN}$endpoint"
-    let reply = net.send(net.Request { method: method.clone(), url, params: params.clone(), json: body.clone(), auth: c.auth.clone(), timeout_ms }) catch {
-        net.Error.Connect { detail } => fail kit.runtime_error(connect_message(c, "${ADMIN}$endpoint${query_suffix(params.clone())}", detail)),
-        net.Error.Timeout => fail kit.runtime_error("${if low == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }}(host='${c.host}', port=${c.port}): Read timed out. (read timeout=${timeout_ms / 1000})"),
-        net.Error.Other { detail } => {
-            if detail == "connection closed before the response ended" {
-                fail kit.runtime_error("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))")
-            }
-            fail kit.runtime_error(detail)
-        },
+    let req = net.Request { method: method.clone(), url, params: params.clone(), json: body.clone(), auth: c.auth.clone(), timeout_ms }
+    let got: Wait = if sigint_ignored() { http_part(req) } else {
+        // Block SIGINT here, before the worker threads are made, so a Ctrl-C stays pending for the watcher.
+        let mask = std.sys.Signals.open([.Int]) catch { e => fail kit.os_fail(e) }
+        let g = race { http_part(req.clone()), signal_part() }
+        let _ = try std.sys.Signals.close(move mask)
+        g
     }
-    reply.raise_for_status()?
-    reply
+    match got {
+        .Reply { r } => { r.raise_for_status()?; r },
+        .NetErr { e } => match e {
+            net.Error.Connect { detail } => fail kit.runtime_error(connect_message(c, "${ADMIN}$endpoint${query_suffix(params.clone())}", detail)),
+            net.Error.Timeout => fail kit.runtime_error("${if low == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }}(host='${c.host}', port=${c.port}): Read timed out. (read timeout=${timeout_ms / 1000})"),
+            net.Error.Other { detail } => {
+                if detail == "connection closed before the response ended" {
+                    fail kit.runtime_error("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))")
+                }
+                fail kit.runtime_error(detail)
+            },
+        },
+        .Aborted => fail kit.Fail { kind: "Aborted", message: "" },
+        .Stopped => fail kit.runtime_error("cancelled"),
+    }
 }
 
-fn send_json(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn send_json(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let r = send(c, method, endpoint, params, body, 30_000)?
     parse_json(r.text)?
 }
 
-fn send_no_json(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value) -> () needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn send_no_json(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value) -> () needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let _ = send(c, method, endpoint, params, body, 30_000)?
     ()
 }
@@ -187,7 +230,7 @@ fn quote_segment(s: str) -> str {
     out
 }
 
-fn stub_get(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn stub_get(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let stub_id = inv.text("stub_id")
     let data = send_json(c, "GET", "/mappings/$stub_id", .Null, .Null)?
     if js { return json_out(data) }
@@ -198,7 +241,7 @@ fn stub_get(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { htt
     success_out("Stub $id $method $url", data)
 }
 
-fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let mapping_json = inv.text("mapping_json")
     let mapping: kit.Value = if mapping_json.starts_with("@") {
         let text = kit.read_text(mapping_json[1..mapping_json.len()])?
@@ -210,7 +253,7 @@ fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { 
     success_out("Created stub $id", data)
 }
 
-fn stub_quick(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn stub_quick(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let method = std.text.upper(inv.text("method"))
     let url = inv.text("url")
     let status = inv.int("status")
@@ -229,7 +272,7 @@ fn stub_quick(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { h
     success_out("Created stub $id", data)
 }
 
-fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let path = inv.text("file_path")
     let text = kit.read_text(path)?
     let payload = parse_json(text)?
@@ -238,7 +281,7 @@ fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { 
     success_out("Stubs imported", result)
 }
 
-fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let params = kit.Value.Null
     if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
     let data = send_json(c, "GET", "/requests", params, .Null)?
@@ -261,7 +304,7 @@ fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
     kit.Outcome.Done { raw: table(["ID", "Method", "URL", "Status", "Matched"], rows, title.clone()) }
 }
 
-fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let pattern = parse_json(inv.text("pattern_json"))?
     let data = send_json(c, "POST", "/requests/find", .Null, pattern)?
     if js { return json_out(data) }
@@ -281,14 +324,14 @@ fn request_find(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
     kit.Outcome.Done { raw: table(["Method", "URL", "Status"], rows, title.clone()) }
 }
 
-fn request_count(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn request_count(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let pattern = parse_json(inv.text("pattern_json"))?
     let data = send_json(c, "POST", "/requests/count", .Null, pattern)?
     if js { return json_out(data) }
     kit.Outcome.Done { out: "Count: ${str_of(kit.get(data, "count", kit.int(0))?) }\n" }
 }
 
-fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "GET", "/requests/unmatched", .Null, .Null)?
     if js { return json_out(data) }
     let requests_list = kit.get(data, "requests", kit.list([]))?
@@ -302,7 +345,7 @@ fn request_unmatched(c: Client, js: bool) -> kit.Outcome needs { http.Client, st
     kit.Outcome.Done { raw: table(["Method", "URL"], rows, title.clone()) }
 }
 
-fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "GET", "/scenarios", .Null, .Null)?
     if js { return json_out(data) }
     let scenarios = kit.get(data, "scenarios", kit.list([]))?
@@ -318,7 +361,7 @@ fn scenario_list(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sy
     kit.Outcome.Done { raw: table(["Name", "Current State", "Possible States"], rows, "Scenarios".clone()) }
 }
 
-fn scenario_set(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn scenario_set(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let name = inv.text("name")
     let state = inv.text("state")
     let body = kit.dict([("state", kit.text(state.clone()))])
@@ -327,7 +370,7 @@ fn scenario_set(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
     kit.Outcome.Done { raw: "✓ Scenario '$name' set to state '$state'\n" }
 }
 
-fn record_start(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn record_start(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let target = inv.text("target_url")
     let spec = kit.dict([("targetBaseUrl", kit.text(target.clone()))])
     let headers = inv.texts("match_header")
@@ -341,44 +384,44 @@ fn record_start(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs {
     success_out("Recording started → $target", data)
 }
 
-fn record_stop(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn record_stop(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "POST", "/recordings/stop", .Null, .Null)?
     if js { return json_out(data) }
     let count = kit.size(kit.get(data, "mappings", kit.list([]))?)?
     success_out("Recording stopped. $count stubs captured.", data)
 }
 
-fn record_status(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn record_status(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "GET", "/recordings/status", .Null, .Null)?
     if js { return json_out(data) }
     kit.Outcome.Done { out: "Status: ${str_of(kit.get(data, "status", kit.text("unknown"))?) }\n" }
 }
 
-fn record_snapshot(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn record_snapshot(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "POST", "/recordings/snapshot", .Null, kit.dict([]))?
     if js { return json_out(data) }
     let count = kit.size(kit.get(data, "mappings", kit.list([]))?)?
     success_out("Snapshot: $count stubs captured", data)
 }
 
-fn settings_get(c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn settings_get(c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     json_out(send_json(c, "GET", "/settings", .Null, .Null)?)
 }
 
-fn settings_version(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn settings_version(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let data = send_json(c, "GET", "/version", .Null, .Null)?
     if js { return json_out(data) }
     kit.Outcome.Done { out: "WireMock version: ${str_of(kit.get(data, "version", kit.text("unknown"))?) }\n" }
 }
 
-fn try_status(c: Client) -> bool needs { http.Client, std.sys.Clock } {
+fn try_status(c: Client) -> bool needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
     let low = kit.lower(c.scheme.clone())
     let url = "$low://${c.host}:${c.port}${ADMIN}/health"
     let r = net.send(net.Request { method: "GET".clone(), url, auth: c.auth.clone(), timeout_ms: 3_000 }) catch { _ => return false }
     r.status == 200
 }
 
-fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } {
+fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
     // `is_alive()` catches every Exception: a refused, invalid or broken request just means stopped.
     let up = try_status(c)
     if js {
@@ -405,7 +448,7 @@ fn confirm_shutdown() -> (bool, str) needs { std.sys.Stdio } {
     (false, prompt)
 }
 
-fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.Client, std.sys.Clock } {
+fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
     let reply = net.send(net.Request { method: "POST".clone(), url: "${base(c)}/shutdown", auth: c.auth.clone(), timeout_ms: 30_000 }) catch {
         net.Error.Connect { .. } => return .Ok(.None),
         net.Error.Other { detail } => {
@@ -422,7 +465,7 @@ fn post_shutdown(c: Client) -> Result<Option<net.Reply>, kit.Fail> needs { http.
     }
 }
 
-fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let prompt = ""
     if !inv.flag("yes") {
         let (ok, text) = confirm_shutdown()
@@ -443,7 +486,7 @@ fn shutdown_cmd(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs {
     kit.Outcome.Done { raw: "$prompt$line" }
 }
 
-fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "status" => status_cmd(c, js),
         "stub list" => stub_list(c, inv, js)?,
@@ -474,7 +517,7 @@ fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { htt
     }
 }
 
-fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let params = kit.Value.Null
     if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
     if inv.opt_int("offset") is .Some(n) { params.set("offset", kit.int(n)) }
@@ -498,7 +541,7 @@ fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { ht
     kit.Outcome.Done { raw: table(["ID", "Name", "Method", "URL", "Status"], rows, title.clone()) }
 }
 
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } {
     if bad_json_env(inv) is .Some(raw) {
         let msg = "Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes"
         return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 2, err: "Usage: cli-anything-wiremock [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-wiremock --help' for help.\n\nError: $msg\n" } })
@@ -517,13 +560,13 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     try {
         .Ok(dispatch(inv, js, c)?)
     } catch {
-        kit.Fail { kind, message } => .Ok(error_out(message, js)),
+        kit.Fail { kind, message } => if kind == "Aborted" { .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }) } else { .Ok(error_out(message, js)) },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
         kit.start(SPEC, kit.Naming { json_flag: "json_mode", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

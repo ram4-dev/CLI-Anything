@@ -9,6 +9,7 @@ def fresh():
         {"id": "s1", "name": "Tienda", "state": "Started", "possibleStates": ["Started", "carrito", "pagado"]},
         {"id": "s2", "name": "Otra", "state": "Started", "possibleStates": ["Started", "final"]},
         {"id": "s3", "name": "a/b ñ?&#", "state": "Started", "possibleStates": []},
+        {"id": "s4", "name": 123, "state": None, "possibleStates": {"b": 1, "a": 2}},
     ], "settings": {"fixedDelay": 0, "proxyPass": None, "extra": 1.5},
         "recording": {"status": "NeverStarted"}, "next": 1, "hits": []}
 
@@ -27,7 +28,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         if b: self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(b))); self.end_headers()
-        if b: self.wfile.write(b)
+        if b:
+            try: self.wfile.write(b)
+            except (BrokenPipeError, ConnectionResetError): pass
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
@@ -67,7 +70,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.out(200, st["settings"])
         if rest == "/mappings" and self.command == "GET":
             if q.get("limit", [None])[0] == "999":
-                import time; time.sleep(6)
+                import time; time.sleep(3)
+            if q.get("limit", [None])[0] == "777": return self.out(200, [])
+            if q.get("limit", [None])[0] == "778": return self.out(200, None)
+            if q.get("limit", [None])[0] == "779": return self.out(200, {"mappings": None, "total": 0})
             items = st["stubs"]
             total = len(items)
             off = int(q.get("offset", ["0"])[0] or 0)
@@ -77,6 +83,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.out(200, {"mappings": items, "meta": {"total": total}})
         if rest == "/mappings" and self.command == "POST":
             if body == {"__badjson": True}: return self.out(200, raw=b"not json", kind="text/plain")
+            if body == {"__close": True}: self.connection.close(); return
             if not isinstance(body, dict): return self.out(400, {"errors": [{"code": 10}]})
             m = dict(body); m["id"] = m.get("id") or self.id_for(); m.setdefault("name", "stub " + str(m["id"])[:8])
             st["stubs"].append(m); return self.out(201, m)
