@@ -126,18 +126,35 @@ except subprocess.TimeoutExpired:
 Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n" + f"aborted_fast={dt is not None and dt < 0.7}\n" + "saw_slow=True\n")
 """
 
-LOCK_DB_SRC = r"""import sqlite3, sys, time
+LOCK_DB_SRC = r"""import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 c.execute("BEGIN EXCLUSIVE")
 print("locked", flush=True)
-time.sleep(60)
+sys.stdin.read()
+c.rollback()
+c.close()
 """
 
-# Sends SIGINT once the CLI has the database open and waits for the exclusive lock.
+# Sends SIGINT once the CLI is in SQLite's busy wait; closes the holder's stdin so it rolls back and closes.
 CTRL_DB_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 out_file, db, url = sys.argv[1], sys.argv[2], sys.argv[3]
-holder = subprocess.Popen([sys.executable, "lock_db.py", db], stdout=subprocess.PIPE, text=True)
+proc = None
+holder = subprocess.Popen([sys.executable, "lock_db.py", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def stop_holder():
+    if holder.poll() is None:
+        try:
+            holder.stdin.close()
+        except OSError:
+            pass
+        try:
+            holder.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait()
+    if holder.stdout is not None:
+        holder.stdout.close()
+    return holder.returncode
 try:
     if holder.stdout.readline().strip() != "locked":
         raise SystemExit("the lock holder did not take the lock")
@@ -177,8 +194,12 @@ try:
         out, err = proc.communicate()
     Path(out_file).write_text(f"rc={proc.returncode}\n" + f"out={out!r}\n" + f"err={err!r}\n")
 finally:
-    holder.kill()
-    holder.wait()
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    rc = stop_holder()
+    if rc != 0:
+        raise SystemExit(f"the lock holder exited with {rc}")
 """
 
 GROUPS = [
