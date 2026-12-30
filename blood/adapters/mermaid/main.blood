@@ -235,18 +235,17 @@ fn authority_of(url: str) -> str {
     url[start..end].clone()
 }
 
-/// The URL without any `user:pass@` in its authority, so a printed URL never carries credentials.
+/// The URL without any `user:pass@` in its authority, so a printed URL never carries credentials: after trimming
+/// outer whitespace like Python's `str.strip()` (U+00A0 included), the authority after any `//` loses everything
+/// through its last `@`, whatever the scheme; a string without `//` is returned unchanged.
 fn redact_url(url: str) -> str {
-    let head = std.text.trim_start(url.clone())
-    let lower = std.text.ascii_lower_str(head)
-    let http = lower.starts_with("http://") || lower.starts_with("https://")
-    let network = lower.starts_with("//")
-    if !(http || network) { return url.clone() }
-    let sep = url.find("://") catch { std.NotFound { .. } => {
-        let alt = url.find("//") catch { std.NotFound { .. } => return url.clone() }
-        return redact_after(url.clone(), alt + 2)
-    } }
-    redact_after(url, sep + 3)
+    let trimmed = kit.strip(url.clone())
+    if trimmed.is_empty() { return url.clone() }
+    let sep = trimmed.find("//") catch { std.NotFound { .. } => return url.clone() }
+    let at = url.find(trimmed.clone()) catch { std.NotFound { .. } => return url.clone() }
+    let tlen = trimmed.len()
+    let redacted = redact_after(trimmed, sep + 2)
+    "${url[0..at]}${redacted}${url[at + tlen..url.len()]}"
 }
 priv fn redact_after(url: str, start: u64) -> str {
     let end = url.len()

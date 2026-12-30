@@ -44,18 +44,7 @@ fn location_has_userinfo(loc: str) -> bool {
     probe[start..end].contains("@")
 }
 
-fn redact_location(loc: str) -> str {
-    let sep = loc.find("://") catch { std.NotFound { .. } => return loc.clone() }
-    let start = sep + 3
-    let end = loc.len()
-    for i in start..loc.len() {
-        let b = loc.byte(i)
-        if b == '/' || b == '?' || b == '#' { end = i; break }
-    }
-    let authority = loc[start..end].clone()
-    let at = authority.rfind("@") catch { std.NotFound { .. } => return loc.clone() }
-    "${loc[0..start]}${authority[at + 1..authority.len()]}${loc[end..loc.len()]}"
-}
+fn redact_location(loc: str) -> str { redact_url(loc) }
 
 /// One urllib request with its redirects: follows 301/302/303/307/308 up to 10 distinct locations and 4 repeats of
 /// one, as Python's HTTPRedirectHandler does, through net's single-hop mode.
