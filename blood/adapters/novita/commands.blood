@@ -263,18 +263,19 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     let prompt = inv.text("prompt")
     let sent = copy_for_extend(messages.clone())?
     sent.push(kit.dict([("role", kit.text("user")), ("content", kit.text(prompt.clone()))]))
-    let body = kit.dict([("model", kit.text(model)), ("messages", kit.list(move sent)), ("stream", kit.boolean(true))])
-    if inv.opt_float("temperature") is .Some(t) {
-        if !std.f64.is_finite(t) { fail kit.runtime_error("Streaming Novita API error: Out of range float values are not JSON compliant: ${kit.float_repr(t)}") }
-        body.set("temperature", kit.float(t))
-    }
-    if opt_int_value(inv, "max_tokens") is .Some(n) { body.set("max_tokens", n) }
     let k = require_key(key)?
+    let body = kit.dict([("model", kit.text(model)), ("messages", kit.list(move sent)), ("stream", kit.boolean(true))])
+    if inv.opt_float("temperature") is .Some(t) { body.set("temperature", kit.float(t)) }
+    if opt_int_value(inv, "max_tokens") is .Some(n) { body.set("max_tokens", n) }
+    let base = api_base()?
+    let url = "$base/chat/completions"
+    let trimmed = url.trim()
+    if !trimmed.contains(":") || std.text.ascii_lower_str(trimmed).starts_with("http") {
+        let _ = net.parse_normalized(url) catch { e => fail stream_error(e) }
+    }
     if first_non_finite(body) is .Some(x) {
         fail kit.runtime_error("Streaming Novita API error: Out of range float values are not JSON compliant: ${kit.float_repr(x)}")
     }
-    let base = api_base()?
-    let url = "$base/chat/completions"
     let st = StreamState {}
     let reply = net.stream_lines(net.Request {
         method: "POST".clone(), url: url.clone(), headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,

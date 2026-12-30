@@ -648,9 +648,125 @@ CASES = [
         ("write", "big_cut.py", BIG_CUT),
         ("sh", f'"{sys.executable}" big_cut.py'),
     ]),
+    ("error order combinations", [
+        ["chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["--json", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["stream", "-p", "x", "--model", "echostream", "--temperature", "inf"],
+        ["--json", "stream", "-p", "x", "--model", "echostream", "--temperature", "1e400"],
+        ["stream", "-p", "x", "--model", "echostream", "--temperature", "nan", "--max-tokens", "123456789012345678901234567890"],
+        ["--json", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan", "--max-tokens", "123456789012345678901234567890"],
+        ["chat", "-p", "x", "--model", "echo", "--max-tokens", "-9223372036854775809"],
+        ("env", {"NOVITA_API_BASE": "ftp://127.0.0.1:1/openai"}),
+        ["chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["--json", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ("env", {"NOVITA_API_BASE": BASE}),
+        home_file(".config/cli-anything-novita/config.json", "{"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        ("sh", "mkdir -p ../home/.config/cli-anything-novita && printf '\\377\\376' > ../home/.config/cli-anything-novita/config.json"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "chat", "-p", "x", "--model", "echo"],
+        ["stream", "-p", "x", "--model", "echostream"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".config/cli-anything-novita/config.json", "[1, 2]"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        ("sh", "printf '%s' '{}' > ../home/.config/cli-anything-novita/config.json"),
+        ("sh", "mkdir -p ../home/.cli-anything-novita && printf '\\377\\376' > ../home/.cli-anything-novita/session.json"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "chat", "-p", "x", "--model", "echo"],
+        ["stream", "-p", "x", "--model", "echostream"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".cli-anything-novita/session.json", "[1]"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".cli-anything-novita/session.json", '{"messages": 5, "history": []}'),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".cli-anything-novita/session.json", "{"),
+        ["chat", "-p", "x", "--model", "echo"],
+        ["--json", "stream", "-p", "x", "--model", "echostream"],
+        ("sh", "printf '\\377\\376' > ../home/.cli-anything-novita/session.json"),
+        ["--api-key", "clave-ñ", "chat", "-p", "x", "--model", "echo"],
+        ["--json", "--api-key", "clave-ñ", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".cli-anything-novita/session.json", "[1]"),
+        ["--api-key", "clave-ñ", "chat", "-p", "x", "--model", "echo"],
+        ["--json", "--api-key", "clave-ñ", "stream", "-p", "x", "--model", "echostream"],
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": 1e400}], "history": []}'),
+        ["--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": -1e400}], "history": []}'),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        home_file(".cli-anything-novita/session.json", '{"messages": [], "history": []}'),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan", "--max-tokens", "123456789012345678901234567890"],
+        ["--json", "--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan", "--max-tokens", "-9223372036854775809"],
+        ("env", {"NOVITA_API_BASE": "ftp://127.0.0.1:1/openai"}),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ("env", {"NOVITA_API_BASE": "http://127.0.0.1:1/openai"}),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ("env", {"NOVITA_API_BASE": ""}),
+        ["--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "chat", "-p", "x", "--model", "echo", "--temperature", "nan"],
+        ("env", {"NOVITA_API_BASE": BASE}),
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": 1e400}], "history": []}'),
+        ("env", {"NOVITA_API_BASE": "ftp://127.0.0.1:1/openai"}),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream"],
+        ("env", {"NOVITA_API_BASE": "http://127.0.0.1:1/openai"}),
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream"],
+        ("env", {"NOVITA_API_BASE": BASE}),
+        ("env", {"NOVITA_API_BASE": "ftp://127.0.0.1:1/openai"}),
+        ["test", "--model", "echo"],
+        ["--json", "test", "--model", "echo"],
+        ["models"],
+        ["--json", "models"],
+        ("env", {"NOVITA_API_BASE": BASE}),
+        ("sh", "printf '\\377\\376' > ../home/.config/cli-anything-novita/config.json"),
+        ["test", "--model", "echo"],
+        ["--json", "models"],
+        ("sh", "printf '%s' '{}' > ../home/.config/cli-anything-novita/config.json"),
+    ]),
+    ("error order with bad base in stream", [
+        ("env", {"NOVITA_API_BASE": ""}),
+        ["--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ["--json", "--api-key", "sk-test", "stream", "-p", "x", "--model", "echostream", "--temperature", "nan"],
+        ("env", {"NOVITA_API_BASE": BASE}),
+    ]),
     ("--describe", [["--describe"]]),
     ("interactive mode", [[], ["repl"]]),
 ]
+
+def check_error_order_url(python, blood):
+    pl, pf = python
+    bl, bf = blood
+    if len(pl) != 2 or len(bl) != 2:
+        return False
+    if pl[0][1] != 1 or bl[0][1] != 1 or pl[1][1] != 1 or bl[1][1] != 1:
+        return False
+    if "Invalid URL" not in pl[0][3] or "No scheme supplied" not in pl[0][3]:
+        return False
+    if bl[0][2] != "" or bl[0][3] != "Error: Streaming Novita API error: invalid URL\n":
+        return False
+    if "No scheme supplied" not in pl[1][2] or '"type": "RuntimeError"' not in pl[1][2]:
+        return False
+    try:
+        err = json.loads(bl[1][2])
+    except ValueError:
+        return False
+    if bl[1][3] != "" or err != {"error": "Streaming Novita API error: invalid URL", "type": "RuntimeError"}:
+        return False
+    if any(n.endswith("session.json") for n in bf) or any(n.endswith("session.json") for n in pf):
+        return False
+    return True
 
 ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description", answers_describe("cli-anything-novita", [
@@ -659,6 +775,8 @@ ACCEPTED = {
     ])),
     "interactive mode": ("the interactive mode is not ported", interactive_not_ported("cli-anything-novita")),
     "non-ascii api key": ("Blood refuses non-ASCII API keys before any request", check_non_ascii_key),
+    "error order with bad base in stream": ("Blood reports the bad URL before JSON serialization; it differs only in the shared net wording", check_error_order_url),
+
     "ctrl-c while saving a session": ("Blood finishes the save and leaves no temporary file", check_save_cut),
     "ctrl-c while saving config": ("Blood finishes the save and leaves no temporary file", check_save_config),
 }
