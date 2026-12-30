@@ -842,68 +842,117 @@ def api_paths_stay_one_segment(python, blood):
             differ += 1
     return differ == 17
 
+def _image_bytes():
+    return b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")
+
+def _plain_dl(outdir, entries):
+    s = f"Downloaded {len(entries)} image(s) to {outdir}\n"
+    for i, (path, filename, size) in enumerate(entries):
+        s += f"[{i}]\n  status: downloaded\n  path: {path}\n  filename: {filename}\n  size_bytes: {size}\n"
+    return s
+
+def _json_dl(entries):
+    return json.dumps([{"status": "downloaded", "path": p, "filename": f, "size_bytes": n} for p, f, n in entries], indent=2) + "\n"
+
 def truncated_response_is_a_connection_error(python, blood):
     """A response cut mid-body reaches net as the same BodyRead error as a dropped connection, so Blood reports
-    the connection failure wording while Python reports ChunkedEncodingError with its IncompleteRead counts."""
+    the connection failure wording while Python reports ChunkedEncodingError with its IncompleteRead counts.
+    Every non-truncated command and all files match exactly; the truncated ones match their whole text or JSON."""
     (pl, pf), (bl, bf) = python, blood
-    if pf != bf or len(pl) != 22 or len(bl) != 22: return False
+    if len(pl) != 22 or len(bl) != 22: return False
+    want_files = {"<WORK>/wf.json": WF}
+    if pf != want_files or bf != want_files: return False
     seen = 0
+    py_msg = "('Connection broken: IncompleteRead(8 bytes read, 992 more expected)', IncompleteRead(8 bytes read, 992 more expected))"
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba: return False
         if any("/truncated" in str(x) for x in pa):
             seen += 1
-            if pc != 1 or bc != 1: return False
+            url = pa[pa.index("--url") + 1]
+            blood_msg = f"Cannot connect to ComfyUI at {url}. Is ComfyUI running? Start it with: python main.py"
             if "--json" in pa:
-                if pe != be or pe != "": return False
-                pj, bj = json.loads(po or "{}"), json.loads(bo or "{}")
-                if pj.get("type") != "ChunkedEncodingError" or "Connection broken: IncompleteRead(" not in pj.get("error", "") or "more expected" not in pj.get("error", ""): return False
-                if bj.get("type") != "RuntimeError" or not bj.get("error", "").endswith("/truncated. Is ComfyUI running? Start it with: python main.py") or "Cannot connect to ComfyUI at " not in bj.get("error", ""): return False
+                if (pc, po, pe) != (1, json.dumps({"error": py_msg, "type": "ChunkedEncodingError"}) + "\n", ""): return False
+                if (bc, bo, be) != (1, json.dumps({"error": blood_msg, "type": "RuntimeError"}) + "\n", ""): return False
             else:
-                if po != bo or po != "": return False
-                if not pe.startswith("Error: ('Connection broken: IncompleteRead(") or "more expected" not in pe: return False
-                if not be.endswith("/truncated. Is ComfyUI running? Start it with: python main.py\n") or "Cannot connect to ComfyUI at " not in be: return False
+                if (pc, po, pe) != (1, "", f"Error: {py_msg}\n"): return False
+                if (bc, bo, be) != (1, "", f"Error: {blood_msg}\n"): return False
         elif (pc, po, pe) != (bc, bo, be):
             return False
     return seen == 2
 
-def _python_filenames(po, is_json):
+def _refusal(msg, is_json):
     if is_json:
-        return [row["filename"] for row in json.loads(po)]
-    names = []
-    for line in po.splitlines():
-        if line.startswith("  filename: "):
-            names.append(line[len("  filename: "):])
-    return names
+        return (1, json.dumps({"error": msg, "type": "RuntimeError"}) + "\n", "")
+    return (1, "", f"Error: {msg}\n")
 
 def escaping_filenames_refused(python, blood):
     """A server-supplied name with ".." or an absolute path is refused before requesting it, with the exact
-    refusal envelope built from the offending name; nothing is written outside the output folder."""
+    refusal envelope built from the offending name; Python's escaped downloads and Blood's refusals are both
+    checked whole, text and JSON, and every file on both sides is compared with the expected one."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
+    nested = [
+        ("<WORK>/n/sub/inner.png", "sub/inner.png", 281),
+    ]
+    steps = [
+        (0, False, "Downloaded 1 image(s) to n\n[0]\n  status: downloaded\n  path: <WORK>/n/sub/inner.png\n  filename: sub/inner.png\n  size_bytes: 281\n"),
+    ]
+    nesting_plain = steps[0][2]
+    nesting_json = _json_dl(nested)
+    escapes = [
+        ("o", False, "<WORK>/escape.png", "../escape.png"),
+        ("o", True, "<WORK>/escape.png", "../escape.png"),
+        ("p", False, "<WORK>/escape2.png", "a/../../escape2.png"),
+        ("p", True, "<WORK>/escape2.png", "a/../../escape2.png"),
+        ("q", False, "<WORK>/escape.png", "../escape.png"),
+        ("q", True, "<WORK>/escape.png", "../escape.png"),
+    ]
     for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
         if pa != ba: return False
-        if i < 2:  # nested safe names match exactly
-            if (pc, po, pe) != (bc, bo, be): return False
-            continue
-        is_json = "--json" in pa
-        names = _python_filenames(po, is_json)
-        if len(names) != 1: return False
-        msg = f"Refusing image filename outside the output directory: {names[0]}"
-        if is_json:
-            want = json.dumps({"error": msg, "type": "RuntimeError"}) + "\n"
-            if (bc, bo, be) != (1, want, ""): return False
+        if i == 0:
+            if (pc, po, pe) != (0, nesting_plain, ""): return False
+            if (bc, bo, be) != (0, nesting_plain, ""): return False
+        elif i == 1:
+            if (pc, po, pe) != (0, nesting_json, ""): return False
+            if (bc, bo, be) != (0, nesting_json, ""): return False
         else:
-            if (bc, bo, be) != (1, "", f"Error: {msg}\n"): return False
-    extra = set(pf) - set(bf)
-    return any("escape" in k for k in extra) and all("escape" not in k for k in bf)
+            outdir, is_json, py_path, filename = escapes[i - 2]
+            entry = [(py_path, filename, 281)]
+            if is_json:
+                if (pc, po, pe) != (0, _json_dl(entry), ""): return False
+            else:
+                if (pc, po, pe) != (0, _plain_dl(outdir, entry), ""): return False
+            msg = f"Refusing image filename outside the output directory: {filename}"
+            if (bc, bo, be) != _refusal(msg, is_json): return False
+    img = _image_bytes()
+    want_python = {"<WORK>/escape.png": img, "<WORK>/n/sub/inner.png": img}
+    want_blood = {"<WORK>/n/sub/inner.png": img}
+    return pf == want_python and bf == want_blood
 
 def links_escaping_refused(python, blood):
     """download-all refuses a destination folder outside the requested folder and a link in the last part
-    (broken or with --overwrite); every name and destination is checked before the first download, and nothing is
-    written outside the requested folder."""
+    (broken or with --overwrite); every name and destination is checked before the first download. Both sides'
+    whole text or JSON and every file are compared with the exact expected result."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 8 or len(bl) != 8: return False
-    expected = [
+    def err_json(msg):
+        return (1, json.dumps({"error": msg, "type": "RuntimeError"}) + "\n", "")
+    def err_plain(msg):
+        return (1, "", f"Error: {msg}\n")
+    nested_out1 = [("<WORK>/outside/inner.png", "sub/inner.png", 281)]
+    done_out2 = [("<WORK>/outside/created.png", "ok.png", 281), ("<WORK>/out2/echo.png", "echo.png", 56)]
+    done_out3 = [("<WORK>/outside/target.png", "ok.png", 281), ("<WORK>/out3/echo.png", "echo.png", 56)]
+    py_expected = [
+        (0, _plain_dl("out1", nested_out1), ""),
+        err_json("Output file already exists: out1/sub/inner.png. Use overwrite=True to replace it."),
+        (0, _plain_dl("out2", done_out2), ""),
+        err_json("Output file already exists: out2/ok.png. Use overwrite=True to replace it."),
+        (0, _plain_dl("out3", done_out3), ""),
+        (0, _json_dl(done_out3), ""),
+        err_plain("Output file already exists: out4/sub/inner.png. Use overwrite=True to replace it."),
+        err_json("Output file already exists: out4/ok.png. Use overwrite=True to replace it."),
+    ]
+    blood_msgs = [
         "Refusing image filename outside the output directory: sub/inner.png",
         "Refusing image filename outside the output directory: sub/inner.png",
         "Refusing to write image through a link: ok.png",
@@ -913,18 +962,32 @@ def links_escaping_refused(python, blood):
         "Refusing image filename outside the output directory: sub/inner.png",
         "Refusing image filename outside the output directory: sub/inner.png",
     ]
-    for ((pa, pc, po, pe), (ba, bc, bo, be), msg) in zip(pl, bl, expected):
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
         if pa != ba: return False
-        if "--json" in pa:
-            want = json.dumps({"error": msg, "type": "RuntimeError"}) + "\n"
-            if (bc, bo, be) != (1, want, ""): return False
-        else:
-            if (bc, bo, be) != (1, "", f"Error: {msg}\n"): return False
-    if any(k.endswith("/outside/created.png") for k in bf): return False
-    if any(k.endswith("/out4/ok.png") for k in bf): return False
-    target = [v for k, v in bf.items() if k.endswith("/outside/target.png")]
-    if target != ["keep"]: return False
-    return True
+        if (pc, po, pe) != py_expected[i]: return False
+        if (bc, bo, be) != _refusal(blood_msgs[i], "--json" in pa): return False
+    img = _image_bytes()
+    query = "Q:filename=echo.png&type=temp&subfolder=sub+dir%2F%C3%B1"
+    want_python = {
+        "<WORK>/out1/sub": "-> ../outside",
+        "<WORK>/out2/echo.png": query,
+        "<WORK>/out2/ok.png": "-> ../outside/created.png",
+        "<WORK>/out3/echo.png": query,
+        "<WORK>/out3/ok.png": "-> ../outside/target.png",
+        "<WORK>/out4/ok.png": img,
+        "<WORK>/out4/sub": "-> ../outside",
+        "<WORK>/outside/created.png": img,
+        "<WORK>/outside/inner.png": img,
+        "<WORK>/outside/target.png": img,
+    }
+    want_blood = {
+        "<WORK>/out1/sub": "-> ../outside",
+        "<WORK>/out2/ok.png": "-> ../outside/created.png",
+        "<WORK>/out3/ok.png": "-> ../outside/target.png",
+        "<WORK>/out4/sub": "-> ../outside",
+        "<WORK>/outside/target.png": "keep",
+    }
+    return pf == want_python and bf == want_blood
 
 def raw_client_id_refused(python, blood):
     """Blood refuses a non-UTF-8 --client-id before sending a request, with the exact UnicodeEncodeError
