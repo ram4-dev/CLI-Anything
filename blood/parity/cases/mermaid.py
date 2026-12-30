@@ -89,6 +89,9 @@ CASES = [
         + pr("d.json", "diagram", "set", "--text", "x", "--file", "f.txt")
         + [("write", "f.txt", "desde archivo\n  con dos líneas\n"), ("write", "f-roto.txt", b"\xff\xfe".decode("latin-1"))]
         + pr("d.json", "diagram", "set", "--file", "f.txt") + pr("d.json", "diagram", "show")
+        + pr("d.json", "diagram", "set", "--text", "", "--file", "f.txt") + pr("d.json", "diagram", "show")
+        + pr("d.json", "diagram", "set", "--text", "X", "--file", "") + pr("d.json", "diagram", "show")
+        + pr("d.json", "diagram", "set", "--text", "", "--file", "")
         + pr("d.json", "diagram", "set", "--file", "falta.txt") + pr("d.json", "diagram", "set", "--file", "") + pr("d.json", "diagram", "set", "--file", "f-roto.txt")
         + pr("d.json", "diagram", "set", "--file", "dir")),
     ("dry run and autosave", [["project", "new", "-o", "d.json"]] + [["--dry-run", "--project", "d.json", "diagram", "set", "--text", "cambio"]]

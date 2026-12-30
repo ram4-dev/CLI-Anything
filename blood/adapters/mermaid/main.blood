@@ -315,8 +315,7 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
             let has_file = if file is .Some(f) { !f.is_empty() } else { false }
             if has_text == has_file { fail click_error("Provide exactly one of --text or --file") }
             let body = ""
-            if file is .Some(f) { body = kit.read_text(f)? }
-            if text is .Some(t) { body = t.clone() }
+            if has_file { body = kit.read_text(file ?? "")? } else if has_text { body = text ?? "" }
             s.set_code(body.clone())?
             let result = kit.dict([("action", kit.text("set_diagram")), ("line_count", kit.int(lines_of(kit.text(body))?))])
             emit(result, "Updated Mermaid source", js)
