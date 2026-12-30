@@ -1,0 +1,69 @@
+/// App validation and the int digit limit.
+namespace cc_switch
+
+/// Validates `--app` before the database is opened, as Python's `_resolve_app` does in every command.
+fn pre_app(inv: kit.Invocation, name: str) fails { kit.Exit } {
+    let _ = resolve_app(inv.opt_text(name), inv)?
+}
+
+/// Click's int conversion refuses more than 4300 digits with its usual usage error (the parser keeps them as Big).
+fn check_int_limit(inv: kit.Invocation) -> Option<kit.Exit> {
+    for spec in [("days", "'--days' / '-d'"), ("limit", "'--limit' / '-n'"), ("set_port", "'--set-port'")] {
+        let v = inv.args.at(spec.0.clone())
+        if v is .Big(d) {
+            let digits = if d.starts_with("-") { d[1..d.len()].clone() } else { d.clone() }
+            if digits.char_count() > 4300 {
+                let where = if inv.path.is_empty() { "ccswitch".clone() } else { "ccswitch ${inv.path}" }
+                return .Some(kit.Exit { code: 2, err: "${usage_for(inv.path)}\nTry '$where --help' for help.\n\nError: Invalid value for ${spec.1}: ${kit.str_repr(d)} is not a valid integer.\n" })
+            }
+        }
+    }
+    .None
+}
+
+fn count_digits(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c >= '0' && c <= '9' { n += 1 }
+    }
+    n
+}
+
+/// Click asks Python's int(), which refuses more than 4300 digits whatever their value (even leading zeros).
+fn too_many_digits(inv: kit.Invocation, value: str, hint: str) -> Option<kit.Exit> {
+    if count_digits(value) <= 4300 { return .None }
+    let where = if inv.path.is_empty() { "ccswitch".clone() } else { "ccswitch ${inv.path}" }
+    .Some(kit.Exit { code: 2, err: "${usage_for(inv.path)}\nTry '$where --help' for help.\n\nError: Invalid value for $hint: ${kit.str_repr(value)} is not a valid integer.\n" })
+}
+
+fn check_raw_int_limit(inv: kit.Invocation) -> Option<kit.Exit> needs { std.sys.Env } {
+    let opts: Vec<(str, str, str)> = match inv.path {
+        "usage stats" => [("--days", "-d", "'--days' / '-d'")],
+        "usage logs" | "sessions list" => [("--limit", "-n", "'--limit' / '-n'")],
+        "proxy config" => [("--set-port", "", "'--set-port'")],
+        _ => [],
+    }
+    if opts.is_empty() { return .None }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--" { break }
+        for o in opts.clone() {
+            if tok == o.0 || (!o.1.is_empty() && tok == o.1) {
+                if i + 1 < args.len() {
+                    if too_many_digits(inv, args[i + 1].clone(), o.2.clone()) is .Some(e) { return .Some(e) }
+                    i += 1
+                }
+            } else if tok.starts_with("${o.0}=") {
+                let value = tok[o.0.len() + 1..tok.len()].clone()
+                if too_many_digits(inv, value, o.2.clone()) is .Some(e) { return .Some(e) }
+            } else if !o.1.is_empty() && tok.starts_with(o.1) && !tok.starts_with("--") && tok.len() > o.1.len() {
+                let value = tok[o.1.len()..tok.len()].clone()
+                if too_many_digits(inv, value, o.2.clone()) is .Some(e) { return .Some(e) }
+            }
+        }
+        i += 1
+    }
+    .None
+}

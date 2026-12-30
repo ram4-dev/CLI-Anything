@@ -1,0 +1,142 @@
+/// Masking secrets and formatting numbers.
+namespace cc_switch
+
+/// `_is_sensitive_key`: the key looks like a credential.
+fn is_sensitive_key(key: str) -> bool {
+    let lowered = std.text.lower(key)
+    let normalized = ""
+    for c in lowered.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_scalar(mut normalized, c) } else { normalized.push("_") }
+    }
+    normalized = std.text.trim_matches(normalized, "_")
+    if normalized.is_empty() { return false }
+    if normalized == "key" || normalized == "apikey" || normalized == "api_key" { return true }
+    if normalized.ends_with("_key") || normalized.starts_with("key_") { return true }
+    for part in std.text.split(normalized, "_") {
+        match part {
+            "token" | "secret" | "password" | "auth" | "credential" | "bearer" | "cookie" | "private" => return true,
+            _ => (),
+        }
+    }
+    for word in ["apikey", "api_key", "authtoken", "accesskey", "secretkey", "secretaccesskey", "authorization"] {
+        if normalized.contains(word) { return true }
+    }
+    false
+}
+
+/// `_mask_sensitive(key, value)`: `str` of the masked value for the tables and human lines.
+fn mask_sensitive(key: str, value: kit.Value) -> str {
+    if value is .Str(s) {
+        let text = s.clone()
+        if is_sensitive_key(key) {
+            if text.char_count() > 12 {
+                return "${kit.first_chars(text, 8)}...${kit.last_chars(text, 4)}"
+            }
+            return "***"
+        }
+    }
+    if value is .Dict(_) || value is .List(_) {
+        return format_masked_value(mask_value(value, key))
+    }
+    shown(value)
+}
+
+/// `_mask_value(value, key)`: a JSON-safe copy with nested secrets masked.
+fn mask_value(value: kit.Value, key: str) -> kit.Value {
+    if is_sensitive_key(key) {
+        if value is .Str(_) { return kit.text(mask_sensitive(key, value.clone())) }
+        return kit.text("***")
+    }
+    let v = value.clone()
+    match v {
+        .Dict(d) => {
+            let out = kit.Dict.new()
+            for i in 0..d.len() { out.set(d.keys[i].clone(), mask_value(d.values[i].clone(), d.keys[i].clone())) }
+            return kit.Value.Dict { dict: out }
+        },
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(mask_value(item.clone(), key)) }
+            return kit.list(move out)
+        },
+        other => return other,
+    }
+}
+
+fn format_masked_value(value: kit.Value) -> str {
+    if value is .Dict(d) {
+        let out = "{"
+        for i in 0..d.len() {
+            if i > 0 { out.push(", ") }
+            out.push("${d.keys[i]}: ${format_masked_value(d.values[i].clone())}")
+        }
+        out.push("}")
+        return out
+    }
+    if value is .List(items) {
+        let out = "["
+        for i in 0..items.len() {
+            if i > 0 { out.push(", ") }
+            out.push(format_masked_value(items[i].clone()))
+        }
+        out.push("]")
+        return out
+    }
+    shown(value)
+}
+
+/// `f"{n:,}"` for the token counters.
+fn comma(value: kit.Value) -> str {
+    let digits = ""
+    match value {
+        .Int(n) => digits = "$n",
+        .Big(d) => digits = d.clone(),
+        .Float(x) => {
+            let raw = kit.float_repr(x)
+            if (try raw.split_once(".")) is .Ok(p) {
+                let whole = comma_digits(p.before.clone())
+                if p.after.is_empty() { return "$whole." } else { return "$whole.${p.after}" }
+            }
+            return comma_digits(raw)
+        },
+        _ => return shown(value),
+    }
+    comma_digits(digits)
+}
+
+fn comma_digits(digits: str) -> str {
+    let negative = digits.starts_with("-")
+    let body = if negative { digits[1..digits.len()].clone() } else { digits.clone() }
+    let out = if negative { "-" } else { "" }
+    let n = body.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push(body[i..i + 1].clone())
+    }
+    out
+}
+
+/// `f"{x:.4f}"`
+fn fixed4(x: f64) -> str { kit.fixed(x, 4) }
+
+/// Python truthiness of a column value.
+fn truthy(v: kit.Value) -> bool { v.truthy() }
+
+/// The text of a column as Python's f-string prints it.
+fn col(v: kit.Value) -> str { shown(v) }
+
+/// `row["name"]` of a sqlite row as a Value, with Python's KeyError when the column is absent.
+fn field(row: kit.Dict, name: str) -> kit.Value fails { kit.Fail } {
+    match row.index(name) {
+        .Some(i) => row.values[i].clone(),
+        .None => fail kit.Fail { kind: "KeyError", message: "'$name'" },
+    }
+}
+
+/// `row.get(name, other)` of a sqlite row.
+fn field_or(row: kit.Dict, name: str, other: kit.Value) -> kit.Value {
+    match row.index(name) {
+        .Some(i) => row.values[i].clone(),
+        .None => other.clone(),
+    }
+}

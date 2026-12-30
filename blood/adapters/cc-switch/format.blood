@@ -1,0 +1,78 @@
+/// Text, tables and command-line helpers.
+namespace cc_switch
+
+/// `v[:n]` of a str.
+fn head(v: kit.Value, n: u64) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.first_chars(s, n),
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+/// `str(v)` as Python prints it.
+fn shown(v: kit.Value) -> str { kit.show(v) }
+
+fn padded(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" }
+}
+fn padded_left(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { s.clone() } else { "${std.text.repeat(" ", width - n)}$s" }
+}
+
+/// `_table(headers, rows)` of the harness: two spaces between columns, every cell padded, `(empty)` with no rows.
+fn table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    if rows.is_empty() { return "(empty)" }
+    let widths: Vec<u64> = []
+    for i in 0..headers.len() {
+        let w = headers[i].char_count()
+        for r in rows {
+            let n = r[i].char_count()
+            if n > w { w = n }
+        }
+        widths.push(w)
+    }
+    let head = ""
+    for i in 0..headers.len() {
+        if i > 0 { head.push("  ") }
+        head.push(padded(headers[i], widths[i]))
+    }
+    let out = "${head}\n${std.text.repeat("-", head.char_count())}"
+    for r in rows {
+        out.push("\n")
+        for i in 0..headers.len() {
+            if i > 0 { out.push("  ") }
+            out.push(padded(r[i], widths[i]))
+        }
+    }
+    out
+}
+
+fn resolve_app(app: Option<str>, inv: kit.Invocation) -> Option<str> fails { kit.Exit } {
+    match app {
+        .None => .None,
+        .Some(raw) => {
+            let low = std.text.lower(raw)
+            let ok = false
+            for a in managed_apps() { if a == low { ok = true } }
+            if !ok { fail bad_app(inv, low) }
+            .Some(low)
+        },
+    }
+}
+
+fn usage_for(path: str) -> str {
+    match path {
+        "providers get" | "providers set-current" => "Usage: ccswitch $path [OPTIONS] PROVIDER_ID",
+        "mcp enable" => "Usage: ccswitch mcp enable [OPTIONS] SERVER_ID",
+        "settings get" => "Usage: ccswitch settings get [OPTIONS] KEY",
+        "settings set" => "Usage: ccswitch settings set [OPTIONS] KEY VALUE",
+        _ => "Usage: ccswitch $path [OPTIONS]",
+    }
+}
+
+fn bad_app(inv: kit.Invocation, low: str) -> kit.Exit {
+    let where = if inv.path.is_empty() { "ccswitch".clone() } else { "ccswitch ${inv.path}" }
+    kit.Exit { code: 2, err: "${usage_for(inv.path)}\nTry '$where --help' for help.\n\nError: Invalid value: Invalid app: $low. Valid: claude, codex, gemini, opencode, openclaw, hermes\n" }
+}

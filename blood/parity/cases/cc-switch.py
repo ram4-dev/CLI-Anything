@@ -115,7 +115,7 @@ CASES = [
         ("write", "seed.py", SEED), SEED_CMD,
         ("write", "in/settings.json", json.dumps({"model":"keep","env":{"KEEP":"1","ANTHROPIC_TOKEN":"old"},"other":{"a":1}}, indent=2)),
         ("write", "in/config.toml", 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.x]\nbase_url = "http://old"\nname = "old"\n\n[other]\nk = 1\n'),
-        ("write", "in/.env", "# comment\nGEMINI_API_KEY=old\nKEEP_ME=1\n"),
+        ("write", "in/.env", "# comment\nGEMINI_API_KEY=old\n\nexport NOT_A_KEY\nKEEP_ME=1\n"),
         ("write", "in/opencode.json", json.dumps({"provider":{"other":{"x":1}},"theme":"dark"}, indent=2)),
         ("sh", 'mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode" && cp in/settings.json "$HOME/.claude/settings.json" && cp in/config.toml "$HOME/.codex/config.toml" && cp in/.env "$HOME/.gemini/.env" && cp in/opencode.json "$HOME/.config/opencode/opencode.json"'),
         ["providers", "set-current", "c1", "-a", "claude"],
@@ -231,7 +231,7 @@ CASES += [
     ]),
     ("numbers", [
         ("write", "seed.py", SEED),
-        ("sh", 'mkdir -p "$HOME/.cc-switch" && python3 seed.py "$HOME/.cc-switch/cc-switch.db"'),
+        ("sh", 'mkdir -p "$HOME/.cc-switch" && python3 seed.py "$HOME/.cc-switch/cc-switch.db" && python3 -c \'import os,sqlite3,time; db=sqlite3.connect(os.environ["HOME"]+"/.cc-switch/cc-switch.db"); now=int(time.time()); db.execute("INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?)", ("hermes","big-model",200,9007199254740993,9007199254740995,1.5,10,now-5)); db.commit()\''),
         ["usage", "stats", "--days", "99999999999999999999"],
         ["usage", "stats", "--days", "9" * 4301],
         ["usage", "stats", "--days", "0" * 4301],
@@ -669,3 +669,16 @@ CODEX_CASES = [
 CASES += CODEX_CASES
 
 ACCEPTED["describe"] = ("Blood answers its own --describe as JSON with the ccswitch distribution name", answers_describe("ccswitch"))
+
+
+def merges_existing_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl or len(pl) != 4: return False
+    env_key = "<BOX>/home/.gemini/.env"
+    if pf.get(env_key) != "GEMINI_API_KEY=sk-gemini-1234567890abcdef\nKEEP_ME=1\n": return False
+    if bf.get(env_key) != "# comment\nGEMINI_API_KEY=sk-gemini-1234567890abcdef\n\nexport NOT_A_KEY\nKEEP_ME=1\n": return False
+    for key in set(pf) | set(bf):
+        if key != env_key and pf.get(key) != bf.get(key): return False
+    return True
+
+ACCEPTED["set-current merges existing"] = ("Blood keeps comments, blank lines and unknown lines of an existing .env instead of rewriting it sorted", merges_existing_ok)
