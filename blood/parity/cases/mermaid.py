@@ -155,15 +155,21 @@ CASES = [
         ["--project", "p.json", "project", "save"],
         ["--project", "p.json", "export", "share", "--mode", "view"],
     ]),
-    ("project new refuses an existing default project", [
+    ("project new with an existing default project", [
         ("write", "diagram.mermaid.json", '{"code": "otro\\n", "mermaid": "m", "updateDiagram": false}\n'),
         ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
+        ("sh", "cp diagram.mermaid.json diagram.before; cp p.json p.before"),
         ["project", "new"],
         ["--json", "project", "new"],
-        ["--project", "p.json", "project", "new"],
-        ["--json", "--project", "p.json", "project", "new"],
+        ["project", "new", "-o", ""],
+        ["--json", "project", "new", "-o", ""],
+        ["--dry-run", "--project", "p.json", "project", "new"],
+        ["--json", "--dry-run", "--project", "p.json", "project", "new"],
+        ["--dry-run", "--project", "p.json", "project", "new", "-o", ""],
+        ("sh", "cmp -s diagram.mermaid.json diagram.before; cmp -s p.json p.before"),
     ]),
-    ("project new does not create a default project", [
+    ("project new does not create or overwrite a default project", [
+        ("write", "diagram.mermaid.json", '{"code": "otro\\n", "mermaid": "m", "updateDiagram": false}\n'),
         ("write", "p.json", '{"code": "p\\n", "mermaid": "m", "updateDiagram": false}\n'),
         ["--project", "p.json", "project", "new", "-o", "new.json"],
         ["--project", "new.json", "project", "new"],
@@ -269,31 +275,14 @@ def _suffix(files, ending):
     hits = [k for k in files if k.endswith(ending)]
     return hits[0] if len(hits) == 1 else None
 
-def new_default_refused_check(python, blood):
-    """Blood refuses `project new` while a diagram.mermaid.json exists and leaves that file as it was."""
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or set(pf) != set(bf): return False
-    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
-        if pa != ba: return False
-        if pc != 0 or bc != 1 or pe != "" or bo != "": return False
-        if not po or not be.startswith("CRASH FileExistsError: Output already exists: diagram.mermaid.json"): return False
-    pd, bd = _suffix(pf, "/diagram.mermaid.json"), _suffix(bf, "/diagram.mermaid.json")
-    pp, bp = _suffix(pf, "/p.json"), _suffix(bf, "/p.json")
-    if not pd or not bd or not pp or not bp: return False
-    if pf[pp] != bf[bp] or '"code": "p' not in bf[bp]: return False
-    if '"code": "otro' not in bf[bd] or pf[pd] == bf[bd]: return False
-    if '"code": "flowchart' not in pf[pd]: return False
-    return True
-
 def new_no_default_check(python, blood):
     """Blood does not create or touch diagram.mermaid.json after project new."""
     (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pl != bl: return False
-    changed = sorted(set(pf) ^ set(bf))
-    if len(changed) != 1 or not changed[0].endswith("/diagram.mermaid.json"): return False
+    if len(pl) != len(bl) or pl != bl or set(pf) != set(bf): return False
     pd = _suffix(pf, "/diagram.mermaid.json")
-    if not pd or '"code": "flowchart' not in pf[pd]: return False
-    for name in set(pf) & set(bf):
+    if not pd or '"code": "flowchart' not in pf[pd] or '"code": "otro' not in bf[pd]: return False
+    if pf[pd] == bf[pd]: return False
+    for name in set(pf) - {pd}:
         if pf[name] != bf[name]: return False
     return True
 
@@ -366,8 +355,7 @@ ACCEPTED = {
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
     "credentials in every URL form": ("URLs have no userinfo and the same decompressed state", creds_variants_check),
     "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
-    "project new refuses an existing default project": ("Blood refuses project new when diagram.mermaid.json exists", new_default_refused_check),
-    "project new does not create a default project": ("Blood does not auto-save a default project after project new", new_no_default_check),
+    "project new does not create or overwrite a default project": ("Blood does not auto-save or overwrite a default project after project new", new_no_default_check),
     "project new -o failure leaves the default project alone": ("Blood writes no diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
     "export share": ("the pako payload is zlib-compatible with the same decompressed state", pako_same_check),
     "render": ("the renderer URL carries a different zlib stream for the same state", pako_same_check),

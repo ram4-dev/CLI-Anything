@@ -6,17 +6,18 @@
 |---|---|---|
 | no subcommand, `repl` | interactive mode | refuses with `kit.no_repl` (exit 2) |
 | `project new -o` at an existing file or link | — | refuses with `FileExistsError: Output already exists: <path>` and leaves it as it was |
-| `project new` without `-o` while `diagram.mermaid.json` exists | — | refuses with `FileExistsError: Output already exists: diagram.mermaid.json` and leaves it as it was |
 | `project new` or any failed command with `--project` | — | does not auto-save; no default `diagram.mermaid.json` is created or changed |
 | `export share` with userinfo in `MERMAID_LIVE_URL` | — | the printed URL has no userinfo |
 | `MERMAID_RENDERER_URL` or `MERMAID_LIVE_URL` is not valid UTF-8 | — | fails with `UnicodeDecodeError` before any request; the default public address is never used |
 | `export share` / `export render` pako payload | — | compresses with `std.compress.deflate` (zlib format); the compressed bytes differ from Python's zlib level 9 but both decompress with zlib to the same JSON state |
 
 Empty `--text` or `--file` are chosen by whether each option has a non-empty value, as Python does (parity case
-`diagram`, commit 3dab797). The project-new and auto-save differences are parity cases `project new refuses an
-existing default project`, `project new does not create a default project`, `project new -o failure leaves the
-default project alone` and `autosave leaves another project alone` (commit 5f7ac94). Environment values are read
-raw as bytes and tested in `main_tests.blood` (commit 7885443). The pako difference is checked in parity by
+`diagram`, commit 3dab797). The project-new and auto-save differences are parity cases `project new does not
+create or overwrite a default project`, `project new -o failure leaves the default project alone` and `autosave
+leaves another project alone` (commit 5f7ac94). With an existing `diagram.mermaid.json`, `project new` exits 0
+and writes nothing with no `--project`, with `-o ""` or with `--dry-run --project`, leaving the file untouched,
+as Python does (parity case `project new with an existing default project`). Environment values are read raw as
+bytes and tested in `main_tests.blood` (commit 7885443). The pako difference is checked in parity by
 decompressing both sides and comparing the JSON state (commit 694829d).
 
 A renderer URL with userinfo is never dialed and its userinfo is not printed: Blood reports

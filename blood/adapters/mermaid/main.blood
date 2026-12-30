@@ -306,8 +306,6 @@ fn run(inv: kit.Invocation, js: bool, mut s: Session) -> str needs { std.sys.Fs,
                 s.save_project(.Some(output))?
                 let target = match s.path { .Some(p) => p.clone(), .None => "" }
                 result.set("path", kit.text(target))
-            } else if kit.exists(DEFAULT_PROJECT) && !kit.is_dir(DEFAULT_PROJECT) {
-                fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $DEFAULT_PROJECT" }
             }
             emit(result, "Created Mermaid project", js)
         },
