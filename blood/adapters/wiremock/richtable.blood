@@ -1,0 +1,496 @@
+/// rich.Table(title=..., show_header=True) as print_table prints it, for the subset the WireMock harness uses.
+/// From rich 15.0.0 (MIT; see LICENSE-rich).
+namespace wiremock
+
+struct TableCfg { width: u64, color_system: u8, no_color: bool }
+
+fn env_str(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+fn parse_digits(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c >= 48 && c <= 57 { n = n * 10 + (c - 48).to_u64() }
+    }
+    n
+}
+
+fn stdout_is_terminal() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match env_str("TTY_COMPATIBLE") {
+        .Some(v) => { if v == "0" { return false }; if v == "1" { return true } },
+        .None => (),
+    }
+    match env_str("FORCE_COLOR") {
+        .Some(v) => return !v.is_empty(),
+        .None => (),
+    }
+    std.sys.Stdio.is_tty(1)
+}
+
+fn term_is_dumb(is_terminal: bool) -> bool needs { std.sys.Env } {
+    if !is_terminal { return false }
+    let term = env_str("TERM") ?? ""
+    let low = py_lower(term.clone())
+    low == "dumb" || low == "unknown"
+}
+
+fn detect_color_system(is_terminal: bool, dumb: bool) -> u8 needs { std.sys.Env } {
+    if !is_terminal || dumb { return 0 }
+    let colorterm = env_str("COLORTERM") ?? ""
+    let ct = py_lower(trim_py(colorterm.clone()))
+    if ct == "truecolor" || ct == "24bit" { return 3 }
+    let term = env_str("TERM") ?? ""
+    let low = py_lower(trim_py(term.clone()))
+    let colors = if low.contains("-") {
+        let p = low.rsplit_once("-") catch { std.NotFound { .. } => std.text.Pair { before: "".clone(), after: low.clone() } }
+        p.after.clone()
+    } else { low.clone() }
+    if colors == "kitty" || colors == "256color" { return 2 }
+    1
+}
+
+fn fd_winsize(raw: i32) -> Option<(u16, u16)> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(raw)
+    let res: Option<std.sys.Winsize> = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(fd)
+    match res {
+        .Some(w) => .Some((w.cols, w.rows)),
+        .None => .None,
+    }
+}
+
+fn console_width(is_terminal: bool, dumb: bool) -> u64 needs { std.sys.Env, std.sys.Tty } {
+    let cols = env_str("COLUMNS")
+    let lines_env = env_str("LINES")
+    let init_w: Option<u64> = match cols { .Some(c) => if digits_only(c.clone()) { .Some(parse_digits(c)) } else { .None }, .None => .None }
+    let init_h: Option<u64> = match lines_env { .Some(l) => if digits_only(l.clone()) { .Some(parse_digits(l)) } else { .None }, .None => .None }
+    if init_w is .Some(_) && init_h is .Some(_) {
+        return init_w ?? 80
+    }
+    if dumb { return 80 }
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    if fd_winsize(0) is .Some(d) { width = .Some(d.0.to_u64()); height = .Some(d.1.to_u64()) }
+    else if fd_winsize(1) is .Some(d) { width = .Some(d.0.to_u64()); height = .Some(d.1.to_u64()) }
+    else if fd_winsize(2) is .Some(d) { width = .Some(d.0.to_u64()); height = .Some(d.1.to_u64()) }
+    let w = width ?? 80
+    let h = height ?? 25
+    let w2 = match cols { .Some(c) => if digits_only(c.clone()) { parse_digits(c) } else { w }, .None => w }
+    let h2 = match lines_env { .Some(l) => if digits_only(l.clone()) { parse_digits(l) } else { h }, .None => h }
+    let final_w = if w2 == 0 { 80 } else { w2 }
+    let final_h = if h2 == 0 { 25 } else { h2 }
+    // size(): the width from COLUMNS (self._width) wins on the final line
+    if init_w is .Some(iw) { return iw }
+    if final_w == 0 { 80 } else { final_w }
+}
+
+fn table_cfg() -> TableCfg needs { std.sys.Env, std.sys.Tty, std.sys.Stdio } {
+    let is_terminal = stdout_is_terminal()
+    let dumb = term_is_dumb(is_terminal)
+    let no_color = (env_str("NO_COLOR") ?? "") != ""
+    let cs = detect_color_system(is_terminal, dumb)
+    let width = console_width(is_terminal, dumb)
+    TableCfg { width, color_system: cs, no_color }
+}
+
+fn splitlines_py_width(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    let best: u64 = 0
+    let line = ""
+    for c in s.chars() {
+        let cp = c
+        let br = cp == 10 || cp == 13 || cp == 0x0b || cp == 0x0c || cp == 0x1c || cp == 0x1d || cp == 0x1e || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+        if br {
+            let w = cell_len(line.clone())
+            if w > best { best = w }
+            line = ""
+        } else { std.text.push_scalar(mut line, c) }
+    }
+    let w = cell_len(line.clone())
+    if w > best { best = w }
+    best
+}
+
+fn measure_raw_text(raw: str, max_width: u64) -> (u64, u64) fails { kit.Fail } {
+    // Measurement.get of Padding(raw, (0,1,0,1))
+    if max_width < 3 { return (max_width, max_width) }
+    let text = markup_text(raw, style_null())?
+    let plain = text.plain
+    let max_text = splitlines_py_width(plain.clone())
+    let words = ws_words(plain.clone())
+    let mut_min: u64 = 0
+    if words.len() == 0 { mut_min = max_text } else {
+        for w in words { let wl = cell_len(w.clone()); if wl > mut_min { mut_min = wl } }
+    }
+    let cmin = std.num.min(mut_min, max_width)
+    let cmax = std.num.min(max_text, max_width)
+    // Padding adds 2 and clamps to max_width
+    let pmin = std.num.min(cmin + 2, max_width)
+    let pmax = std.num.min(cmax + 2, max_width)
+    (pmin, pmax)
+}
+
+fn measure_col_max(raws: Vec<str>, max_width: u64) -> u64 fails { kit.Fail } {
+    if max_width < 1 { return 0 }
+    let max_seen: u64 = 0
+    for raw in raws {
+        let (_mn, mx) = measure_raw_text(raw.clone(), max_width)?
+        if mx > max_seen { max_seen = mx }
+    }
+    if max_seen > max_width { max_width } else { max_seen }
+}
+
+fn py_round_div(num: u64, den: u64) -> u64 {
+    if den == 0 { return 0 }
+    let q = num / den
+    let rem = num % den
+    if rem * 2 > den { return q + 1 }
+    if rem * 2 == den && q % 2 != 0 { return q + 1 }
+    q
+}
+
+fn ratio_reduce(total: u64, ratios_in: Vec<u64>, maximums: Vec<u64>, values: Vec<u64>) -> Vec<u64> {
+    let ratios = ratios_in.clone()
+    let i: u64 = 0
+    while i < ratios.len() {
+        if maximums[i] == 0 { ratios[i] = 0 }
+        i += 1
+    }
+    let total_ratio: u64 = 0
+    for r in ratios.clone() { total_ratio += r }
+    if total_ratio == 0 { return values.clone() }
+    let out: Vec<u64> = []
+    let total_remaining = total
+    let tr = total_ratio
+    let i: u64 = 0
+    while i < ratios.len() {
+        let ratio = ratios[i]; let maximum = maximums[i]; let value = values[i]
+        if ratio != 0 && tr > 0 {
+            let share = py_round_div(ratio * total_remaining, tr)
+            let distributed = std.num.min(maximum, share)
+            out.push(value - distributed)
+            total_remaining -= distributed
+            tr -= ratio
+        } else {
+            out.push(value)
+        }
+        i += 1
+    }
+    out
+}
+
+fn sum_vec(v: Vec<u64>) -> u64 {
+    let s: u64 = 0
+    for x in v { s += x }
+    s
+}
+
+fn collapse_widths(widths_in: Vec<u64>, wrapable: Vec<bool>, max_width: u64) -> Vec<u64> {
+    let widths = widths_in.clone()
+    let total_width = sum_vec(widths.clone())
+    if total_width <= max_width { return widths }
+    let excess = total_width - max_width
+    let total: u64 = total_width
+    let ex: u64 = excess
+    while total > 0 && ex > 0 {
+        let max_column: u64 = 0
+        let i: u64 = 0
+        while i < widths.len() {
+            if wrapable[i] && widths[i] > max_column { max_column = widths[i] }
+            i += 1
+        }
+        let second: u64 = 0
+        i = 0
+        while i < widths.len() {
+            if wrapable[i] && widths[i] != max_column && widths[i] > second { second = widths[i] }
+            i += 1
+        }
+        let diff = max_column - second
+        if diff == 0 { break }
+        let ratios: Vec<u64> = []
+        let max_reduce: Vec<u64> = []
+        let cap = std.num.min(ex, diff)
+        i = 0
+        while i < widths.len() {
+            if wrapable[i] && widths[i] == max_column { ratios.push(1) } else { ratios.push(0) }
+            max_reduce.push(cap)
+            i += 1
+        }
+        let any = false
+        for r in ratios.clone() { if r != 0 { any = true } }
+        if !any { break }
+        widths = ratio_reduce(ex, ratios, max_reduce, widths)
+        total = sum_vec(widths.clone())
+        if total <= max_width { break }
+        ex = total - max_width
+    }
+    widths
+}
+
+fn copy_seg(x: RSeg) -> RSeg { RSeg { text: x.text.clone(), style: x.style } }
+fn copy_line(x: Vec<RSeg>) -> Vec<RSeg> {
+    let out: Vec<RSeg> = []
+    for s in x { out.push(copy_seg(s)) }
+    out
+}
+fn copy_lines(x: Vec<Vec<RSeg>>) -> Vec<Vec<RSeg>> {
+    let out: Vec<Vec<RSeg>> = []
+    for l in x { out.push(copy_line(l)) }
+    out
+}
+
+fn adjust_segs(segs_in: Vec<RSeg>, width: u64, style: RStyle, pad: bool) -> Vec<RSeg> {
+    let total: u64 = 0
+    for seg in segs_in.clone() { total += cell_len(seg.text.clone()) }
+    let out: Vec<RSeg> = []
+    if total < width {
+        for seg in segs_in { out.push(copy_seg(seg)) }
+        if pad { out.push(RSeg { text: spaces(width - total), style: style }) }
+        return out
+    }
+    if total == width {
+        for seg in segs_in { out.push(copy_seg(seg)) }
+        return out
+    }
+    let line_len: u64 = 0
+    for seg in segs_in {
+        let slen = cell_len(seg.text.clone())
+        if line_len + slen < width {
+            out.push(copy_seg(seg))
+            line_len += slen
+        } else {
+            let remaining = width - line_len
+            let cut = set_cell_size(seg.text.clone(), remaining.to_i64())
+            out.push(RSeg { text: cut, style: seg.style })
+            break
+        }
+    }
+    out
+}
+
+fn align_cell_lines(lines_in: Vec<Vec<RSeg>>, vertical: str, width: u64, row_height: u64, max_height: u64, style: RStyle) -> Vec<Vec<RSeg>> {
+    let lines = lines_in.clone()
+    let h = row_height
+    if lines.len() > h {
+        let cut: Vec<Vec<RSeg>> = []
+        let n = std.num.min(lines.len(), h)
+        let i: u64 = 0
+        while i < n { cut.push(lines[i].clone()); i += 1 }
+        lines = cut
+    }
+    let extra = if h > lines.len() { h - lines.len() } else { 0 }
+    if vertical == "bottom" {
+        let out: Vec<Vec<RSeg>> = []
+        let k: u64 = 0
+        while k < extra {
+            let blank: Vec<RSeg> = []
+            blank.push(RSeg { text: spaces(width), style: style })
+            out.push(blank)
+            k += 1
+        }
+        for line in lines { out.push(copy_line(line)) }
+        lines = out
+    } else {
+        let k: u64 = 0
+        while k < extra {
+            let blank: Vec<RSeg> = []
+            blank.push(RSeg { text: spaces(width), style: style })
+            lines.push(blank)
+            k += 1
+        }
+    }
+    let shaped: Vec<Vec<RSeg>> = []
+    for line in lines { shaped.push(adjust_segs(line, width, style, true)) }
+    let k: u64 = 0
+    while shaped.len() < max_height {
+        let blank: Vec<RSeg> = []
+        blank.push(RSeg { text: spaces(width), style: style })
+        shaped.push(blank)
+        k += 1
+    }
+    shaped
+}
+
+fn apply_cell_style(segs_in: Vec<RSeg>, cell_style: RStyle) -> Vec<RSeg> {
+    if !style_nonempty(cell_style) { return segs_in.clone() }
+    let out: Vec<RSeg> = []
+    for seg in segs_in {
+        out.push(RSeg { text: seg.text.clone(), style: style_combine(cell_style, seg.style) })
+    }
+    out
+}
+
+fn render_cell_lines(raw: str, col_width: u64, cell_style: RStyle) -> Vec<Vec<RSeg>> fails { kit.Fail } {
+    let lines: Vec<Vec<RSeg>> = []
+    if col_width == 0 { return lines }
+    let inner = if col_width > 2 { col_width - 2 } else { 0 }
+    if inner < 1 { return lines }
+    let text = markup_text(raw, style_null())?
+    let wrapped = wrap_text(text, inner, "left", "ellipsis")
+    for line in move wrapped {
+        let segs = render_line_segments(line)
+        let adjusted = adjust_segs(segs, inner, style_null(), true)
+        let padded: Vec<RSeg> = []
+        padded.push(RSeg { text: " ".clone(), style: style_null() })
+        for seg in adjusted { padded.push(copy_seg(seg)) }
+        padded.push(RSeg { text: " ".clone(), style: style_null() })
+        let styled = apply_cell_style(padded, cell_style)
+        lines.push(adjust_segs(styled, col_width, cell_style, true))
+    }
+    lines
+}
+
+fn box_top(widths: Vec<u64>) -> str {
+    let s = "┏".clone()
+    for i in 0..widths.len() {
+        s.push(std.text.repeat("━", widths[i]))
+        if i + 1 < widths.len() { s.push("┳") }
+    }
+    s.push("┓")
+    s
+}
+
+fn box_head(widths: Vec<u64>) -> str {
+    let s = "┡".clone()
+    for i in 0..widths.len() {
+        s.push(std.text.repeat("━", widths[i]))
+        if i + 1 < widths.len() { s.push("╇") }
+    }
+    s.push("┩")
+    s
+}
+
+fn box_bottom(widths: Vec<u64>) -> str {
+    let s = "└".clone()
+    for i in 0..widths.len() {
+        s.push(std.text.repeat("─", widths[i]))
+        if i + 1 < widths.len() { s.push("┴") }
+    }
+    s.push("┘")
+    s
+}
+
+fn table_render(headers: Vec<str>, rows: Vec<Vec<str>>, title: str) -> str needs { std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
+    let cfg = table_cfg()
+    let ncols = headers.len()
+    if ncols == 0 { return "\n".clone() }
+    let extra: u64 = 2 + ncols - 1
+    let content_avail = if cfg.width > extra { cfg.width - extra } else { 0 }
+    // column cells: header first, then each row's cell
+    let columns: Vec<Vec<str>> = []
+    for c in 0..ncols {
+        let col: Vec<str> = []
+        col.push(headers[c].clone())
+        for r in 0..rows.len() { col.push(rows[r][c].clone()) }
+        columns.push(col)
+    }
+    let widths: Vec<u64> = []
+    for c in 0..ncols {
+        let m = measure_col_max(columns[c].clone(), content_avail)?
+        widths.push(if m == 0 { 1 } else { m })
+    }
+    let table_width0 = sum_vec(widths.clone())
+    if table_width0 > content_avail {
+        let wrapable: Vec<bool> = []
+        for _ in 0..ncols { wrapable.push(true) }
+        widths = collapse_widths(widths.clone(), wrapable, content_avail)
+        if sum_vec(widths.clone()) > content_avail {
+            let excess = sum_vec(widths.clone()) - content_avail
+            let ratios: Vec<u64> = []
+            let maxes: Vec<u64> = []
+            for w in widths.clone() { ratios.push(1); maxes.push(w) }
+            widths = ratio_reduce(excess, ratios, maxes, widths.clone())
+        }
+        let remeasured: Vec<u64> = []
+        for c in 0..ncols {
+            let m = measure_col_max(columns[c].clone(), widths[c])?
+            remeasured.push(m)
+        }
+        widths = remeasured
+    }
+    let table_width = sum_vec(widths.clone()) + extra
+    let out: Vec<Vec<RSeg>> = []
+    let nullst = style_null()
+    let bold = parse_style("bold".clone())
+    let italic = parse_style("italic".clone())
+    if !title.is_empty() {
+        let title_text = markup_text(title.clone(), italic)?
+        let title_lines = wrap_text(title_text, table_width, "center", "fold")
+        for line in move title_lines {
+            let segs = render_line_segments(line)
+            out.push(segs)
+        }
+    }
+    let top_line: Vec<RSeg> = []
+    top_line.push(RSeg { text: box_top(widths.clone()), style: nullst })
+    out.push(top_line)
+    // header row (row index 0), then data rows
+    let nrows = rows.len()
+    let total_rows = nrows + 1
+    let r: u64 = 0
+    while r < total_rows {
+        let is_header = r == 0
+        let cell_style = if is_header { bold } else { nullst }
+        let cells: Vec<Vec<Vec<RSeg>>> = []
+        let max_height: u64 = 1
+        let c: u64 = 0
+        while c < ncols {
+            let raw = if is_header { headers[c].clone() } else { rows[r - 1][c].clone() }
+            let lines = render_cell_lines(raw, widths[c], cell_style)?
+            if lines.len() > max_height { max_height = lines.len() }
+            cells.push(lines)
+            c += 1
+        }
+        let row_height: u64 = 0
+        for cell in cells.clone() {
+            let cl = if max_height > 1 || cell.len() > 0 { cell.len() } else { 0 }
+            if cl > row_height { row_height = cl }
+        }
+        let vertical = if is_header { "bottom".clone() } else { "top".clone() }
+        let shaped: Vec<Vec<Vec<RSeg>>> = []
+        for c in 0..ncols {
+            shaped.push(align_cell_lines(cells[c].clone(), vertical.clone(), widths[c], row_height, max_height, cell_style))
+        }
+        let border_ch = if is_header { "┃".clone() } else { "│".clone() }
+        let line_no: u64 = 0
+        while line_no < max_height {
+            let line: Vec<RSeg> = []
+            line.push(RSeg { text: border_ch.clone(), style: nullst })
+            for c in 0..ncols {
+                let segs = shaped[c][line_no].clone()
+                for seg in segs { line.push(copy_seg(seg)) }
+                if c + 1 < ncols { line.push(RSeg { text: border_ch.clone(), style: nullst }) }
+            }
+            line.push(RSeg { text: border_ch.clone(), style: nullst })
+            out.push(line)
+            line_no += 1
+        }
+        if is_header {
+            let head_line: Vec<RSeg> = []
+            head_line.push(RSeg { text: box_head(widths.clone()), style: nullst })
+            out.push(head_line)
+        }
+        r += 1
+    }
+    let bottom_line: Vec<RSeg> = []
+    bottom_line.push(RSeg { text: box_bottom(widths.clone()), style: nullst })
+    out.push(bottom_line)
+    // Console.print(crop=True) crops lines to console width
+    let text_out = ""
+    for line in move out {
+        let cropped = adjust_segs(line, cfg.width, nullst, false)
+        for seg in cropped {
+            if seg.text.is_empty() { continue }
+            text_out.push(style_render(seg.text.clone(), seg.style, cfg.color_system, cfg.no_color))
+        }
+        text_out.push("\n")
+    }
+    text_out
+}
