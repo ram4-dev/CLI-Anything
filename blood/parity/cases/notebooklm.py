@@ -274,12 +274,16 @@ CASES.append(("raw arguments reach the program", [
 ]))
 CASES.append(("raw root --notebook reaches the program and session file", [
     fake(),
-    ["--notebook", "nb-�", "source", "list"],
-    ["--json", "--notebook", "nb-�", "source", "list"],
-    ["--notebook", "ñ�🗺️", "source", "list"],
-    ["--notebook", "nb-�", "source", "list", "--notebook", "sub-�"],
-    ["--notebook", "sub-�", "chat", "ask", "Q"],
-    ["--notebook", "mio", "auth", "status"],
+    ["--notebook", "nb-\udce9", "source", "list"],
+    ["--json", "--notebook", "nb-\udce9", "source", "list"],
+    ["--notebook", "ñ\udce9🗺️", "source", "list"],
+    ["--notebook", "\udcff\udcfe", "source", "list"],
+    ["--notebook", "nb-\udced\udca0\udc80", "source", "list"],
+    ["--notebook", "nb-\udcc0\udc80", "source", "list"],
+    ["--notebook=ca\udce9", "source", "list"],
+    ["--notebook", "uno-\udce9", "--notebook", "dos-\udcff", "source", "list"],
+    ["--notebook", "nb-\udce9", "source", "list", "--notebook", "sub-\udce9"],
+    ["--notebook", "sub-\udce9", "chat", "ask", "Q"],
 ]))
 CASES.append(("session active notebook with raw-byte surrogates", [
     jfake(),
