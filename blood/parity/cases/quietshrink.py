@@ -1,6 +1,6 @@
 """quietshrink wraps the `quietshrink` bash CLI and ffprobe/ffmpeg; all three here are parity/fake_quietshrink.py,
 found only in temporary folders on PATH, so no installed program is run and no real home is used."""
-import atexit, json, os, pathlib, shutil, sys
+import atexit, json, os, pathlib, shutil, subprocess, sys
 from tmpdir import mkdtemp
 
 PARITY = pathlib.Path(__file__).resolve().parent.parent
@@ -65,15 +65,86 @@ BAD_INTERP = broken("bad-interp", f"#!{NOEXEC}\nexit 0\n")
 
 # The artisanal wrapper that runs the Python CLI when parity.py gave it PYTHONPATH (its boot folder), else Blood.
 BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-quietshrink"
-RUN = BIN / "run-qs"
-RUN.write_text(f"""#!/bin/sh
+
+# Lock tests must not use the real /tmp lock folder of the machine running them. A test binary is built from a
+# copy of the adapter with its internal LOCK_ROOT constant changed to a folder under BIN; production code has no
+# environment variable or option for the lock root. The normal root is shared by cases that only use unique video
+# paths; the signal case inspects lock files and the security case changes the lock folder, so each has its own.
+LOCK_SRC = pathlib.Path(__file__).resolve().parents[2]
+COMPILER_ENV = {k: os.environ[k] for k in ("BLOOD", "BLOOD_TOOLCHAIN", "BLOOD_PKG_CACHE", "BLOOD_CC", "BLOOD_STD_STORE", "PATH") if os.environ.get(k)}
+LOCK_ROOTS = {"normal": BIN / "lock-root-normal", "signal": BIN / "lock-root-signal", "secure": BIN / "lock-root-security"}
+LOCK_BINS = {k: BIN / f"bin-{k}" / "cli-anything-quietshrink" for k in LOCK_ROOTS}
+for d in [*LOCK_ROOTS.values(), *(b.parent for b in LOCK_BINS.values())]:
+    d.mkdir(mode=0o700)
+BUILD_LOCK = BIN / "build_lock_test.py"
+BUILD_LOCK.write_text(r"""import fcntl, json, os, pathlib, shutil, subprocess, sys
+HERE = pathlib.Path(__file__).resolve().parent
+SRC = pathlib.Path(__SRC__)
+BASE_ENV = __CENV__
+ROOTS = {"normal": HERE / "lock-root-normal", "signal": HERE / "lock-root-signal", "secure": HERE / "lock-root-security"}
+OUTS = {k: HERE / f"bin-{k}" / "cli-anything-quietshrink" for k in ROOTS}
+def main():
+    with open(HERE / "build.lock", "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if all(p.is_file() and os.access(p, os.X_OK) for p in OUTS.values()):
+            return 0
+        blood = BASE_ENV.get("BLOOD") or os.environ.get("BLOOD")
+        if not blood:
+            sys.stderr.write("BLOOD is not set; cannot build the lock test binary\n")
+            return 1
+        ws = HERE / "build-ws"; db = HERE / "build-db"; home = HERE / "build-home"
+        for p in (ws, db, home):
+            shutil.rmtree(p, ignore_errors=True)
+        home.mkdir()
+        for name in ("kit", "net", "mcp", "store", "tools", "adapters"):
+            shutil.copytree(SRC / name, ws / name)
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copy2(SRC / name, ws / name)
+        main_path = ws / "adapters" / "quietshrink" / "main.blood"
+        text = main_path.read_text()
+        line = 'const LOCK_ROOT: str = "/tmp"'
+        if text.count(line) != 1:
+            sys.stderr.write("LOCK_ROOT line not found once in main.blood\n")
+            return 1
+        env = dict(os.environ)
+        env.update(BASE_ENV)
+        env["HOME"] = str(home)
+        env["TMPDIR"] = str(HERE)
+        env.pop("PYTHONPATH", None); env.pop("PYTHONHOME", None)
+        try:
+            for key in ("normal", "signal", "secure"):
+                ROOTS[key].mkdir(exist_ok=True)
+                os.chmod(ROOTS[key], 0o700)
+                patched = text.replace(line, "const LOCK_ROOT: str = " + json.dumps(str(ROOTS[key])))
+                main_path.write_text(patched)
+                r = subprocess.run([blood, "--db", str(db), "build", "quietshrink.main", "-o", str(OUTS[key])], cwd=ws, env=env, capture_output=True, text=True)
+                if r.returncode != 0:
+                    sys.stderr.write(r.stdout + r.stderr)
+                    return 1
+        finally:
+            for p in (ws, db, home):
+                shutil.rmtree(p, ignore_errors=True)
+        return 0
+sys.exit(main())
+""".replace("__SRC__", repr(str(LOCK_SRC))).replace("__CENV__", repr(COMPILER_ENV)))
+
+def lock_wrapper(path, key):
+    path.write_text(f"""#!/bin/sh
 if [ -n "$PYTHONPATH" ]; then
   exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-quietshrink'; from cli_anything.quietshrink.quietshrink_cli import cli; sys.exit(cli())" "$@"
 else
-  exec "{BLOOD}" "$@"
+  exec "{LOCK_BINS[key]}" "$@"
 fi
 """)
-RUN.chmod(0o755)
+    path.chmod(0o755)
+
+RUN = BIN / "run-qs"
+RUN_SIGNAL = BIN / "run-qs-signal"
+RUN_SECURE = BIN / "run-qs-secure"
+lock_wrapper(RUN, "normal")
+lock_wrapper(RUN_SIGNAL, "signal")
+lock_wrapper(RUN_SECURE, "secure")
+subprocess.run([sys.executable, str(BUILD_LOCK)], check=True)
 
 CTRL_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
@@ -664,8 +735,9 @@ def run_matrix():
             out[tag] = {"rc": rc, "timed_out": timed_out, "elapsed": elapsed, "dead": dead, "stdout": so.decode("utf8", "replace"), "stderr": se.decode("utf8", "replace"), "backup": btxt, "retry": retry}
     return out
 
+LOCKDIR = __LOCKDIR__
 def lock_files():
-    lockdir = pathlib.Path(os.environ["HOME"]) / ".cli-anything-quietshrink-locks"
+    lockdir = pathlib.Path(LOCKDIR)
     if not lockdir.is_dir():
         return []
     return sorted(p.name for p in lockdir.iterdir() if p.name.endswith(".lock"))
@@ -718,7 +790,8 @@ SLOW = folder("slow")
 FAST = folder("fast")
 (FAST / "quietshrink").write_text(FAST_FAKE)
 (FAST / "quietshrink").chmod(0o755)
-SIGNAL_LOCK = SIGNAL_LOCK_SRC.replace("__RUN__", repr(str(RUN))).replace("__SLOW__", repr(str(SLOW))).replace("__FAST__", repr(str(FAST)))
+SIGNAL_LOCKDIR = LOCK_ROOTS["signal"] / f".cli-anything-quietshrink-locks-{os.geteuid()}"
+SIGNAL_LOCK = SIGNAL_LOCK_SRC.replace("__RUN__", repr(str(RUN_SIGNAL))).replace("__SLOW__", repr(str(SLOW))).replace("__FAST__", repr(str(FAST))).replace("__LOCKDIR__", repr(str(SIGNAL_LOCKDIR)))
 CASES.append(("child group signals and lock lifetime", [
     ("write", "signal_lock.py", SIGNAL_LOCK),
     ("sh", f'"{sys.executable}" signal_lock.py'),
@@ -728,9 +801,10 @@ LOCK_DIR_SRC = r"""import json, os, pathlib, shutil, signal, stat, subprocess, s
 RUN = __RUN__
 FAST = __FAST__
 SLOW = __SLOW__
+ROOT = pathlib.Path(__ROOT__)
 work = pathlib.Path.cwd()
-home = pathlib.Path(os.environ["HOME"])
-lockdir = home / ".cli-anything-quietshrink-locks"
+lockdir = ROOT / f".cli-anything-quietshrink-locks-{os.geteuid()}"
+outside = work / "outside"
 
 def env_for(pathdir=FAST, tag="x", secs="0.8"):
     env = dict(os.environ)
@@ -740,7 +814,9 @@ def env_for(pathdir=FAST, tag="x", secs="0.8"):
     env["SLOW_SECS"] = secs
     return env
 
-def reset_lockdir():
+def reset_root():
+    try: os.chmod(ROOT, 0o700)
+    except OSError: pass
     if lockdir.is_symlink() or lockdir.is_file():
         lockdir.unlink()
     elif lockdir.exists():
@@ -752,10 +828,14 @@ def reset_lockdir():
             elif p.is_dir():
                 shutil.rmtree(p)
         lockdir.rmdir()
+    if outside.exists() and not outside.is_symlink():
+        shutil.rmtree(outside)
+    elif outside.is_symlink():
+        outside.unlink()
 
 def run_case(tag, setup, do_reset=True):
     if do_reset:
-        reset_lockdir()
+        reset_root()
     setup()
     inp = work / f"{tag}.mov"
     outp = work / f"{tag}_out.mov"
@@ -767,7 +847,12 @@ def run_case(tag, setup, do_reset=True):
     except subprocess.TimeoutExpired:
         rc, out, err, timed = None, "", "TIMEOUT", True
     elapsed = round(time.time() - t0, 2)
-    return {"rc": rc, "out": out, "err": err, "timed": timed, "elapsed": elapsed, "out_exists": outp.exists()}
+    res = {"rc": rc, "out": out, "err": err, "timed": timed, "elapsed": elapsed, "out_exists": outp.exists()}
+    if tag == "symlink":
+        res["target_entries"] = sorted(x.name for x in outside.iterdir()) if outside.exists() else None
+    if tag == "filepath":
+        res["file_content"] = lockdir.read_text() if lockdir.is_file() else None
+    return res
 
 def nothing():
     pass
@@ -779,10 +864,15 @@ def wrong_mode(mode):
     return f
 
 def symlink_dir():
-    target = home / "elsewhere"
-    target.mkdir()
-    os.chmod(target, 0o700)
-    os.symlink(str(target), str(lockdir))
+    outside.mkdir()
+    os.chmod(outside, 0o700)
+    os.symlink(str(outside), str(lockdir))
+
+def file_dir():
+    lockdir.write_text("keep\n")
+
+def root_readonly():
+    os.chmod(ROOT, 0o555)
 
 def held_mutex():
     import fcntl
@@ -813,7 +903,7 @@ def read_pid(name, deadline=5):
     return None
 
 def bad_lock_file():
-    reset_lockdir()
+    reset_root()
     inp = work / "badlock.mov"
     inp.write_text("x\n")
     out1 = work / "badlock_out1.mov"
@@ -845,43 +935,27 @@ def bad_lock_file():
     except Exception: proc.kill()
     return {"rc": rc, "out": out, "err": err, "found": len(found), "out2_exists": out2.exists()}
 
-reset_lockdir()
-res = {}
+reset_root()
+res = {"root": str(ROOT), "euid": os.geteuid()}
 res["normal"] = run_case("normal", nothing)
 res["normal"]["dir_exists"] = lockdir.is_dir() and not lockdir.is_symlink()
 res["normal"]["dir_mode"] = stat.S_IMODE(lockdir.lstat().st_mode) if lockdir.exists() else None
 res["normal"]["dir_uid"] = lockdir.lstat().st_uid if lockdir.exists() else None
-res["normal"]["euid"] = os.geteuid()
 res["normal"]["entries"] = sorted(p.name for p in lockdir.iterdir()) if lockdir.exists() else None
 res["mode755"] = run_case("mode755", wrong_mode(0o755))
 res["mode555"] = run_case("mode555", wrong_mode(0o555))
 res["symlink"] = run_case("symlink", symlink_dir)
-reset_lockdir()
+res["filepath"] = run_case("filepath", file_dir)
+res["create_denied"] = run_case("create_denied", root_readonly)
+reset_root()
 holder = held_mutex()
 res["mutex_busy"] = run_case("mutexbusy", nothing, False)
 os.close(holder)
 res["bad_lock"] = bad_lock_file()
-reset_lockdir()
-try: (home / "elsewhere").rmdir()
-except OSError: pass
-def fallback_home():
-    reset_lockdir()
-    inp = work / "fb.mov"
-    inp.write_text("x\n")
-    outp = work / "fb_out.mov"
-    env = env_for()
-    env.pop("HOME", None)
-    p = subprocess.run([RUN, "compress", inp.name, outp.name], cwd=work, env=env, capture_output=True, text=True, timeout=4)
-    tmp = pathlib.Path(os.environ["TMPDIR"])
-    dirs = []
-    for d in sorted(tmp.iterdir()):
-        if d.name.startswith(".cli-anything-quietshrink-locks-"):
-            dirs.append({"name": d.name, "mode": stat.S_IMODE(d.lstat().st_mode), "uid": d.lstat().st_uid, "is_link": d.is_symlink(), "files": sorted(x.name for x in d.iterdir()) if d.is_dir() else None})
-    return {"rc": p.returncode, "out": p.stdout, "err": p.stderr, "out_exists": outp.exists(), "dirs": dirs, "euid": os.geteuid()}
-res["fallback"] = fallback_home()
+reset_root()
 pathlib.Path("result.txt").write_text(json.dumps(res, sort_keys=True))
 """
-LOCK_DIR = LOCK_DIR_SRC.replace("__RUN__", repr(str(RUN))).replace("__FAST__", repr(str(FAST))).replace("__SLOW__", repr(str(SLOW)))
+LOCK_DIR = LOCK_DIR_SRC.replace("__RUN__", repr(str(RUN_SECURE))).replace("__FAST__", repr(str(FAST))).replace("__SLOW__", repr(str(SLOW))).replace("__ROOT__", repr(str(LOCK_ROOTS["secure"])))
 CASES.append(("compress lock folder security", [
     ("write", "lock_dir.py", LOCK_DIR),
     ("sh", f'"{sys.executable}" lock_dir.py'),
@@ -1152,11 +1226,245 @@ CASES.append(("compress works without HOME or a writable HOME", [
     ("env", {"HOME": "rohome"}),
     ["compress", "in.mov", "ro_out.mov", "--json"],
 ]))
-CASES.append(("compress reports when no lock folder can be used", [
-    ("write", "in.mov", "x\n"),
-    ("sh", f'"{sys.executable}" -c "import os; os.mkdir(\'rotmp\'); os.chmod(\'rotmp\', 0o555)"'),
-    ("env", {"HOME": "", "TMPDIR": "rotmp"}),
-    ["compress", "in.mov", "out.mov"],
+ENV_OK_SRC = r"""import json, os, pathlib, subprocess
+RUN = __RUN__
+work = pathlib.Path.cwd()
+(work / "in.mov").write_text("x\n")
+(work / "rohome").mkdir(); os.chmod(work / "rohome", 0o555)
+(work / "rotmp").mkdir(); os.chmod(work / "rotmp", 0o555)
+
+def run(tag, changes):
+    env = dict(os.environ)
+    for k, v in changes.items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    p = subprocess.run([RUN, "compress", "in.mov", f"out-{tag}.mov", "--json"], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+    return {"rc": p.returncode, "out": p.stdout, "err": p.stderr}
+
+res = {}
+res["absent"] = run("absent", {"HOME": None, "TMPDIR": None})
+res["relative"] = run("relative", {"HOME": "relhome", "TMPDIR": "reltmp"})
+res["missing"] = run("missing", {"HOME": str(work / "no-home"), "TMPDIR": str(work / "no-tmp")})
+res["readonly"] = run("readonly", {"HOME": str(work / "rohome"), "TMPDIR": str(work / "rotmp")})
+for d in (work / "rohome", work / "rotmp"):
+    os.chmod(d, 0o755)
+pathlib.Path("result.txt").write_text(json.dumps(res, sort_keys=True))
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("compress works with unusable HOME and TMPDIR", [
+    ("write", "env_ok.py", ENV_OK_SRC),
+    ("sh", f'"{sys.executable}" env_ok.py'),
+]))
+
+LOCK_ENV_SRC = r"""import json, os, pathlib, subprocess, sys, time
+RUN = __RUN__
+work = pathlib.Path.cwd()
+slow = work / "slow"
+(slow / "quietshrink").chmod(0o755)
+
+
+def base_env(marker, home=None, unset_home=False, tmpdir=None):
+    env = dict(os.environ)
+    env["PATH"] = str(slow.resolve()) + ":" + env.get("PATH", "")
+    env["WRITER_MARKER"] = str(marker)
+    env["WRITER_SLEEP"] = "0.5"
+    if unset_home:
+        env.pop("HOME", None)
+    elif home is not None:
+        env["HOME"] = str(home)
+    if tmpdir is not None:
+        env["TMPDIR"] = str(tmpdir)
+    return env
+
+
+def pair(tag, inp, out, cwd1, cwd2, env1, env2):
+    marker = work / f"started-{tag}"
+    env1["WRITER_MARKER"] = str(marker)
+    env2["WRITER_MARKER"] = str(marker)
+    args1 = [RUN, "compress", str(inp), str(out)]
+    p1 = subprocess.Popen(args1, cwd=cwd1, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + 10
+    while not marker.exists() and time.time() < deadline:
+        time.sleep(0.02)
+    try:
+        p2 = subprocess.run([RUN, "compress", str(inp), str(out)], cwd=cwd2, env=env2, capture_output=True, text=True, timeout=20)
+        second = {"rc": p2.returncode, "out": p2.stdout, "err": p2.stderr}
+    except subprocess.TimeoutExpired:
+        second = {"rc": None, "out": "", "err": "TIMEOUT"}
+    o1, e1 = p1.communicate(timeout=20)
+    try: marker.unlink()
+    except OSError: pass
+    inp_abs = pathlib.Path(inp) if pathlib.Path(inp).is_absolute() else pathlib.Path(cwd1) / inp
+    out_abs = pathlib.Path(out) if pathlib.Path(out).is_absolute() else pathlib.Path(cwd1) / out
+    return {"first": {"rc": p1.returncode, "out": o1, "err": e1}, "second": second,
+            "input_after": inp_abs.read_text() if inp_abs.exists() else None,
+            "out_after": out_abs.read_text() if out_abs.exists() else None}
+
+
+res = {}
+for tag in ("home_vs_none", "none_vs_home", "two_homes", "two_tmpdirs"):
+    d = work / tag
+    d.mkdir()
+    inp = d / "v.mov"; inp.write_text("ORIGINAL\n")
+    out = d / "out.mov"
+    home_a = d / "home-a"; home_a.mkdir()
+    home_b = d / "home-b"; home_b.mkdir()
+    tmp_a = d / "tmp-a"; tmp_a.mkdir()
+    tmp_b = d / "tmp-b"; tmp_b.mkdir()
+    if tag == "home_vs_none":
+        e1 = base_env(None, home=home_a); e2 = base_env(None, unset_home=True)
+    elif tag == "none_vs_home":
+        e1 = base_env(None, unset_home=True); e2 = base_env(None, home=home_a)
+    elif tag == "two_homes":
+        e1 = base_env(None, home=home_a); e2 = base_env(None, home=home_b)
+    else:
+        e1 = base_env(None, home=home_a, tmpdir=tmp_a); e2 = base_env(None, home=home_a, tmpdir=tmp_b)
+    res[tag] = pair(tag, "v.mov", "out.mov", d, d, e1, e2)
+
+shared = work / "shared"; shared.mkdir()
+one = work / "cwda"; one.mkdir()
+two = work / "cwdb"; two.mkdir()
+inp = shared / "v.mov"; inp.write_text("ORIGINAL\n")
+out = shared / "out.mov"
+e1 = base_env(None, home=shared); e2 = base_env(None, home=shared)
+res["two_cwds"] = pair("two_cwds", inp, out, one, two, e1, e2)
+pathlib.Path("result.txt").write_text(json.dumps(res, sort_keys=True))
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("two compress runs ignore HOME, TMPDIR and working folder", [
+    ("write", "slow/quietshrink", WRITER_SRC),
+    ("write", "lock_env.py", LOCK_ENV_SRC),
+    ("sh", f'"{sys.executable}" lock_env.py'),
+]))
+
+RETRY_FAKE_SRC = "#!" + sys.executable + "\n" + r"""import os, pathlib, signal, subprocess, sys, time
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, signal.SIG_IGN)
+args = sys.argv[1:]
+replace = False; pos = []; i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--quality", "-q", "--gop", "-g", "--audio", "-a"):
+        i += 2; continue
+    if a == "--replace":
+        replace = True; i += 1; continue
+    if a in ("--json", "--verbose"):
+        i += 1; continue
+    pos.append(a); i += 1
+inp = pos[0]; given = pos[1] if len(pos) > 1 else None
+if replace:
+    out = (inp[:-4] if inp.endswith(".mov") else inp) + ".quietshrink.mov"
+else:
+    if given is not None: out = given
+    elif inp.endswith(".mov"): out = inp[:-4] + "_compressed.mov"
+    else: out = inp + "_compressed." + inp + ".mov"
+if not (out.endswith(".mov") or out.endswith(".mp4")): out += ".mov"
+pathlib.Path(os.environ["SLOW_PARENT"]).write_text(str(os.getpid()))
+child_src = '''import os, pathlib, signal, sys, time
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, signal.SIG_IGN)
+out = sys.argv[1]; marker = sys.argv[2]; gate = sys.argv[3]
+f = open(out, "wb", buffering=0)
+f.write(b"PARTIAL\\n")
+pathlib.Path(marker).write_text(str(os.getpid()))
+end = time.time() + 10
+while not pathlib.Path(gate).exists() and time.time() < end:
+    time.sleep(0.05)
+f.write(b"NEW\\n")
+f.close()
+'''
+child = subprocess.Popen([sys.executable, "-c", child_src, out, os.environ["SLOW_CHILD"], os.environ["SLOW_GATE"]], close_fds=False)
+child.wait()
+if replace:
+    backup = inp + ".quietshrink_backup"
+    pathlib.Path(inp).rename(backup)
+    pathlib.Path(out).rename(inp)
+    pathlib.Path(backup).unlink()
+print('{"ok": 1}')
+"""
+CTRL_RETRY_SRC = r"""import json, os, pathlib, signal, subprocess, sys, time
+RUN = __RUN__
+work = pathlib.Path.cwd()
+(work / "slow" / "quietshrink").chmod(0o755)
+inp = work / "v.mov"
+inp.write_text("ORIGINAL\n")
+gate = work / "gate"
+env = dict(os.environ)
+env["PATH"] = str((work / "slow").resolve()) + ":" + env.get("PATH", "")
+env["SLOW_PARENT"] = str(work / "parent.pid")
+env["SLOW_CHILD"] = str(work / "child.pid")
+env["SLOW_GATE"] = str(gate)
+
+def default_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+def alive(pid):
+    if pid is None: return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def read_pid(path, deadline=5):
+    end = time.time() + deadline
+    while time.time() < end:
+        if path.exists() and path.read_text().strip():
+            return int(path.read_text().strip())
+        time.sleep(0.02)
+    return None
+
+proc = subprocess.Popen([RUN, "compress", "--replace", "v.mov"], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=default_signals)
+ppid = read_pid(work / "parent.pid")
+cpid = read_pid(work / "child.pid")
+time.sleep(0.2)
+proc.send_signal(signal.SIGINT)
+try:
+    so, se = proc.communicate(timeout=5)
+    aborted = {"rc": proc.returncode, "out": so.decode("utf8", "replace"), "err": se.decode("utf8", "replace")}
+except subprocess.TimeoutExpired:
+    try: os.killpg(proc.pid, signal.SIGKILL)
+    except OSError: pass
+    so, se = proc.communicate()
+    aborted = {"rc": None, "out": so.decode("utf8", "replace"), "err": "TIMEOUT"}
+child_alive = alive(cpid)
+retry_env = dict(env)
+retry_env.pop("HOME", None)
+rproc = subprocess.Popen([RUN, "compress", "--replace", "--overwrite", "v.mov"], cwd=work, env=retry_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True)
+try:
+    ro, re_ = rproc.communicate(timeout=3)
+    retry = {"rc": rproc.returncode, "out": ro.decode("utf8", "replace"), "err": re_.decode("utf8", "replace")}
+except subprocess.TimeoutExpired:
+    try: os.killpg(rproc.pid, signal.SIGKILL)
+    except OSError: pass
+    rproc.kill(); rproc.communicate()
+    retry = {"rc": None, "out": "", "err": "TIMEOUT"}
+original_during = inp.read_text() if inp.exists() else None
+gate.write_text("go")
+deadline = time.time() + 5
+while time.time() < deadline and (alive(ppid) or alive(cpid)):
+    time.sleep(0.02)
+for pid in (ppid, cpid):
+    if alive(pid):
+        try: os.kill(pid, signal.SIGKILL)
+        except OSError: pass
+dead = not alive(ppid) and not alive(cpid)
+original_after = inp.read_text() if inp.exists() else None
+temp = work / "v.quietshrink.mov"
+temp_after = temp.read_text() if temp.exists() else None
+for name in ("parent.pid", "child.pid", "gate"):
+    try: (work / name).unlink()
+    except OSError: pass
+pathlib.Path("result.txt").write_text(json.dumps({"aborted": aborted, "retry": retry, "child_alive": child_alive, "dead_after_gate": dead, "original_during": original_during, "original_after": original_after, "temp_after": temp_after}, sort_keys=True))
+""".replace("__RUN__", repr(str(RUN)))
+CASES.append(("ctrl-c retry without HOME is refused", [
+    ("write", "slow/quietshrink", RETRY_FAKE_SRC),
+    ("write", "ctrl_retry.py", CTRL_RETRY_SRC),
+    ("sh", f'"{sys.executable}" ctrl_retry.py'),
 ]))
 CASES.append(("compress refuses an output that resolves to the backup", [
     ("write", "in.mov", "orig\n"),
@@ -1458,7 +1766,7 @@ def signal_lock_ok(python, blood):
     except ValueError:
         return False
     matrix = br.get("matrix") or {}
-    if sorted(matrix) != sorted(["int-pid", "int-group", "term-pid", "term-group", "hup-pid", "hup-group"]):
+    if sorted(matrix) != keys:
         return False
     for name, rc, err, backup in (("int", 1, "\nAborted!\n", "ORIGINAL\n"), ("term", -15, "", None), ("hup", -1, "", None)):
         for target in ("pid", "group"):
@@ -1492,35 +1800,35 @@ def lock_dir_ok(python, blood):
         br = json.loads(bf.get("<WORK>/result.txt") or "{}")
     except ValueError:
         return False
+    lockdir = str(LOCK_ROOTS["secure"] / f".cli-anything-quietshrink-locks-{os.geteuid()}")
     n = br.get("normal") or {}
-    if n.get("rc") != 0 or not n.get("dir_exists") or n.get("dir_mode") != 0o700 or n.get("dir_uid") != n.get("euid") or n.get("entries") != []:
+    if n.get("rc") != 0 or n.get("out") != "ok: 1\n" or n.get("err") != "" or n.get("timed") or n.get("out_exists"):
         return False
-    folder_msg = "Error: Lock folder cannot be used: <BOX>/home/.cli-anything-quietshrink-locks. It must be a folder you own with mode 0700, not a link.\n"
-    for tag in ("mode755", "mode555", "symlink"):
+    if not n.get("dir_exists") or n.get("dir_mode") != 0o700 or n.get("dir_uid") != br.get("euid") or n.get("entries") != []:
+        return False
+    folder_msg = f"Error: Lock folder cannot be used: {lockdir}. It must be a folder you own with mode 0700, not a link; remove it or fix its ownership and mode.\n"
+    for tag in ("mode755", "mode555", "symlink", "filepath"):
         r = br.get(tag) or {}
         if r.get("rc") != 1 or r.get("err") != folder_msg or r.get("out") != "" or r.get("out_exists") or r.get("timed"):
             return False
+        if tag == "symlink" and r.get("target_entries") != []:
+            return False
+        if tag == "filepath" and r.get("file_content") != "keep\n":
+            return False
+    denied = br.get("create_denied") or {}
+    denied_msg = f"Error: Cannot keep compress locks in {lockdir}: cannot create the lock folder (Permission denied). It must be a folder you own with mode 0700, not a link; create it as your user with mode 0700 or remove the entry.\n"
+    if denied.get("rc") != 1 or denied.get("err") != denied_msg or denied.get("out") != "" or denied.get("out_exists") or denied.get("timed"):
+        return False
     m = br.get("mutex_busy") or {}
-    if m.get("rc") != 1 or m.get("timed") or m.get("elapsed", 9) > 2 or m.get("err") != "Error: Lock folder is busy: <BOX>/home/.cli-anything-quietshrink-locks. Try again.\n" or m.get("out_exists"):
+    if m.get("rc") != 1 or m.get("timed") or m.get("elapsed", 9) > 2 or m.get("err") != f"Error: Lock folder is busy: {lockdir}. Try again.\n" or m.get("out_exists"):
         return False
     b = br.get("bad_lock") or {}
     err = b.get("err", "")
-    prefix = "Error: Lock file cannot be used: <BOX>/home/.cli-anything-quietshrink-locks/"
+    prefix = f"Error: Lock file cannot be used: {lockdir}/"
     suffix = ".lock. It must be a regular file you own with mode 0600, not a link.\n"
     if b.get("found") != 3 or b.get("rc") != 1 or b.get("out") != "" or b.get("out2_exists"):
         return False
     if not (err.startswith(prefix) and err.endswith(suffix)) or len(err) != len(prefix) + 64 + len(suffix):
-        return False
-    fb = br.get("fallback") or {}
-    dirs = fb.get("dirs") or []
-    if fb.get("rc") != 0 or fb.get("out") != "ok: 1\n" or fb.get("err") != "" or fb.get("out_exists"):
-        return False
-    if len(dirs) != 1:
-        return False
-    d = dirs[0]
-    if d.get("mode") != 0o700 or d.get("uid") != fb.get("euid") or d.get("is_link") or d.get("files") != []:
-        return False
-    if not d.get("name", "").startswith(".cli-anything-quietshrink-locks-"):
         return False
     return True
 
@@ -1533,6 +1841,58 @@ def symlink_key_ok(python, blood):
     s = br.get("second") or {}
     err = s.get("err", "")
     return s.get("rc") == 1 and s.get("out") == "" and err == "Error: Another compress is running on the output file: <WORK>/sub/o.mov. Wait for it to finish and try again.\n"
+
+def lock_env_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf.get("<WORK>/result.txt") or "{}")
+        br = json.loads(bf.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return False
+    tags = ["home_vs_none", "none_vs_home", "two_homes", "two_tmpdirs", "two_cwds"]
+    paths = {t: f"<WORK>/{t}/v.mov" for t in tags[:4]}
+    paths["two_cwds"] = "<WORK>/shared/v.mov"
+    for tag in tags:
+        p = pr.get(tag) or {}
+        if p.get("first") != {"rc": 0, "out": "ok: 1\n", "err": ""}:
+            return False
+        if p.get("second") != {"rc": 0, "out": "ok: 1\n", "err": ""}:
+            return False
+        if p.get("input_after") != "ORIGINAL\n" or p.get("out_after") != "compressed:ORIGINAL\n":
+            return False
+        b = br.get(tag) or {}
+        if b.get("first") != {"rc": 0, "out": "ok: 1\n", "err": ""}:
+            return False
+        want = {"rc": 1, "out": "", "err": f"Error: Another compress is running on the input file: {paths[tag]}. Wait for it to finish and try again.\n"}
+        if b.get("second") != want:
+            return False
+        if b.get("input_after") != "ORIGINAL\n" or b.get("out_after") != "compressed:ORIGINAL\n":
+            return False
+    return True
+
+def ctrl_retry_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf.get("<WORK>/result.txt") or "{}")
+        br = json.loads(bf.get("<WORK>/result.txt") or "{}")
+    except ValueError:
+        return False
+    if (pr.get("aborted") or {}) != {"rc": 1, "out": "", "err": "\nAborted!\n"}:
+        return False
+    prt = pr.get("retry") or {}
+    if prt.get("rc") != 2 or prt.get("out") != "" or "No such option: --overwrite" not in prt.get("err", ""):
+        return False
+    if not pr.get("child_alive") or not pr.get("dead_after_gate") or pr.get("original_during") != "ORIGINAL\n" or pr.get("original_after") != "ORIGINAL\n" or pr.get("temp_after") != "PARTIAL\nNEW\n":
+        return False
+    if (br.get("aborted") or {}) != {"rc": 1, "out": "", "err": "\nAborted!\n"}:
+        return False
+    brt = br.get("retry") or {}
+    want = {"rc": 1, "out": "", "err": "Error: Another compress is running on the input file: <WORK>/v.mov. Wait for it to finish and try again.\n"}
+    if brt != want:
+        return False
+    if not br.get("child_alive") or not br.get("dead_after_gate") or br.get("original_during") != "ORIGINAL\n" or br.get("original_after") != "ORIGINAL\n" or br.get("temp_after") != "PARTIAL\nNEW\n":
+        return False
+    return True
 
 def leading_dash_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -1550,14 +1910,6 @@ def leading_dash_output_ok(python, blood):
     py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
     return py[0] == fake_plain(QS_ARGS + ["-screen"]) and bb[0] == existing_output("_compressed./-screen.mov") \
         and bf.get("<WORK>/-screen") == "orig\n" and bf.get("<WORK>/_compressed./-screen.mov") == "PRECIOUS\n"
-
-def locking_impossible(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != 1 or len(bl) != 1 or pf != bf or pl[0][0] != bl[0][0]:
-        return False
-    py = [p[1:] for p in pl]; bb = [b[1:] for b in bl]
-    used = (1, "", f"Error: Cannot keep compress locks: HOME is not set; in rotmp/.cli-anything-quietshrink-locks-{os.geteuid()}: cannot create the lock folder (Permission denied).\n")
-    return py[0] == fake_plain(QS_ARGS + ["in.mov", "out.mov"]) and bb[0] == used
 
 def backup_output_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -1606,12 +1958,13 @@ ACCEPTED = {
     "two compress runs: tilde is a folder, not home": ("Blood does not expand ~ when keying locks", two_runs_tilde),
     "compress refuses a broken link as output": ("Blood refuses a broken link at the output path", refuses_broken_link),
     "compress refuses an output that resolves to the backup": ("Blood refuses an output that resolves to <input>.quietshrink_backup", backup_output_ok),
-    "compress reports when no lock folder can be used": ("Blood reports why neither HOME nor TMPDIR can hold the lock folder", locking_impossible),
     "compress passes leading-dash paths as paths": ("Blood passes a leading-dash input or output to the script as ./-path, not as an option", leading_dash_ok),
     "compress leading-dash default output follows the script path": ("Blood computes the default output from the ./-path the script receives and guards it", leading_dash_output_ok),
     "child group signals and lock lifetime": ("Blood runs the child in its own process group as Python does, kills only the direct child on Ctrl-C, lets a running child finish after TERM/HUP and keeps inherited locks", signal_lock_ok),
-    "compress lock folder security": ("Blood keeps compress locks in a private folder in HOME, or in TMPDIR when HOME is not usable, and checks owner, mode and links", lock_dir_ok),
+    "compress lock folder security": ("Blood keeps compress locks in one private folder per user under /tmp and checks its owner, mode and links", lock_dir_ok),
     "two compress runs through a link and dot-dot": ("Blood keys locks by the path the kernel resolves, not its text", symlink_key_ok),
+    "two compress runs ignore HOME, TMPDIR and working folder": ("Blood locks the same fixed folder per user regardless of HOME, TMPDIR or working folder and refuses the second run", lock_env_ok),
+    "ctrl-c retry without HOME is refused": ("Blood refuses a retry while a child still holds the compress locks even without HOME", ctrl_retry_ok),
 }
 
 IO = {

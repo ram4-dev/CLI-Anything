@@ -2,6 +2,8 @@
 namespace quietshrink
 
 const VERSION: str = "1.0.0"
+/// Fixed folder for this user's compress lock files, independent of HOME and TMPDIR.
+const LOCK_ROOT: str = "/tmp"
 const BASH_MISSING: str = "quietshrink bash CLI not found on $$PATH. Install it with:\n  curl -fsSL https://raw.githubusercontent.com/achiya-automation/quietshrink/main/install.sh | bash\nOr download a release from https://github.com/achiya-automation/quietshrink/releases"
 
 /// A child process the harness ran and captured.
@@ -341,26 +343,19 @@ fn output_guard(input: str, output: str, replace: bool, overwrite: bool) needs {
 }
 
 fn lock_folder_bad(dir: str) -> kit.Fail {
-    kit.Fail { kind: "FileExistsError", message: "Lock folder cannot be used: $dir. It must be a folder you own with mode 0700, not a link." }
+    kit.Fail { kind: "FileExistsError", message: "Lock folder cannot be used: $dir. It must be a folder you own with mode 0700, not a link; remove it or fix its ownership and mode." }
 }
 
 fn lock_file_bad(path: str) -> kit.Fail {
     kit.Fail { kind: "FileExistsError", message: "Lock file cannot be used: $path. It must be a regular file you own with mode 0600, not a link." }
 }
 
-/// Per-path lock files live in a hidden folder in the user's home, or in a private 0700 folder under TMPDIR when
-/// there is no usable HOME (unset, empty or not writable). The files are unlinked under a short directory mutex when
-/// released; if a process dies its flock is released by the kernel and a later run reuses and unlinks the sentinel.
-fn home_lock_dir() -> Option<str> needs { std.sys.Env } {
-    let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => return .None }
-    if home.is_empty() { return .None }
-    let base = if home.len() > 1 && home.ends_with("/") { home[0..home.len() - 1].clone() } else { home }
-    .Some("$base/.cli-anything-quietshrink-locks")
-}
-
-fn temp_lock_dir() -> str needs { std.sys.Env, std.os.Libc } {
+/// Per-path lock files live in one hidden folder per user under LOCK_ROOT, independent of HOME and TMPDIR. The
+/// files are unlinked under a short directory mutex when released; if a process dies its flock is released by the
+/// kernel and a later run reuses and unlinks the sentinel.
+fn lock_dir() -> str needs { std.os.Libc } {
     let uid = std.os.current_euid() ?? 4294967295u32
-    "${std.sys.temp_dir()}/.cli-anything-quietshrink-locks-$uid"
+    "$LOCK_ROOT/.cli-anything-quietshrink-locks-$uid"
 }
 
 enum LockDirOpen { Ready(std.os.DirFd), Invalid, Unusable(str) }
@@ -377,9 +372,9 @@ fn unwritable_kind(kind: std.sys.IoKind) -> bool {
     }
 }
 
-/// Creates the lock folder if needed (an unwritable home is Unusable, to fall back to TMPDIR) and verifies the
-/// opened folder itself (no link followed): it must be a folder owned by this user with mode 0700. Returns the open
-/// folder, whose flock is the directory mutex.
+/// Creates the lock folder if needed and verifies the opened folder itself by its descriptor (no link followed):
+/// it must be a folder owned by this user with mode 0700. Returns the open folder, whose flock is the directory
+/// mutex.
 fn try_open_lock_dir(dir: str) -> LockDirOpen needs { std.sys.Fs, std.os.Libc } {
     try { std.sys.Fs.create_dir_mode(dir.clone(), 0o700)? } catch { e => {
         if !(e.kind is .Exists) { return .Unusable("cannot create the lock folder (${e.kind.message()})") }
@@ -544,7 +539,7 @@ fn busy_fail(role: str, shown: str) -> kit.Fail {
 }
 
 /// Takes locks for one lock folder. Unsafe folders/files and a busy mutex are Fatal; a folder or lock file that
-/// cannot be created because the location is not writable is Unusable, so the caller can try TMPDIR.
+/// cannot be created because the location is not writable is Unusable.
 /// Takes a non-blocking flock for each resolved path the run will write (input, real output and backup, duplicates
 /// once) before the guard checks, in resolved-path order input, output, backup. Holds all of them until the script
 /// finishes. A lock folder that is not safe or a busy directory mutex fails before anything else is touched.
@@ -611,22 +606,11 @@ fn try_acquire_in(dir: str, input: str, output: str, backup: str) -> LockAttempt
 }
 
 fn acquire_locks(input: str, output: str, backup: str) -> PathLocks needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock } fails { kit.Fail } {
-    let home_note = "HOME is not set"
-    match home_lock_dir() {
-        .Some(dir) => {
-            match try_acquire_in(dir.clone(), input.clone(), output.clone(), backup.clone()) {
-                .Done(locks) => return locks,
-                .Fatal(f) => fail f,
-                .Unusable(why) => { home_note = "in $dir: $why" }
-            }
-        },
-        .None => {},
-    }
-    let tmp = temp_lock_dir()
-    match try_acquire_in(tmp.clone(), input, output, backup) {
+    let dir = lock_dir()
+    match try_acquire_in(dir.clone(), input, output, backup) {
         .Done(locks) => locks,
         .Fatal(f) => fail f,
-        .Unusable(why) => fail kit.Fail { kind: "FileExistsError", message: "Cannot keep compress locks: $home_note; in $tmp: $why." },
+        .Unusable(why) => fail kit.Fail { kind: "FileExistsError", message: "Cannot keep compress locks in $dir: $why. It must be a folder you own with mode 0700, not a link; create it as your user with mode 0700 or remove the entry." },
     }
 }
 
