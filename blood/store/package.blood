@@ -1,6 +1,8 @@
 /// Shared store layer: SQLite, ZIP, YAML and TOML with the behavior the Python harnesses expect.
 Package {
     name: "store"
+    // Declared so building store.fuzzcheck.main avoids Blood 0.0.24's "unsupported generics" when another member depends on store.
+    entry: "store.fuzzcheck.main"
     version: "0.1.0"
     deps: [
         Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
