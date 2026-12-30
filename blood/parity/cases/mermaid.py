@@ -566,23 +566,69 @@ def creds_variants_check(python, blood):
 def _pako_states(text):
     return [_decoded_pako(m.group(0)) for m in PAKO.finditer(text)]
 
+def _strip_userinfo(text):
+    """Python's text with the userinfo of every URL authority removed, as Blood redacts it."""
+    def rep(m):
+        authority = m.group(1)
+        return "//" + authority.rsplit("@", 1)[1] if "@" in authority else m.group(0)
+    return re.sub(r"//([^/?#\s\"']*)", rep, text)
+
+_DEFAULT_STATE = r'''{"code":"flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Run test]\n  B -->|No| D[Fix input]\n","mermaid":"{\n  \"theme\": \"default\"\n}","updateDiagram":true,"rough":false,"panZoom":true,"grid":true}'''
+
+# Renderer URL forms whose exact stderr differs between Python and Blood (after removing userinfo and decoding the
+# pako token). Every other output of the case must match character by character.
+BAD_URL_RENDER_ERRORS = {
+    "1http://alice:s3cret@127.0.0.1:1": (
+        "CRASH urllib.error.URLError: <urlopen error unknown url type: 1http>\n",
+        "CRASH ValueError: unknown url type: '1http://127.0.0.1:1/svg/<pako:" + _DEFAULT_STATE + ">'\n",
+    ),
+    "h ttp://alice:s3cret@127.0.0.1:1": (
+        "CRASH urllib.error.URLError: <urlopen error unknown url type: h ttp>\n",
+        "CRASH ValueError: unknown url type: 'h ttp://127.0.0.1:1/svg/<pako:" + _DEFAULT_STATE + ">'\n",
+    ),
+    "\u00a0ftp://alice:s3cret@127.0.0.1:1": (
+        "CRASH urllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n",
+        "CRASH urllib.error.URLError: <urlopen error unknown url type: ftp>\n",
+    ),
+    "ftp://alice:s3cret@127.0.0.1:1": (
+        "CRASH urllib.error.URLError: <urlopen error [Errno 111] Connection refused>\n",
+        "CRASH urllib.error.URLError: <urlopen error unknown url type: ftp>\n",
+    ),
+    "http://alice:s3cret@127.0.0.1:abc": (
+        "CRASH http.client.InvalidURL: nonnumeric port: 'abc'\n",
+        "CRASH urllib.error.URLError: <urlopen error [Errno -2] Name or service not known>\n",
+    ),
+}
+
 def no_credentials_check(python, blood):
-    """Blood prints no userinfo in any URL form; both sides agree on exit codes and pako state."""
+    """Blood prints no userinfo in any URL form; every character of stdout and stderr matches Python's with its
+    userinfo removed and its pako tokens decompressed, except the render steps in BAD_URL_RENDER_ERRORS, which must
+    have exactly the two texts listed for their address."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or set(pf) != set(bf): return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+    if len(pl) != 1 + 6 * len(BAD_URLS) or not set(BAD_URL_RENDER_ERRORS) <= set(BAD_URLS): return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
         if pa != ba or pc != bc: return False
         for text in (bo, be):
             if "alice" in text or "s3cret" in text: return False
-        if pc == 0:
-            if _pako_states(po) != _pako_states(bo): return False
-            if "share" in pa and not _pako_states(bo): return False
+        pout, perr = _decoded_pako(_strip_userinfo(po)), _decoded_pako(_strip_userinfo(pe))
+        bout, berr = _decoded_pako(bo), _decoded_pako(be)
+        if None in (pout, perr, bout, berr): return False
+        address, position = (None, None)
+        if i:
+            address = BAD_URLS[(i - 1) // 6]
+            position = (i - 1) % 6
+        if address in BAD_URL_RENDER_ERRORS and position in (4, 5):
+            want_py, want_bl = BAD_URL_RENDER_ERRORS[address]
+            if (pout, perr) != ("", want_py) or (bout, berr) != ("", want_bl): return False
+        elif (pout, perr) != (bout, berr):
+            return False
     for name in pf:
         x, y = pf[name], bf[name]
-        if isinstance(y, str) and ("alice" in y or "s3cret" in y): return False
-        if isinstance(x, str) and isinstance(y, str):
-            if _pako_states(x) != _pako_states(y): return False
-        elif x != y: return False
+        if not isinstance(x, str) or not isinstance(y, str): return False
+        if "alice" in y or "s3cret" in y: return False
+        dx, dy = _decoded_pako(_strip_userinfo(x)), _decoded_pako(y)
+        if dx is None or dy is None or dx != dy: return False
     return True
 
 def gzip_encoding_check(python, blood):
@@ -608,7 +654,7 @@ ACCEPTED = {
     "non-url bases are not redacted": ("the URLs carry a different zlib stream for the same state", pako_same_check),
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
-    "credentials in every URL form": ("URLs have no userinfo and the same decompressed state", no_credentials_check),
+    "credentials in every URL form": ("URLs have no userinfo; all text matches except the listed error texts", no_credentials_check),
     "project new does not overwrite": ("project new -o refuses an existing file or link", new_no_overwrite_check),
     "project new does not create or overwrite a default project": ("Blood does not auto-save or overwrite a default project after project new", new_no_default_check),
     "project new -o failure leaves the default project alone": ("Blood writes no diagram.mermaid.json when project new -o fails", new_fail_no_default_check),
