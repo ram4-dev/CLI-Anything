@@ -1,6 +1,6 @@
 """Every command of novita against parity/fake_novita.py, plus config/session files, broken files, write
 failures and the interactive mode that isn't ported."""
-import atexit, json, pathlib, shutil, sys
+import atexit, http.server, json, pathlib, shutil, sys, threading
 from tmpdir import mkdtemp
 from _server import start
 from _checks import answers_describe, interactive_not_ported
@@ -245,6 +245,72 @@ def check_non_ascii_key(python, blood):
         return False
     return all(bf[n] == pf.get(n) for n in bf)
 
+# A server that only records whether any request reached it, for the cases where the command must fail before sending.
+RECORDED = []
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _record(self):
+        RECORDED.append((self.command, self.path))
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    do_GET = _record
+    do_POST = _record
+_RECORDER = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+threading.Thread(target=_RECORDER.serve_forever, daemon=True).start()
+RECORD_BASE = f"http://127.0.0.1:{_RECORDER.server_address[1]}/openai"
+atexit.register(_RECORDER.server_close)
+
+NON_ASCII = "clave-ñ"
+def na_args(cmd, js, extra=()):
+    args = ["--json"] if js else []
+    if cmd in ("chat", "stream"):
+        args += ["--api-key", NON_ASCII]
+    return [*args, cmd, *extra]
+def address_pairs():
+    steps = []
+    for base in ("nada", "ftp://127.0.0.1:1/openai", "http://127.0.0.1:1/openai"):
+        steps.append(("env", {"NOVITA_API_BASE": base}))
+        for cmd, extra in (("chat", ("-p", "x", "--model", "echo")),
+                           ("stream", ("-p", "x", "--model", "echostream")),
+                           ("test", ("--model", "echo")), ("models", ())):
+            for js in (False, True):
+                steps.append(na_args(cmd, js, extra))
+    return steps
+
+def check_non_ascii_before_other_errors(python, blood):
+    pl, pf = python
+    bl, bf = blood
+    if len(pl) != 32 or len(bl) != 32 or pf != bf:
+        return False
+    err = "Error: Novita API key must contain only ASCII characters\n"
+    jerr = '{"error": "Novita API key must contain only ASCII characters", "type": "RuntimeError"}\n'
+    refusal = "Novita API key must contain only ASCII characters"
+    counts = {"chat": 0, "stream": 0, "test": 0, "models": 0}
+    jsons = 0
+    for (pargs, prc, pout, perr), (bargs, brc, bout, berr) in zip(pl, bl):
+        if pargs != bargs:
+            return False
+        js = "--json" in bargs
+        if js: jsons += 1
+        if js:
+            if brc != 1 or bout != jerr or berr != "":
+                return False
+        else:
+            if brc != 1 or bout != "" or berr != err:
+                return False
+        if prc != 1 or not (pout or perr) or refusal in pout or refusal in perr:
+            return False
+        cmd = next((c for c in counts if c in bargs), None)
+        if cmd is None:
+            return False
+        counts[cmd] += 1
+    if counts != {"chat": 10, "stream": 10, "test": 6, "models": 6} or jsons != 16:
+        return False
+    if RECORDED:
+        return False
+    return True
+
 K = ["--api-key", "sk-test"]
 J = ["--json", *K]
 
@@ -417,6 +483,20 @@ CASES = [
         cfg("set", "api_key", "config-ñandú"),
         ["models"],
         ("env", {"NOVITA_API_KEY": "env-ñ"}), ["models"],
+    ]),
+    ("non-ascii key before other errors", [
+        ("env", {"NOVITA_API_KEY": NON_ASCII, "NOVITA_API_BASE": RECORD_BASE}),
+        na_args("chat", False, ("-p", "x", "--model", "echo", "--temperature", "nan")),
+        na_args("chat", True, ("-p", "x", "--model", "echo", "--temperature", "nan")),
+        na_args("stream", False, ("-p", "x", "--model", "echostream", "--temperature", "nan")),
+        na_args("stream", True, ("-p", "x", "--model", "echostream", "--temperature", "nan")),
+        home_file(".cli-anything-novita/session.json", '{"messages": [{"role": "user", "content": 1e400}], "history": []}'),
+        na_args("chat", False, ("-p", "x", "--model", "echo")),
+        na_args("chat", True, ("-p", "x", "--model", "echo")),
+        na_args("stream", False, ("-p", "x", "--model", "echostream")),
+        na_args("stream", True, ("-p", "x", "--model", "echostream")),
+        home_file(".cli-anything-novita/session.json", '{"messages": [], "history": []}'),
+        *address_pairs(),
     ]),
     ("config", [
         cfg("path"), cfgj("path"),
@@ -775,6 +855,7 @@ ACCEPTED = {
     ])),
     "interactive mode": ("the interactive mode is not ported", interactive_not_ported("cli-anything-novita")),
     "non-ascii api key": ("Blood refuses non-ASCII API keys before any request", check_non_ascii_key),
+    "non-ascii key before other errors": ("Blood refuses a non-ASCII API key before every other error, in every command", check_non_ascii_before_other_errors),
     "error order with bad base in stream": ("Blood reports the bad URL before JSON serialization; it differs only in the shared net wording", check_error_order_url),
 
     "ctrl-c while saving a session": ("Blood finishes the save and leaves no temporary file", check_save_cut),

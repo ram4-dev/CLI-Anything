@@ -7,7 +7,7 @@
 | `config set` (the file holding the API key) | writes the JSON in place | writes the file whole (atomic replace, a reader never sees half) and it is 0600 from the moment it is created; still follows links and refuses a read-only file |
 | saving `session.json` | truncates the file in place under a lock | replaces the file whole, still refusing a read-only file and keeping a symbolic link's target in place |
 | Ctrl-C while saving `session.json` or the config file | stops in place and can leave the file damaged | finishes the save (no temporary file is left behind), then prints `Aborted!` and exits 1 |
-| an API key with non-ASCII characters | sends it over the wire | refuses it with `Error: Novita API key must contain only ASCII characters` (or its `--json` error envelope), exit 1, before any request and without echoing the key (checked in `ACCEPTED`) |
+| an API key with non-ASCII characters | sends it over the wire (or reports the other error first) | refuses it first, in every command and before any other error (a non-finite temperature, a saved non-finite message, a bad or unreachable address), with `Error: Novita API key must contain only ASCII characters` (or its `--json` error envelope), exit 1, before any request and without echoing the key (checked in `ACCEPTED`) |
 | `--describe` as the only argument | does not exist: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 | no subcommand, `repl` | opens the interactive REPL | refuses with exit 2 and one line on stderr (`kit.no_repl`); `repl` is not a command (checked in `ACCEPTED`) |
 
