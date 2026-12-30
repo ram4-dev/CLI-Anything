@@ -240,40 +240,6 @@ fn path_make_dirs(dir: std.path.OsPath) needs { std.sys.Fs } fails { kit.Fail } 
     }
 }
 
-fn raw_arg_value(lossy: str) -> Option<Vec<u8>> needs { std.sys.Env } {
-    let args = std.os.args_bytes()
-    for i in 0..args.len() {
-        let a = args[i].clone()
-        let valid: Option<str> = try std.text.from_utf8_slice(a.view_of())
-        if valid is .Some(s) {
-            if s == lossy { return .Some(a.into_vec()) }
-            continue
-        }
-        let loss = std.text.from_utf8_lossy(a.view_of())
-        if loss == lossy { return .Some(a.into_vec()) }
-        let lb: [u8] = loss
-        let leq: u64 = lb.len
-        for k in 0..lb.len { if lb[k] == '=' { leq = k; break } }
-        if leq < lb.len && loss[leq + 1u64..loss.len] == lossy {
-            let ab = a.view_of()
-            let re: u64 = ab.len
-            for k in 0..ab.len { if ab[k] == '=' { re = k; break } }
-            if re < ab.len {
-                let b = std.bytes.Bytes.with_capacity(ab.len - re - 1u64)
-                b.push_bytes(ab[re + 1u64..ab.len])
-                return .Some(b.into_vec())
-            }
-        }
-        if loss.starts_with("-w") && loss.len > 2u64 && loss[2u64..loss.len] == lossy {
-            let ab = a.view_of()
-            let b = std.bytes.Bytes.with_capacity(ab.len - 2u64)
-            b.push_bytes(ab[2u64..ab.len])
-            return .Some(b.into_vec())
-        }
-    }
-    .None
-}
-
 fn existing_raw_arg() -> bool needs { std.sys.Env, std.sys.Fs } {
     let args = std.os.args_bytes()
     for i in 0..args.len() {
@@ -288,9 +254,122 @@ fn existing_raw_arg() -> bool needs { std.sys.Env, std.sys.Fs } {
     false
 }
 
-fn arg_raw_or(lossy: str) -> Vec<u8> needs { std.sys.Env } {
-    if raw_arg_value(lossy.clone()) is .Some(raw) { return raw }
-    bytes_of_str(lossy)
+fn split_eq_raw(tok: [u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let at: u64 = tok.len
+    for i in 0..tok.len { if tok[i] == '=' { at = i; break } }
+    if at < tok.len { return (tok[0..at].to_vec(), .Some(tok[at + 1u64..tok.len].to_vec())) }
+    (tok.to_vec(), .None)
+}
+
+fn set_raw(mut out: Vec<(str, Vec<u8>)>, name: str, value: Vec<u8>) {
+    for i in 0..out.len() {
+        if out[i].0 == name { out[i].1 = value.clone(); return }
+    }
+    out.push((name.clone(), value.clone()))
+}
+
+fn get_raw(args: Vec<(str, Vec<u8>)>, name: str) -> Option<Vec<u8>> {
+    for i in 0..args.len() {
+        if args[i].0 == name { return .Some(args[i].1.clone()) }
+    }
+    .None
+}
+
+/// Reads every option and positional argument at its own place in argv, not by how a value reads after lossy
+/// decoding. Parameters the command does not have are ignored; the command line was already validated by kit.
+fn scan_raw_args() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    let out: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0
+    // root level: --url takes a value; --json and --help are flags
+    while i < args.len() {
+        let view = args[i].view_of()
+        if view.len() < 2 || view[0] != '-' { break }
+        if raw_eq_lit(view, "--") { i += 1u64; break }
+        if view[1] == '-' {
+            let (name, inline) = split_eq_raw(view)
+            if raw_eq_lit(name.view_of(), "--url") {
+                if inline is .Some(v) { set_raw(mut out, "url", v) }
+                else if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, "url", args[i].clone().into_vec()) }
+            }
+        }
+        i += 1u64
+    }
+    if i >= args.len() { return out }
+    let group = args[i].clone().into_vec()
+    i += 1u64
+    // group level: only --help, no values
+    while i < args.len() {
+        let view = args[i].view_of()
+        if view.len() < 2 || view[0] != '-' { break }
+        if raw_eq_lit(view, "--") { i += 1u64; break }
+        i += 1u64
+    }
+    if i >= args.len() { return out }
+    let sub = args[i].clone().into_vec()
+    i += 1u64
+    let cmd = "${valid_str(group.view_of())} ${valid_str(sub.view_of())}"
+    let loose: Vec<Vec<u8>> = []
+    let stop_opts = false
+    while i < args.len() {
+        let tok = args[i].clone()
+        let view = tok.view_of()
+        if !stop_opts && raw_eq_lit(view, "--") { stop_opts = true; i += 1u64; continue }
+        if !stop_opts && view.len() >= 2 && view[0] == '-' {
+            if view[1] == '-' {
+                let (name, inline) = split_eq_raw(view)
+                let param = ""
+                if cmd == "queue prompt" {
+                    if raw_eq_lit(name.view_of(), "--workflow") { param = "workflow" }
+                    else if raw_eq_lit(name.view_of(), "--client-id") { param = "client_id" }
+                } else if cmd == "queue history" {
+                    if raw_eq_lit(name.view_of(), "--max-items") { param = "max_items" }
+                } else if cmd == "images list" {
+                    if raw_eq_lit(name.view_of(), "--prompt-id") { param = "prompt_id" }
+                } else if cmd == "images download" {
+                    if raw_eq_lit(name.view_of(), "--filename") { param = "filename" }
+                    else if raw_eq_lit(name.view_of(), "--output") { param = "output_path" }
+                    else if raw_eq_lit(name.view_of(), "--subfolder") { param = "subfolder" }
+                    else if raw_eq_lit(name.view_of(), "--type") { param = "image_type" }
+                } else if cmd == "images download-all" {
+                    if raw_eq_lit(name.view_of(), "--prompt-id") { param = "prompt_id" }
+                    else if raw_eq_lit(name.view_of(), "--output-dir") { param = "output_dir" }
+                }
+                if !param.is_empty() {
+                    if inline is .Some(v) { set_raw(mut out, param.clone(), v) }
+                    else if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, param.clone(), args[i].clone().into_vec()) }
+                }
+            } else if cmd == "queue prompt" && view[1] == 'w' {
+                if view.len() == 2u64 {
+                    if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, "workflow", args[i].clone().into_vec()) }
+                } else if view[2] == '=' { set_raw(mut out, "workflow", view[3..view.len()].to_vec()) }
+                else { set_raw(mut out, "workflow", view[2..view.len()].to_vec()) }
+            }
+        } else { loose.push(args[i].clone().into_vec()) }
+        i += 1u64
+    }
+    if cmd == "workflow list" {
+        if loose.len() > 0 { set_raw(mut out, "directory", loose[0].clone()) }
+    } else if cmd == "workflow load" || cmd == "workflow validate" {
+        if loose.len() > 0 { set_raw(mut out, "path", loose[0].clone()) }
+    } else if cmd == "models node-info" {
+        if loose.len() > 0 { set_raw(mut out, "node_class", loose[0].clone()) }
+    }
+    out
+}
+
+fn raw_or(args: Vec<(str, Vec<u8>)>, name: str, lossy: str) -> Vec<u8> fails { kit.Fail } {
+    match get_raw(args, name.clone()) {
+        .Some(raw) => {
+            let reads = std.text.from_utf8_lossy(raw.view_of())
+            if reads != lossy { fail kit.runtime_error("Cannot tell which argument is $name: two values read the same.") }
+            raw
+        },
+        .None => {
+            if lossy.contains("\u{FFFD}") { fail kit.runtime_error("Cannot tell which argument is $name: two values read the same.") }
+            bytes_of_str(lossy)
+        },
+    }
 }
 
 // ── Raw text in Python's surrogateescape, for messages, URLs and errors ─────

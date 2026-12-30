@@ -162,12 +162,13 @@ fn msg3(a: str, raw: [u8], b: str) -> Vec<u8> {
 
 fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit } {
     inv.ready() catch { e => fail e }
-    let base_raw = arg_raw_or(inv.root.at("url").as_text())
+    let rawmap = scan_raw_args()
+    let base_raw = raw_or(rawmap.clone(), "url", inv.root.at("url").as_text())?
     let base = raw_display(base_raw.view_of())
     match inv.path {
         "" => fail kit.no_repl(inv.prog),
         "workflow list" => {
-            let directory_raw = arg_raw_or(inv.text("directory"))
+            let directory_raw = raw_or(rawmap.clone(), "directory", inv.text("directory"))?
             let entries = list_workflows(directory_raw.view_of())?
             let items: Vec<PV> = []
             for e in entries {
@@ -181,12 +182,12 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render_pv(pv_list(move items), msg3("Workflows in ", directory_raw.view_of(), ":"), js)
         },
         "workflow load" => {
-            let path_raw = arg_raw_or(inv.text("path"))
+            let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
             let wf = load_workflow(path_raw.view_of())?
             done_render_pv(pv_from_kit(wf), msg3("Workflow: ", path_raw.view_of(), ""), js)
         },
         "workflow validate" => {
-            let path_raw = arg_raw_or(inv.text("path"))
+            let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
             let wf = load_workflow(path_raw.view_of())?
             let result = validate_workflow(wf)?
             let out_extra = ""
@@ -198,10 +199,10 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render_pv_err(pv_from_kit(result), msg3("Validation: ", path_raw.view_of(), ""), js, out_extra, err_extra)
         },
         "queue prompt" => {
-            let workflow_raw = arg_raw_or(inv.text("workflow"))
+            let workflow_raw = raw_or(rawmap.clone(), "workflow", inv.text("workflow"))?
             let wf = load_workflow(workflow_raw.view_of())?
             let client_raw: Option<Vec<u8>> = match inv.opt_text("client_id") {
-                .Some(v) => .Some(arg_raw_or(v)),
+                .Some(v) => .Some(raw_or(rawmap.clone(), "client_id", v)?),
                 .None => .None,
             }
             let result = queue_prompt(base, wf, client_raw)?
@@ -257,7 +258,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render(result, "ControlNets ($count):", js)
         },
         "models node-info" => {
-            let node_raw = arg_raw_or(inv.text("node_class"))
+            let node_raw = raw_or(rawmap.clone(), "node_class", inv.text("node_class"))?
             let result = get_node_info(base, node_raw)?
             let empty: Vec<u8> = []
             done_render_pv(result, empty, js)
@@ -268,20 +269,20 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             done_render(result, "Node classes ($count):", js)
         },
         "images list" => {
-            let prompt_raw = arg_raw_or(inv.text("prompt_id"))
+            let prompt_raw = raw_or(rawmap.clone(), "prompt_id", inv.text("prompt_id"))?
             let outputs = list_output_images(base, prompt_raw.clone())?
             done_render_pv(pv_from_kit(outputs), msg3("Output images for ", prompt_raw.view_of(), ":"), js)
         },
         "images download" => {
-            let output_raw = arg_raw_or(inv.text("output_path"))
-            let filename_raw = arg_raw_or(inv.text("filename"))
-            let subfolder_raw = arg_raw_or(inv.text("subfolder"))
+            let output_raw = raw_or(rawmap.clone(), "output_path", inv.text("output_path"))?
+            let filename_raw = raw_or(rawmap.clone(), "filename", inv.text("filename"))?
+            let subfolder_raw = raw_or(rawmap.clone(), "subfolder", inv.text("subfolder"))?
             let result = download_image(base, filename_raw, output_raw.clone(), subfolder_raw, kit.text(inv.text("image_type")), inv.flag("overwrite"))?
             done_render_pv(result, msg3("Downloaded: ", output_raw.view_of(), ""), js)
         },
         "images download-all" => {
-            let output_dir_raw = arg_raw_or(inv.text("output_dir"))
-            let prompt_raw = arg_raw_or(inv.text("prompt_id"))
+            let output_dir_raw = raw_or(rawmap.clone(), "output_dir", inv.text("output_dir"))?
+            let prompt_raw = raw_or(rawmap.clone(), "prompt_id", inv.text("prompt_id"))?
             let result = download_prompt_images(base, prompt_raw, output_dir_raw.clone(), inv.flag("overwrite"))?
             let count = pv_list_len(result.clone())
             let prefix = "Downloaded $count image(s) to "

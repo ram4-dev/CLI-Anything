@@ -628,6 +628,11 @@ CASES = [
         ("write", "wf.json", WF),
         *both("queue", "prompt", "-w", "nul.json", "--client-id", "nul"),
     ]),
+    ("non-UTF-8 arguments stay in their own position", [
+        ["--url", BASE, "images", "download-all", "--prompt-id", "ok\udcff", "--output-dir", "ok\udcfe"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "ok\ufffd", "--output-dir", "ok\udcfd"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "ok\udcff", "--output-dir", "ok\udcfe", "--overwrite"],
+    ]),
     ("download-all refuses NUL server names", [
         ["--url", BASE, "images", "download-all", "--prompt-id", "nulpath", "--output-dir", "nul1"],
         ("sh", "rmdir nul1 2>/dev/null || true"),

@@ -213,6 +213,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 except OSError: pass
                 touch(pid[len("slowbody:"):]); time.sleep(3); return
             if pid == "flat": return self.reply(200, HISTORY["done"])
+            if pid.startswith("ok"): return self.reply(200, {pid: HISTORY["done"]})
             if pid in HISTORY: return self.reply(200, {pid: HISTORY[pid]})
             return self.reply(200, {})
         if path == "/object_info":
