@@ -10,6 +10,7 @@
 | request times out | requests' `Read timed out` text | `HTTPConnectionPool(host='...', port=...): Read timed out. (read timeout=10)` |
 | `AGH_HOST`, `AGH_PORT`, `AGH_USERNAME`, `AGH_PASSWORD` with bytes that aren't UTF-8 | Python reads them with surrogates: the URL check fails with `Failed to parse: Name '...' is not a valid IDNA label`, and a non-Latin-1 password crashes in requests' header encoding | read in bytes and decoded lossily: a non-empty value is never treated as absent; an invalid host fails with `invalid URL: invalid host name` and **no request is made to the default server**; a non-Latin-1 password is reported as `basic auth username or password is not latin-1` in the ordinary error envelope (and in `--json`), never in a crash with the value |
 | Ctrl-C while a request is in flight | Click prints `Aborted!` and exits 1 as soon as SIGINT arrives | prints `Aborted!` and exits 1 once the request finishes or hits the 10 s timeout, then closes the signal watcher |
+| a usage error | Click's hint says `Try 'cli-anything-adguardhome -h' for help.` (this harness defines `-h`) | `Try 'cli-anything-adguardhome --help' for help.` (shared `kit` always writes `--help`) |
 | interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
 | `--describe` | does not exist | Blood's own description |
 
@@ -31,7 +32,7 @@
 - `filter toggle` and `log config --enabled/--disabled/--interval` read the current settings and then POST the merged config, keeping cookies in one session as Python's `requests.Session` does.
 - Values read from a config file are used with Python's types (`port: true`, `null`, strings); `config test` spreading a non-dict response fails with `TypeError` as Python does.
 - No `Request.own_headers` are needed: the only credential header is Basic `Authorization`, which `net` already drops on a redirect to another server; cookies from `Set-Cookie` stay in the session.
-- The 10 s request timeout is Python's; timeout error text was matched to requests' for a read timeout but a slow surround was not run for 10 s in the parity cases.
+- The 10 s request timeout is Python's; the timeout error text follows requests' read-timeout wording, but a request actually timing out at 10 s was not run in the parity cases.
 
 ## Tried on the real thing
 
