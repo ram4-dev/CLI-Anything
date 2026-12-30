@@ -22,6 +22,8 @@
 
 Session files, trajectories, bundle manifests and summaries, and poller logs the harness owns are read without following a final link: a direct, chained or broken link counts as absent. On write they are replaced whole and a final link becomes an own file, leaving its target untouched. The project folder, `.cli-anything`, `previews`, `--root-dir` and the session folder may be links or lie behind one; preview searches don't descend into a subfolder that is a link.
 
+A `trajectory.json` without read permission counts as empty in `preview live status` and `preview live stop`: `status` responds and `stop` stops the session. In `preview latest`, a `--root-dir` that is a symlink loop reports `No Blender preview bundle found`.
+
 ## Numbers read from files and options
 
 Number parsing (`kit.parse_int`/`kit.parse_float`) follows Python's `int()`/`float()` for values from a scene file or an option too, not only for Click options: Unicode decimal digits and Unicode White_Space count. So `render script` with location `["١", "1\u2028", " 2 "]` writes `(١, 1 ,  2 )` as Python does (a syntax error in the generated script, never code run: only digits, spaces, underscores and the float words `inf`, `nan` and `Infinity` pass; Python writes those words raw too and they give a `NameError` in Blender); other text that isn't a number is quoted by Blood (Python pastes it raw).
