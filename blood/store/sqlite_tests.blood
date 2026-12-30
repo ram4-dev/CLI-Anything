@@ -1477,6 +1477,81 @@ c.close()
     }
 }
 
+/// One of several writers that open a WAL database with no live sidecars at once: waits for `go`,
+/// opens with the long timeout, inserts a row and closes; writes "" or the error to `out`.
+fn open_wal_writer(path: str, go: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    while !kit.exists(go.clone()) { }
+    match (try open_rw_with_timeout(path, 30_000)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            match (try db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(val)])) {
+                .Ok(_) => match (try db.commit()) {
+                    .Ok(_) => (),
+                    .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+            }
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
+}
+
+test "several writers open a WAL database with no live sidecars at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tdir = folder("wal-open")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let path = "$dir/app.db"
+        setup_table(path.clone(), true)
+        for round in 0..100 {
+            let _ = std.sys.Fs.remove("${path}-wal") catch { _ => () }
+            let _ = std.sys.Fs.remove("${path}-shm") catch { _ => () }
+            let go = "$dir/go_${round}"
+            let _ = std.sys.Fs.remove(go.clone()) catch { _ => () }
+            let o0 = "$dir/out_${round}_0"
+            let o1 = "$dir/out_${round}_1"
+            let o2 = "$dir/out_${round}_2"
+            let o3 = "$dir/out_${round}_3"
+            let o4 = "$dir/out_${round}_4"
+            let p0 = path.clone()
+            let p1 = path.clone()
+            let p2 = path.clone()
+            let p3 = path.clone()
+            let p4 = path.clone()
+            let g0 = go.clone()
+            let g1 = go.clone()
+            let g2 = go.clone()
+            let g3 = go.clone()
+            let g4 = go.clone()
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                tasks.push(fork { open_wal_writer(p0.clone(), g0.clone(), o0.clone(), 0); () })
+                tasks.push(fork { open_wal_writer(p1.clone(), g1.clone(), o1.clone(), 1); () })
+                tasks.push(fork { open_wal_writer(p2.clone(), g2.clone(), o2.clone(), 2); () })
+                tasks.push(fork { open_wal_writer(p3.clone(), g3.clone(), o3.clone(), 3); () })
+                tasks.push(fork { open_wal_writer(p4.clone(), g4.clone(), o4.clone(), 4); () })
+                let _ = kit.write_text(go.clone(), "1") catch { _ => () }
+                for task in move tasks { let _ = std.tasks.Task.join(task) }
+                ()
+            }
+            let outs: Vec<str> = [o0, o1, o2, o3, o4]
+            for i in 0..5 {
+                let body = std.sys.Fs.read_text(outs[i]) catch { _ => "missing".clone() }
+                if !body.is_empty() {
+                    std.sys.Stdio.eprintln("round ${round} writer ${i}: ${body}")
+                }
+                assert body.is_empty()
+            }
+        }
+        let check = open(path)?
+        defer Db.close(move check)
+        let rows = check.query("SELECT COUNT(*) AS c FROM t", [])?
+        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "500"
+    }
+}
+
 fn setup_table(path: str, wal: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
     match (try open_rw(path)) {
         .Ok(db) => {
