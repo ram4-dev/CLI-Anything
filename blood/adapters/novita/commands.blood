@@ -179,7 +179,7 @@ fn do_session_history(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, 
     render(sliced, "History ($count entries)", js)
 }
 
-fn do_chat(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+fn do_chat(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
     let key = api_key(inv.root.at("api_key_opt"))?
     let model = pick_model(inv)
     let (messages, history) = load_session()?
@@ -198,7 +198,7 @@ fn do_chat(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs
     render(data, "✓ Response from $model", js)
 }
 
-fn do_test(inv: kit.Invocation, js: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+fn do_test(inv: kit.Invocation, js: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
     let key = api_key(kit.Value.Null)?
     let model = if inv.opt_text("model_opt") is .Some(m) && !m.is_empty() { m.clone() } else { DEFAULT_MODEL.clone() }
     let messages = kit.list([kit.dict([("role", kit.text("user")), ("content", kit.text("Say 'ok'"))])])
@@ -208,7 +208,7 @@ fn do_test(inv: kit.Invocation, js: bool) -> str needs { std.sys.Net, std.sys.Po
     render(data, "✓ Novita API test passed", js)
 }
 
-fn do_models() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
+fn do_models() -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
     let key = api_key(kit.Value.Null)?
     let list = list_models(key)?
     for m in kit.each(list)? {
@@ -256,7 +256,7 @@ fn stream_error(e: net.Error) -> kit.Fail {
     }
 }
 
-fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
+fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, std.sys.IoError } {
     let key = api_key(inv.root.at("api_key_opt"))?
     let model = pick_model(inv)
     let (messages, history) = load_session()?
@@ -276,14 +276,9 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     let base = api_base()?
     let url = "$base/chat/completions"
     let st = StreamState {}
-    let reply = if needs_raw_key(k.clone()) {
-        let auth = bearer_latin1(k.clone())?
-        raw_stream_lines(http.Method.Post, url.clone(), auth, .Some(kit.dumps(body.clone())), 60_000, { line => stream_line(mut st, line, js) }) catch { e => fail stream_error(e) }
-    } else {
-        net.stream_lines(net.Request {
-            method: "POST".clone(), url: url.clone(), headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
-        }, { line => stream_line(mut st, line, js) }) catch { e => fail stream_error(e) }
-    }
+    let reply = net.stream_lines(net.Request {
+        method: "POST".clone(), url: url.clone(), headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
+    }, { line => stream_line(mut st, line, js) }) catch { e => fail stream_error(e) }
     if !reply.ok() {
         let _ = reply.raise_for_status() catch { e => fail kit.runtime_error("Streaming Novita API error: ${e.message}") }
     }
@@ -300,7 +295,7 @@ fn do_stream(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str nee
     render(kit.dict([("content", kit.text(full))]), "✓ Stream completed", js)
 }
 
-fn run(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
+fn run(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { kit.Fail, kit.Exit, std.sys.IoError } {
     match inv.path {
         "chat" => do_chat(inv, js, gate)?,
         "stream" => do_stream(inv, js, gate)?,

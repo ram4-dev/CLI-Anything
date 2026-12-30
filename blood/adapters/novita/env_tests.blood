@@ -50,3 +50,11 @@ test "home_dir refuses a non-UTF-8 HOME" {
         }
     }
 }
+
+/// A non-ASCII key is refused before any request, with a clear message that does not repeat it.
+test "require_key refuses non-ASCII keys without showing them" {
+    let msg = try { let _ = require_key(.Some(kit.text("clave-ñ")))?; "ok".clone() } catch { kit.Fail { message, .. } => message }
+    assert msg == "Novita API key must contain only ASCII characters"
+    assert !msg.contains("ñ") && !msg.contains("clave")
+    assert require_key(.Some(kit.text("sk-abc123")))? == "sk-abc123"
+}

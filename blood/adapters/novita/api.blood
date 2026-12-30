@@ -42,11 +42,18 @@ fn api_key(root_key: kit.Value) -> Option<kit.Value> needs { std.sys.Fs, std.sys
     if v is .Null { .None } else { .Some(v) }
 }
 
+const NON_ASCII_KEY: str = "Novita API key must contain only ASCII characters"
+
 fn require_key(key: Option<kit.Value>) -> str fails { kit.Fail } {
-    match key {
+    let k = match key {
         .None => fail kit.runtime_error(API_KEY_HELP),
         .Some(v) => if !v.truthy() { fail kit.runtime_error(API_KEY_HELP) } else { kit.show(v) },
     }
+    let bs: [u8] = k
+    for i in 0..bs.len {
+        if bs[i] >= 128u8 { fail kit.runtime_error(NON_ASCII_KEY) }
+    }
+    k
 }
 
 /// The first non-finite float in a value, which Python's `json.dumps(..., allow_nan=False)` refuses.
@@ -71,7 +78,7 @@ fn first_non_finite(v: kit.Value) -> Option<f64> {
 
 /// `chat_completion`: one request. A request that fails before an answer and an answer that isn't JSON
 /// both come out as `Novita API error: ` (with, for a response, its first 500 characters).
-fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<kit.Value>) -> kit.Value needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temperature: Option<f64>, max_tokens: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
     let k = require_key(key)?
     let body = kit.dict([("model", kit.text(model)), ("messages", messages.clone())])
     if temperature is .Some(t) {
@@ -81,15 +88,10 @@ fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temp
     if max_tokens is .Some(n) { body.set("max_tokens", n.clone()) }
     if first_non_finite(body) is .Some(_) { fail kit.runtime_error("Novita API error: ") }
     let base = api_base()?
-    let reply = if needs_raw_key(k.clone()) {
-        let auth = bearer_latin1(k.clone())?
-        raw_send(http.Method.Post, "$base/chat/completions", auth, .Some(kit.dumps(body.clone())), 60_000) catch { _ => fail kit.runtime_error("Novita API error: ") }
-    } else {
-        net.send(net.Request {
-            method: "POST".clone(), url: "$base/chat/completions",
-            headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
-        }) catch { _ => fail kit.runtime_error("Novita API error: ") }
-    }
+    let reply = net.send(net.Request {
+        method: "POST".clone(), url: "$base/chat/completions",
+        headers: [("Authorization", "Bearer $k")], json: body, timeout_ms: 60_000,
+    }) catch { _ => fail kit.runtime_error("Novita API error: ") }
     if !reply.ok() {
         fail kit.runtime_error("Novita API error: ${kit.first_chars(reply.text, 500)}")
     }
@@ -97,18 +99,13 @@ fn chat_completion(key: Option<kit.Value>, model: str, messages: kit.Value, temp
 }
 
 /// `list_models`: the `data` list. An HTTP error is requests' `N Client Error: ... for url: ...`.
-fn list_models(key: Option<kit.Value>) -> kit.Value needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+fn list_models(key: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kit.Fail } {
     let k = require_key(key)?
     let base = api_base()?
-    let reply = if needs_raw_key(k.clone()) {
-        let auth = bearer_latin1(k.clone())?
-        raw_send(http.Method.Get, "$base/models", auth, .None, 30_000) catch { e => fail kit.runtime_error("Failed to list models: ${net.Error.message(e)}") }
-    } else {
-        net.send(net.Request {
-            method: "GET".clone(), url: "$base/models",
-            headers: [("Authorization", "Bearer $k")], timeout_ms: 30_000,
-        }) catch { e => fail kit.runtime_error("Failed to list models: ${net.Error.message(e)}") }
-    }
+    let reply = net.send(net.Request {
+        method: "GET".clone(), url: "$base/models",
+        headers: [("Authorization", "Bearer $k")], timeout_ms: 30_000,
+    }) catch { e => fail kit.runtime_error("Failed to list models: ${net.Error.message(e)}") }
     if !reply.ok() {
         let _ = reply.raise_for_status() catch { e => fail kit.runtime_error("Failed to list models: ${e.message}") }
     }

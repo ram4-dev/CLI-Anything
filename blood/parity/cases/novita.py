@@ -213,6 +213,38 @@ def check_save_config(python, blood):
     pkey = next((name for name in pf if name.endswith("/home/.config/cli-anything-novita/config.json")), None)
     return pkey is None or pf.get(pkey) != bf.get(key)
 
+def check_non_ascii_key(python, blood):
+    pl, pf = python
+    bl, bf = blood
+    if len(pl) != 6 or len(bl) != 6:
+        return False
+    err = "Error: Novita API key must contain only ASCII characters\n"
+    jerr = '{"error": "Novita API key must contain only ASCII characters", "type": "RuntimeError"}\n'
+    for i in (0, 2, 4, 5):
+        if pl[i][1] != 0 or pl[i][3] != "" or not pl[i][2]:
+            return False
+        if bl[i][1] != 1 or bl[i][2] != "" or bl[i][3] != err:
+            return False
+    if pl[1][1] != 0 or pl[1][3] != "" or not pl[1][2].startswith('{\n  "content":') or not pl[1][2].endswith("\n}\n"):
+        return False
+    if bl[1][1] != 1 or bl[1][2] != jerr or bl[1][3] != "":
+        return False
+    if pl[3] != bl[3]:
+        return False
+    if "Bearer clave-ñ" not in pl[0][2] or "clave-ñ" not in pl[2][2] or "config-ñandú" not in pl[4][2] or "env-ñ" not in pl[5][2]:
+        return False
+    for i in (0, 1, 2, 4, 5):
+        joined = bl[i][2] + bl[i][3]
+        if any(s in joined for s in ("clave-", "config-", "env-", "ñ", "ú")):
+            return False
+    pname = next((n for n in pf if n.endswith("/home/.cli-anything-novita/session.json")), None)
+    bname = next((n for n in bf if n.endswith("/home/.cli-anything-novita/session.json")), None)
+    if pname is None or bname is not None or "clave-" not in pf[pname]:
+        return False
+    if set(bf) != set(pf) - {pname}:
+        return False
+    return all(bf[n] == pf.get(n) for n in bf)
+
 K = ["--api-key", "sk-test"]
 J = ["--json", *K]
 
@@ -377,12 +409,14 @@ CASES = [
         ["test", "--model", "server500"],
         ["--json", "test", "--model", "missing"],
     ]),
-    ("latin-1 api key", [
-        ["--api-key", "clave-ñ", "chat", "-p", "x", "--model", "echo"],
-        ["--api-key", "clave-ñandú", "models"],
+    ("non-ascii api key", [
+        ("env", {"NOVITA_API_KEY": "clave-ñ"}), ["test", "--model", "echo"],
+        ["--api-key", "clave-ñandú", "--json", "chat", "-p", "x", "--model", "echo"],
         ["--api-key", "clave-ú", "stream", "-p", "x", "--model", "echostream"],
+        ("env", {"NOVITA_API_KEY": ""}),
         cfg("set", "api_key", "config-ñandú"),
-        ["chat", "-p", "x", "--model", "echo"],
+        ["models"],
+        ("env", {"NOVITA_API_KEY": "env-ñ"}), ["models"],
     ]),
     ("config", [
         cfg("path"), cfgj("path"),
@@ -624,6 +658,7 @@ ACCEPTED = {
         "session clear", "session history", "session status", "stream", "test",
     ])),
     "interactive mode": ("the interactive mode is not ported", interactive_not_ported("cli-anything-novita")),
+    "non-ascii api key": ("Blood refuses non-ASCII API keys before any request", check_non_ascii_key),
     "ctrl-c while saving a session": ("Blood finishes the save and leaves no temporary file", check_save_cut),
     "ctrl-c while saving config": ("Blood finishes the save and leaves no temporary file", check_save_config),
 }
