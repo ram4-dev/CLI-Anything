@@ -1,11 +1,10 @@
 # cc-switch
 
-The 16 commands of the Python harness (`status`, `providers list/get/set-current`, `proxy status/config`,
-`mcp list/enable`, `skills list/repos`, `usage stats/logs`, `settings list/get/set`, `sessions list`) over the
-same SQLite database (`~/.cc-switch/cc-switch.db`, `CCSWITCH_HOME`, `--db`), with `--json` and the same human
-tables. Python's own side is compared with `click==8.3.1`, `prompt-toolkit==3.0.52` and `tomlkit==0.15.3`
-(`requirements.txt`, the versions of the harness's `install_requires`). The interactive mode does not exist in
-this harness.
+The 16 commands (`status`, `providers list/get/set-current`, `proxy status/config`,
+`mcp list/enable`, `skills list/repos`, `usage stats/logs`, `settings list/get/set`,
+`sessions list`) over the same SQLite database (`~/.cc-switch/cc-switch.db`, `CCSWITCH_HOME`, `--db`), with `--json`
+and the same human tables. The comparison side is set up with `click==8.3.1`, `prompt-toolkit==3.0.52` and
+`tomlkit==0.15.3` (`requirements.txt`). The interactive mode does not exist in this harness.
 
 ## Different from Python on purpose
 
@@ -14,13 +13,16 @@ this harness.
 | `providers set-current`, live config targets | — | writes the file whole with mode 0600 (atomic replace, following a symbolic link to its target); two-file apps prepare both temporaries before replacing either |
 | `providers set-current` over an existing read-only live config | — | refuses with `PermissionError`, leaves the file untouched and rolls the database back |
 | `providers set-current` over merge targets (claude `settings.json` `env`, codex `config.toml`, gemini `.env`, opencode `settingsConfig`) | — | merges keeping the rest; examines only the existing values it will change or remove, and if any does not match that value in some saved provider for the app, copies the whole old file first to the first free `ARCHIVO.bak`, `ARCHIVO.bak.1`, ... beside it with mode 0600, without following links, and prints `Backed up existing live config to: <path>` on stderr; if all match or nothing changes, no copy is made |
-| `providers set-current` replacing hand-written content (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text, and a non-object JSON or `env`/`provider` replaced like Python) | — | copies the old bytes first to the first free `.bak` beside it with mode 0600, created exclusively without following links, and prints `Backed up existing live config to: <path>` on stderr; stdout and `--json` are unchanged |
+| `providers set-current` switching provider, claude `env` | — | removes keys the departing provider set and the new provider does not define when the live value still equals the departing provider's saved value; hand-changed and hand-added keys stay |
+| `providers set-current` switching provider, gemini `.env` | — | removes keys the departing provider set and the new provider does not define when the live value still equals the departing provider's saved value; hand-changed and hand-added keys stay; `KEY=value` and `KEY: value` lines and quoted or backquoted values are read as assignments, and every line of an overridden key is rewritten as one `KEY=value` line |
+| `providers set-current` switching provider, codex `auth.json` | — | deletes `auth.json` when it is exactly the departing provider's saved `auth` and the new provider defines no `auth`; a hand-modified file stays |
+| `providers set-current` replacing hand-written content (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text, and a non-object JSON or `env`/`provider` replaced) | — | copies the old bytes first to the first free `.bak` beside it with mode 0600, created exclusively without following links, and prints `Backed up existing live config to: <path>` on stderr; stdout and `--json` are unchanged |
 | `providers set-current` over a non-UTF-8 whole live file (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text) | — | replaces it and keeps the old raw bytes in the 0600 `.bak` copy instead of refusing with a decode error |
 | `providers set-current` when that copy cannot be made | — | fails with `PermissionError` naming the `.bak` path, touching neither the live file nor the database |
 | `providers set-current` when a two-file app (gemini, codex) fails | — | both files are prepared first; a failure before replacing leaves both files and the database as they were, and a partial replace names the file already changed |
 | `providers set-current` over a self-referential link | — | fails with `OSError: [Errno 40] Too many levels of symbolic links` before touching it |
 | `providers set-current` over a dangling link | — | keeps the link and creates its target |
-| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; reads `export`, quotes, spaces around `=` and trailing comments; replaces every line of an override key with one line and appends new keys sorted |
+| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; reads `export`, quotes, backticks, spaces around `=` and trailing comments; replaces every line of an override key with one line and appends new keys sorted; removes every line of a departing key whose value equals the departing provider's saved value |
 | `providers set-current` over an existing JSON file whose content is not an object, or an `env`/`provider` that is not an object | — | drops the value and writes the merged result, with a `.bak` copy of what was dropped |
 | `providers set-current` in a folder that accepts no new files | — | writes an existing writable file in place when no copy is needed; when its old values need a copy, fails with `PermissionError` naming the `.bak` path; a new file fails with `PermissionError` naming the target path |
 | `HOME` empty | — | refuses with a clear `RuntimeError` instead of using `/` or the current folder; a non-UTF-8 `HOME` or `CCSWITCH_HOME` is refused |
@@ -28,7 +30,7 @@ this harness.
 | a broken `config.toml` | — | `Error: Invalid Codex config.toml: ...`, exit 1, with the shared `store` TOML parser's wording |
 | `--db` pointing to `/dev/null` or a directory | — | fails with `sqlite3.OperationalError: attempt to write a readonly database` / `unable to open database file` |
 | a `providers get` human line whose `settings_config` is not an object | prints the heading and then fails | the same heading on stdout and the same traceback last line on stderr |
-| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | — | masks the values of keys that look like credentials inside the text, by fields when it can be parsed and by lines when damaged, keeping the rest of the text and its line breaks |
+| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | — | masks keys that look like credentials inside the text in every output: in place with `first8...last4` or `***` only when the format parses and every sensitive value is a simple one-line scalar; when a sensitive key name appears in damaged text, an escaped key name, a multi-line or split value, a flow table, an anchor, a tag or otherwise unreadable text, the whole text becomes `***`; after masking it is read again and any surviving sensitive value turns the whole text into `***`; `.env` text keeps its quotes and comments when masked in place |
 
 ### Error names
 
@@ -47,10 +49,10 @@ this harness.
 
 ## Defects kept for compatibility
 
-- Sensitive-looking values are shortened to `first8...last4` by the same key rule as Python; short values become
-  `***`. Key detection uses CPython 3.12's `str.lower()` and `str.isalnum()` tables (Unicode 15.0, generated as
-  code point ranges in `alnum.blood`): one character per Unicode 15 block is compared in parity, and a separate
-  sweep outside parity over non-surrogate code points in planes 0–3 and 14 (651,264 names) had 0 mismatches.
+- Sensitive-looking values are shortened to `first8...last4`; short values become `***`. Key detection uses
+  Unicode 15.0 `str.lower()` and `str.isalnum()` tables (generated as code point ranges in `alnum.blood`): one
+  character per Unicode 15 block is compared in parity, and a separate sweep outside parity over non-surrogate
+  code points in planes 0–3 and 14 (651,264 names) had 0 mismatches.
 - `providers list --app` JSON excludes `app_type` (the filtered SELECT); `providers get` JSON includes all
   `SELECT *` columns; tables print trailing spaces exactly like `_table`, and rows are sorted by SQL only.
 - `proxy config` prints JSON with a trailing newline in human mode and ignores `--json` after the command.
@@ -75,6 +77,13 @@ this harness.
 
 ## Known differences and small limits left as they are
 
+- Masking stored text over 4096 bytes takes a linear path: YAML uses simple one-line `key: value` lines and turns
+  the text into `***` if a sensitive key name appears on any complex or escaped line; JSON and TOML text over
+  4096 bytes is not parsed by the masker and becomes `***` when a key name appears, otherwise it is left as is.
+- A key inside a URL query (`?api_key=...`) or a JSON document stored as one string inside another JSON document
+  is outside the four formats the masking handles and is left as is.
+- Anchored or tagged values, flow tables with a sensitive key, escaped key names, explicit YAML keys and multi-line
+  values become the whole text `***` instead of keeping their surrounding text.
 - An empty `.claude/settings.json` is read as an empty object and written.
 - When stdout is `/dev/full`, the command exits 120 and the backup stderr line can be lost.
 - `--app` with `İ` reports a differently worded invalid-app error.
@@ -83,10 +92,9 @@ this harness.
   the previous database; `commit` runs directly after the file writes, and no case drives a kill into that exact
   window.
 - An existing Claude `settings.json` with duplicate object keys (`{"env": {"K": "hand", "K": "alpha"}}`) keeps
-  only the last value when read as JSON, so the earlier hand-written value is lost without a copy; Python behaves
-  the same.
-- The saved-value check for backups uses Python's equality, where `1` and `true` are equal (as does Python's data
-  equality), so a saved provider value `1` makes an existing `true` count as saved.
+  only the last value when read as JSON, so the earlier hand-written value is lost without a copy.
+- The saved-value check for backups uses value equality where `1` and `true` are equal, so a saved provider value
+  `1` makes an existing `true` count as saved.
 
 ## Shared limits from `store` / `kit`
 
@@ -116,28 +124,34 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 
 ## Tests
 
-Tested at commit `cb88216` (code and cases; the commit after it only updates these notes):
-`heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
-`parity/cases/cc-switch.py` with 57 cases and 560 commands, and `io_test.py cc-switch` with 10 checks). The parity
+Tested at commit `e581549` (code and cases; the commit after it only updates these notes): `heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
+`parity/cases/cc-switch.py` with 64 cases and 615 commands, and `io_test.py cc-switch` with 10 checks). The parity
 cases cover help, usage errors, empty/odd/old databases, masking of fields (one character per Unicode 15 block),
-masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, by fields when parseable and
-by lines when damaged, keeping the rest of the text and its line breaks), numbers and the 4300-digit limit,
-scientific float sums, database paths including `#?%`, symlinks, `:memory:`, `/dev/null`, environment variants
-non-UTF-8 included, Codex TOML merging (a 12 x 7 matrix comparing `tomllib` data and comment lines, dotted keys,
-multi-line strings and arrays, dotted inline `model_providers` entries, and comments above replaced or deleted
-tables), a deliberately broken merge to prove the TOML verification net fires, live config files, damaged
-JSON/TOML/UTF-8, non-UTF-8 whole live files replaced with raw-byte `.bak` copies, read-only files/folders
-including protected folders whose merge needs a copy, links, empty HOME, `set-current` A -> B -> A for all six
-apps, `.env` key overrides replacing every line of the key (with `export`, quotes, spaces around `=` and trailing
-comments) and deciding the copy from all old values (read back with Python's `_parse_env_file` and a dotenv
-reader), opencode alternating saved `config` text and `settingsConfig` providers without extra copies, one
-backup-rule case per app with and without hand edits (including untouched values), hand-written replacements
-keeping `.bak` copies (first free name, 0600, no overwrite or following of links, stderr warning, unchanged
-`--json`, no secrets in stderr), backup failure leaving the file and database untouched, unreadable live configs,
-two-file read-only failures leaving both gemini and codex files and the database unchanged, two concurrent
-`set-current` processes plus SIGKILL during a temp write (whole target and 0600 temporary files), and a scaling
-check for `settings list --json` (16,000 rows in about 0.07 s here, 4,000/16,000 ratio under the threshold).
-Every case builds its environment from zero, with no inherited `HOME` or `CCSWITCH_HOME`.
+masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, in place for simple readable
+text and whole `***` for damaged, escaped, multi-line, flow, anchored or tagged text, plus every review example in
+one case), numbers and the 4300-digit limit, scientific float sums, database paths including `#?%`, symlinks,
+`:memory:`, `/dev/null`, environment variants non-UTF-8 included, Codex TOML merging (a 12 x 7 matrix comparing
+`tomllib` data and comment lines, dotted keys, multi-line strings and arrays, dotted inline `model_providers`
+entries, and comments above replaced or deleted tables), a deliberately broken merge to prove the TOML
+verification net fires, live config files, damaged JSON/TOML/UTF-8, non-UTF-8 whole live files replaced with
+raw-byte `.bak` copies, read-only files/folders including protected folders whose merge needs a copy, links, empty
+HOME, `set-current` A -> B -> A for all six apps, switching provider removing departing Claude/Gemini env keys and
+Codex `auth.json` while keeping hand changes, `.env` key overrides replacing every line of the key (with `export`,
+quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments) and deciding the copy from all old
+values, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
+`settingsConfig` providers without extra copies, one backup-rule case per app with and without hand edits
+(including untouched values), hand-written replacements keeping `.bak` copies (first free name, 0600, no
+overwrite or following of links, stderr warning, unchanged `--json`, no secrets in stderr), backup failure leaving
+the file and database untouched, unreadable live configs, two-file read-only failures leaving both gemini and
+codex files and the database unchanged, two concurrent `set-current` processes plus SIGKILL during a temp write
+(whole target and 0600 temporary files), checks refusing a non-empty `PYTHONPATH` instead of skipping, and a
+scaling check for `settings list --json` (16,000 rows in about 0.07 s here, 4,000/16,000 ratio under the
+threshold). Every case builds its environment from zero, with no inherited `HOME` or `CCSWITCH_HOME`.
+
+An out-of-parity randomized run built 4,000 stored texts (1,000 JSON, 1,000 TOML, 1,000 YAML, 1,000 `.env`), each
+with a known secret, damaged them, and checked that no secret appeared in `--json settings list`: 0 leaks, 0.04 s.
+The same run over 200,000-line texts here took 0.40 s for YAML (3.2 MB, simple lines masked in place) and 0.43 s
+for damaged JSON (`***`).
 
 An out-of-parity matrix of 884 fixed pairs (26 existing shapes x 34 provider shapes, including multi-line and
 dotted/inline forms) and 1,000 random combinations compared `tomllib` data of the merged config: 820 of the 884
