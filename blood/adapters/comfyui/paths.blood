@@ -51,17 +51,6 @@ fn text_wrap2(a: str, t: Text, b: str, u: Text, c: str) -> Text {
     o
 }
 
-fn text_wrap3(a: str, t: Text, b: str, u: Text, c: str, w: Text, d: str) -> Text {
-    let o = text_of_str(a)
-    o.bytes.push_bytes(t.bytes.view_of())
-    o.bytes.push_bytes(bytes_of_str(b).view_of())
-    o.bytes.push_bytes(u.bytes.view_of())
-    o.bytes.push_bytes(bytes_of_str(c).view_of())
-    o.bytes.push_bytes(w.bytes.view_of())
-    o.bytes.push_bytes(bytes_of_str(d).view_of())
-    o
-}
-
 fn text_some_str(t: Text) -> Option<str> { str_of_bytes(t.bytes.view_of()) }
 
 /// A failure whose message carries raw argument or path bytes.
@@ -69,7 +58,6 @@ struct RawFail { kind: str, message: Text }
 
 fn raw_fail(kind: str, message: Text) -> RawFail { RawFail { kind: kind.clone(), message: message.clone() } }
 fn raw_runtime(message: Text) -> RawFail { RawFail { kind: "RuntimeError".clone(), message: message.clone() } }
-fn raw_value(message: Text) -> RawFail { RawFail { kind: "ValueError".clone(), message: message.clone() } }
 
 fn raw_eq_lit(raw: [u8], s: str) -> bool {
     let lit = bytes_of_str(s)
@@ -394,8 +382,7 @@ fn scan_raw_args() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
             } else if cmd == "queue prompt" && view[1] == 'w' {
                 if view.len() == 2u64 {
                     if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, "workflow", args[i].clone().into_vec()) }
-                } else if view[2] == '=' { set_raw(mut out, "workflow", view[3..view.len()].to_vec()) }
-                else { set_raw(mut out, "workflow", view[2..view.len()].to_vec()) }
+                } else { set_raw(mut out, "workflow", view[2..view.len()].to_vec()) }
             }
         } else { loose.push(args[i].clone().into_vec()) }
         i += 1u64

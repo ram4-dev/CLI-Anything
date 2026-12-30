@@ -717,6 +717,13 @@ CASES = [
         *both("queue", "prompt", "-w", "missing.json"),
         *both("queue", "prompt", "-w", "wf.json", "--client-id", ""),
     ]),
+    ("queue prompt short option with equals", [
+        ("write", "=wf.json", '{"1": {"class_type": "EqNode", "inputs": {}}}'),
+        ("write", "wf.json", "[]"),
+        *both("queue", "prompt", "-w=wf.json", "--client-id", "x"),
+        ("sh", "rm -f -- '=wf.json'"),
+        *both("queue", "prompt", "-w=wf.json", "--client-id", "x"),
+    ]),
     ("queue prompt refuses non-finite numbers", [
         ("write", "nan.json", '{"1": {"class_type": "X", "inputs": {"v": NaN}}}'),
         ("write", "inf.json", '{"1": {"class_type": "X", "inputs": {"v": Infinity}}}'),
