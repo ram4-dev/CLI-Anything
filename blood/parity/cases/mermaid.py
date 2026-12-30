@@ -93,6 +93,28 @@ with open("fifo-reader.txt", "w") as fh:
 os.unlink(fifo)
 """
 
+UMASK_SRC = r"""import os, subprocess, sys, pathlib
+run = sys.argv[1]
+lines = []
+for mask in (0o000, 0o002, 0o022, 0o077):
+    os.umask(mask)
+    name = "m%03o.svg" % mask
+    p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", name], capture_output=True, timeout=10)
+    lines.append("umask=%03o rc=%d mode=%03o" % (mask, p.returncode, os.stat(name).st_mode & 0o777))
+os.umask(0o002)
+try: os.unlink("broken.svg")
+except FileNotFoundError: pass
+os.symlink("missing.svg", "broken.svg")
+p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", "broken.svg"], capture_output=True, timeout=10)
+lines.append("broken rc=%d mode=%03o" % (p.returncode, os.stat("missing.svg").st_mode & 0o777))
+with open("pre.svg", "w") as fh: fh.write("old")
+os.chmod("pre.svg", 0o640)
+os.umask(0o077)
+p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", "pre.svg", "--overwrite"], capture_output=True, timeout=10)
+lines.append("existing rc=%d mode=%03o" % (p.returncode, os.stat("pre.svg").st_mode & 0o777))
+pathlib.Path("modes.txt").write_text("\n".join(lines) + "\n")
+"""
+
 STEP_TAGS = {"write", "env", "sh", "stdin", "call"}
 def _check_steps(cases):
     """Every case step is a list of string arguments or a tagged tuple, never loose text or nested list."""
@@ -353,6 +375,11 @@ CASES = [
         ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
         ("write", "fifo.py", FIFO_SRC),
         ("sh", f'"{sys.executable}" fifo.py "{RUN}"'),
+    ]),
+    ("render output mode follows umask", [
+        ["project", "new", "-o", "d.json"],
+        ("write", "modes.py", UMASK_SRC),
+        ("sh", f'"{sys.executable}" modes.py "{RUN}"'),
     ]),
     ("gzip content encoding", [
         ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
