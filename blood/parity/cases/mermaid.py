@@ -358,6 +358,10 @@ CASES = [
         ["--json", "--project", "ok.json", "project", "save", "a"],
         ["project", "new", "-o", "a"],
         ["--json", "project", "new", "-o", "a"],
+        ["--project", "ok.json", "project", "save", "a/x.json"],
+        ["--json", "--project", "ok.json", "project", "save", "a/x.json"],
+        ["project", "new", "-o", "a/x.json"],
+        ["--json", "project", "new", "-o", "a/x.json"],
     ]),
     ("render overwrites non-regular targets", [
         ["project", "new", "-o", "d.json"],

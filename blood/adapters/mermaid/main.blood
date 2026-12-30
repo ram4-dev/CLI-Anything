@@ -88,11 +88,11 @@ fn Session.open_project(mut s: Session, path: str) needs { std.sys.Fs, std.sys.E
 }
 
 /// Python's `open()` follows links and fails with ELOOP on a looping link; kit's atomic replace would replace the
-/// link itself, so refuse before saving.
+/// link itself, so refuse before saving. Only ELOOP (40 on Linux, 62 on macOS) means a looping link.
 fn refuse_symlink_loop(target: str) needs { std.sys.Fs } fails { kit.Fail } {
     try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))? } catch {
         std.sys.IoError { kind, .. } => {
-            let looping = match kind { .Other { .. } => true, _ => false }
+            let looping = match kind { .Other { code } => code == 40 || code == 62, _ => false }
             if looping { fail kit.os_fail(std.sys.IoError { kind: kind, path: target.clone() }) }
         },
     }
@@ -103,6 +103,8 @@ fn Session.save_project(mut s: Session, path: Option<str>) needs { std.sys.Fs, s
     let given = match path { .Some(p) => p.clone(), .None => "" }
     let from_path = match s.path { .Some(p) => p.clone(), .None => "" }
     let target = kit.abspath(if !given.is_empty() { given.clone() } else if !from_path.is_empty() { from_path.clone() } else { DEFAULT_PROJECT.clone() })
+    let parent = kit.parent(target)
+    if !parent.is_empty() { kit.make_dirs(parent) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) } }
     refuse_symlink_loop(target.clone())?
     let body = kit.dumps(state, .{ indent: 2 })
     kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, path: blamed } => fail kit.os_fail(std.sys.io(kind, blamed)) }
