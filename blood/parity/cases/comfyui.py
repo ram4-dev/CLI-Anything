@@ -327,6 +327,31 @@ def finish(deadline=10):
         except ProcessLookupError: pass
         proc.wait()
     os.close(master)
+def reading(pid):
+    try:
+        parts = open(f"/proc/{pid}/syscall").read().split()
+    except OSError:
+        return None
+    if not parts or parts[0] == "running": return False
+    try: nr = int(parts[0])
+    except ValueError: return False
+    if nr in (0, 19, 63, 65):
+        try: return int(parts[1], 0) == 0
+        except (ValueError, IndexError): return False
+    return nr in (7, 23, 72, 73, 232, 270, 271, 281, 441)
+def send_sigint_when_reading():
+    end = time.time() + 10
+    can_probe = os.path.exists("/proc/self/syscall")
+    while proc.poll() is None and time.time() < end:
+        state = reading(proc.pid) if can_probe else None
+        if state is None or state:
+            try: os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+            except ProcessLookupError: break
+            stop = time.time() + 0.05
+            while proc.poll() is None and time.time() < stop:
+                drain(0.005)
+        else:
+            drain(0.005)
 wait_for(PROMPT)
 if mode == "yes" or mode == "json_yes": os.write(master, b"y\n")
 elif mode == "no" or mode == "json_no": os.write(master, b"n\n")
@@ -343,7 +368,7 @@ elif mode == "json_invalid":
     wait_for(PROMPT, 2)
     os.write(master, b"y\n")
 elif mode == "eof": os.write(master, b"\x04")
-elif mode == "sigint": os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+elif mode == "sigint": send_sigint_when_reading()
 finish()
 Path(sys.argv[1]).write_text(f"rc={proc.returncode}\ntty={buf!r}\n")
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
