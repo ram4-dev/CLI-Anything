@@ -1,0 +1,73 @@
+/// Model discovery through /object_info.
+namespace comfyui
+
+fn sorted_models(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    let items = kit.each(v)?
+    kit.list(kit.sorted_by(items.clone(), items.clone())?)
+}
+
+fn parse_model_list(result: kit.Value, node: str, field: str, label: str) -> kit.Value fails { kit.Fail } {
+    let got: Result<kit.Value, kit.Fail> = try {
+        let a = kit.member(result, node)?
+        let b = kit.member(a, "input")?
+        let c = kit.member(b, "required")?
+        let d = kit.member(c, field)?
+        let first = kit.nth(d, 0)?
+        if !(first is .List(_)) { fail kit.value_error("Expected list of $label") }
+        first
+    }
+    match got {
+        .Ok(list) => sorted_models(list)?,
+        .Err(e) => {
+            if e.kind == "KeyError" || e.kind == "IndexError" || e.kind == "TypeError" {
+                fail kit.runtime_error("Could not parse $label list from ComfyUI response: ${e.message}")
+            }
+            fail e
+        },
+    }
+}
+
+fn list_checkpoints(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/CheckpointLoaderSimple")?, "CheckpointLoaderSimple", "ckpt_name", "checkpoint")?
+}
+
+fn list_loras(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/LoraLoader")?, "LoraLoader", "lora_name", "LoRA")?
+}
+
+fn list_vaes(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/VAELoader")?, "VAELoader", "vae_name", "VAE")?
+}
+
+fn list_controlnets(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/ControlNetLoader")?, "ControlNetLoader", "control_net_name", "ControlNet")?
+}
+
+fn get_node_info(base: str, node_class: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let shown = "/object_info/$node_class"
+    let result = api_get_shown(base, "/object_info/${path_segment(node_class)}", shown)?
+    if !kit.contains(result, node_class)? {
+        fail kit.runtime_error("Node class '$node_class' not found. Check spelling or use 'models list-nodes' to see all classes.")
+    }
+    let node = kit.member(result, node_class)?
+    kit.dict([
+        ("class_type", kit.text(node_class)),
+        ("display_name", dict_get(node, "display_name", kit.text(node_class))?),
+        ("description", dict_get(node, "description", kit.text(""))?),
+        ("category", dict_get(node, "category", kit.text(""))?),
+        ("input", dict_get(node, "input", kit.dict([]))?),
+        ("output", dict_get(node, "output", kit.list([]))?),
+        ("output_name", dict_get(node, "output_name", kit.list([]))?),
+    ])
+}
+
+fn list_all_node_classes(base: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let result = api_get(base, "/object_info")?
+    if !(result is .Dict(_)) { fail kit.no_attribute(result, "keys") }
+    let names: Vec<str> = []
+    if result is .Dict(d) { for k in d.keys { names.push(k.clone()) } }
+    names.sort()
+    let out: Vec<kit.Value> = []
+    for name in names { out.push(kit.text(name)) }
+    kit.list(move out)
+}

@@ -1,0 +1,95 @@
+/// Workflow files: load, validate and list JSON node graphs.
+namespace comfyui
+
+fn path_suffix(path: str) -> str {
+    let name = kit.basename(path)
+    let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
+    if at > 0u64 && at < name.len() - 1u64 { return name[at..name.len()].clone() }
+    ""
+}
+
+fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.runtime_error("Workflow file not found: $path") }
+    if path_suffix(path) != ".json" { fail kit.runtime_error("Workflow file must be a .json file, got: $path") }
+    let text = kit.read_text(path)?
+    let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in workflow file $path: $message") }
+    if !(data is .Dict(_)) {
+        fail kit.runtime_error("Workflow file must contain a JSON object (node graph), got: ${kit.type_name(data)}")
+    }
+    data
+}
+
+fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if !kit.exists(directory) { fail kit.runtime_error("Workflow directory not found: $directory") }
+    if !kit.is_dir(directory) { fail kit.runtime_error("Not a directory: $directory") }
+    let entries = std.sys.Fs.list(directory) catch { e => fail kit.os_fail(e) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let results: Vec<kit.Value> = []
+    for name in names {
+        let path = py_join(directory, name)
+        let valid = false
+        let node_count: i64 = 0
+        let text: Option<str> = try { .Some(kit.read_text(path)?) } catch { _ => .None }
+        if text is .Some(body) {
+            let data: Option<kit.Value> = try { .Some(kit.loads(body)?) } catch { kit.BadJson { .. } => .None }
+            if data is .Some(v) {
+                if v is .Dict(_) {
+                    valid = true
+                    node_count = v.len().to_i64()
+                }
+            }
+        }
+        results.push(kit.dict([
+            ("filename", kit.text(name)),
+            ("path", kit.text(real_path(path))),
+            ("node_count", kit.int(node_count)),
+            ("valid", kit.boolean(valid)),
+        ]))
+    }
+    kit.list(move results)
+}
+
+fn validate_workflow(workflow: kit.Value) -> kit.Value fails { kit.Fail } {
+    let errors: Vec<kit.Value> = []
+    let warnings: Vec<kit.Value> = []
+    if !(workflow is .Dict(_)) {
+        errors.push(kit.text("Workflow must be a dict, got: ${kit.type_name(workflow)}"))
+        return kit.dict([
+            ("valid", kit.boolean(false)),
+            ("node_count", kit.int(0)),
+            ("errors", kit.list(move errors)),
+            ("warnings", kit.list(move warnings)),
+        ])
+    }
+    let count = kit.size(workflow)?.to_i64()
+    if count == 0i64 { warnings.push(kit.text("Workflow is empty (no nodes)")) }
+    if workflow is .Dict(d) {
+        for i in 0..d.len() {
+            let node_id = d.keys[i].clone()
+            let node = d.values[i].clone()
+            if !(node is .Dict(_)) {
+                errors.push(kit.text("Node '$node_id': must be a dict, got ${kit.type_name(node)}"))
+                continue
+            }
+            if !kit.contains(node, "class_type")? { errors.push(kit.text("Node '$node_id': missing 'class_type' field")) }
+            if !kit.contains(node, "inputs")? {
+                warnings.push(kit.text("Node '$node_id': missing 'inputs' field"))
+            } else {
+                let inputs = node.at("inputs")
+                if !(inputs is .Dict(_)) {
+                    errors.push(kit.text("Node '$node_id': 'inputs' must be a dict, got ${kit.type_name(inputs)}"))
+                }
+            }
+        }
+    }
+    kit.dict([
+        ("valid", kit.boolean(errors.len() == 0u64)),
+        ("node_count", kit.int(count)),
+        ("errors", kit.list(move errors)),
+        ("warnings", kit.list(move warnings)),
+    ])
+}

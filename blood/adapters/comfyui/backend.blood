@@ -1,0 +1,187 @@
+/// The ComfyUI API: HTTP calls, requests' error wording, Ctrl-C handling and paths escaped as one segment.
+namespace comfyui
+
+const DEFAULT_BASE: str = "http://localhost:8188"
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(move w)
+}
+
+/// Whether SIGINT was already ignored when the process started; Click leaves it ignored and does not abort.
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if prev == std.u64.MAX { return false }
+    if prev == std.sys.SIG_IGN { return true }
+    let _ = std.sys.ProcSys.signal(2, prev)
+    false
+}
+
+/// `base_url.rstrip('/')`
+fn rstrip_slash(s: str) -> str {
+    let end = s.len
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0..end].clone()
+}
+
+/// One piece of user data in a path, percent-encoded so it stays a single segment: "/", "?", "#", "%",
+/// space and non-ASCII bytes are escaped, and a segment that is "." or ".." has its dots escaped too.
+fn path_segment(s: str) -> str {
+    let out = ""
+    let dots = s == "." || s == ".."
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '~' || (b == '.' && !dots)
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+/// The base URL without userinfo, so credentials in it never reach an error message.
+fn safe_base(base: str) -> str {
+    let at = base.find("://") catch { std.NotFound { .. } => return base.clone() }
+    let start = at + 3u64
+    let rest = base[start..base.len].clone()
+    let end = rest.find("/") catch { std.NotFound { .. } => rest.len }
+    let authority = rest[0..end].clone()
+    let ua = authority.rfind("@") catch { std.NotFound { .. } => return base.clone() }
+    let clean = authority[ua + 1u64..authority.len].clone()
+    let tail = rest[end..rest.len].clone()
+    "${base[0..start].clone()}$clean$tail"
+}
+
+fn connect_fail(base: str) -> kit.Fail {
+    kit.runtime_error("Cannot connect to ComfyUI at ${safe_base(base)}. Is ComfyUI running? Start it with: python main.py")
+}
+
+fn other_fail(detail: str, base: str, url: str) -> kit.Fail {
+    if detail == "invalid URL: no host" {
+        return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(url)}: No host supplied" }
+    }
+    if detail == "invalid URL: only http and https" {
+        return kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(url)}" }
+    }
+    if detail == "invalid URL: bad port" || detail == "invalid URL: invalid character in host" || detail == "invalid URL: invalid host name" {
+        return kit.Fail { kind: "InvalidURL", message: "Failed to parse: $url" }
+    }
+    if detail == "invalid URL" {
+        return kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(url)}: No scheme supplied. Perhaps you meant https://$url?" }
+    }
+    if detail == "connection closed before the response ended" || detail == "malformed response: unexpected EOF before response body completed" {
+        return connect_fail(base)
+    }
+    kit.Fail { kind: "RequestException", message: detail.clone() }
+}
+
+fn map_net(e: net.Error, base: str, method: str, shown: str, url: str) -> kit.Fail {
+    match e {
+        .Connect { .. } => connect_fail(base),
+        .Timeout => kit.runtime_error("Request to ComfyUI timed out: $method $shown"),
+        .Other { detail } => other_fail(detail, base, url),
+    }
+}
+
+fn send_once(req: net.Request, base: str, method: str, shown: str) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
+    let url = req.url.clone()
+    let r = net.send(req) catch { e => return .Err(map_net(e, base.clone(), method.clone(), shown.clone(), url.clone())) }
+    .Ok(r)
+}
+
+/// Sends one request. Unless SIGINT came ignored, its delivery cancels the request and wakes the socket,
+/// leaving "Aborted!".
+fn call(base: str, method: str, url_endpoint: str, shown: str, params: kit.Value, json_body: kit.Value, timeout_ms: u64) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let req = net.Request {
+        method: method.clone(),
+        url: "${rstrip_slash(base)}$url_endpoint",
+        params: params.clone(),
+        json: json_body.clone(),
+        timeout_ms: timeout_ms,
+    }
+    if sigint_ignored() { return send_once(req, base.clone(), method.clone(), shown.clone()) }
+    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
+    let out: Result<net.Reply, kit.Fail> = scope {
+        let done = std.sync.WaitFlag.new()
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let task = fork {
+            let reply: Result<net.Reply, kit.Fail> = send_once(req.clone(), base.clone(), method.clone(), shown.clone())
+            done.notify_all()
+            reply
+        }
+        let aborted = false
+        while !done.is_set() {
+            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
+            if got is .Some(_) { aborted = true; break }
+            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
+            if waited is .Some(_) { aborted = true; break }
+        }
+        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
+        if aborted { tok.cancel() }
+        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
+        done.close()
+        if aborted {
+            .Err(kit.Fail { kind: "Aborted", message: "" })
+        } else {
+            match joined {
+                .Ok(r) => r,
+                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
+            }
+        }
+    }
+    close_watch(move watch)
+    out
+}
+
+fn reply_value(r: net.Reply, method: str, shown: str) -> kit.Value fails { kit.Fail } {
+    if r.status >= 400u16 && r.status < 600u16 {
+        fail kit.runtime_error("ComfyUI API error ${r.status} on $method $shown: ${r.text}")
+    }
+    if r.status == 204u16 || r.body.len() == 0u64 {
+        return kit.dict([("status", kit.text("ok"))])
+    }
+    kit.loads(r.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+fn api_request(base: str, method: str, url_endpoint: str, shown: str, params: kit.Value, json_body: kit.Value, timeout_ms: u64) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let r = match call(base, method.clone(), url_endpoint, shown.clone(), params, json_body, timeout_ms) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    reply_value(r, method, shown)?
+}
+
+fn api_get(base: str, endpoint: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    api_request(base, "GET".clone(), endpoint.clone(), endpoint, .Null, .Null, 30_000u64)?
+}
+
+fn api_get_shown(base: str, url_endpoint: str, shown: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    api_request(base, "GET".clone(), url_endpoint, shown, .Null, .Null, 30_000u64)?
+}
+
+fn api_get_query(base: str, endpoint: str, params: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    api_request(base, "GET".clone(), endpoint.clone(), endpoint, params, .Null, 30_000u64)?
+}
+
+fn api_post(base: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    api_request(base, "POST".clone(), endpoint.clone(), endpoint, .Null, body, 30_000u64)?
+}
+
+fn api_delete(base: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    api_request(base, "DELETE".clone(), endpoint.clone(), endpoint, .Null, body, 30_000u64)?
+}
+
+fn api_get_raw(base: str, endpoint: str, params: kit.Value) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    let r = match call(base, "GET".clone(), endpoint.clone(), endpoint.clone(), params, .Null, 60_000u64) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if r.status >= 400u16 && r.status < 600u16 {
+        fail kit.runtime_error("ComfyUI API error ${r.status} on GET $endpoint: ${r.text}")
+    }
+    r.body
+}

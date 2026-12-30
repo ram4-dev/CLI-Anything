@@ -1,0 +1,52 @@
+/// Python's pathlib strings and dict.get, shared by the commands.
+namespace comfyui
+
+/// `str(PosixPath(path))`: duplicate slashes and "." parts drop, ".." stays, empty becomes ".".
+fn py_path(path: str) -> str {
+    if path.is_empty() { return ".".clone() }
+    let absolute = path.starts_with("/")
+    let exactly_two = path.starts_with("//") && !path.starts_with("///")
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        parts.push(part.clone())
+    }
+    let body = std.text.join(parts, "/")
+    if absolute {
+        if exactly_two { return "//$body" }
+        if body.is_empty() { return "/".clone() }
+        return "/$body"
+    }
+    if body.is_empty() { ".".clone() } else { body }
+}
+
+/// `str(PosixPath(path).parent)` for an already normalized path.
+fn py_parent(path: str) -> str {
+    if path == "/" || path == "." || path == "//" { return path.clone() }
+    let at = path.rfind("/") catch { std.NotFound { .. } => return ".".clone() }
+    if at == 0u64 { return "/".clone() }
+    let before = path[0..at].clone()
+    if before.is_empty() { ".".clone() } else { before }
+}
+
+/// `str(PosixPath(base) / name)`: an absolute name replaces base.
+fn py_join(base: str, name: str) -> str {
+    let b = py_path(base)
+    if name.starts_with("/") { return py_path(name) }
+    if b == "." { return py_path(name) }
+    if b == "/" { return py_path("/$name") }
+    py_path("$b/$name")
+}
+
+/// `str(Path(path).resolve())`: follows links, without expanding "~".
+fn real_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let normalized = py_path(path)
+    let found = std.sys.Fs.resolve(normalized) catch { _ => return kit.abspath(normalized) }
+    found
+}
+
+/// Python's `v.get(key, default)`: fails like Python when v is not a dict.
+fn dict_get(v: kit.Value, key: str, default: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(v is .Dict(_)) { fail kit.no_attribute(v, "get") }
+    if kit.contains(v, key)? { v.at(key) } else { default }
+}
