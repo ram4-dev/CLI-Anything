@@ -68,6 +68,31 @@ with open("fifo-result.txt", "w") as fh: fh.write(result)
 os.unlink(fifo)
 """
 
+FIFO_READER_SRC = r"""import os, subprocess, sys, threading
+run = sys.argv[1]
+fifo = "fifo.svg"
+try: os.unlink(fifo)
+except FileNotFoundError: pass
+os.mkfifo(fifo)
+got = []
+def reader():
+    with open(fifo, "rb") as fh:
+        got.append(fh.read())
+t = threading.Thread(target=reader)
+t.start()
+try:
+    p = subprocess.run([run, "--json", "--project", "d.json", "export", "render", fifo, "--overwrite"], capture_output=True, timeout=5)
+    result = "rc=%d\n" % p.returncode
+except subprocess.TimeoutExpired:
+    result = "timed out\n"
+t.join(timeout=5)
+with open("fifo-received.bin", "wb") as fh:
+    fh.write(got[0] if got else b"<nothing>")
+with open("fifo-reader.txt", "w") as fh:
+    fh.write(result)
+os.unlink(fifo)
+"""
+
 CTRL = CTRL_SRC.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(URL))
 
 both = lambda *a: [list(a), ["--json", *a]]
@@ -259,6 +284,18 @@ CASES = [
         ("env", {"MERMAID_RENDERER_URL": f"{URL}/s302"}),
         ["--project", "d.json", "export", "render", "noloc.svg"],
     ]),
+    ("render overwrites non-regular targets", [
+        ["project", "new", "-o", "d.json"],
+        ("write", "long.svg", "viejo" * 1000),
+        ["--project", "d.json", "export", "render", "long.svg", "--overwrite"],
+        ["--json", "--project", "d.json", "export", "render", "long.svg", "--overwrite"],
+        ["--project", "d.json", "export", "render", "/dev/null", "--overwrite"],
+        ["--json", "--project", "d.json", "export", "render", "/dev/null", "--overwrite"],
+        ["--project", "d.json", "export", "render", "/dev/stdout", "--overwrite"],
+        ["--json", "--project", "d.json", "export", "render", "/dev/stdout", "--overwrite"],
+        ("write", "fifo-reader.py", FIFO_READER_SRC),
+        ("sh", f'"{sys.executable}" fifo-reader.py "{RUN}"'),
+    ]),
     ("render to a fifo blocks like Python", [
         ("write", "d.json", '{"code":"x","mermaid":"{}","updateDiagram":true}'),
         ("write", "fifo.py", FIFO_SRC),
@@ -447,6 +484,7 @@ ACCEPTED = {
     "renderer url is not a url": ("the reported bad URL carries a different zlib stream for the same state", pako_same_check),
     "ctrl-c aborts a render": ("the completed render's URL carries a different zlib stream for the same state", pako_same_check),
     "renderer url with uppercase scheme or spaces": ("the URLs carry a different zlib stream for the same state", pako_same_check),
+    "render overwrites non-regular targets": ("the renderer URL carries a different zlib stream for the same state", pako_same_check),
     "gzip content encoding": ("net asks for gzip and decodes it; Python's urllib neither asks nor decodes", gzip_encoding_check),
 }
 

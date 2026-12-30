@@ -83,9 +83,10 @@ output or saved file of the port carries the user and password.
   program is launched, so there are no PATH or child-environment cases.
 - `export render` writes like Python's `open(output, "wb")`: through links, with the umask. An existing output is
   refused without `--overwrite`; with `--overwrite` it is replaced, including when it is the open project file by
-  another path or a symlink (parity case `render`). An existing target is opened write-only and truncated, so a
-  FIFO blocks at open as Python does instead of losing the bytes and reporting success (parity case `render to a
-  fifo blocks like Python`).
+  another path or a symlink (parity case `render`). Output is opened once with truncation, as Python does: a longer
+  regular file loses its old tail, `/dev/null` and `/dev/stdout` toward a pipe receive the bytes, and a FIFO delivers
+  the bytes when it has a reader and blocks at open when it has none, as Python does (parity cases `render
+  overwrites non-regular targets` and `render to a fifo blocks like Python`).
 - A read-only output makes `export render --overwrite` fail with `PermissionError` and stay untouched; without
   `--overwrite` it fails with `FileExistsError` first. A read-only open project: `diagram set` prints its result and
   then fails with `PermissionError` during auto-save, exit 1, keeping its stdout (parity case `read-only files and
