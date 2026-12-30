@@ -435,10 +435,19 @@ fn json_body(s: Settings) -> str {
     kit.dumps(data, .{ indent: 2 })
 }
 
-/// Rewrites a regular file in place without ever truncating its old bytes first: under an exclusive lock it grows the
-/// file to the new length with spaces, writes the new body padded with spaces in one call from the start, then
-/// truncates to the new length. A failed grow or write returns the file to its old length, so a cut leaves the old or
-/// the new JSON with trailing spaces at most for a file of one page, and a failed write keeps the old length.
+/// Puts the saved bytes back at the start of the file and returns it to its old length. Best effort: a file whose old
+/// bytes were not kept (larger than one page) can only get its length back.
+fn restore_old(fd: std.os.Fd, old_len: u64, backup: std.bytes.Bytes) needs { std.sys.Fs } {
+    if !backup.is_empty() {
+        let _ = try std.sys.Fs.write_at(fd, 0, backup.view_of())
+    }
+    let _ = try std.sys.Fs.truncate(fd, old_len)
+}
+
+/// Rewrites a regular file in place without ever truncating its old bytes first: under an exclusive lock it keeps the
+/// old bytes in memory when they fit in one page, grows the file to the new length with spaces, writes the new body
+/// padded with spaces in one call from the start, then truncates to the new length. A failed grow or write restores
+/// the old bytes and length, except that a short write that already carried the whole new body only truncates to it.
 fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
     let os = std.path.OsPath.from_bytes(raw)
     let fd = std.sys.Fs.open_mode_os(os, .ReadWriteCreate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
@@ -447,13 +456,18 @@ fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os
     let old_len = std.sys.Fs.size(fd) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     let body_bytes = bytes_from_str(body)
     let new_len = body_bytes.view_of().len
+    let backup = std.bytes.Bytes.new()
+    if old_len > 0 && old_len <= 4096 {
+        let old = std.sys.Fs.read_exact_at(fd, 0, old_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        backup.push_bytes(old.view_of())
+    }
     if new_len > old_len && old_len > 0 {
         let grow = new_len - old_len
         let pad = std.bytes.Bytes.with_capacity(grow)
         let i: u64 = 0
         while i < grow { pad.push_byte(32u8); i += 1 }
         let wrote = true
-        let fail_kind: std.sys.IoKind = .Other { code: 28 }
+        let fail_kind: std.sys.IoKind = .Other { code: std.os.EFBIG }
         try {
             let n = std.sys.Fs.write_at(fd, old_len, pad.view_of())?
             if n != grow { wrote = false }
@@ -468,20 +482,35 @@ fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os
     padded.push_bytes(body_bytes.view_of())
     while padded.len() < total { padded.push_byte(32u8) }
     std.os.Fd.lseek(fd, 0, 0) catch { e => {
-        let _ = try std.sys.Fs.truncate(fd, old_len)
+        restore_old(fd, old_len, backup)
         fail kit.os_fail(std.sys.io_of(e.code, shown))
     } }
     let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
     let data = padded.view_of()
-    let n = std.os.Libc.write(raw_fd, data) catch { e => {
-        let _ = try std.sys.Fs.truncate(fd, old_len)
-        fail kit.os_fail(std.sys.io_of(e.code, shown))
-    } }
-    if n < 0 || n.to_u64() != data.len {
-        let _ = try std.sys.Fs.truncate(fd, old_len)
-        fail kit.os_fail(std.sys.io(.Other { code: 5 }, shown))
+    let failed = false
+    let write_code: i32 = 0
+    let n: i64 = 0
+    try { n = std.os.Libc.write(raw_fd, data)?; () } catch { e => { failed = true; write_code = e.code } }
+    if failed {
+        restore_old(fd, old_len, backup)
+        fail kit.os_fail(std.sys.io_of(write_code, shown))
     }
-    if new_len < total {
+    let truncated = false
+    let wrote = if n > 0 { n.to_u64() } else { 0u64 }
+    if n < 0 || wrote != data.len {
+        if n >= 0 && wrote >= new_len {
+            // Only padding was left: the new body is already whole at the start of the file.
+            std.sys.Fs.truncate(fd, new_len) catch { e => {
+                restore_old(fd, old_len, backup)
+                fail kit.os_fail(std.sys.io(e.kind, shown))
+            } }
+            truncated = true
+        } else {
+            restore_old(fd, old_len, backup)
+            fail kit.os_fail(std.sys.io(.Other { code: std.os.EFBIG }, shown))
+        }
+    }
+    if !truncated && new_len < total {
         std.sys.Fs.truncate(fd, new_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     }
     try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }

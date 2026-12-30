@@ -1117,6 +1117,107 @@ def rewrite_disk_check(python, blood):
         if not p or p["rc"] == 0: return False
         if p["after"]["content"] == old: return False
     return True
+RLIMIT_SAVE_SRC = r"""import json, os, resource, signal, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+MODE = __MODE__
+SUBCASES = __SUBCASES__
+def old_of_len(n):
+    pre = '{"old":"'; suf = '"}'
+    return pre + "x" * (n - len(pre) - len(suf)) + suf
+def body_of(host, pw):
+    return {"host": host, "port": 3000, "username": "", "password": pw, "https": False}
+d = WORK / "rlimit"; d.mkdir(exist_ok=True)
+res = {}
+for label, old_len, host, pw, limit in SUBCASES:
+    p = d / (label + ".json")
+    old_text = old_of_len(old_len)
+    p.write_text(old_text)
+    os.chmod(p, 0o640)
+    def pre():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    r = subprocess.run([RUN, "--config", str(p), "--host", host, "--password", pw, "config", "save"],
+                       cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       preexec_fn=pre, timeout=20)
+    try:
+        data = p.read_text()
+    except Exception as e:
+        data = None
+    try:
+        val = json.loads(data) if data is not None else None
+        parsed = val is not None
+    except ValueError:
+        val = None; parsed = False
+    expected_new = body_of(host, pw)
+    res[label] = {"old_len": old_len, "new_len": len(json.dumps(expected_new, indent=2).encode()), "limit": limit,
+                  "rc": r.returncode, "len": len(data.encode()) if data is not None else -1,
+                  "old_kept": data == old_text, "is_old": val == {"old": "x" * (old_len - len('{"old":"') - 2)},
+                  "is_new": val == expected_new, "parsed": parsed,
+                  "mode": format(os.stat(p).st_mode & 0o7777, "o"),
+                  "err": r.stderr.decode("utf8", "replace").strip().splitlines()[-1][:200] if r.stderr else ""}
+Path("rlimit-save.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+GROW_SUBCASES = [
+    ("small", 100, "h", "P" * 250, 215),
+    ("big", 5000, "h", "P" * 6000, 5500),
+]
+SHRINK_SUBCASES = [
+    ("shrink", 500, "h", "P" * 300, 200),
+]
+FIT_SUBCASES = [
+    ("old2927", 2927, "h", "", 2048),
+    ("old1009", 1009, "h", "", 1000),
+]
+CASES.append(("config save with RLIMIT_FSIZE between old and new length keeps the old config", [
+    ("write", "rlimit-grow.py", RLIMIT_SAVE_SRC.replace("__RUN__", repr(str(RUN))).replace("__MODE__", repr("grow")).replace("__SUBCASES__", repr(GROW_SUBCASES))),
+    ("sh", shlex.quote(sys.executable) + " rlimit-grow.py"),
+]))
+def rlimit_grow_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/rlimit-save.json"])
+        br = json.loads(bf["<WORK>/rlimit-save.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    for label in ("small", "big"):
+        b = br.get(label); p = pr.get(label)
+        if not b or not p: return False
+        if not (b["old_len"] < b["limit"] < b["new_len"]): return False
+        if b["rc"] == 0 or not b["old_kept"] or not b["is_old"] or b["len"] != b["old_len"]: return False
+        if b["mode"] != "640": return False
+        if "File too large" not in b["err"] or "Input/output error" in b["err"]: return False
+        if p["rc"] == 0 or p["old_kept"]: return False
+        if "File too large" not in p["err"]: return False
+    return True
+
+CASES.append(("config save with RLIMIT_FSIZE below the old length keeps the old config when the new body does not fit", [
+    ("write", "rlimit-shrink.py", RLIMIT_SAVE_SRC.replace("__RUN__", repr(str(RUN))).replace("__MODE__", repr("shrink")).replace("__SUBCASES__", repr(SHRINK_SUBCASES))),
+    ("sh", shlex.quote(sys.executable) + " rlimit-shrink.py"),
+]))
+def rlimit_shrink_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/rlimit-save.json"])
+        br = json.loads(bf["<WORK>/rlimit-save.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    b = br.get("shrink"); p = pr.get("shrink")
+    if not b or not p: return False
+    if not (b["limit"] < b["new_len"] < b["old_len"]): return False
+    if b["rc"] == 0 or not b["old_kept"] or not b["is_old"] or b["len"] != b["old_len"]: return False
+    if b["mode"] != "640": return False
+    if "File too large" not in b["err"] or "Input/output error" in b["err"]: return False
+    if p["rc"] == 0 or p["old_kept"]: return False
+    if "File too large" not in p["err"]: return False
+    return True
+
+CASES.append(("config save with RLIMIT_FSIZE below the old length truncates to a body that fits", [
+    ("write", "rlimit-fit.py", RLIMIT_SAVE_SRC.replace("__RUN__", repr(str(RUN))).replace("__MODE__", repr("fit")).replace("__SUBCASES__", repr(FIT_SUBCASES))),
+    ("sh", shlex.quote(sys.executable) + " rlimit-fit.py"),
+]))
+
 RACE_SAVE_SRC = r"""import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 RUN = __RUN__
@@ -2287,6 +2388,8 @@ ACCEPTED = {
     "config save waits for the flock on a hard link": ("The port locks an in-place save with flock; Python writes without waiting for another holder of the lock", lock_save_check),
     "config save from two processes creating the same file leaves one whole config": ("The port creates the config 0600 and serializes two creations with flock; Python creates it 0644 and can interleave writes", new_race_save_check),
     "config save delays one creation between open and flock": ("The port opens with O_RDWR|O_CREAT, locks with flock and only then measures; Python truncates and writes without a lock", delay_create_check),
+    "config save with RLIMIT_FSIZE between old and new length keeps the old config": ("The port grows under the lock first and fails with the real error without touching the old config; Python truncates first and leaves a partial new config", rlimit_grow_check),
+    "config save with RLIMIT_FSIZE below the old length keeps the old config when the new body does not fit": ("The port keeps the old bytes in memory and restores them when the write is short; Python truncates first and leaves a partial new config", rlimit_shrink_check),
 
     "config save in place never leaves half a config when killed at any step": ("The port grows with spaces, writes once and truncates last under a lock, so a kill at any syscall leaves the old or new JSON; Python truncates first", kill_sweep_check),
 
