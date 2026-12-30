@@ -1,0 +1,339 @@
+/// Shared helpers: environment and paths, SQLite access, Python's strings and masking, and the plain table.
+namespace cc_switch
+
+const VALID_APPS: str = "claude,codex,gemini,opencode,openclaw,hermes"
+
+fn managed_apps() -> Vec<str> { std.text.split(VALID_APPS, ",") }
+
+/// An environment variable as bytes; a value that is not UTF-8 is an error, never an absent one.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(bytes) => {
+            let s = bytes.to_str() catch { _ => fail kit.runtime_error("$name is not valid UTF-8") }
+            .Some(s)
+        },
+        .None => .None,
+    }
+}
+
+fn join_path(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() }
+    else if base.ends_with("/") { "$base$name" }
+    else { "$base/$name" }
+}
+
+/// `get_cc_switch_dir()`: CCSWITCH_HOME, else `os.path.expanduser("~")`, then `.cc-switch`.
+fn cc_dir() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let home = match env_text("CCSWITCH_HOME")? {
+        .Some(h) => h,
+        .None => match env_text("HOME")? {
+            .Some(h) => h,
+            .None => match std.sys.home_dir() {
+                .Some(h) => h,
+                .None => fail kit.runtime_error("HOME is not set and the account folder is unknown"),
+            },
+        },
+    }
+    join_path(home, ".cc-switch")
+}
+
+/// The folder `_write_live_config` calls `Path(os.path.expanduser("~"))`.
+fn user_home() -> str needs { std.sys.Env } fails { kit.Fail } {
+    match env_text("HOME")? {
+        .Some(h) => h,
+        .None => match std.sys.home_dir() {
+            .Some(h) => h,
+            .None => fail kit.runtime_error("HOME is not set and the account folder is unknown"),
+        },
+    }
+}
+
+fn db_path(inv: kit.Invocation) -> str needs { std.sys.Env } fails { kit.Fail } {
+    match inv.opt_text("db_path") {
+        .Some(p) => if !p.is_empty() { return p.clone() },
+        .None => (),
+    }
+    join_path(cc_dir()?, "cc-switch.db")
+}
+
+/// Python's exception class as its traceback prints it. sqlite3 classes carry their module.
+fn sqlite_kind(kind: str) -> str {
+    match kind {
+        "Warning" | "Error" | "InterfaceError" | "DatabaseError" | "DataError" | "OperationalError" | "IntegrityError" | "InternalError" | "ProgrammingError" | "NotSupportedError" => "sqlite3.$kind",
+        _ => kind.clone(),
+    }
+}
+
+fn dbfail(e: store.sqlite.Error) -> kit.Fail { kit.Fail { kind: sqlite_kind(e.kind), message: e.message.clone() } }
+
+/// `sqlite3.connect(path)` then the two PRAGMAs of `connect_db`.
+fn open_db(inv: kit.Invocation) -> store.sqlite.Db needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    let path = db_path(inv)?
+    let db = match (try store.sqlite.open_rw(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail dbfail(e),
+    }
+    let none: Vec<kit.Value> = []
+    match (try db.execute("PRAGMA journal_mode=WAL", none)) {
+        .Ok(_) => (),
+        .Err(e) => { store.sqlite.Db.close(move db); fail dbfail(e) },
+    }
+    let none2: Vec<kit.Value> = []
+    match (try db.execute("PRAGMA foreign_keys=ON", none2)) {
+        .Ok(_) => (),
+        .Err(e) => { store.sqlite.Db.close(move db); fail dbfail(e) },
+    }
+    db
+}
+
+fn rows_of(mut db: store.sqlite.Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    match (try db.query(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn exec_of(mut db: store.sqlite.Db, sql: str, params: Vec<kit.Value>) -> store.sqlite.Exec needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    match (try db.execute(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn commit_db(mut db: store.sqlite.Db) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    match (try db.commit()) {
+        .Ok(_) => (),
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn dict_value(move row: kit.Dict) -> kit.Value { kit.Value.Dict { dict: row } }
+
+/// `json.loads` of whatever a column held: a non-str is Python's TypeError.
+fn loads_text(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
+        _ => fail kit.type_error("the JSON object must be str, bytes or bytearray, not ${kit.type_name(v)}"),
+    }
+}
+
+/// `v[:n]` of a str.
+fn head(v: kit.Value, n: u64) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.first_chars(s, n),
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+/// `str(v)` as Python prints it.
+fn shown(v: kit.Value) -> str { kit.show(v) }
+
+fn padded(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" }
+}
+fn padded_left(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { s.clone() } else { "${std.text.repeat(" ", width - n)}$s" }
+}
+
+/// `_table(headers, rows)` of the harness: two spaces between columns, every cell padded, `(empty)` with no rows.
+fn table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    if rows.is_empty() { return "(empty)" }
+    let widths: Vec<u64> = []
+    for i in 0..headers.len() {
+        let w = headers[i].char_count()
+        for r in rows {
+            let n = r[i].char_count()
+            if n > w { w = n }
+        }
+        widths.push(w)
+    }
+    let head = ""
+    for i in 0..headers.len() {
+        if i > 0 { head.push("  ") }
+        head.push(padded(headers[i], widths[i]))
+    }
+    let out = "${head}\n${std.text.repeat("-", head.char_count())}"
+    for r in rows {
+        out.push("\n")
+        for i in 0..headers.len() {
+            if i > 0 { out.push("  ") }
+            out.push(padded(r[i], widths[i]))
+        }
+    }
+    out
+}
+
+fn resolve_app(app: Option<str>, inv: kit.Invocation) -> Option<str> fails { kit.Exit } {
+    match app {
+        .None => .None,
+        .Some(raw) => {
+            let low = std.text.lower(raw)
+            let ok = false
+            for a in managed_apps() { if a == low { ok = true } }
+            if !ok { fail bad_app(inv, low) }
+            .Some(low)
+        },
+    }
+}
+
+fn usage_for(path: str) -> str {
+    match path {
+        "providers get" | "providers set-current" => "Usage: ccswitch $path [OPTIONS] PROVIDER_ID",
+        "mcp enable" => "Usage: ccswitch mcp enable [OPTIONS] SERVER_ID",
+        "settings get" => "Usage: ccswitch settings get [OPTIONS] KEY",
+        "settings set" => "Usage: ccswitch settings set [OPTIONS] KEY VALUE",
+        _ => "Usage: ccswitch $path [OPTIONS]",
+    }
+}
+
+fn bad_app(inv: kit.Invocation, low: str) -> kit.Exit {
+    let where = if inv.path.is_empty() { "ccswitch".clone() } else { "ccswitch ${inv.path}" }
+    kit.Exit { code: 2, err: "${usage_for(inv.path)}\nTry '$where --help' for help.\n\nError: Invalid value: Invalid app: $low. Valid: claude, codex, gemini, opencode, openclaw, hermes\n" }
+}
+
+/// `_is_sensitive_key`: the key looks like a credential.
+fn is_sensitive_key(key: str) -> bool {
+    let lowered = std.text.lower(key)
+    let normalized = ""
+    for c in lowered.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_scalar(mut normalized, c) } else { normalized.push("_") }
+    }
+    normalized = std.text.trim_matches(normalized, "_")
+    if normalized.is_empty() { return false }
+    if normalized == "key" || normalized == "apikey" || normalized == "api_key" { return true }
+    if normalized.ends_with("_key") || normalized.starts_with("key_") { return true }
+    for part in std.text.split(normalized, "_") {
+        match part {
+            "token" | "secret" | "password" | "auth" | "credential" | "bearer" | "cookie" | "private" => return true,
+            _ => (),
+        }
+    }
+    for word in ["apikey", "api_key", "authtoken", "accesskey", "secretkey", "secretaccesskey", "authorization"] {
+        if normalized.contains(word) { return true }
+    }
+    false
+}
+
+/// `_mask_sensitive(key, value)`: `str` of the masked value for the tables and human lines.
+fn mask_sensitive(key: str, value: kit.Value) -> str {
+    if value is .Str(s) {
+        let text = s.clone()
+        if is_sensitive_key(key) {
+            if text.char_count() > 12 {
+                return "${kit.first_chars(text, 8)}...${kit.last_chars(text, 4)}"
+            }
+            return "***"
+        }
+    }
+    if value is .Dict(_) || value is .List(_) {
+        return format_masked_value(mask_value(value, key))
+    }
+    shown(value)
+}
+
+/// `_mask_value(value, key)`: a JSON-safe copy with nested secrets masked.
+fn mask_value(value: kit.Value, key: str) -> kit.Value {
+    if is_sensitive_key(key) {
+        if value is .Str(_) { return kit.text(mask_sensitive(key, value.clone())) }
+        return kit.text("***")
+    }
+    let v = value.clone()
+    match v {
+        .Dict(d) => {
+            let out = kit.Dict.new()
+            for i in 0..d.len() { out.set(d.keys[i].clone(), mask_value(d.values[i].clone(), d.keys[i].clone())) }
+            return kit.Value.Dict { dict: out }
+        },
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            for item in items { out.push(mask_value(item.clone(), key)) }
+            return kit.list(move out)
+        },
+        other => return other,
+    }
+}
+
+fn format_masked_value(value: kit.Value) -> str {
+    if value is .Dict(d) {
+        let out = "{"
+        for i in 0..d.len() {
+            if i > 0 { out.push(", ") }
+            out.push("${d.keys[i]}: ${format_masked_value(d.values[i].clone())}")
+        }
+        out.push("}")
+        return out
+    }
+    if value is .List(items) {
+        let out = "["
+        for i in 0..items.len() {
+            if i > 0 { out.push(", ") }
+            out.push(format_masked_value(items[i].clone()))
+        }
+        out.push("]")
+        return out
+    }
+    shown(value)
+}
+
+/// `f"{n:,}"` for the token counters.
+fn comma(value: kit.Value) -> str {
+    let digits = ""
+    match value {
+        .Int(n) => digits = "$n",
+        .Big(d) => digits = d.clone(),
+        .Float(x) => {
+            let raw = kit.float_repr(x)
+            if (try raw.split_once(".")) is .Ok(p) {
+                let whole = comma_digits(p.before.clone())
+                if p.after.is_empty() { return "$whole." } else { return "$whole.${p.after}" }
+            }
+            return comma_digits(raw)
+        },
+        _ => return shown(value),
+    }
+    comma_digits(digits)
+}
+
+fn comma_digits(digits: str) -> str {
+    let negative = digits.starts_with("-")
+    let body = if negative { digits[1..digits.len()].clone() } else { digits.clone() }
+    let out = if negative { "-" } else { "" }
+    let n = body.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push(body[i..i + 1].clone())
+    }
+    out
+}
+
+/// `f"{x:.4f}"`
+fn fixed4(x: f64) -> str { kit.fixed(x, 4) }
+
+/// Python truthiness of a column value.
+fn truthy(v: kit.Value) -> bool { v.truthy() }
+
+/// The text of a column as Python's f-string prints it.
+fn col(v: kit.Value) -> str { shown(v) }
+
+/// `row["name"]` of a sqlite row as a Value, with Python's KeyError when the column is absent.
+fn field(row: kit.Dict, name: str) -> kit.Value fails { kit.Fail } {
+    match row.index(name) {
+        .Some(i) => row.values[i].clone(),
+        .None => fail kit.Fail { kind: "KeyError", message: "'$name'" },
+    }
+}
+
+/// `row.get(name, other)` of a sqlite row.
+fn field_or(row: kit.Dict, name: str, other: kit.Value) -> kit.Value {
+    match row.index(name) {
+        .Some(i) => row.values[i].clone(),
+        .None => other.clone(),
+    }
+}
+
+/// Validates `--app` before the database is opened, as Python's `_resolve_app` does in every command.
+fn pre_app(inv: kit.Invocation, name: str) fails { kit.Exit } {
+    let _ = resolve_app(inv.opt_text(name), inv)?
+}

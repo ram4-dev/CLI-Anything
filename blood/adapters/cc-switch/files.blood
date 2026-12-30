@@ -1,0 +1,670 @@
+/// The live config files `providers set-current` writes under the user's HOME, and safe writes for them.
+namespace cc_switch
+
+fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
+    kit.os_fail(std.sys.io(kind, path))
+}
+
+/// A link that leads back to itself fails like Python's `open`: OSError ELOOP, before anything is touched.
+fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+        e => {
+            if std.sys.IoKind.message(e.kind) == "Too many levels of symbolic links" {
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) })
+            }
+            return
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    try { kit.read_text(path)? } catch { kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() } }
+}
+
+fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { return .None }
+    .Some(read_file(path)?)
+}
+
+/// Writes `path` whole with mode 0600, following links, refusing a read-only target and a folder that takes
+/// no new files (then it writes in place as Python's replace does not?). Never returns while a partial file is
+/// at `path`: an atomic replace, like `tempfile.mkstemp` + `os.replace` in Python.
+fn write_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    refuse_link_loop(path)?
+    let full = kit.resolve(path)
+    let shown = kit.abspath(path)
+    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
+    if kit.is_dir(full) { fail io_fail(.IsDir, shown.clone()) }
+    if !kit.exists(full) || kit.is_file(full) {
+        if kit.exists(full) {
+            let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        try {
+            let new = std.sys.AtomicFile.create(full, 0o600) catch { e => fail std.sys.IoError { kind: e.kind, path: shown.clone() } }
+            std.sys.AtomicFile.write_all(new, body) catch { e => { std.sys.AtomicFile.abort(move new); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+            std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { e => { let _ = try std.sys.Fs.remove_os(temporary); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) } }
+            return
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .Denied && kit.exists(full)) { fail kit.os_fail(std.sys.IoError { kind, path: shown.clone() }) },
+            kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() },
+        }
+    }
+    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail io_fail(e.kind, shown.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail io_fail(e.kind, shown.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail io_fail(e.kind, shown.clone()) }
+}
+
+fn write_text_config(path: str, content: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let body = content.clone()
+    if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
+    write_private(path, body)?
+}
+
+fn json_config_body(config: kit.Value) -> str {
+    "${kit.dumps(config, .{ indent: 2, ascii: false })}\n"
+}
+
+/// `_write_json_config`: the file is replaced whole; an existing file is only allowed when it already holds the
+/// same bytes, because Python overwrites it without asking and would lose whatever else was in it.
+fn write_json_config(path: str, config: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let body = json_config_body(config)
+    if kit.exists(path) {
+        if kit.is_dir(kit.resolve(path)) { fail io_fail(.IsDir, kit.abspath(path)) }
+        let old = read_file(path)?
+        if old != body { fail refuse_overwrite(path) }
+        return
+    }
+    write_private(path, body)?
+}
+
+fn refuse_overwrite(path: str) -> kit.Fail {
+    kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite existing file $path: it has different contents and would be lost" }
+}
+
+/// `_write_text_config` for files the Python harness replaces without reading.
+fn write_text_if_unchanged(path: str, content: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let body = content.clone()
+    if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
+    if kit.exists(path) {
+        if kit.is_dir(kit.resolve(path)) { fail io_fail(.IsDir, kit.abspath(path)) }
+        let old = read_file(path)?
+        if old != body { fail refuse_overwrite(path) }
+        return
+    }
+    write_private(path, body)?
+}
+
+/// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
+fn write_json_env_config(path: str, env: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
+    let existing: kit.Value = match read_file_opt(path)? {
+        .Some(text) if !text.is_empty() => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
+        _ => kit.dict([]),
+    }
+    if !(existing is .Dict(_)) {
+        fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing JSON is not an object and would be lost" }
+    }
+    let current = existing.at("env")
+    let existing_env: kit.Dict = match current {
+        .Dict(d) => d.clone(),
+        .Null => kit.Dict.new(),
+        _ => if !current.truthy() { kit.Dict.new() } else {
+            fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing env is not an object and would be lost" }
+        },
+    }
+    let merged = kit.Value.Dict { dict: existing_env }
+    let env_d = match env { .Dict(x) => x.clone(), _ => kit.Dict.new() }
+    for i in 0..env_d.len() {
+        merged.set(env_d.keys[i].clone(), env_d.values[i].clone())
+    }
+    let out = existing.clone()
+    out.set("env", merged.clone())
+    write_private(path, json_config_body(out))?
+}
+
+/// `_env_config(config)`
+fn env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
+    let env = kit.get(config, "env", .Null)?
+    if env is .Dict(_) { return env }
+    config.clone()
+}
+
+/// `_gemini_env_config(config)`
+fn gemini_env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
+    let env = kit.get(config, "env", .Null)?
+    if env is .Dict(_) { return env }
+    if config.has("config") || config.has("auth") || config.has("settingsConfig") { return kit.dict([]) }
+    config.clone()
+}
+
+fn is_valid_env_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for b in std.bytes.of_str(key.clone()) {
+        if !(b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+fn env_value(v: kit.Value) -> str {
+    let text = if v is .Null { "" } else { shown(v) }
+    text.replace("\r", "\\r").replace("\n", "\\n")
+}
+
+fn parse_env_file(content: str) -> kit.Dict {
+    let parsed = kit.Dict.new()
+    for raw_line in content.lines() {
+        let line = kit.strip(raw_line.clone())
+        if line.is_empty() || line.starts_with("#") || !line.contains("=") { continue }
+        let p = line.split_once("=") catch { _ => continue }
+        let key = kit.strip(p.before.clone())
+        if is_valid_env_key(key.clone()) { parsed.set(key, kit.text(p.after.clone())) }
+    }
+    parsed
+}
+
+/// `_write_env_config`: merges keys into the existing `.env`; keeps the harness's sorted key=value form.
+fn write_env_config(path: str, env: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    if !(env is .Dict(_)) { fail kit.no_attribute(env, "items") }
+    let existing = kit.Dict.new()
+    match read_file_opt(path)? {
+        .Some(text) => {
+            let old = parse_env_file(text)
+            for i in 0..old.len() { existing.set(old.keys[i].clone(), old.values[i].clone()) }
+        },
+        .None => (),
+    }
+    let d = if env is .Dict(x) { x } else { kit.Dict.new() }
+    for i in 0..d.len() {
+        let key = shown(d.values[i].clone())
+        let k = d.keys[i].clone()
+        let k2 = if k.is_empty() { k } else { kit.strip(k) }
+        // `str(key)` of a Python dict key that is already a string is the key itself.
+        let name = k2
+        if !is_valid_env_key(name.clone()) { continue }
+        existing.set(name, kit.text(env_value(d.values[i].clone())))
+    }
+    let keys: Vec<str> = existing.keys.clone()
+    keys.sort()
+    let lines: Vec<str> = []
+    for k in keys {
+        let v = match existing.index(k.clone()) { .Some(i) => existing.values[i].clone(), .None => kit.Value.Null }
+        lines.push("$k=${shown(v)}")
+    }
+    write_text_config(path, std.text.join(lines, "\n"))?
+}
+
+/// `_write_opencode_provider_config`: merges a provider into `provider` of the existing JSON.
+fn write_opencode_provider_config(path: str, provider_id: str, provider_config: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let existing: kit.Value = match read_file_opt(path)? {
+        .Some(text) => {
+            let parsed = kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+            if !(parsed is .Dict(_)) {
+                fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing JSON is not an object and would be lost" }
+            }
+            parsed
+        },
+        .None => kit.dict([("$$schema", kit.text("https://opencode.ai/config.json"))]),
+    }
+    let providers = match existing.at("provider") {
+        .Dict(d) => kit.Value.Dict { dict: d },
+        .Null => kit.dict([]),
+        other => if !other.truthy() { kit.dict([]) } else {
+            fail kit.Fail { kind: "RuntimeError", message: "Refusing to overwrite $path: existing provider is not an object and would be lost" }
+        },
+    }
+    providers.set(provider_id, provider_config.clone())
+    existing.set("provider", providers)
+    write_private(path, json_config_body(existing))?
+}
+
+// ── Codex TOML merge ─────────────────────────────────────────────────────────
+
+fn toml_key(k: str) -> str {
+    let ok = !k.is_empty()
+    for b in std.bytes.of_str(k.clone()) {
+        if !(b == '_' || b == '-' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { ok = false }
+    }
+    if ok { k.clone() } else { store.toml.encode_basic(k) }
+}
+
+/// A TOML value as tomlkit would write it (used only when the raw source text has no value to copy).
+fn toml_value(v: kit.Value) -> str {
+    match v {
+        .Str(s) => store.toml.encode_basic(s),
+        .Int(n) => "$n",
+        .Big(d) => d.clone(),
+        .Float(x) => kit.float_repr(x),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .List(items) => {
+            let parts: Vec<str> = []
+            for it in items { parts.push(toml_value(it.clone())) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Dict(d) => {
+            let parts: Vec<str> = []
+            for i in 0..d.len() { parts.push("${toml_key(d.keys[i].clone())} = ${toml_value(d.values[i].clone())}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        .Null => "".clone(),
+    }
+}
+
+struct TomlLine { text: str }
+
+fn is_table_header(line: str) -> bool {
+    let t = kit.strip(line.clone())
+    t.starts_with("[") && t.ends_with("]") && !t.starts_with("#")
+}
+
+/// The path segments of a table header line `[a.b]`, quotes removed simply.
+fn header_path(line: str) -> Vec<str> {
+    let t = kit.strip(line.clone())
+    let inner = t[1..t.len() - 1].clone()
+    let inner = if inner.starts_with("[") && inner.ends_with("]") { inner[1..inner.len() - 1].clone() } else { inner }
+    let out: Vec<str> = []
+    for part in std.text.split(inner, ".") {
+        let p = kit.strip(part.clone())
+        if p.len() >= 2 && ((p.starts_with("\"") && p.ends_with("\"")) || (p.starts_with("'") && p.ends_with("'"))) {
+            out.push(p[1..p.len() - 1].clone())
+        } else { out.push(p) }
+    }
+    out
+}
+
+fn path_is_provider(path: Vec<str>) -> bool {
+    path.len() == 2 && path[0] == "model_providers"
+}
+fn path_is_any_provider(path: Vec<str>) -> bool {
+    path.len() >= 1 && path[0] == "model_providers"
+}
+
+struct Block { header: Option<str>, header_path: Vec<str>, lines: Vec<str> }
+
+/// Splits the document into the root block and one block per table header, keeping every line as it was.
+fn toml_blocks(text: str) -> Vec<Block> {
+    let lines = if text.is_empty() { Vec<str>.new() } else { text.split("\n").map({ l => l.clone() }) }
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+    let blocks: Vec<Block> = []
+    let cur_lines: Vec<str> = []
+    let cur_header: Option<str> = .None
+    let cur_path: Vec<str> = []
+    for line in lines {
+        if is_table_header(line.clone()) {
+            blocks.push(Block { header: cur_header.clone(), header_path: cur_path.clone(), lines: cur_lines.clone() })
+            cur_lines = []
+            cur_lines.push(line.clone())
+            cur_header = .Some(line.clone())
+            cur_path = header_path(line)
+        } else {
+            cur_lines.push(line.clone())
+        }
+    }
+    blocks.push(Block { header: cur_header, header_path: cur_path, lines: cur_lines })
+    blocks
+}
+
+fn join_blocks(blocks: Vec<Block>) -> str {
+    let lines: Vec<str> = []
+    for b in blocks { for l in b.lines { lines.push(l.clone()) } }
+    if lines.is_empty() { return "" }
+    let out = std.text.join(lines, "\n")
+    if out.ends_with("\n") { out } else { "$out\n" }
+}
+
+/// Removes the value part of a `key = value` line, keeping the key and any trailing comment. None when
+/// the line is not an assignment of `key`.
+fn line_key(line: str) -> Option<str> {
+    let t = kit.strip(line.clone())
+    if t.is_empty() || t.starts_with("#") || t.starts_with("[") { return .None }
+    let eq = t.split_once("=") catch { std.NotFound { .. } => return .None }
+    .Some(kit.strip(eq.before.clone()))
+}
+
+fn split_comment(rest: str) -> (str, str) {
+    let quote = 0u8
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if quote == 0 {
+            if b == 34 || b == 39 { quote = b }
+            else if b == 35 { return (kit.strip(rest[0..i].clone()), " #${rest[i + 1..rest.len()].clone()}") }
+        } else if b == quote { quote = 0 }
+        i += 1
+    }
+    (kit.strip(rest), "".clone())
+}
+
+/// The raw value text of `key` in a block (`key = ...`), with a trailing comment dropped: tomlkit copies the
+/// provider's own value formatting, not its comment.
+fn block_raw(block: Block, key: str) -> Option<str> {
+    for line in block.lines {
+        if line_key(line.clone()) is .Some(k) {
+            if k == key {
+                let t = kit.strip(line.clone())
+                let p = t.split_once("=") catch { _ => continue }
+                let (value, _comment) = split_comment(p.after.clone())
+                return .Some(value)
+            }
+        }
+    }
+    .None
+}
+
+/// The entries of a provider's `[model_providers.<id>]` table from the provider's own text, or the parsed dict.
+fn provider_entries(provider_text: str, provider_doc: kit.Value, pk: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for b in toml_blocks(provider_text) {
+        if b.header.is_some() && path_is_provider(b.header_path.clone()) && b.header_path[1] == pk {
+            for line in b.lines.clone() {
+                if line_key(line.clone()) is .Some(k) {
+                    let t = kit.strip(line)
+                    let p = t.split_once("=") catch { _ => continue }
+                    let (value, _comment) = split_comment(p.after.clone())
+                    out.push((k, value))
+                }
+            }
+            return out
+        }
+    }
+    let table = match provider_doc.at("model_providers").at(pk) {
+        .Dict(d) => d,
+        _ => return out,
+    }
+    for i in 0..table.len() { out.push((table.keys[i].clone(), toml_value(table.values[i].clone()))) }
+    out
+}
+
+fn render_entries(entries: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { out.push("${toml_key(e.0.clone())} = ${e.1.clone()}") }
+    out
+}
+
+/// Merges the provider's TOML fields into the existing config without deleting other settings.
+fn merge_codex_provider_toml(target: str, provider_config: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail, kit.Exit } {
+    let existing_text = match read_file_opt(target)? {
+        .Some(t) => t.clone(),
+        .None => "".clone(),
+    }
+    let existing_doc: kit.Value = match try_parse_toml(existing_text.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
+    }
+    let provider_doc: kit.Value = match try_parse_toml(provider_config.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail kit.Exit { code: 1, err: "Error: Invalid Codex config.toml: ${e.message}\n" },
+    }
+    let text = existing_text.clone()
+    // Root scalars copied from the provider, keeping the rest of the existing file.
+    for key in ["model", "model_provider", "base_url"] {
+        if provider_doc.has(key) {
+            let raw = match block_raw(toml_blocks(provider_config.clone())[0], key.clone()) { .Some(v) => v, .None => toml_value(provider_doc.at(key.clone())) }
+            if existing_doc.has(key) { text = set_root_key(text, key, raw)? } else { text = insert_root_key(text, key, raw) }
+        }
+    }
+    if provider_doc.has("model_providers") {
+        let pv = provider_doc.at("model_providers")
+        if pv is .Dict(pdict) {
+            text = merge_model_providers(text, provider_config.clone(), provider_doc.clone(), pdict)?
+        } else {
+            let raw = match block_raw(toml_blocks(provider_config.clone())[0], "model_providers") { .Some(v) => v, .None => toml_value(pv) }
+            text = set_root_or_replace(text, existing_doc.at("model_providers"), "model_providers", raw)?
+        }
+    }
+    write_text_config(target, text)?
+}
+
+fn try_parse_toml(text: str) -> Result<kit.Value, kit.Fail> {
+    if kit.strip(text).is_empty() { return .Ok(kit.dict([])) }
+    match (try store.toml.parse(text)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(kit.Fail { kind: e.kind.clone(), message: e.message.clone() }),
+    }
+}
+
+/// `existing_doc[key] = value` for a scalar root key when the key is already there.
+fn set_root_key(text: str, key: str, raw: str) -> str fails { kit.Fail } {
+    match (try store.toml.set_value(text.clone(), key.clone(), raw)) {
+        .Ok(t) => t,
+        .Err(e) => fail kit.Fail { kind: e.kind.clone(), message: e.message.clone() },
+    }
+}
+
+/// Inserts a new root key after the last root line, with a blank line before the first table as tomlkit does.
+fn insert_root_key(text: str, key: str, raw: str) -> str {
+    let lines = if text.is_empty() { Vec<str>.new() } else { text.split("\n").map({ l => l.clone() }) }
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { let _ = try lines.pop() }
+    let first_table = lines.len()
+    for i in 0..lines.len() { if is_table_header(lines[i].clone()) { first_table = i; break } }
+    let mut_pos = first_table
+    while mut_pos > 0 && lines[mut_pos - 1].is_empty() { mut_pos -= 1 }
+    let _ = try lines.insert(mut_pos, "${toml_key(key)} = $raw")
+    if first_table < lines.len() {
+        if mut_pos + 1 < lines.len() && !lines[mut_pos + 1].is_empty() {
+            let _ = try lines.insert(mut_pos + 1, "")
+        }
+    }
+    join_lines(lines)
+}
+
+fn join_lines(lines: Vec<str>) -> str {
+    if lines.is_empty() { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn set_root_or_replace(text: str, existing_val: kit.Value, key: str, raw: str) -> str fails { kit.Fail } {
+    if existing_val is .Dict(_) {
+        return replace_root_with_scalar(text, key, raw)
+    }
+    set_root_key(text, key, raw)?
+}
+
+fn replace_root_with_scalar(text: str, key: str, raw: str) -> str {
+    let blocks = toml_blocks(text)
+    let kept: Vec<Block> = []
+    for b in blocks {
+        if b.header is .Some(_) && path_is_any_provider(b.header_path.clone()) { continue }
+        kept.push(b.clone())
+    }
+    return insert_root_key(join_blocks(kept), key, raw)
+}
+
+fn merge_model_providers(text: str, provider_text: str, provider_doc: kit.Value, pdict: kit.Dict) -> str fails { kit.Fail } {
+    let blocks = toml_blocks(text)
+    // Provider styles: sections `[model_providers.id]`, or an inline table on the root `model_providers = {...}`.
+    let provider_inline = provider_doc.has("model_providers") && provider_text.contains("model_providers = {")
+    let current = blocks.clone()
+    let out = text.clone()
+    if provider_inline {
+        // Python creates `[model_providers]` with one inline entry per provider.
+        let current_blocks = current.clone()
+        let target_idx: Option<u64> = .None
+        for i in 0..current_blocks.len() {
+            if current_blocks[i].header is .Some(_) && current_blocks[i].header_path.len() == 1 && current_blocks[i].header_path[0] == "model_providers" { target_idx = .Some(i); break }
+        }
+        if target_idx is .Some(i) {
+            let lines = current_blocks[i].lines.clone()
+            for j in 0..pdict.len() {
+                let pk = pdict.keys[j].clone()
+                lines.push("${toml_key(pk)} = ${toml_value(pdict.values[j].clone())}")
+            }
+            current_blocks[i].lines = lines
+            out = join_blocks(current_blocks)
+        } else {
+            // Add a new `[model_providers]` table at the end (or after root keys).
+            let lines = current_blocks[0].lines.clone()
+            let section: Vec<str> = ["[model_providers]"]
+            for j in 0..pdict.len() {
+                let pk = pdict.keys[j].clone()
+                section.push("${toml_key(pk)} = ${toml_value(pdict.values[j].clone())}")
+            }
+            let new_blocks = current_blocks.clone()
+            new_blocks.push(Block { header: .Some("[model_providers]".clone()), header_path: ["model_providers"].to_vec(), lines: section })
+            out = join_blocks(new_blocks)
+        }
+        return out
+    }
+    let work = current.clone()
+    for j in 0..pdict.len() {
+        let pk = pdict.keys[j].clone()
+        let entries = provider_entries(provider_text.clone(), provider_doc.clone(), pk.clone())
+        let body = render_entries(entries)
+        // Find an existing section for this provider.
+        let found: Option<u64> = .None
+        for i in 0..work.len() {
+            if work[i].header is .Some(_) && path_is_provider(work[i].header_path.clone()) && work[i].header_path[1] == pk { found = .Some(i); break }
+        }
+        if found is .Some(i) {
+            let old = work[i].lines.clone()
+            let trailing: u64 = 0
+            let at = old.len()
+            while at > trailing + 1 && kit.strip(old[old.len() - 1 - trailing].clone()).is_empty() { trailing += 1 }
+            let lines: Vec<str> = []
+            lines.push(old[0].clone())
+            for l in body { lines.push(l.clone()) }
+            for _ in 0..trailing { lines.push("".clone()) }
+            let hdr = work[i].header.clone()
+            let hp = work[i].header_path.clone()
+            work[i] = Block { header: hdr, header_path: hp, lines: lines }
+        } else {
+            // Insert a new section: after the last model_providers section, or at the end of the document.
+            let at: u64 = work.len()
+            let last_prov: Option<u64> = .None
+            for i in 0..work.len() {
+                if work[i].header is .Some(_) && path_is_any_provider(work[i].header_path.clone()) { last_prov = .Some(i) }
+            }
+            if last_prov is .Some(i) {
+                at = i + 1
+                // The trailing blank lines of the previous section already separate the new one.
+            }
+            let lines: Vec<str> = ["[model_providers.$pk]".clone()]
+            for l in body { lines.push(l.clone()) }
+            let blank_before = at > 0 && previous_needs_blank(work, at)
+            let new_block = Block { header: .Some("[model_providers.$pk]".clone()), header_path: ["model_providers", pk.clone()].to_vec(), lines: lines }
+            if blank_before {
+                // Add a blank line at the end of the block before the insertion point.
+                let prev = at - 1
+                if !work[prev].lines.is_empty() && !kit.strip(work[prev].lines[work[prev].lines.len() - 1].clone()).is_empty() {
+                    work[prev].lines.push("".clone())
+                }
+            }
+            let _ = try work.insert(at, new_block)
+        }
+    }
+    // Remove an inline scalar root model_providers if it existed before adding sections.
+    join_blocks(work)
+}
+
+/// Whether a new table inserted at `at` needs a blank line before it (tomlkit separates tables, except right
+/// after an empty parent `[model_providers]` header).
+fn previous_needs_blank(blocks: Vec<Block>, at: u64) -> bool {
+    if at == 0 { return false }
+    let prev = blocks[at - 1]
+    if prev.lines.is_empty() { return false }
+    // An empty `[model_providers]` header right before a child table has no blank line.
+    if prev.header.is_some() && prev.header_path.len() == 1 && prev.header_path[0] == "model_providers" {
+        let only_header = prev.lines.len() == 1 || (prev.lines.len() > 1 && kit.strip(prev.lines[1].clone()).is_empty() && prev.lines.len() == 2)
+        if only_header { return false }
+    }
+    !kit.strip(prev.lines[prev.lines.len() - 1].clone()).is_empty() || true
+}
+
+// ── the live config dispatch ─────────────────────────────────────────────────
+
+/// `_write_live_config`: writes the current provider's config for the app and answers what it echoed.
+fn write_live_config(app: str, mut db: store.sqlite.Db) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let rows = rows_of(mut db, "SELECT * FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
+    if rows.is_empty() { return "".clone() }
+    let row = rows[0].clone()
+    let config = loads_text(field(row.clone(), "settings_config")?)?
+    let home = user_home()?
+    let target = match app {
+        "claude" => join_path(home.clone(), ".claude/settings.json"),
+        "codex" => join_path(home.clone(), ".codex/config.toml"),
+        "gemini" => join_path(home.clone(), ".gemini/.env"),
+        "opencode" => join_path(home.clone(), ".config/opencode/opencode.json"),
+        "openclaw" => join_path(home.clone(), ".openclaw/openclaw.json"),
+        "hermes" => join_path(home.clone(), ".hermes/config.yaml"),
+        _ => return "".clone(),
+    }
+    let out = ""
+    match app {
+        "claude" => {
+            let env = env_config(config)?
+            write_json_env_config(target.clone(), env)?
+            out.push("  Written live config to: $target\n")
+        },
+        "codex" => {
+            let wrote = false
+            if config is .Dict(d) {
+                if d.has("config") {
+                    merge_codex_provider_toml(target.clone(), shown(config.at("config")))?
+                    wrote = true
+                }
+                let auth = kit.get(config, "auth", .Null)?
+                if auth is .Dict(_) {
+                    write_json_config(join_path(home.clone(), ".codex/auth.json"), auth)?
+                    wrote = true
+                }
+            } else if config is .List(items) {
+                for it in items { if it is .Str(s) && s == "config" {
+                    merge_codex_provider_toml(target.clone(), shown(kit.nth(config.clone(), 0)?))?
+                    wrote = true
+                } }
+                fail kit.no_attribute(config, "get")
+            } else {
+                fail kit.no_attribute(config, "get")
+            }
+            if wrote { out.push("  Written live config to: $target\n") }
+            else { out.push("  (Note: no supported $app live config payload found)\n") }
+        },
+        "gemini" => {
+            let written: Vec<str> = []
+            let env = gemini_env_config(config)?
+            if env.truthy() {
+                write_env_config(target.clone(), env)?
+                written.push(target.clone())
+            }
+            if config is .Dict(d) && d.has("config") {
+                let settings_target = join_path(home.clone(), ".gemini/settings.json")
+                let cfg = config.at("config")
+                if cfg is .Dict(_) { write_json_config(settings_target.clone(), cfg)? }
+                else { write_text_if_unchanged(settings_target.clone(), shown(cfg))? }
+                written.push(settings_target)
+            }
+            if written.is_empty() { out.push("  (Note: no supported $app live config payload found)\n") }
+            else { out.push("  Written live config to: ${std.text.join(written, ", ")}\n") }
+        },
+        "opencode" => {
+            if config is .Dict(d) && d.has("config") {
+                write_text_if_unchanged(target.clone(), shown(config.at("config")))?
+            } else if config is .Dict(d) && d.has("settingsConfig") {
+                write_opencode_provider_config(target.clone(), col(field(row, "id")?), config.at("settingsConfig"))?
+            } else {
+                return "  (Note: no supported $app live config payload found)\n"
+            }
+            out.push("  Written live config to: $target\n")
+        },
+        "openclaw" => {
+            write_json_config(target.clone(), config.clone())?
+            out.push("  Written live config to: $target\n")
+        },
+        "hermes" => {
+            let has_cfg = if config is .Dict(d) { d.has("config") } else { kit.contains(config.clone(), "config")? }
+            if !has_cfg { return "  (Note: no supported $app live config payload found)\n" }
+            let cfg = kit.member(config.clone(), "config")?
+            write_text_if_unchanged(target.clone(), shown(cfg))?
+            out.push("  Written live config to: $target\n")
+        },
+        _ => (),
+    }
+    out
+}
