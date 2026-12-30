@@ -211,6 +211,11 @@ CASES = [
         ["--url", BASE, "workflow", "list", "nope"], ["--url", BASE, "workflow", "list", "file.txt"],
         ["--url", BASE, "workflow", "list", "notdir.json"],
     ]),
+    ("workflow list empty and slashed directory", [
+        ("write", "wf.json", WF), ("sh", "mkdir d.json && mkdir sub"),
+        *both("workflow", "list", ""), *both("workflow", "list", "d.json/"),
+        *both("workflow", "list", "wf.json/"),
+    ]),
     ("queue basic", [
         ("write", "wf.json", WF), ("write", "empty.json", "{}"), ("write", "list.json", "[]"),
         *both("queue", "prompt", "-w", "wf.json", "--client-id", "abc"),

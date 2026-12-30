@@ -20,9 +20,10 @@ fn load_workflow(path: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails
 }
 
 fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    if !kit.exists(directory) { fail kit.runtime_error("Workflow directory not found: $directory") }
-    if !kit.is_dir(directory) { fail kit.runtime_error("Not a directory: $directory") }
-    let entries = std.sys.Fs.list(directory) catch { e => fail kit.os_fail(e) }
+    let dir = py_path(directory)
+    if !kit.exists(dir) { fail kit.runtime_error("Workflow directory not found: $directory") }
+    if !kit.is_dir(dir) { fail kit.runtime_error("Not a directory: $directory") }
+    let entries = std.sys.Fs.list(dir) catch { e => fail kit.os_fail(e) }
     let names: Vec<str> = []
     for entry in entries {
         if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
@@ -30,7 +31,7 @@ fn list_workflows(directory: str) -> kit.Value needs { std.sys.Fs, std.sys.Env }
     names.sort()
     let results: Vec<kit.Value> = []
     for name in names {
-        let path = py_join(directory, name)
+        let path = py_join(dir, name)
         let valid = false
         let node_count: i64 = 0
         let text: Option<str> = try { .Some(kit.read_text(path)?) } catch { _ => .None }
