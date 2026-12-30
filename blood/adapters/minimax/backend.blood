@@ -180,7 +180,7 @@ fn parse_tts_line(json_str: str) -> TtsPiece fails { kit.Fail } {
     TtsPiece.Skip
 }
 
-/// open(path, "wb") that refuses to replace an existing file or follow a link (Python overwrites both silently).
+/// open(path, "wb") that refuses to replace an existing file or follow a link.
 fn write_audio_output(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
     if st is .Some(info) {

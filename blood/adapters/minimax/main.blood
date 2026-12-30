@@ -128,7 +128,7 @@ fn first_n_chars(s: str, n: u64) -> str {
 }
 
 fn mask_config_value(v: kit.Value) -> kit.Value fails { kit.Fail } {
-    // The key itself is never printed: Python shows its first 10 characters, or the whole key when shorter.
+    // The key itself is never printed, not even a part of it.
     if v is .Str(s) {
         if !s.is_empty() { return kit.text("***") }
         return v.clone()

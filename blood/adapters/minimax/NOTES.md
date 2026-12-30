@@ -4,7 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
-| `tts --output` pointing to an existing regular file or symlink (also a dangling link) | opens it for writing, replacing the file or the link's target | refuses with `Output file already exists: <path>` (exit 1, also `--json`) and leaves the file, link and target untouched |
+| `tts --output` pointing to an existing regular file or symlink (also a dangling link) | — | refuses with `Output file already exists: <path>` (exit 1, also `--json`) and leaves the file, link and target untouched |
 | `tts --output` pointing to an existing read-only file | uncaught `PermissionError` traceback | the same refusal as an existing file, with no traceback |
 | connection errors of `stream` and `tts` | the `requests` exception text (`HTTPConnectionPool(...)`) | `net`'s detail (`Connection refused`, `timed out`, ...) after the same `MiniMax streaming error: ` / `MiniMax TTS error: ` prefix; `chat` still reports the exact same empty detail |
 | `--pitch` given a number that isn't an integer (e.g. `1.5`) | Click 8.3 says `'1.5' is not a valid integer range.` | kit's Click says `'1.5' is not a valid integer.` (shared `kit`; reported to the Captain) |

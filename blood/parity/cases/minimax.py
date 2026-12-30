@@ -115,7 +115,7 @@ def config_api_key_masked(python, blood):
                 return False
         if po == bo and pe == be:
             continue
-        # Only the api_key display differs: Blood shows *** and Python shows the key or its first 10 characters.
+        # Only the api_key display differs: Blood shows ***.
         if "***" not in bo and "***" not in be:
             return False
         joined = po + pe
@@ -381,10 +381,10 @@ CASES.append(("ctrl-c mid request", [setenv(), ("write", "ctrl.py", CTRL),
     ("sh", f'"{sys.executable}" ctrl.py ignored ignored.txt')]))
 
 ACCEPTED = {
-    "tts output exists": ("Python overwrites an existing audio file; Blood refuses it", tts_existing_output),
-    "tts output exists json": ("Python overwrites an existing audio file; Blood refuses it", tts_existing_output_json),
-    "tts output symlink": ("Python follows the link and overwrites its target; Blood refuses it", tts_symlink_output),
-    "tts output dangling symlink": ("Python creates the link's target; Blood refuses the link", tts_dangling_symlink),
+    "tts output exists": ("an existing audio file is refused", tts_existing_output),
+    "tts output exists json": ("an existing audio file is refused", tts_existing_output_json),
+    "tts output symlink": ("an output that is a link is refused", tts_symlink_output),
+    "tts output dangling symlink": ("an output that is a dangling link is refused", tts_dangling_symlink),
     "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
     "api key not utf-8": ("A non-UTF-8 MINIMAX_API_KEY is refused before any request", api_key_not_utf8),
     "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
