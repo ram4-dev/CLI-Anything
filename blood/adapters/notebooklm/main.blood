@@ -1,0 +1,241 @@
+/// cli-anything-notebooklm: experimental wrapper around the notebooklm CLI, command by command like Python.
+namespace notebooklm
+
+const INSTALL: str = "notebooklm command not found. Install it with:\n  python3 -m pip install --user 'notebooklm-py[browser]'\n  python3 -m playwright install chromium"
+
+fn encode(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s.clone())
+    b
+}
+
+fn supports_json(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    let a = args[0]
+    if args.len() > 1 {
+        if a == "auth" { return args[1] == "check" }
+        if a == "source" { return args[1] == "list" || args[1] == "add" }
+        if a == "artifact" { return args[1] == "list" }
+        if a == "generate" { return args[1] == "report" }
+        if a == "download" { return args[1] == "report" }
+        if a == "share" { return args[1] == "status" }
+    }
+    a == "status" || a == "list" || a == "create" || a == "ask" || a == "history"
+}
+
+struct Nb { value: kit.Value, raw: Option<std.bytes.Bytes>, text: str, bad: Option<BadChar> }
+
+/// resolve_notebook_id: the option when truthy, else the session's active notebook (opening it if needed).
+fn resolve_nb(opt: Option<str>, move opt_raw: Option<std.bytes.Bytes>, move sess: Option<Session>) -> Option<Nb> needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
+    match opt {
+        .Some(s) => {
+            let text = s.clone()
+            if !text.is_empty() { return .Some(Nb { value: kit.text(text.clone()), raw: opt_raw, text: text, bad: .None }) }
+        },
+        .None => {},
+    }
+    let s = match move sess { .Some(x) => x, .None => Session.open()? }
+    let active = s.active()?
+    let bad = s.bad
+    let active_raw = s.active_raw
+    match active {
+        .Str(t) => .Some(Nb { value: kit.text(t), raw: active_raw, text: t, bad: bad }),
+        other => if other.truthy() { .Some(Nb { value: other, raw: .None, text: "", bad: .None }) } else { .None },
+    }
+}
+
+fn unicode_encode_error(b: BadChar) -> kit.Fail {
+    let hex = std.text.to_hex([(b.code >> 8).to_u8(), b.code.to_u8()])
+    kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '\\u$hex' in position ${b.at}: surrogates not allowed" }
+}
+
+fn run_cmd(args: Vec<str>, move last_raw: Option<std.bytes.Bytes>, move nb: Option<Nb>, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail } {
+    if js && !supports_json(args) { fail kit.runtime_error("JSON output is not supported for command: ${std.text.join(args, " ")}") }
+    let .Some(prog) = kit.which("notebooklm") else { fail kit.runtime_error(INSTALL) }
+    let argv: Vec<std.bytes.Bytes> = [encode(prog.clone())]
+    let n = args.len()
+    for i in 0..n - 1 { argv.push(encode(args[i])) }
+    match move last_raw {
+        .Some(b) => argv.push(move b),
+        .None => argv.push(encode(args[n - 1])),
+    }
+    match move nb {
+        .Some(nbt) => {
+            let value = nbt.value.clone()
+            if value.truthy() {
+                match value {
+                    .Str(_) => {
+                        if nbt.bad is .Some(b) { fail unicode_encode_error(b) }
+                        argv.push(encode("-n"))
+                        match move nbt.raw {
+                            .Some(b) => argv.push(move b),
+                            .None => argv.push(encode(nbt.text)),
+                        }
+                    },
+                    other => fail kit.Fail { kind: "TypeError", message: "expected str, bytes or os.PathLike object, not ${kit.type_name(other)}" },
+                }
+            }
+        },
+        .None => {},
+    }
+    if js { argv.push(encode("--json")) }
+    let ran = run_child(move argv, prog)?
+    let RawRun { aborted, status, out, err } = ran
+    if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+    let ok = match status { .Code { code } => code == 0, _ => false }
+    if !ok {
+        let said = if !err.is_empty() { err } else { out }
+        fail kit.runtime_error(sanitize_error(said))
+    }
+    if js {
+        let src = if out.is_empty() { "{}" } else { out.clone() }
+        let data = kit.loads(src) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+        kit.Outcome.Done { out: "${kit.dumps(data, .{ indent: 2 })}\n" }
+    } else {
+        kit.Outcome.Done { out: "${kit.strip(out)}\n" }
+    }
+}
+
+fn execute(inv: kit.Invocation, js: bool, move sess: Option<Session>, raw: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Poll } fails { kit.Fail, kit.Exit } {
+    let expected_arg: Option<str> = match inv.path {
+        "notebook create" => .Some(inv.text("name")),
+        "source add-url" => .Some(inv.text("url")),
+        "chat ask" => .Some(inv.text("prompt")),
+        "download report" => .Some(inv.text("output_path")),
+        _ => .None,
+    }
+    let invalid = any_invalid(raw)
+    let (arg_raw, sub_raw) = cmd_raw(raw, inv.opt_text("notebook_id"), expected_arg, invalid)?
+    let sub = inv.opt_text("notebook_id")
+    match inv.path {
+        "auth status" => run_cmd(["auth", "check"], .None, .None, js)?,
+        "auth login" => run_cmd(["login"], .None, .None, js)?,
+        "auth check" => run_cmd(["auth", "check"], .None, .None, js)?,
+        "notebook list" => run_cmd(["list"], .None, .None, js)?,
+        "notebook create" => run_cmd(["create", inv.text("name")], move arg_raw, .None, js)?,
+        "notebook summary" => run_cmd(["summary"], .None, resolve_nb(.None, .None, sess)?, js)?,
+        "source list" => run_cmd(["source", "list"], .None, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "source add-url" => run_cmd(["source", "add", inv.text("url")], move arg_raw, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "chat ask" => run_cmd(["ask", inv.text("prompt")], move arg_raw, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "chat history" => run_cmd(["history"], .None, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "artifact list" => run_cmd(["artifact", "list"], .None, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "artifact generate-report" => run_cmd(["generate", "report", "--wait"], .None, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "download report" => run_cmd(["download", "report", inv.text("output_path")], move arg_raw, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        "share status" => run_cmd(["share", "status"], .None, resolve_nb(sub, move sub_raw, move sess)?, js)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+
+fn open_optional_watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.ProcSys } {
+    if sigint_ignored() { return .None }
+    let w = std.sys.Signals.open([.Int]) catch { _ => return .None }
+    .Some(w)
+}
+
+fn chunk_end(s: str, from: u64) -> u64 {
+    let end = from + 4096
+    if end >= s.len() { return s.len() }
+    let e = end
+    while e > from && (s.byte(e) & 0xC0) == 0x80 { e -= 1 }
+    if e > from { return e }
+    let j = end
+    while j < s.len() && (s.byte(j) & 0xC0) == 0x80 { j += 1 }
+    j
+}
+
+fn print_out(watch: Option<std.sys.SignalWatcher>, move s: str) -> bool needs { std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let text = if std.sys.Stdio.is_tty(1) { s.clone() } else { kit.strip_ansi(s) }
+    let at: u64 = 0
+    while at < text.len() {
+        if interrupted(watch) { return true }
+        let end = chunk_end(text, at)
+        kit.write_raw(text[at..end].clone())?
+        at = end
+    }
+    interrupted(watch)
+}
+
+fn print_raw(watch: Option<std.sys.SignalWatcher>, move s: str) -> bool needs { std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < s.len() {
+        if interrupted(watch) { return true }
+        let end = chunk_end(s, at)
+        kit.write_raw(s[at..end].clone())?
+        at = end
+    }
+    interrupted(watch)
+}
+
+fn print_err(watch: Option<std.sys.SignalWatcher>, move s: str) -> bool needs { std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let text = if std.sys.Stdio.is_tty(2) { s.clone() } else { kit.strip_ansi(s) }
+    let at: u64 = 0
+    while at < text.len() {
+        if interrupted(watch) { return true }
+        let end = chunk_end(text, at)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(text[at..end].clone())?
+        at = end
+    }
+    interrupted(watch)
+}
+
+/// Prints a successful outcome while watching SIGINT, so Ctrl-C during a large write prints `\nAborted!\n` and
+/// exits 1 instead of dying by the signal.
+fn write_checked(move o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Signals, std.sys.ProcSys } {
+    match o {
+        .Done { out, raw, err, code } => {
+            if out.is_empty() && raw.is_empty() && err.is_empty() { return kit.Outcome.Done { code: code } }
+            let watch = open_optional_watch()
+            let cut = print_out(watch, out.clone()) catch { e => { close_watch(move watch); return kit.Outcome.Done { code: kit.write_code(e.kind) } } }
+            if cut { close_watch(move watch); return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+            let cut_raw = print_raw(watch, raw.clone()) catch { e => { close_watch(move watch); return kit.Outcome.Done { code: kit.write_code(e.kind) } } }
+            if cut_raw { close_watch(move watch); return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+            let cut_err = print_err(watch, err.clone()) catch { e => { close_watch(move watch); return kit.Outcome.Done { code: kit.write_code(e.kind, true) } } }
+            close_watch(move watch)
+            if cut_err { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
+            kit.Outcome.Done { code: code }
+        },
+        .Leave { .. } => o,
+    }
+}
+
+fn uncaught(e: kit.Fail) -> kit.Outcome {
+    let (_, err) = kit.crash_lines(e)
+    kit.Outcome.Done { err: err, code: 1 }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Poll } {
+    let raw = std.os.args_bytes()
+    let sess: Option<Session> = .None
+    let root_nb = inv.root.at("notebook_id")
+    if root_nb.truthy() {
+        let id = if root_nb is .Str(s) { s.clone() } else { root_nb.as_text() }
+        let root_raw = root_raw(raw, .Some(id.clone())) catch {
+            kit.Fail { kind, message } => return .Ok(uncaught(kit.Fail { kind: kind.clone(), message: message.clone() })),
+        }
+        let opened = Session.open() catch {
+            kit.Fail { kind, message } => return .Ok(uncaught(kit.Fail { kind: kind.clone(), message: message.clone() })),
+            kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: out.clone(), err: err.clone() } }),
+        }
+        let saved = opened.set_active(id, move root_raw) catch {
+            kit.Fail { kind, message } => return .Ok(uncaught(kit.Fail { kind: kind.clone(), message: message.clone() })),
+            kit.Exit { code, out, err } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: out.clone(), err: err.clone() } }),
+        }
+        sess = .Some(saved)
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if inv.path.is_empty() { return .Ok(kit.Outcome.Leave { exit: kit.no_repl(inv.prog) }) }
+    try {
+        let outcome = execute(inv, js, move sess, raw)?
+        .Ok(write_checked(outcome))
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind: kind.clone(), message: message.clone() }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

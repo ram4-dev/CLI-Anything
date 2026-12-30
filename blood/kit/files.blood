@@ -39,16 +39,22 @@ pub fn resolve(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     full
 }
 
-/// `os.makedirs(dir, exist_ok=True)`, blaming the folder that could not be made.
+/// `os.makedirs(dir, exist_ok=True)`, blaming the folder that could not be made. A folder another process creates
+/// between the check and the create is fine; an existing file at the end is an error.
 pub fn make_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if is_dir(dir) { return }
+    if dir.is_empty() { return }
     let at: u64 = 1
     while at <= dir.len() {
         if at < dir.len() && dir.byte(at) != '/' { at += 1; continue }
         let step = dir[0..at].clone()
         at += 1
-        if exists(step) { if step == dir { fail std.sys.io(.Exists, step) }; continue }
-        std.sys.Fs.create_dir(step) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, step) }
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(step)
+        match made {
+            .Ok(_) => {},
+            .Err(e) => if e.kind is .Exists {
+                if step == dir && !is_dir(step) { fail std.sys.io(.Exists, step) }
+            } else { fail std.sys.io(e.kind, step) },
+        }
     }
 }
 /// Writes `text`, making the folders it needs.
@@ -56,40 +62,120 @@ pub fn write_text(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails 
     make_dirs(parent(abspath(path)))?
     std.sys.write_text(path, body)?
 }
-/// Saves a project file. The Python harnesses truncate it in place under a lock, so a reader can see half a file;
-/// this replaces it whole. Like them, it refuses a read-only file and can write to a device.
+/// The file `path` names when it is a link: the file to replace, so the link stays. A broken link names the file it
+/// would create. A chain longer than 40 links fails with the system's loop error.
+fn link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = path.clone()
+    let hops: u64 = 0
+    while true {
+        let s = std.sys.Fs.lstat(cur) catch { std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return cur }
+            fail std.sys.io(kind, path.clone())
+        } }
+        if !(s.kind is .Symlink) { return cur.clone() }
+        if hops >= 40 { fail std.sys.io(.Other(std.os.ELOOP), path.clone()) }
+        let where = std.sys.Fs.read_link(cur) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        cur = if where.starts_with("/") { where.clone() } else { let up = parent(cur); if up.is_empty() { where.clone() } else if up == "/" { "/$where" } else { "$up/$where" } }
+        hops += 1
+    }
+    cur
+}
+
+/// Whether an error means the path is absent or its final name is a link.
+fn missing_or_link(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound => true,
+        .Other(code) => code == std.os.ELOOP,
+        _ => false,
+    }
+}
+
+/// Replaces an existing regular file whole, restoring its exact mode after the umask.
+fn write_atomic(full: str, body: str, mode: u32, keep_mode: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new = std.sys.AtomicFile.create(full.clone(), mode)?
+    std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { kind, path: p } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, p) } }
+    if keep_mode {
+        let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+        let _ = try std.sys.set_file_mode(fd, mode)
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { kind, path: p } => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(kind, p) } }
+    } else {
+        std.sys.AtomicFile.commit(move new)?
+    }
+}
+
+/// Writes `body` whole to a file the person names: a new file gets `mode` narrowed by the umask; an existing regular
+/// file is replaced keeping its mode. A read-only file (directly or through a link), a folder, or a link loop fails
+/// with the same error; a link is written through and stays, and a broken link creates the file it points at. When
+/// the folder takes no new file (a read-only folder with a writable file) or the target isn't a regular file, it
+/// writes in place instead.
+pub fn write_new(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = link_target(path.clone())?
+    match stat(full.clone()) {
+        .Some(old) => {
+            if old.kind is .Dir { fail std.sys.io(.IsDir, path.clone()) }
+            if old.kind is .File {
+                // The file itself must allow writing, directly or through a link.
+                let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+                std.sys.Fs.close_quiet(move fd)
+                let whole = try { write_atomic(full.clone(), body.clone(), old.mode.to_u32() & 0o777, true)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Denied { false } else { fail std.sys.io(kind, path.clone()) } }
+                if whole { return }
+            }
+            // The folder takes no new file, or the target isn't regular: write in place.
+            try {
+                let fd = std.sys.Fs.open(full, .Truncate)?
+                defer { std.sys.Fs.close_quiet(move fd) }
+                std.sys.Fs.write_all(fd, body)?
+            } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        },
+        .None => {
+            try { write_atomic(full, body, mode, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        },
+    }
+}
+/// Writes `body` whole to a file the tool owns. The final name is opened without following it: a link, a chain or a
+/// broken link is replaced by an own file and its target is left alone. An existing regular file keeps its mode and
+/// a read-only one is refused; a folder is an error. A read-only folder with a writable file is written in place.
+pub fn write_owned(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow) catch { std.sys.IoError { kind, .. } => {
+        if missing_or_link(std.sys.IoError { kind, path: path.clone() }) {
+            try { write_atomic(path.clone(), body.clone(), mode, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+            return
+        }
+        if kind is .IsDir { fail std.sys.io(.IsDir, path.clone()) }
+        fail std.sys.io(kind, path.clone())
+    } }
+    let found = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(kind, path.clone()) } }
+    match found.kind {
+        .File => {
+            let old_mode = found.mode.to_u32() & 0o777
+            std.sys.Fs.close_quiet(move fd)
+            let whole = try { write_atomic(path.clone(), body.clone(), old_mode, true)?; true } catch { std.sys.IoError { kind, .. } => if kind is .Denied { false } else { fail std.sys.io(kind, path.clone()) } }
+            if whole { return }
+            try {
+                let again = std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)?
+                defer { std.sys.Fs.close_quiet(move again) }
+                std.sys.Fs.truncate(again, 0)?
+                std.sys.Fs.write_all(again, body)?
+            } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        },
+        .Dir => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(.IsDir, path.clone()) },
+        _ => {
+            defer { std.sys.Fs.close_quiet(move fd) }
+            try {
+                std.sys.Fs.truncate(fd, 0)?
+                std.sys.Fs.write_all(fd, body)?
+            } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        },
+    }
+}
+/// Saves a project file like `write_new`, making the folders it needs first.
 pub fn save_project(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let full = resolve(path)
     let shown = abspath(path)
     make_dirs(parent(shown))?
-    if is_dir(full) { fail std.sys.io(.IsDir, shown) }
-    if !exists(full) || is_file(full) {
-        if exists(full) {
-            let fd = std.sys.Fs.open(full, .WriteOnly) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
-            std.sys.Fs.close_quiet(move fd)
-        }
-        try {
-            // The new file keeps the permissions of the old one.
-            let new = std.sys.AtomicFile.create(full, if stat(full) is .Some(old) { old.mode.to_u32() & 0o777 } else { 0o666 })?
-            std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { kind, path } => { std.sys.AtomicFile.abort(move new); fail std.sys.io(kind, path) } }
-            if stat(full) is .Some(old) {
-                // The umask took some away: give them back.
-                let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
-                let _ = try std.sys.set_file_mode(fd, old.mode.to_u32() & 0o777)
-                std.sys.Fs.close_quiet(move fd)
-                std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { std.sys.IoError { kind, path } => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(kind, path) } }
-            } else { std.sys.AtomicFile.commit(move new)? }
-            return
-        } catch {
-            // The folder may take no new files: write in place then.
-            std.sys.IoError { kind, .. } => if !(kind is .Denied && exists(full)) { fail std.sys.io(kind, shown) },
-        }
-    }
-    try {
-        let fd = std.sys.Fs.open(full, .Truncate)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        std.sys.Fs.write_all(fd, body)?
-    } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, shown) }
+    // Python's open keeps a trailing slash and gets EISDIR; abspath would have dropped it.
+    if path.ends_with("/") { fail std.sys.io(.IsDir, path.clone()) }
+    write_new(shown, body, 0o666)?
 }
 /// The state of a file, or of what a link points to. `Fs.stat` describes the link itself.
 priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) }
@@ -100,7 +186,7 @@ pub fn exists(path: str) -> bool needs { std.sys.Fs } { stat(path).is_some() }
 pub fn file_size(path: str) -> i64 needs { std.sys.Fs } { if stat(path) is .Some(s) { s.len.to_i64() } else { 0 } }
 /// `str(OSError)` for the usual cases: "[Errno 2] No such file or directory: 'x'".
 pub fn os_error(e: std.sys.IoError) -> str {
-    let what = match e.kind { .NotFound => "[Errno 2] No such file or directory", .Denied => "[Errno 13] Permission denied", .Exists => "[Errno 17] File exists", .NotDir => "[Errno 20] Not a directory", .IsDir => "[Errno 21] Is a directory", .NotPermitted => "[Errno 1] Operation not permitted", .Invalid => "[Errno 22] Invalid argument", .Other(code) => "[Errno $code] ${std.sys.IoKind.message(e.kind)}", k => std.sys.IoKind.message(k) }
+    let what = match e.kind { .NotFound => "[Errno 2] No such file or directory", .Denied => "[Errno 13] Permission denied", .Exists => "[Errno 17] File exists", .NotDir => "[Errno 20] Not a directory", .IsDir => "[Errno 21] Is a directory", .NotPermitted => "[Errno 1] Operation not permitted", .Invalid => "[Errno 22] Invalid argument", .Other(code) => if code == std.os.ELOOP { "[Errno $code] Too many levels of symbolic links" } else { "[Errno $code] ${std.sys.IoKind.message(e.kind)}" }, k => std.sys.IoKind.message(k) }
     "$what: ${str_repr(e.path)}"
 }
 
@@ -114,6 +200,48 @@ pub fn os_fail(e: std.sys.IoError) -> Fail {
 pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
     let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail os_fail(std.sys.IoError { kind, path: path.clone() }) }
     decode_text(bytes)?
+}
+/// Opens a file the tool owns for writing without following a final link. A missing file or a link is replaced by an
+/// empty own file first; an existing regular file is opened as is.
+pub fn open_owned(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let attempt: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow)
+    match attempt {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if missing_or_link(e) {
+                try { write_atomic(path.clone(), "", 0o666, false)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+                return std.sys.Fs.open(path.clone(), .WriteOnlyNoFollow) catch { e2 => fail std.sys.io(e2.kind, path.clone()) }
+            }
+            if e.kind is .IsDir { fail std.sys.io(.IsDir, path.clone()) }
+            fail std.sys.io(e.kind, path.clone())
+        },
+    }
+}
+/// Reads a file the tool owns without following a final link: Null when it is missing, a directory, under a file,
+/// or a link (direct, in a chain or broken).
+pub fn read_owned(path: str) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.sys.MAX_FILE_LEN) catch { std.sys.IoError { kind, .. } => {
+        if missing_or_link(std.sys.IoError { kind, path: path.clone() }) || kind is .NotDir { return .None }
+        if kind is .IsDir { return .None }
+        fail os_fail(std.sys.IoError { kind, path: path.clone() })
+    } }
+    .Some(decode_text(bytes.into_vec())?)
+}
+/// Whether a file the tool owns is a regular file, without following a final link.
+pub fn has_owned(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    match st {
+        .Some(s) => s.kind is .File,
+        .None => false,
+    }
+}
+/// Reads a JSON file the tool owns with `read_owned`, with Python's `JSONDecodeError` message when it is broken.
+pub fn read_json_owned(path: str) -> Option<Value> needs { std.sys.Fs } fails { Fail } {
+    let .Some(raw) = read_owned(path)? else { return .None }
+    let v = loads(raw) catch { BadJson { message } => fail Fail { kind: "JSONDecodeError", message: message.clone() } }
+    .Some(v)
 }
 /// `bytes.decode("utf-8")` as text files do it, with Python's message when it isn't UTF-8.
 pub fn decode_text(bytes: Vec<u8>) -> str fails { Fail } {
@@ -152,8 +280,16 @@ pub struct Ran { code: i64, stdout: str, stderr: str, timed_out: bool }
 /// `subprocess.run(argv, capture_output=True, text=True, timeout=seconds)`; 0 seconds means no limit. A program killed
 /// by a signal has a negative code.
 pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    run_inner(argv, seconds, .None)?
+}
+/// `run` with the child's whole environment given as `KEY=VALUE` entries.
+pub fn run_with_env(argv: Vec<str>, seconds: u64, env: Vec<str>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    run_inner(argv, seconds, .Some(env.clone()))?
+}
+priv fn run_inner(argv: Vec<str>, seconds: u64, child_env: Option<Vec<str>>) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.env = child_env.clone()
     if seconds > 0 { std.sys.timeout(mut cmd, seconds * 1_000_000_000) }
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return Ran { code: -9, stdout: "", stderr: "", timed_out: true },
@@ -164,3 +300,9 @@ pub fn run(argv: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } fails 
     Ran { code, stdout: line_ends(out.stdout), stderr: line_ends(out.stderr), timed_out: out.timed_out }
 }
 priv fn line_ends(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Reads a JSON file with Python's `JSONDecodeError` message when it is broken.
+pub fn read_json(path: str) -> Value needs { std.sys.Fs } fails { Fail } {
+    let raw = read_text(path)?
+    loads(raw) catch { BadJson { message } => fail Fail { kind: "JSONDecodeError", message: message.clone() } }
+}

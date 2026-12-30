@@ -4,7 +4,7 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 
 | Folder | What |
 |---|---|
-| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`) |
+| `kit/` | Shared: Python-like values and JSON (`value`), Python's exceptions on them (`py`), the Click interpreter (`click`), the common startup and error envelopes of every `main` (`start`), output (`emit`), ElementTree-like XML (`xml`) and the errors of broken documents (`xml_fault`), paths, files and programs (`files`), preview bundles (`bundle`), background programs that know their own process (`background`), locked live sessions replaced whole (`session`) |
 | `net/` | HTTP as the Python harnesses use it: query parameters, headers, JSON, forms, multipart, auth, redirects, cookies, charset text, streaming lines and downloads, over `pkg/http` |
 | `mcp/` | A client for MCP servers over stdio, one child process each; `tools/mcpcheck` tries it on any server |
 | `store/` | SQLite (`bsqlite`), ZIP, YAML and TOML with Python's behavior; `store/fuzz_store.py` compares it with CPython |
@@ -13,6 +13,43 @@ Ports of the harnesses to [Blood](https://blood-lang.org), command by command co
 | `tools/` | `spec.sh NAME` regenerates a spec; `py.sh` runs any Python command of the comparison with the pinned packages and nothing else (see below); `fuzz_kit.py` compares the kit with CPython on random data, `check_sort.py` compares `kit.sorted_by` with `sorted` on every length 0..2000 and the merging shapes, `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython, `fuzz_urls.py` the browser's URL check; `db_gc` trims the compiler stores (see below) |
 
 `fuzz_kit.py` sends the same operations to CPython 3.12 and to `tools/kitcheck` (a small Blood program over `kit/`). For the operations of `kit/py.blood` it compares the answer or the exact `Class: message`; the values include texts, NaNs and infinities, `equal` compares as CPython's `json` decoder leaves them (one NaN object), `sorted` gets keys that are equal but of different types (0, False, 0.0), and `hash` is compared as what it accepts or refuses (`kit.hashable`), not as a hash value, which `kit` doesn't have. It counts every branch of its generator (each kind of number, text, bool, list, dict and each op) and fails if any never runs. `kit.pixels` is not compared: it clamps at ±10^15 where Python's `int()` doesn't, so that sums of coordinates can't overflow (openscreen's `NOTES.md`). `check_sort.py` compares `kit.sorted_by` with CPython's `sorted` on indices for every n from 0 to 2000 (distinct and reversed), two sorted runs of 32..79 keys with equal keys across ints and floats, equal keys that can be told apart, and incomparable types at every position. `check_errors.py` compares the exception hierarchy and `Naming.label` with CPython's `__mro__`. `io_test.py` checks on the built adapters that a failed write to stdout or stderr never exits 0; each adapter declares in `parity/cases/NAME.py` the commands, environment and own cases to run (`IO`; its format is in the header of `tools/io_test.py`, and a wrong declaration fails, saying why), so `io_test.py` doesn't name any adapter and new ports don't edit it. `tools/io_test_test.sh` proves the checks of a declaration and the refusal of wrong ones, `tools/parity_test.sh` proves `parity.py` fails when the two sides differ, `tools/verify_test.sh` proves which adapters `verify.sh` runs, and `tools/verify_runtime_test.sh` proves `verify.sh` stops its adapters and cuts a hung `io` check; `verify.sh` runs all four. `/dev/full` doesn't exist on macOS, so there it runs only the closed-pipe checks.
+
+### Background processes and live sessions
+`kit.process_state(record)` classifies the `poller` record of a live session in one place; `preview live status`,
+`preview live start` and `preview live stop` read it:
+
+| State | Record | `status` running | `live start` | `live stop` |
+|---|---|---|---|---|
+| `Ours` | `pid` alive and full command line ending `preview live monitor --session-dir <this folder>` (the folder resolved on both sides: links, `.`, `..`, trailing slash, relative against `/proc/<pid>/cwd`; exact text when either can't be resolved); without a folder given, its own marker (`process_start_pid` is that pid and `process_start` is its current start) | `true` | doesn't launch | signals it (checks command line again right before) |
+| `Unmarked` | `pid` alive without an own marker whose command line can't be read or checked (on Linux it can't be read) and isn't a poller of this session | `false` | counts busy; doesn't launch | leaves it, `terminated:false` + `warning` |
+| `Reused` | own marker for that pid, or on Linux a readable command line that doesn't name this folder (the pid number now belongs to another program), or the process at the pid isn't this folder's poller (another start, or its command line doesn't name this folder, as when a session folder is copied) | `false` | launches a new one | leaves it, no warning |
+| `Dead` | `pid` not alive | `false` | launches a new one | nothing |
+
+The marker is the pair `process_start` + `process_start_pid`; a poller heartbeat writes both together with `pid`.
+The command-line check compares the options exactly and the session folder as a resolved folder, so a poller whose argv
+went through a link (a `.cli-anything` or `<root-dir>/blender` link, for example) is still this session's poller, and a
+valid marker copied with the session folder doesn't claim another session's poller.
+On macOS `ps` joins the arguments with spaces and prints them through `strvis(VIS_TAB|VIS_NL|VIS_NOSLASH)`; it is asked for a UTF-8 locale, and the folder is compared with its raw text and its escaped forms (`M-C`, `\011`, `\012`, and the short `\t`/`\n`). A folder that begins or ends with a space, or whose escaped text is itself another existing folder that resolves elsewhere, can't be told apart and gets no signal.
+`kit.append_trajectory` is a read-modify-write: a caller that needs serialization takes `kit.lock_folder(session_dir)`
+around it; Blender's `publish` does, OpenScreen's `capture` doesn't. Files the tool owns (`session.json`, trajectories,
+`manifest.json`, `summary.json`, `poller.log` and OpenScreen session records) are read with `kit.read_owned`: a final
+link, in a chain or broken, counts as absent. On write they use `kit.write_owned`/`kit.open_owned`: a regular file is
+replaced whole keeping its mode, a final link is replaced by an own file and its target is left untouched. The project
+folder, `.cli-anything`, `previews`, `--root-dir` and a session folder may be links or lie behind one; when looking for
+preview bundles, a subfolder that is a link is not entered. `kit.save_project` writes a project file the person names: it makes the parent folders and
+follows a final link, writing through it. Both refuse a read-only regular file with `PermissionError`, a folder with
+`IsADirectoryError`, leave the file untouched when they fail, and give new files mode 0666 narrowed by the umask; a
+file with no read permission but write permission (0200) is replaced. When the folder won't take a new file (a writable
+file in a read-only folder) or the target isn't a regular file, they write in place instead of replacing whole, which
+is not atomic. `kit.write_new` holds the rules for a file the person names, including following a link chain to 40 hops
+(`ELOOP`).
+Replacing a file whole breaks its hard links, makes the new file belong to the current user and group, and keeps only the 0777 permission bits (the setgid bit is lost).
+`kit.lock_folder` blocks with no deadline and, where folders can't be locked, proceeds as the Python harness does.
+Stopping a background child signals that pid only, not the children it already launched: a render a poller started can
+keep running until it finishes, as in Python and the base branch.
+New files that Harnesses create whole (`session.json`, trajectories, manifests, summaries, poller logs) are born with mode 0666 narrowed by the umask
+(0644/0664 as Python's `open`), and keep their mode when replaced; a SIGKILL during that whole-file replacement can
+leave a hidden `.<name>.blood-tmp-*` sibling behind; the target stays complete and nothing cleans the temp automatically.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 

@@ -1,0 +1,89 @@
+/// sanitize_error: redacts local notebooklm auth file paths from what the wrapped CLI printed.
+namespace notebooklm
+
+fn re_space(c: std.text.Char) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn ascii_at(cs: Vec<std.text.Char>, at: u64, word: str) -> bool {
+    if at + word.len() > cs.len() { return false }
+    let i: u64 = 0
+    for c in word.chars() { if cs[at + i] != c { return false }; i += 1 }
+    true
+}
+
+struct Chars { cs: Vec<std.text.Char>, offs: Vec<u64> }
+
+fn Chars.of(s: str) -> Chars {
+    let cs: Vec<std.text.Char> = []
+    let offs: Vec<u64> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        cs.push(c)
+        offs.push(at)
+        at += std.text.from_scalar(c).len()
+    }
+    offs.push(at)
+    Chars { cs: cs, offs: offs }
+}
+
+/// The three patterns of sanitize_error, each applied over the whole text in order.
+fn replace_paths(s: str, kind: u64) -> str {
+    let c = Chars.of(s)
+    let cs = c.cs
+    let n = cs.len()
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let found = find_match(cs, i, kind)
+        match found {
+            .Some(end) => {
+                out.push(s[last..c.offs[i]].clone())
+                out.push("[redacted-auth-path]")
+                last = c.offs[end]
+                i = end
+            },
+            .None => i += 1,
+        }
+    }
+    if last < s.len() { out.push(s[last..s.len()].clone()) }
+    out
+}
+
+fn find_match(cs: Vec<std.text.Char>, i: u64, kind: u64) -> Option<u64> {
+    let n = cs.len()
+    if kind == 1 {
+        if !ascii_at(cs, i, "/Users/") { return .None }
+        return tail(cs, i + 7, 0x2f, "/.notebooklm/storage_state.json")
+    }
+    if kind == 2 {
+        if !ascii_at(cs, i, "/home/") { return .None }
+        return tail(cs, i + 6, 0x2f, "/.notebooklm/storage_state.json")
+    }
+    // [A-Za-z]:\\\\Users\\\\[^\\\s]+\\\\\.notebooklm\\\\storage_state\.json
+    if i + 12 > n { return .None }
+    let c = cs[i]
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return .None }
+    if cs[i + 1] != 58 { return .None }
+    if cs[i + 2] != 92 || cs[i + 3] != 92 { return .None }
+    if !ascii_at(cs, i + 4, "Users") { return .None }
+    if cs[i + 9] != 92 || cs[i + 10] != 92 { return .None }
+    tail(cs, i + 11, 92, "\\\\.notebooklm\\\\storage_state.json")
+}
+
+fn tail(cs: Vec<std.text.Char>, from: u64, stop: u32, rest: str) -> Option<u64> {
+    let n = cs.len()
+    if from >= n { return .None }
+    if cs[from] == stop || re_space(cs[from]) { return .None }
+    let j = from
+    while j < n && cs[j] != stop && !re_space(cs[j]) { j += 1 }
+    if ascii_at(cs, j, rest) { .Some(j + rest.len()) } else { .None }
+}
+
+fn sanitize_error(s: str) -> str {
+    let out = replace_paths(s, 1)
+    out = replace_paths(out, 2)
+    out = replace_paths(out, 3)
+    out.replace("storage_state.json", "[redacted-auth-path]")
+}
