@@ -12,7 +12,7 @@ fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Clien
     match inv.path {
         "config show" => {
             output(kit.dict([
-                ("host", st.host.clone()), ("port", st.port.clone()), ("username", st.username.clone()),
+                ("host", shown_host_value(st.host)), ("port", st.port.clone()), ("username", st.username.clone()),
                 ("password", kit.text(if st.password.truthy() { "***" } else { "" })),
             ]), js)
         },
@@ -38,7 +38,7 @@ fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Clien
         "config test" => {
             let c = make_client(st, ctrl)?
             let data = get(mut c, "/status")?
-            let base = kit.dict([("connected", bool_val(true)), ("host", st.host.clone()), ("port", st.port.clone())])
+            let base = kit.dict([("connected", bool_val(true)), ("host", shown_host_value(st.host)), ("port", st.port.clone())])
             output(spread(base, data)?, js)
         },
         "server status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/status")?, js) },

@@ -2,25 +2,38 @@
 namespace adguardhome
 
 /// One HTTP client: the base URL of `AdGuardHomeClient` and its session.
-struct Client { base_url: str, host: str, port: str, session: net.Session, ctrl: view CtrlC }
+struct Client { base_url: str, shown_base_url: str, host: str, port: str, session: net.Session, ctrl: view CtrlC }
+
+/// A host without URL credentials: everything through the last `@` is left out of output and errors.
+fn public_host(host: str) -> str {
+    let at = host.rfind("@") catch { std.NotFound { .. } => return host.clone() }
+    host[at + 1..host.len].clone()
+}
+
+fn shown_host_value(v: kit.Value) -> kit.Value {
+    match v { .Str(s) => kit.text(public_host(s)), _ => v.clone() }
+}
 
 fn is_port(port: kit.Value, n: i64) -> bool { kit.equal(port, kit.int(n)) }
 
 fn make_client(s: Settings, ctrl: CtrlC) -> Client needs { std.sys.Random } fails { kit.Fail } {
-    let host = py_str(s.host)
+    let url_host = py_str(s.host)
+    let host = public_host(url_host)
     let port = py_str(s.port)
     let scheme = if s.use_https.truthy() || is_port(s.port, 443) { "https" } else { "http" }
-    let base_url = if is_port(s.port, 80) || is_port(s.port, 443) { "$scheme://$host/control" } else { "$scheme://$host:$port/control" }
+    let standard = is_port(s.port, 80) || is_port(s.port, 443)
+    let base_url = if standard { "$scheme://$url_host/control" } else { "$scheme://$url_host:$port/control" }
+    let shown_base_url = if standard { "$scheme://$host/control" } else { "$scheme://$host:$port/control" }
     let session = net.Session.new() catch { e => fail kit.Fail { kind: "OSError", message: kit.os_error(e) } }
     session.set_header("Content-Type", "application/json")
     if s.username.truthy() || s.password.truthy() {
         session.set_auth(.Basic { username: py_str(s.username), password: py_str(s.password) })
     }
-    Client { base_url: base_url.clone(), host, port, session, ctrl }
+    Client { base_url, shown_base_url, host, port, session, ctrl }
 }
 
 fn connection_error(c: Client, detail: str) -> kit.Fail {
-    kit.runtime_error("Cannot connect to AdGuardHome at ${c.base_url}.\nEnsure AdGuardHome is running and accessible.\nInstall: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\nOr Docker: docker run --name adguardhome -p ${c.port}:3000 adguard/adguardhome\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: $detail")
+    kit.runtime_error("Cannot connect to AdGuardHome at ${c.shown_base_url}.\nEnsure AdGuardHome is running and accessible.\nInstall: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\nOr Docker: docker run --name adguardhome -p ${c.port}:3000 adguard/adguardhome\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: $detail")
 }
 
 fn trim_slash(path: str) -> str {
@@ -135,7 +148,7 @@ fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value
         method: method.clone(), url: "${c.base_url}/${trim_slash(path)}", params: params.clone(),
         json: if send_json { body.clone() } else { .Null }, timeout_ms: 10_000,
     }
-    let full_url = req.url.clone()
+    let full_url = "${c.shown_base_url}/${trim_slash(path)}"
     let reply = match send_interruptible(mut c, req) {
         .Reply { reply } => reply,
         .Aborted => fail abort_fail(),

@@ -4,6 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
+| credentials embedded in `--host` (`user:pass@host`) | — | never appear in output or errors; the host is shown and reported without them |
 | `config save` with a new file | — | creates it 0600; an existing file keeps its permissions |
 | `config save` | truncates in place | replaces the file whole when the folder allows it (falls back to truncating in place for a hard link or when the folder refuses a new file), and refuses a read-only file or a folder with the same error |
 | server unreachable, closed, reset or answering garbage | the last line is requests' `ConnectionError` detail | the same `Cannot connect to AdGuardHome at ...` message; the last line is `net`'s detail (`Connection refused`, `connection closed before the response ended`, `malformed response: ...`, `connection lost: ...`); exit code 1 and the `--json` envelope are the same |

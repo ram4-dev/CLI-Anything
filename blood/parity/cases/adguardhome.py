@@ -708,6 +708,67 @@ CASES.append(("non-Latin-1 password in the environment", [RESET, PLAIN,
     ["server", "status"], ["--json", "server", "status"],
     fetch("hits.txt")]))
 
+HTTPS_CRED_SRC = r'''import json, socket, subprocess, sys, threading, time
+from pathlib import Path
+ls = socket.socket()
+ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(("127.0.0.1", 0))
+ls.listen(5)
+port = ls.getsockname()[1]
+def serve():
+    while True:
+        try: c, a = ls.accept()
+        except OSError: return
+        threading.Thread(target=lambda c=c: (time.sleep(13), c.close()), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+p = subprocess.run([__RUN__, "--https", "--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(port), "server", "status"], capture_output=True, timeout=20)
+ls.close()
+res = {"rc": p.returncode, "out": p.stdout.decode("utf8", "replace").replace(str(port), "<PORT>"), "err": p.stderr.decode("utf8", "replace").replace(str(port), "<PORT>")}
+Path("https-cred.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+'''
+CASES.append(("credentials in --host stay out of outputs and errors", [
+    RESET, PLAIN,
+    *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "config", "show"),
+    *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "config", "test"),
+    *both("--host", "aghuser:SECRETPW@bad host", "--port", str(PORT), "server", "status"),
+    *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", "99999", "server", "status"),
+    *both("--host", "aghuser:SECRETPW@", "--port", str(PORT), "server", "status"),
+    mode(respond="status401"), *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "server", "status"),
+    mode(respond="status500"), *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "server", "status"),
+    RESET, *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", "1", "server", "status"),
+    mode(raw="close"), *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "server", "status"),
+    mode(raw="garbage"), *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "server", "status"),
+    mode(raw="reset"), *both("--host", "aghuser:SECRETPW@127.0.0.1", "--port", str(PORT), "server", "status"),
+    RESET, PLAIN,
+    ("write", "https_cred.py", HTTPS_CRED_SRC.replace("__RUN__", repr(str(RUN)))),
+    ("sh", shlex.quote(sys.executable) + " https_cred.py"),
+]))
+
+def credentials_hidden(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf: return False
+    if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
+    def strip(s): return s.replace("aghuser:SECRETPW@", "")
+    def error_text(args, out, err):
+        if "--json" in args:
+            try: return json.loads(out)["error"]
+            except (ValueError, KeyError, TypeError): return None
+        return err[:-1] if err.endswith("\n") else None
+    for (args, pcode, pout, perr), (_, bcode, bout, berr) in zip(pl, bl):
+        if "SECRETPW" in bout + berr or "aghuser" in bout + berr: return False
+        if pcode != bcode: return False
+        if (strip(pout), strip(perr)) == (bout, berr): continue
+        if pcode != 1: return False
+        pmsg = error_text(args, pout, perr); bmsg = error_text(args, bout, berr)
+        if pmsg is None or bmsg is None: return False
+        plain = strip(pmsg)
+        if "Cannot connect to AdGuardHome at http://127.0.0.1:" in plain and plain.count("\nError: ") == 1:
+            prefix, detail = plain.split("\nError: ", 1)
+            bprefix, bdetail = bmsg.split("\nError: ", 1) if "\nError: " in bmsg else ("", "")
+            if bprefix == prefix and bdetail != "" and detail != bdetail: continue
+        return False
+    return True
+
 def usage_hint(python, blood):
     """Click suggests the shortest help option (-h here); Blood's kit always says --help in its usage hint."""
     (pl, pf), (bl, bf) = python, blood
@@ -736,6 +797,7 @@ ACCEPTED = {
     "non-UTF-8 host never falls back to the default server": ("Python writes the invalid byte escaped; Blood decodes it lossily; neither falls back to the default server", nonutf8_host),
     "non-UTF-8 port is not absent": ("Python writes the invalid byte escaped; Blood decodes it lossily", nonutf8_port),
     "non-Latin-1 password in the environment": ("Python crashes in requests' latin-1 header encoding; Blood reports net's error; the password never appears", nonlatin_password),
+    "credentials in --host stay out of outputs and errors": ("Credentials embedded in --host are left out of the port's output and errors", credentials_hidden),
 }
 
 IO = {
