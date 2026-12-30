@@ -200,6 +200,78 @@ results = {"tls_reset": tls_reset(), "tls_hang": tls_hang(), "connect_full": con
 Path("phase.json").write_text(json.dumps(results, ensure_ascii=False, sort_keys=True) + "\n")
 '''.replace("__RUN__", repr(str(RUN)))
 
+POSTDIFF = r'''import json, socket, subprocess, threading, time
+from pathlib import Path
+RUN = __RUN__
+def norm(err):
+    if "Traceback (most recent call last)" in err:
+        return "CRASH " + err.strip().splitlines()[-1] + "\n"
+    return err
+def call(args, timeout=30):
+    p = subprocess.run([RUN] + args, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return {"code": p.returncode, "out": p.stdout.decode("utf-8", "replace"), "err": norm(p.stderr.decode("utf-8", "replace"))}
+class One:
+    def __init__(self, respond):
+        self.s = socket.socket(); self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.s.bind(("127.0.0.1", 0)); self.s.listen(4)
+        self.port = self.s.getsockname()[1]
+        self.respond = respond; self.hits = 0; self.stop = False
+        threading.Thread(target=self.loop, daemon=True).start()
+    def loop(self):
+        while not self.stop:
+            try: c, _ = self.s.accept()
+            except OSError: break
+            threading.Thread(target=self.handle, args=(c,), daemon=True).start()
+    def handle(self, c):
+        sep = bytes([13, 10, 13, 10])
+        data = b""
+        c.settimeout(2)
+        try:
+            while sep not in data:
+                b = c.recv(65536)
+                if not b: return
+                data += b
+            head, rest = data.split(sep, 1)
+            cl = 0
+            for line in head.split(b"\r\n")[1:]:
+                if line.lower().startswith(b"content-length:"):
+                    cl = int(line.split(b":", 1)[1].strip())
+            while len(rest) < cl:
+                b = c.recv(65536)
+                if not b: break
+                rest += b
+            self.hits += 1
+            self.respond(c)
+        except OSError:
+            pass
+        finally:
+            try: c.close()
+            except OSError: pass
+    def close(self):
+        self.stop = True
+        try: self.s.close()
+        except OSError: pass
+def one(respond):
+    srv = One(respond)
+    try:
+        r = call(["--base-url", "http://127.0.0.1:" + str(srv.port), "end-turn"])
+        r["hits"] = srv.hits
+        return r
+    finally:
+        srv.close()
+def trunc_status(c):
+    c.sendall(b"HTTP/1.1 2")
+def trunc_headers(c):
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+def bad_chunk(c):
+    c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\nZZ\r\n")
+def fake_gzip(c):
+    body = json.dumps({"ok": True, "action": "end_turn"}).encode()
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+results = {"trunc_status": one(trunc_status), "trunc_headers": one(trunc_headers), "bad_chunk": one(bad_chunk), "fake_gzip": one(fake_gzip)}
+Path("postdiff.json").write_text(json.dumps(results, ensure_ascii=False, sort_keys=True) + "\n")
+'''.replace("__RUN__", repr(str(RUN)))
+
 HITS = r'''import urllib.request
 open("hits.txt", "w").write(urllib.request.urlopen("__BASE__/__hits").read().decode())
 '''.replace("__BASE__", BASE)
@@ -368,6 +440,9 @@ CASES = [
         at("/cut/info", "raw-state"), at("/cut/info", "end-turn"),
         ("write", "hits.py", HITS), ("sh", f'"{sys.executable}" hits.py'),
     ]),
+    ("post-send framing differences", [
+        ("write", "postdiff.py", POSTDIFF), ("sh", f'"{sys.executable}" postdiff.py'),
+    ]),
     ("connection cut phases", [
         ("write", "phase.py", PHASE), ("sh", f'"{sys.executable}" phase.py'),
     ]),
@@ -478,6 +553,32 @@ def phase_check(python, blood):
     if b != expected_blood: return False
     return all("Cannot connect" not in v["err"] for v in b.values())
 
+def postdiff_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl or bl: return False
+    def get(files):
+        vals = [v for k, v in files.items() if k.endswith("postdiff.json")]
+        if len(vals) != 1: return None
+        try: return json.loads(vals[0])
+        except ValueError: return None
+    p = get(pf); b = get(bf)
+    if p is None or b is None: return False
+    disconnect = "CRASH http.client.RemoteDisconnected: Remote end closed connection without response\n"
+    expected_python = {
+        "trunc_status": {"code": 1, "out": "", "err": "CRASH http.client.BadStatusLine: HTTP/1.1 2\n", "hits": 1},
+        "trunc_headers": {"code": 1, "out": "", "err": "Error: Expected JSON response, got: \n", "hits": 1},
+        "bad_chunk": {"code": 1, "out": "", "err": "CRASH http.client.IncompleteRead: IncompleteRead(0 bytes read)\n", "hits": 1},
+        "fake_gzip": {"code": 0, "out": "{\n  \"ok\": true,\n  \"action\": \"end_turn\"\n}\n", "err": "", "hits": 1},
+    }
+    expected_blood = {
+        "trunc_status": {"code": 1, "out": "", "err": disconnect, "hits": 1},
+        "trunc_headers": {"code": 1, "out": "", "err": disconnect, "hits": 1},
+        "bad_chunk": {"code": 1, "out": "", "err": "CRASH http.client.BadStatusLine: bad chunked body at byte 0\n", "hits": 1},
+        "fake_gzip": {"code": 1, "out": "", "err": "Error: game bridge request failed: response decoding failed\n", "hits": 1},
+    }
+    if p != expected_python or b != expected_blood: return False
+    return not any("Cannot connect" in v["err"] for v in list(p.values()) + list(b.values()))
+
 ACCEPTED = {
     "help everywhere": ("help names the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes its console script cli-anything-sts2", only_program_name),
     "usage errors": ("usage lines name the Blood binary cli-anything-slay_the_spire_ii; Python hardcodes cli-anything-sts2", only_program_name),
@@ -486,6 +587,7 @@ ACCEPTED = {
     "refused before request": ("the oversized-integer usage error names the Blood binary cli-anything-slay_the_spire_ii", refused_check),
     "post-send bad status and truncated": ("net does not keep the bad status line or the partial body length; Blood names Python's exception with its own neutral message", post_send_bad_check),
     "connection cut phases": ("a cut whose phase net does not name reports its own error in Blood (ConnectionResetError, BrokenPipeError or TimeoutError), never Cannot connect; Python says Cannot connect during TLS, connect and a large body send", phase_check),
+    "post-send framing differences": ("net reports a cut status line or headers as RemoteDisconnected, a bad chunk size as BadStatusLine and decodes a gzip response, where Python says BadStatusLine, empty JSON, IncompleteRead or prints the JSON; none says Cannot connect and each action arrived once", postdiff_check),
 }
 
 IO = {

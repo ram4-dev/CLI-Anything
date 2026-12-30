@@ -68,9 +68,15 @@ variables, so the other Python behaviors are copied and listed below.
   by peer`, a non-HTTP reply shows `http.client.BadStatusLine` with `net`'s `bad reply at byte 0` instead of
   Python's status line, a cut response body shows `http.client.IncompleteRead` with the neutral
   `unexpected EOF before response body completed` instead of Python's byte counts, and a 1xx reply shows
-  `Error: HTTP 101: ...`. None of these says "Cannot connect" and none resends the action; parity cases
-  `post-send connection cut`, `post-send bad status and truncated` and `post-send 1xx` cover GET and POST and
-  check that the stand-in received each request once.
+  `Error: HTTP 101: ...`. More framing differences after the action was sent, all with the action arriving
+  once and none saying "Cannot connect": a cut status line (`HTTP/1.1 2`) is `RemoteDisconnected` in Blood
+  where Python says `http.client.BadStatusLine: HTTP/1.1 2`; cut headers are `RemoteDisconnected` where Python
+  prints `Error: Expected JSON response, got: `; an invalid chunk size is `http.client.BadStatusLine: bad
+  chunked body at byte 0` where Python says `http.client.IncompleteRead: IncompleteRead(0 bytes read)`; and a
+  fake gzip response fails with `Error: game bridge request failed: response decoding failed` where Python
+  prints the JSON. Parity cases `post-send connection cut`, `post-send bad status and truncated`, `post-send
+  1xx` and `post-send framing differences` cover GET and POST and check that the stand-in received each
+  request once.
 - HTTP errors use only the status code and the response body decoded as UTF-8 with replacement
   (`HTTP <code>: <text>`), ignoring the reason phrase; a 204/2xx with an empty body fails JSON parsing.
 - Redirects: 301/302/303 on POST become GET with no body and no Content-Type; 307/308 on POST are not followed and
@@ -120,8 +126,11 @@ variables, so the other Python behaviors are copied and listed below.
   prints the whole response.
 - With stdout closed (`>&-`), Blood's runtime redirects stdout to `/dev/null` and exits 0 for `raw-state`;
   Python exits 1. This is runtime behavior, not the adapter.
-- Ctrl-C while printing a large response to a full pipe prints `\nAborted!\n` and exits 1, as Click does in
-  Python (parity case `ctrl-c while printing`); the adapter watches SIGINT while writing in chunks.
+- Ctrl-C while printing a large response prints `\nAborted!\n` and exits 1, as Click does in Python, to a
+  full pipe and to a regular file (which does not become writable in poll, so it is written in blocks too);
+  parity cases `ctrl-c while printing to a pipe` and `ctrl-c while printing to a file` read one byte of output
+  before sending SIGINT. One SIGINT watcher stays open from the request through the output, so a signal between
+  the response and printing is not lost either.
 
 ## Tried on the real thing
 
@@ -136,4 +145,4 @@ path, query, Content-Type and JSON body each command sends (the server echoes th
 and the signal cases were checked against the stand-in only; the URL, header, limit, depth and surrogate
 differences above were probed with ad-hoc local HTTP servers on loopback. `blood/verify.sh slay_the_spire_ii`
 (with `heavy-turn --mem 2G`) ended `ALL GREEN` on the tree of commits `c773d94`, `1866dbe`, `87dffb5`,
-`0c40da7`, `35883c0`, `89e4e84`, `86c817f` plus this file.
+`0c40da7`, `35883c0`, `89e4e84`, `86c817f`, `5391922`, `b78e600`, `f75915d`, `5d3dabd` plus this file.
