@@ -1251,7 +1251,7 @@ def _blood_concurrency_and_kill():
         for i, (pid, cfg) in enumerate(cfgs):
             db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (pid, "openclaw", pid, None, 1 if i == 0 else 0, i + 1, _json.dumps(cfg)))
         db.commit(); db.close()
-        env = dict(os.environ, HOME=str(home))
+        env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(home), "TMPDIR": str(box), "LANG": "en_US.UTF-8"}
         bodies = [_json.dumps(cfg, indent=2, ensure_ascii=False) + "\n" for _, cfg in cfgs]
         for _ in range(4):
             ps = [subprocess.Popen([str(binary), "providers", "set-current", pid, "-a", "openclaw"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for pid in ("w1", "w2")]
