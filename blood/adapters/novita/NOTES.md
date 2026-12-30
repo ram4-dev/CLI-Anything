@@ -125,17 +125,26 @@ no temporary file is left, then `Aborted!` and exit 1), `session clear` over `[1
 touching the file, and a saved `1e400` message refused before any request.
 
 The streamed body is read in chunks of up to 64 KiB and the SIGINT watcher waits in 10 ms slices (`Poll.wait`),
-checked on Linux. Parity also covers an API key with non-ASCII characters refused before any request (checked in
-`ACCEPTED`), a config or session file that is a link to itself (`OSError` `[Errno 40]`, file left as the link),
+checked on Linux. Parity also covers an API key with non-ASCII characters refused before any request and before
+any other error (both checked in `ACCEPTED`), a config or session file that is a link to itself (`OSError`
+`[Errno 40]`, file left as the link),
 Ctrl-C while printing a large answer or a long session history (`Aborted!`, exit 1), and the environment
 variables read as bytes (unit tests in `env_tests.blood`).
 
 Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
-novita` (48 cases, all green; `--describe`, the interactive mode, the two Ctrl-C-during-save cases and the bad-base
-stream error-order case under `ACCEPTED`). The error-order cases pair a missing key, a non-ASCII key, broken or
-non-UTF-8 config/session files, a non-finite temperature, `--max-tokens` outside 64 bits and bad or unreachable
-addresses, with and without `--json`; the config/session order, body-serialization order (saved non-finite messages
-before temperature) and bad-URL order in `stream` are compared there.
+novita` (50 cases, all green; `--describe`, the interactive mode, the two Ctrl-C-during-save cases, the bad-base
+stream error-order case and the two non-ASCII-key cases under `ACCEPTED`). The error-order cases pair a missing
+key with non-finite temperatures, `--max-tokens` outside 64 bits, broken, non-UTF-8 or non-object config files and
+bad addresses; broken or non-UTF-8 config/session files with `chat`/`stream`; saved `1e400` messages with
+temperatures, `--max-tokens` and bad or unreachable addresses; and bad addresses and non-UTF-8 config in
+`test`/`models`. In `error
+order combinations` a non-ASCII key is paired only with a non-UTF-8 or `[1]` session file; `non-ascii key before
+other errors` pairs it with a non-finite temperature, a saved `1e400` message and a bad or unreachable address
+(`nada`, `ftp://...`, a closed port) in `chat`, `stream`, `test` and `models`, with and without `--json` (checked in
+`ACCEPTED`: the key refusal first, exit 1, Python fails on the other error, and the recording server got no request).
+The config/session order, body-serialization order (saved non-finite messages before temperature) and bad-URL order
+in `stream` are compared; `httpx base with nan in stream` checks that a non-finite temperature is reported before
+the address error for `httpx://`.
 
 Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
 novita` (30 cases, all green) and `tools/py.sh python blood/tools/io_test.py novita`; `blood/verify.sh novita`
