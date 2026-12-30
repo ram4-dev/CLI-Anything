@@ -377,6 +377,13 @@ CASES = [
         ["test", "--model", "server500"],
         ["--json", "test", "--model", "missing"],
     ]),
+    ("latin-1 api key", [
+        ["--api-key", "clave-ñ", "chat", "-p", "x", "--model", "echo"],
+        ["--api-key", "clave-ñandú", "models"],
+        ["--api-key", "clave-ú", "stream", "-p", "x", "--model", "echostream"],
+        cfg("set", "api_key", "config-ñandú"),
+        ["chat", "-p", "x", "--model", "echo"],
+    ]),
     ("config", [
         cfg("path"), cfgj("path"),
         cfg("get"), cfgj("get"), cfg("get", "api_key"), cfgj("get", "api_key"), cfg("get", ""),
@@ -413,6 +420,14 @@ CASES = [
         mode_600(".config/cli-anything-novita/config.json"),
         mode_600(".config/cli-anything-novita/real.json"),
         cfg("get", "api_key"),
+    ]),
+    ("config self-symlink", [
+        ("sh", "mkdir -p ../home/.config/cli-anything-novita && ln -s config.json ../home/.config/cli-anything-novita/config.json"),
+        cfg("get"), cfg("set", "api_key", "x"), cfg("get", "api_key"), cfg("path"),
+    ]),
+    ("session self-symlink", [
+        ("sh", "mkdir -p ../home/.cli-anything-novita && ln -s session.json ../home/.cli-anything-novita/session.json"),
+        sess("status"), sess("clear"), sess("status"), chat("-p", "x", "--model", "echo"), sess("status"),
     ]),
     ("config broken files", [
         home_file(".config/cli-anything-novita/config.json", "{"),

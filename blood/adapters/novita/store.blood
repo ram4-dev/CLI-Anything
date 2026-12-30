@@ -21,6 +21,19 @@ fn session_path() -> str needs { std.sys.Env } fails { kit.Fail } {
     "$home/.cli-anything-novita/session.json"
 }
 
+/// A link that leads back to itself fails like Python's `open`: OSError ELOOP, before anything is touched.
+fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+        e => {
+            if std.sys.IoKind.message(e.kind) == "Too many levels of symbolic links" {
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) })
+            }
+            return
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
 fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
     kit.os_fail(std.sys.io(kind, path))
 }
@@ -44,6 +57,7 @@ fn save_config(cfg: kit.Value, gate: std.sync.Mutex<u8>) needs { std.sys.Fs, std
 /// Writes `path` whole with mode 0600, respecting links (the link stays and its target is written),
 /// read-only files and a folder that takes no new files (then it writes in place).
 fn save_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    refuse_link_loop(path)?
     let full = kit.resolve(path)
     let shown = kit.abspath(path)
     kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
@@ -91,6 +105,7 @@ fn save_session(messages: kit.Value, history: kit.Value, gate: std.sync.Mutex<u8
     let path = session_path()?
     let body = kit.dumps(kit.dict([("messages", messages.clone()), ("history", history.clone())]), .{ indent: 2 })
     gate.with { _ =>
+        refuse_link_loop(path)?
         // An existing session file must be readable as well as writable before it is replaced.
         if kit.exists(path) && kit.is_file(kit.resolve(path)) {
             let full = kit.resolve(path)

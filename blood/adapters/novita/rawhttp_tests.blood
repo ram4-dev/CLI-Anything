@@ -1,0 +1,9 @@
+namespace novita
+
+test "raw auth header bytes" {
+    provide { std.sys.Host } {
+        let auth = bearer_latin1("clave-ñ")?
+        assert auth.len() == 14u64
+        assert auth[13] == 0xf1u8
+    }
+}

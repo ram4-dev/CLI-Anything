@@ -1,0 +1,128 @@
+/// The raw socket/TLS transport for non-ASCII keys: resolve, connect, send the request bytes and read the reply.
+namespace novita
+
+fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { http.HostLookup } fails { net.Error } {
+    let literal: Option<std.sys.SocketAddr> = try {
+        Option.Some(std.sys.SocketAddr.parse_ip(host.clone(), port)?)
+    } catch { std.Malformed { .. } => Option.None }
+    match literal {
+        .Some(addr) => {
+            let out: Vec<std.sys.SocketAddr> = [addr]
+            out
+        },
+        .None => {
+            let names = http.HostLookup.resolve(host.clone()) catch {
+                _ => fail net.Error.Connect { detail: "cannot resolve $host" },
+            }
+            std.sys.SocketAddr.from_dns(names, port) catch {
+                _ => fail net.Error.Connect { detail: "cannot resolve $host" },
+            }
+        },
+    }
+}
+
+fn connect_addrs(addrs: Vec<std.sys.SocketAddr>, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net } fails { net.Error } {
+    let last: Option<net.Error> = .None
+    for addr in addrs {
+        let ts = std.os.Timespec { sec: (timeout_ms / 1000u64).to_i64(), nsec: 0 }
+        let connected = try { std.sys.Net.connect(addr, .Some(ts))? } catch {
+            e => { last = .Some(net.Error.Connect { detail: std.text.show(e) }); continue },
+        }
+        return connected
+    }
+    match last {
+        .Some(e) => fail e,
+        .None => fail net.Error.Connect { detail: "cannot resolve host" },
+    }
+}
+
+fn map_socket_error(e: std.sys.IoError) -> net.Error {
+    if e.kind is .TimedOut { net.Error.Timeout } else { net.Error.Other { detail: std.text.show(e) } }
+}
+
+fn connect_socket(t: Target, timeout_ms: u64, move fd: std.os.Fd) -> http.Socket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { net.Error } {
+    if t.scheme == "https" {
+        let name = tls.ServerName.parse(t.host.clone()) catch {
+            _ => { std.sys.Net.close_quiet(move fd); fail net.Error.Connect { detail: "cannot resolve ${t.host}" } },
+        }
+        let roots = tls.TrustStore.system() catch {
+            e => { std.sys.Net.close_quiet(move fd); fail net.Error.Other { detail: "tls: ${std.text.show(e)}" } },
+        }
+        let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+            e => { std.sys.Net.close_quiet(move fd); fail net.Error.Other { detail: std.text.show(e) } },
+        }
+        let seed_bytes = std.bytes.Bytes.from_vec(move raw)
+        let seed: [u8; 32] = tls.array32(seed_bytes.view_of())
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let cfg = tls.ClientConfig { server_name: name, roots: roots, alpn: ["http/1.1"] }
+        let hs = tls.io.Handshake.client(cfg, move fd, seed, std.sys.Clock.wall(), now_ms, timeout_ms)
+        let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+        let accepted = try { http.Socket.handshake(hs, deadline)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { fail net.Error.Timeout } else { fail net.Error.Other { detail: "connection lost" } },
+            _ => fail net.Error.Other { detail: "tls handshake failed" },
+        }
+        accepted
+    } else {
+        http.Socket.from_fd(move fd) catch {
+            e => fail map_socket_error(e),
+        }
+    }
+}
+
+/// One raw HTTP/1.1 exchange, buffered or line-streamed. The non-ASCII key path uses it.
+fn raw_exchange(method: http.Method, url: str, auth: Vec<u8>, json_body: Option<str>, timeout_ms: u64, stream: bool, on_line: str -> bool from { on_line }) -> net.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { net.Error } {
+    let t = target_of(url)?
+    let bytes = request_bytes(method, t.clone(), auth, json_body)
+    let addrs = resolve_addrs(t.host.clone(), t.port)?
+    let fd = connect_addrs(addrs, timeout_ms)?
+    let sock = connect_socket(t.clone(), timeout_ms, move fd)?
+    defer http.Socket.close(move sock)
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let wrote = try { http.Socket.write_all(mut sock, bytes.view_of(), deadline)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { fail net.Error.Timeout } else { fail net.Error.Other { detail: "connection lost" } },
+        _ => fail net.Error.Other { detail: "tls write failed" },
+    }
+    let flushed = try { http.Socket.flush(mut sock, deadline)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { fail net.Error.Timeout } else { fail net.Error.Other { detail: "connection lost" } },
+        _ => fail net.Error.Other { detail: "tls write failed" },
+    }
+    let _ = wrote
+    let _ = flushed
+    let rr = RespState {}
+    let body_out: Vec<u8> = []
+    let lines: Vec<u8> = []
+    let stopped = false
+    while !rr.body_done && !stopped {
+        let into = std.bytes.Bytes.new()
+        let dl = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+        let got = try { http.Socket.read(mut sock, mut into, 65_536u64, dl)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { fail net.Error.Timeout } else { fail net.Error.Other { detail: "connection lost" } },
+            _ => fail net.Error.Other { detail: "tls read failed" },
+        }
+        if got == 0u64 { break }
+        let decoded: Vec<u8> = []
+        resp_feed(mut rr, into.into_vec(), mut decoded)?
+        if rr.have_head && stream && rr.status < 400u16 {
+            let final = rr.body_done
+            if push_lines(mut lines, decoded.view_of(), final, on_line) { stopped = true }
+        } else if !decoded.is_empty() {
+            body_out.push_bytes(decoded.view_of())
+        }
+    }
+    if stream && rr.status < 400u16 {
+        if !stopped && !rr.body_done {
+            let _ = push_lines(mut lines, [], true, on_line)
+        }
+        finish_reply(mut rr, Vec.new(), t.full_url.clone(), true)
+    } else {
+        finish_reply(mut rr, move body_out, t.full_url.clone(), false)
+    }
+}
+
+fn raw_send(method: http.Method, url: str, auth: Vec<u8>, json_body: Option<str>, timeout_ms: u64) -> net.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { net.Error } {
+    raw_exchange(method, url, auth, json_body, timeout_ms, false, { line => { let _ = line; true } })?
+}
+
+fn raw_stream_lines(method: http.Method, url: str, auth: Vec<u8>, json_body: Option<str>, timeout_ms: u64, on_line: str -> bool from { on_line }) -> net.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { net.Error } {
+    raw_exchange(method, url, auth, json_body, timeout_ms, true, on_line)?
+}

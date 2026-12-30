@@ -2,7 +2,7 @@
 namespace novita
 
 /// The command inside the common startup: what to print, or the failure the harness reports.
-fn serve_command(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn serve_command(inv: kit.Invocation, js: bool, gate: std.sync.Mutex<u8>) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     // The config commands have no handle_error in Python: whatever they raise is an uncaught traceback.
     let uncaught = inv.path == "config set" || inv.path == "config get" || inv.path == "config delete" || inv.path == "config path"
     try {
@@ -46,7 +46,7 @@ fn printed_outcome(move result: Result<kit.Outcome, kit.Fail>, js: bool) -> kit.
 
 /// Watches SIGINT for every command: Click prints "Aborted!" and exits 1, as Python does. Printing happens
 /// inside the watcher too, so Ctrl-C while writing a large answer still aborts cleanly.
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let gate = std.sync.Mutex.new(0u8)
     if sigint_ignored() {
