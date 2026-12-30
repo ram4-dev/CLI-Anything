@@ -6,8 +6,8 @@ fn done_render(v: kit.Value, message: str, js: bool) -> kit.Outcome {
     kit.Outcome.Done { out: kit.render(v, message, js) }
 }
 
-enum Confirm { Yes, No, Aborted, WriteFailed { kind: std.sys.IoKind } }
-enum LineWait { Line { s: str }, Eof, Aborted }
+enum Confirm { Yes, No, Aborted, WriteFailed { kind: std.sys.IoKind }, Bad { fail: kit.Fail } }
+enum LineWait { Line { s: str }, Bad { fail: kit.Fail }, Eof, Aborted }
 
 const PROMPT_HEAD: str = "Clear the queue? [y/N]:"
 
@@ -27,6 +27,24 @@ fn write_question(js: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
     prompt_write(" ", false)
 }
 
+fn decode_confirmation(bytes: Vec<u8>) -> Result<str, kit.Fail> {
+    let res: Result<str, kit.Fail> = try { .Ok(kit.decode_text(bytes)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
+    res
+}
+
+fn io_class(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other(_) => "OSError".clone(),
+        .BrokenPipe => "BrokenPipeError".clone(),
+        .Denied | .NotPermitted => "PermissionError".clone(),
+        .NotFound => "FileNotFoundError".clone(),
+        .Exists => "FileExistsError".clone(),
+        .NotDir => "NotADirectoryError".clone(),
+        .IsDir => "IsADirectoryError".clone(),
+        _ => "OSError".clone(),
+    }
+}
+
 fn confirm_line(value: str) -> Option<Confirm> {
     let v = kit.lower(kit.strip(value))
     if v == "y" || v == "yes" { return .Some(.Yes) }
@@ -41,7 +59,10 @@ fn confirm_direct(mut r: std.io.StdinLineReader, js: bool) -> Confirm needs { st
             .None => (),
         }
         let bytes = (r.next_line_bytes() catch { _ => return .Aborted }) ?? return .Aborted
-        let line = std.text.from_utf8_lossy(bytes.view_of())
+        let line = match decode_confirmation(bytes) {
+            .Ok(s) => s,
+            .Err(e) => return .Bad { fail: e },
+        }
         match confirm_line(line) {
             .Some(c) => return c,
             .None => match prompt_write("Error: invalid input\n", js) {
@@ -55,17 +76,19 @@ fn confirm_direct(mut r: std.io.StdinLineReader, js: bool) -> Confirm needs { st
 
 fn wait_confirmation_line(mut p: std.sys.Poller, w: std.sys.SignalWatcher, mut pending: std.bytes.Bytes) -> LineWait needs { std.sys.Fs, std.sys.Poll, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let limit: u64 = 1u64 << 20
     while true {
         if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
         let nl = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
         if nl < pending.len() {
             if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
-            let line = std.text.from_utf8_lossy(pending.view_range(0, nl))
+            let raw_b = std.bytes.Bytes.with_capacity(nl)
+            raw_b.push_bytes(pending.view_range(0, nl))
             pending.consume(nl + 1)
-            return .Line { s: line }
+            match decode_confirmation(raw_b.into_vec()) {
+                .Ok(s) => return .Line { s: s },
+                .Err(e) => return .Bad { fail: e },
+            }
         }
-        if pending.len() >= limit { pending.clear(); return .Eof }
         let ready = false
         let _ = (std.sys.Poll.wait(mut p, mut events, .Some(10_000_000)) catch { _ => 0 })
         for i in 0..events.len() {
@@ -81,9 +104,13 @@ fn wait_confirmation_line(mut p: std.sys.Poller, w: std.sys.SignalWatcher, mut p
             if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
             if n == 0 {
                 if pending.is_empty() { return .Eof }
-                let line = std.text.from_utf8_lossy(pending.view_of())
+                let raw_b = std.bytes.Bytes.with_capacity(pending.len())
+                raw_b.push_bytes(pending.view_of())
                 pending.clear()
-                return .Line { s: line }
+                match decode_confirmation(raw_b.into_vec()) {
+                    .Ok(s) => return .Line { s: s },
+                    .Err(e) => return .Bad { fail: e },
+                }
             }
             pending.push_bytes(chunk.view_range(0, n))
         }
@@ -101,6 +128,7 @@ fn confirm_watched(mut p: std.sys.Poller, w: std.sys.SignalWatcher, js: bool) ->
         match wait_confirmation_line(mut p, w, mut pending) {
             .Aborted => return .Aborted,
             .Eof => return .Aborted,
+            .Bad { fail } => return .Bad { fail: fail },
             .Line { s } => match confirm_line(s) {
                 .Some(c) => return c,
                 .None => match prompt_write("Error: invalid input\n", js) {
@@ -114,7 +142,7 @@ fn confirm_watched(mut p: std.sys.Poller, w: std.sys.SignalWatcher, js: bool) ->
 }
 
 fn confirm_clear(js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
-    let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 20, buffer_bytes: 1 })
+    let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1u64 << 30, buffer_bytes: 1 })
     if sigint_ignored() { return confirm_direct(mut r, js) }
     let w = std.sys.Signals.open([.Int]) catch { _ => return confirm_direct(mut r, js) }
     let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
@@ -185,8 +213,12 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
                     .Yes => (),
                     .No => fail kit.Fail { kind: "Abort", message: "" },
                     .Aborted => fail kit.Fail { kind: "Abort", message: "" },
+                    .Bad { fail } => fail fail,
                     .WriteFailed { kind } => {
-                        if js { fail kit.Fail { kind: "Abort", message: "" } }
+                        if js {
+                            let line = "${kit.dumps(kit.dict([("error", kit.text(io_text(kind.clone()))), ("type", kit.text(io_class(kind.clone())))]))}\n"
+                            return kit.Outcome.Done { out: line, code: 120 }
+                        }
                         return kit.Outcome.Done { err: "Error: ${io_text(kind)}\n", code: 120 }
                     },
                 }

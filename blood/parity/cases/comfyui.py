@@ -53,6 +53,14 @@ except subprocess.TimeoutExpired:
 Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+FULLERR = r"""import json, subprocess, sys
+run, base, result = sys.argv[1], sys.argv[2], sys.argv[3]
+with open("/dev/full", "wb") as full:
+    p = subprocess.run([run, "--url", base, "--json", "queue", "clear"], input=b"y\n",
+                       stdout=subprocess.PIPE, stderr=full, timeout=10)
+open(result, "w", encoding="utf-8").write(json.dumps({"code": p.returncode, "out": p.stdout.decode("utf8", "replace")}, ensure_ascii=True, indent=1))
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
 PTY = r"""import os, pty, select, signal, subprocess, sys, time
 from pathlib import Path
 BASE = __BASE__
@@ -385,6 +393,14 @@ CASES = [
         ("stdin", "what\nno\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
         ("stdin", ""), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
         ("stdin", None), ["--url", BASE, "queue", "clear"],
+    ]),
+    ("queue clear stdin non-UTF-8 and long lines", [
+        ("stdin", b"\xff\ny\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", b"a" * (1024 * 1024 + 5) + b"\ny\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+    ]),
+    ("queue clear stderr full in json mode", [
+        ("write", "fullerr.py", FULLERR),
+        ("sh", f'"{sys.executable}" fullerr.py "{RUN}" "{BASE}" r-full.json'),
     ]),
     ("confirm in a terminal", [
         ("write", "ttycase.py", PTY),
