@@ -127,6 +127,18 @@ test "a file the tool owns replaces direct, chained and broken links, and reads 
     }
 }
 
+test "reading a path under a file counts as absent" {
+    provide { std.sys.Host } {
+        let dir = folder("enotdir")?
+        defer std.sys.Fs.remove_tree(dir)?
+        let file = "$dir/notes.txt"
+        write_text(file, "x")?
+        let below = "$file/session.json"
+        let ok = read_owned(below)?.is_none() && read_json_owned(below)?.is_none() && !has_owned(below)
+        assert ok
+    }
+}
+
 test "open_owned replaces a link before opening and keeps an existing own file" {
     provide { std.sys.Host } {
         for kind in ["direct", "chain", "broken"] {

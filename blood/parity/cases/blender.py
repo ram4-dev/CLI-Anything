@@ -560,6 +560,8 @@ def _bl_folder_check(py, bl):
     return logs_ok and files_ok and blood_has and py_diff
 
 CASES.append(("linked preview folders and live session", _bl_folder_steps()))
+CASES.append(("live status with a file as root", [("write", "notes.txt", "x")] + bare("preview", "live", "status", "--root-dir", "notes.txt")))
+
 
 # A link in the folder tree is skipped by Blood when it looks for a bundle.
 def _bl_preview_link_steps(kind):

@@ -257,6 +257,11 @@ def _os_folder_steps():
         ["--session", "fija", "--project", "p/p.openscreen", "preview", "latest"],
         ["--session", "fija", "--project", "p/p.openscreen", "session", "save"]]
 CASES.append(("linked preview and session folders", _os_folder_steps()))
+CASES.append(("session record path under a file", [
+    ("sh", "mkdir -p ../home/.openscreen-cli/sessions; echo '{}' > ../home/.openscreen-cli/sessions/foo.json"),
+    ["--session", "foo.json/bar", "session", "save"],
+    ["--json", "--session", "foo.json/bar", "session", "save"]]))
+
 
 # A link in the folder tree is skipped by Blood when it looks for a bundle.
 def _os_preview_link_steps(kind):
