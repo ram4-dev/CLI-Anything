@@ -111,6 +111,33 @@ else:
 with open(result, "w", encoding="utf-8") as f:
     f.write(json.dumps(data, ensure_ascii=True, indent=1))
 '''
+RAWARG_RUN = r'''import json, os, subprocess, sys, urllib.request
+mode, result, blood, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+if os.environ.get("PYTHONPATH"):
+    cmd = [sys.executable, "-c", "import sys; from cli_anything.wiremock.wiremock_cli import cli; cli()"]
+else:
+    cmd = [blood]
+base = ["--host", "127.0.0.1", "--port", port]
+if mode == "delete":
+    tail = [b"stub", b"delete", b"a\xe9"]
+elif mode == "create":
+    tail = [b"stub", b"create", b'{"name": "a\xe9"}']
+elif mode == "delete-json":
+    tail = [b"--json"] + [os.fsencode(x) for x in base] + [b"stub", b"delete", b"a\xe9"]
+    base = []
+else:
+    raise SystemExit("bad mode")
+args = [os.fsencode(x) for x in cmd] + [os.fsencode(x) for x in base] + tail
+p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ, timeout=10)
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/__hits", timeout=2) as r:
+        hits = len(json.load(r)["hits"])
+except Exception:
+    hits = -1
+res = {"code": p.returncode, "stdout": p.stdout.decode("utf-8", "replace"), "stderr": p.stderr.decode("utf-8", "replace"), "hits": hits}
+with open(result, "w", encoding="utf-8") as f:
+    f.write(json.dumps(res, ensure_ascii=True, indent=1))
+'''
 CASES = [
     ("help", [["--help"], ["stub", "--help"], ["request", "--help"], ["scenario", "--help"], ["record", "--help"], ["settings", "--help"],
         ["stub", "list", "--help"], ["stub", "quick", "--help"], ["record", "start", "--help"], ["shutdown", "--help"], ["status", "--help"]]),
@@ -420,6 +447,39 @@ CASES += [
 ]
 
 CASES += [
+    ("non-finite JSON refused", [
+        RESET,
+        *both("stub", "create", '{"a": NaN}'),
+        *both("stub", "create", '{"a": [1, -Infinity]}'),
+        *both("request", "find", '{"method": "GET", "x": Infinity}'),
+        *both("request", "count", '{"x": NaN}'),
+        ("write", "nan.json", '{"a": NaN}'),
+        ("write", "imp_nan.json", '{"mappings": [{"x": NaN}]}'),
+        *both("stub", "create", "@nan.json"),
+        *both("stub", "import", "imp_nan.json"),
+        HITS,
+    ]),
+    ("big integers", [
+        RESET,
+        *both("stub", "quick", "GET", "/big", "123456789012345678901234567890"),
+        *both("stub", "list", "--limit", "123456789012345678901234567890"),
+        *both("stub", "list", "--offset", "123456789012345678901234567890"),
+        *both("request", "list", "--limit", "123456789012345678901234567890"),
+        ["--host", "127.0.0.1", "--port", "123456789012345678901234567890", "status"],
+        ["--json", "--host", "127.0.0.1", "--port", "123456789012345678901234567890", "status"],
+        HITS,
+    ]),
+    ("non-UTF-8 arguments", [
+        RESET, ("write", "rawarg.py", RAWARG_RUN),
+        sh(f'"{sys.executable}" rawarg.py delete res-del.json "{BLOOD}" {PORT}'),
+        RESET,
+        sh(f'"{sys.executable}" rawarg.py create res-create.json "{BLOOD}" {PORT}'),
+        RESET,
+        sh(f'"{sys.executable}" rawarg.py delete-json res-json.json "{BLOOD}" {PORT}'),
+    ]),
+]
+
+CASES += [
     ("shutdown prompt", [RESET, ("write", "shut_run.py", SHUTDOWN_RUN),
         sh(f'"{sys.executable}" shut_run.py pty res-pty.json "{BLOOD}" {PORT}'),
         sh(f'"{sys.executable}" shut_run.py invalid res-invalid.json "{BLOOD}" {PORT}'),
@@ -623,8 +683,26 @@ def ids_in_paths(python, blood):
     if raw_paths(pf, "hits-11.txt") == expected: return False
     return len(pf) == len(bf)
 
+def non_utf8_arguments(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl or len(pf) != len(bf): return False
+    def load(files, name):
+        for k, v in files.items():
+            if k.endswith("/" + name): return json.loads(v)
+        return None
+    plain = {"code": 1, "stdout": "", "stderr": "✗ Argument is not valid UTF-8\n", "hits": 0}
+    if load(bf, "res-del.json") != plain: return False
+    if load(bf, "res-create.json") != plain: return False
+    js = load(bf, "res-json.json")
+    if js is None or js.get("code") != 1 or js.get("stderr") != "" or js.get("hits") != 0: return False
+    try: envelope = json.loads(js.get("stdout", ""))
+    except ValueError: return False
+    if envelope != {"status": "error", "message": "Argument is not valid UTF-8"}: return False
+    return load(pf, "res-del.json") is not None
+
 ACCEPTED = {
     "ids in paths": ("ids are escaped as one path segment", ids_in_paths),
+    "non-UTF-8 arguments": ("non-UTF-8 argument bytes are refused before any request", non_utf8_arguments),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-wiremock", [
         "record snapshot", "record start", "record status", "record stop", "request count", "request find",
         "request list", "request reset", "request unmatched", "reset", "scenario list", "scenario reset",

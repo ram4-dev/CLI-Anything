@@ -24,7 +24,9 @@ class H(http.server.BaseHTTPRequestHandler):
         elif isinstance(body, bytes):
             b = body
         else:
-            b = json.dumps(body, ensure_ascii=False).encode()
+            text = json.dumps(body, ensure_ascii=False)
+            try: b = text.encode()
+            except UnicodeEncodeError: b = json.dumps(body, ensure_ascii=True).encode()
         self.send_response(code)
         if b: self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(b))); self.end_headers()

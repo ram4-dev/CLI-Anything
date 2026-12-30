@@ -3,7 +3,7 @@ namespace wiremock
 
 const ADMIN: str = "/__admin"
 
-struct Client { host: str, port: i64, scheme: str, auth: net.Auth }
+struct Client { host: str, port: str, port_value: kit.Value, scheme: str, auth: net.Auth }
 
 fn base(c: Client) -> str { "${c.scheme}://${c.host}:${c.port}${ADMIN}" }
 
@@ -150,12 +150,37 @@ fn wait_reply(req: net.Request) -> Wait needs { http.Client, std.sys.Clock, std.
     g
 }
 
+/// The first NaN or infinity json.dumps refuses, with requests' message suffix.
+fn non_finite(v: kit.Value) -> Option<str> {
+    match v {
+        .Float(x) => {
+            if std.f64.is_nan(x) { return .Some("nan".clone()) }
+            if std.f64.is_infinite(x) { if x > 0.0 { return .Some("inf".clone()) } else { return .Some("-inf".clone()) } }
+            .None
+        },
+        .List(items) => {
+            for item in items {
+                if non_finite(item) is .Some(kind) { return .Some(kind) }
+            }
+            .None
+        },
+        .Dict(d) => {
+            for i in 0..d.len() {
+                if non_finite(d.values[i]) is .Some(kind) { return .Some(kind) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 /// One admin request, with the Python client's 30 s timeout unless `timeout_ms` says otherwise.
 fn send(c: Client, method: str, endpoint: str, params: kit.Value, body: kit.Value, timeout_ms: u64) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let shown = "${c.scheme}://${c.host}:${c.port}${ADMIN}$endpoint"
     if c.host.is_empty() { fail kit.runtime_error("Invalid URL '$shown': No host supplied") }
     let low = kit.lower(c.scheme.clone())
     if low != "http" && low != "https" { fail kit.runtime_error("No connection adapters were found for '$shown'") }
+    if non_finite(body.clone()) is .Some(kind) { fail kit.runtime_error("Out of range float values are not JSON compliant: $kind") }
     let url = "$low://${c.host}:${c.port}${ADMIN}$endpoint"
     let req = net.Request { method: method.clone(), url, params: params.clone(), json: body.clone(), auth: c.auth.clone(), timeout_ms }
     let got: Wait = wait_reply(req)?
@@ -265,8 +290,8 @@ fn stub_create(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { 
 fn stub_quick(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals } fails { kit.Fail } {
     let method = std.text.upper(inv.text("method"))
     let url = inv.text("url")
-    let status = inv.int("status")
-    let rpairs: Vec<(str, kit.Value)> = [("status", kit.int(status))]
+    let status = inv.args.at("status").clone()
+    let rpairs: Vec<(str, kit.Value)> = [("status", status)]
     if inv.opt_text("body") is .Some(b) {
         rpairs.push(("body", kit.text(b)))
         rpairs.push(("headers", kit.dict([("Content-Type", kit.text(inv.text("content_type")))])))
@@ -292,7 +317,8 @@ fn stub_import(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { 
 
 fn request_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let params = kit.Value.Null
-    if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
+    let limit = inv.args.at("limit")
+    if !limit.is_null() { params.set("limit", limit) }
     let data = send_json(c, "GET", "/requests", params, .Null)?
     if js { return json_out(data) }
     let events = kit.get(data, "serveEvents", kit.list([]))?
@@ -440,7 +466,7 @@ fn status_cmd(c: Client, js: bool) -> kit.Outcome needs { http.Client, std.sys.C
     // `is_alive()` catches every Exception: a refused, invalid or broken request just means stopped.
     let up = try_status(c)?
     if js {
-        let v = kit.dict([("status", kit.text(if up { "running" } else { "stopped" })), ("host", kit.text(c.host)), ("port", kit.int(c.port))])
+        let v = kit.dict([("status", kit.text(if up { "running" } else { "stopped" })), ("host", kit.text(c.host)), ("port", c.port_value.clone())])
         return json_out(v)
     }
     let icon = if up { "✓" } else { "✗" }
@@ -622,8 +648,10 @@ fn dispatch(inv: kit.Invocation, js: bool, c: Client) -> kit.Outcome needs { htt
 
 fn stub_list(c: Client, inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, std.sys.Signals , std.sys.Env, std.sys.Tty, std.sys.Stdio } fails { kit.Fail } {
     let params = kit.Value.Null
-    if inv.opt_int("limit") is .Some(n) { params.set("limit", kit.int(n)) }
-    if inv.opt_int("offset") is .Some(n) { params.set("offset", kit.int(n)) }
+    let limit = inv.args.at("limit")
+    if !limit.is_null() { params.set("limit", limit) }
+    let offset = inv.args.at("offset")
+    if !offset.is_null() { params.set("offset", offset) }
     let data = send_json(c, "GET", "/mappings", params, .Null)?
     if js { return json_out(data) }
     let mappings = kit.get(data, "mappings", kit.list([]))?
@@ -774,12 +802,13 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
         return .Ok(render_outcome(error_out("Environment variable $name is not valid UTF-8", js)))
     }
     let host = if !inv.root.at("host").is_null() { inv.root.at("host").as_text() } else { env_text("WIREMOCK_HOST") ?? "localhost" }
-    let port = if inv.root.at("port").is_null() { 8080 } else { inv.root.at("port").as_i64() }
+    let port_value: kit.Value = if inv.root.at("port").is_null() { kit.int(8080) } else { inv.root.at("port").clone() }
+    let port = kit.show(port_value.clone())
     let scheme = if !inv.root.at("scheme").is_null() { inv.root.at("scheme").as_text() } else { env_text("WIREMOCK_SCHEME") ?? "http" }
     let user = if !inv.root.at("user").is_null() { inv.root.at("user").as_text() } else { env_text("WIREMOCK_USER") ?? "" }
     let password = if !inv.root.at("password").is_null() { inv.root.at("password").as_text() } else { env_text("WIREMOCK_PASSWORD") ?? "" }
     let auth: net.Auth = if !user.is_empty() && !password.is_empty() { .Basic { username: user, password: password } } else { .None }
-    let c = Client { host, port, scheme, auth }
+    let c = Client { host, port, port_value, scheme, auth }
     let o: kit.Outcome = try { dispatch(inv, js, c)? } catch {
         kit.Fail { kind, message } => if kind == "Aborted" { kit.Outcome.Done { err: "\nAborted!\n", code: 1 } } else { error_out(message, js) },
         kit.Exit { code, out, err } => kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } },
@@ -787,8 +816,35 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     .Ok(render_outcome(o))
 }
 
+fn bad_argument() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args_bytes()
+    let bad = false
+    let js = false
+    for i in 0..args.len() {
+        let s: Option<str> = try std.text.from_utf8_slice(args[i].view_of())
+        if s is .Some(v) {
+            if v == "--json" { js = true }
+        } else { bad = true }
+    }
+    if env_text("WIREMOCK_JSON") is .Some(raw) {
+        let low = kit.lower(kit.strip(raw))
+        if low == "1" || low == "true" || low == "t" || low == "yes" || low == "y" || low == "on" { js = true }
+    }
+    if !bad { return false }
+    let message = "Argument is not valid UTF-8"
+    if js {
+        let v = kit.dict([("status", kit.text("error")), ("message", kit.text(message))])
+        let text = "${kit.dumps(v, .{ indent: 2 })}\n"
+        try { std.sys.Stdio.write_out_no_sigpipe(text)? } catch { _ => () }
+    } else {
+        try { std.sys.Stdio.write_err_bytes_no_sigpipe("✗ $message\n")? } catch { _ => () }
+    }
+    true
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        if bad_argument() { return 1 }
         kit.start(SPEC, kit.Naming { json_flag: "json_mode", renames: [("RuntimeError", "runtime_error")], keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }
