@@ -93,7 +93,9 @@ output or saved file of the port carries the user and password.
   same-file output`, commit ceef9ad). A failed auto-save after a command now keeps the command's output before the
   error.
 - `project new -o` refuses an existing file or symlink (parity case `project new does not overwrite`, commit
-  7635cad); an existing directory still fails as a directory from saving.
+  7635cad); an existing directory still fails as a directory from saving. Saving to a looping link (`a -> b -> a`)
+  fails with Python's `OSError: [Errno 40] Too many levels of symbolic links` and leaves the link as it was (parity
+  case `save refuses a symlink loop`).
 - Auto-save runs only after a successful command other than `project new`, and only when `--project` opened a
   project (parity case `autosave leaves another project alone`, commit 5f7ac94).
 

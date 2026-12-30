@@ -297,6 +297,14 @@ CASES = [
         ("env", {"MERMAID_RENDERER_URL": f"{URL}/s302"}),
         ["--project", "d.json", "export", "render", "noloc.svg"],
     ]),
+    ("save refuses a symlink loop", [
+        ("sh", "ln -s b a; ln -s a b"),
+        ["project", "new", "-o", "ok.json"],
+        ["--project", "ok.json", "project", "save", "a"],
+        ["--json", "--project", "ok.json", "project", "save", "a"],
+        ["project", "new", "-o", "a"],
+        ["--json", "project", "new", "-o", "a"],
+    ]),
     ("render overwrites non-regular targets", [
         ["project", "new", "-o", "d.json"],
         ("write", "long.svg", "viejo" * 1000),
