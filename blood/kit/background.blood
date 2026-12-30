@@ -103,7 +103,8 @@ pub fn record_alive(record: Value) -> bool needs { std.sys.Process, std.sys.Fs }
 }
 
 /// The full command line of `pid` from `/proc/<pid>/cmdline`, split into arguments at the NUL bytes. Null elsewhere
-/// or when it can't be read.
+/// or when it can't be read. An empty list is a process with no arguments (a kernel thread), which is readable and
+/// can't be a poller.
 fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
     if !std.os.linux() { return .None }
     let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => return .None }
@@ -116,7 +117,6 @@ fn command_line(pid: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
         if i == n - 1 && pieces[i].is_empty() { continue }
         args.push(pieces[i].clone())
     }
-    if args.is_empty() { return .None }
     .Some(args)
 }
 
@@ -167,8 +167,12 @@ fn vis_escape_bytes_mode(s: str, short: bool) -> str {
             out.push(std.text.from_scalar(c))
         } else if c >= 0x80 {
             let low = c & 0x7f
-            out.push("M")
-            if low < 0x20 || low == 0x7f { push_control(mut out, low) } else { out.push("-"); out.push(std.text.from_scalar(low)) }
+            if low == 0x20 {
+                push_octal(mut out, c)
+            } else {
+                out.push("M")
+                if low < 0x20 || low == 0x7f { push_control(mut out, low) } else { out.push("-"); out.push(std.text.from_scalar(low)) }
+            }
         } else {
             push_control(mut out, c)
         }
@@ -193,7 +197,7 @@ fn vis_escape_utf8_mode(s: str, short: bool) -> str {
 /// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with the C locale: Apple's `ps` prints its `command=` column this
 /// way when the locale isn't UTF-8. Printable ASCII (space and backslash included) stays as is, a tab and a newline
 /// become `\011` and `\012`, another control byte becomes `^X` (or `^?` for DEL), and every non-ASCII byte is
-/// shown as `M-` followed by its low seven bits (`M-C`, `M^_` for a control byte).
+/// shown as `M-` followed by its low seven bits (`M-C`, `M^_` for a control byte), except 0xA0, which is `\240`.
 pub fn vis_escape_bytes(s: str) -> str { vis_escape_bytes_mode(s, false) }
 
 /// `strvis(s, VIS_TAB | VIS_NL | VIS_NOSLASH)` with a UTF-8 locale: printable non-ASCII characters stay as they

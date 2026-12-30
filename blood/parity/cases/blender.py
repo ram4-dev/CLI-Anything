@@ -19,7 +19,7 @@ IDS = [r"\d{8}T\d{6}Z_[0-9a-f]{8}", r"sha256:[0-9a-f]{64}", r"(?<=-)[0-9a-f]{8}(
 # Process ids left in another shape, and the program's own name when the poller starts itself.
 MASKS = [(r'(\bpid"?: )\d+', r"\1<PID>"),
     # Blood records the poller's process start time; the value changes per run, the key is accepted separately.
-    (r'("process_start":\s*)"[^"]*"', r'\1"<START>"'), (r'(\bprocess_start: )[^\n]*', r'\1<START>'),
+    (r'("process_start":\s*)"[^"]+"', r'\1"<START>"'), (r'(\bprocess_start: )[^\n]+', r'\1<START>'),
     (r'(\s*)"[^"]*python[^"]*",\s*"-m",\s*"cli_anything.blender.blender_cli"', r'\1"<SELF>"'), (r'"[^"]*/dist/cli-anything-blender"', '"<SELF>"')]
 
 GROUPS = {"scene": "new open save info profiles json", "object": "add remove duplicate transform set list get", "material": "create assign set list get",
@@ -94,7 +94,7 @@ CASES = [
     ("scene new", bare("scene", "new") + [x for p in ("default", "preview", "hd720p", "hd1080p", "4k", "instagram_square", "youtube_short", "product_render", "animation_preview", "print_a4_300dpi", "nope", "") for x in bare("scene", "new", "-p", p, "-rx", "5")]
         + [["scene", "new", "-rx", "0"], ["scene", "new", "-ry", "-5"], ["scene", "new", "--samples", "0"], ["scene", "new", "--fps", "0"], J + ["scene", "new", "--fps", "-1"], ["scene", "new", "-n", "", "-o", "a/b c/ñ.json"], ["--dry-run", "scene", "new", "-o", "seco.json"], ["scene", "new", "-n", "it's \"x\"\n\t\\", "-o", "q.json"], ["--project", "q.json", "scene", "info"], ["scene", "new", "-o", ""],
            ["scene", "new", "-rx", "99999999999999999999", "--samples", "99999999999999999999", "-o", "big.json"], ["--project", "big.json", "render", "info"], ["scene", "new", "-o", "a"], ["scene", "new", "-o", "q.json/x.json"], ["--project", "q.json", "scene", "new", "-n", "otra", "-o", "r.json"]]),
-    ("open and save", [NEW] + both("scene", "info") + both("scene", "json") + bare("scene", "open", "s.json") + bare("scene", "open", "no.json") + bare("scene", "open", "") + [["scene", "open", "."]] + both("scene", "save") + both("scene", "save", "copia/ñ 2.json") + [["--project", "copia/ñ 2.json", "scene", "info"], run("scene", "save", ""), run("scene", "save", "."), ["--project", "no.json", "scene", "info"],
+    ("open and save", [NEW] + both("scene", "info") + both("scene", "json") + bare("scene", "open", "s.json") + bare("scene", "open", "no.json") + bare("scene", "open", "") + [["scene", "open", "."]] + both("scene", "save") + both("scene", "save", "copia/ñ 2.json") + [run("scene", "save", "nueva/")] + [["--project", "copia/ñ 2.json", "scene", "info"], run("scene", "save", ""), run("scene", "save", "."), ["--project", "no.json", "scene", "info"],
         J + ["--project", "no.json", "scene", "profiles"], ["--project", ".", "scene", "info"], ["--project", "", "session", "status"], ["--project", "no.json", "nope"], ["--project", "no.json", "scene", "info", "--help"], run("nope"), run("object", "get")] + both("session", "status") + both("session", "undo") + both("session", "redo") + both("session", "history")),
     ("terminal codes in text", [NEW, run("object", "add", "cube", "-n", "\x1b[31mrojo\x1b[0m")] + both("object", "list") + both("object", "set", "0", "\x1b[1mx", "1") + SHOW),
     ("dry run", [NEW, ["--dry-run"] + run("object", "add", "cube"), ["--dry-run", "--json"] + run("material", "create"), run("object", "list"), run("material", "list")]),

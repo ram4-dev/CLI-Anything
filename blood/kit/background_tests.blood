@@ -145,6 +145,29 @@ test "a command line naming this session is a poller; another folder or a simila
     }
 }
 
+test "a readable empty command line is a reused pid, not an unmarked one" {
+    provide { std.sys.Host } {
+        if std.os.linux() {
+            let found: Option<u64> = .None
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc") ?? []
+            for e in entries {
+                let numeric = !e.name.is_empty()
+                for c in e.name.chars() { if !(c >= 48 && c <= 57) { numeric = false } }
+                if !numeric { continue }
+                let .Some(v) = parse_int(e.name) else { continue }
+                let pid = v.as_i64().to_u64()
+                if pid <= 1 { continue }
+                let bytes = std.sys.Fs.read("/proc/$pid/cmdline") catch { _ => continue }
+                if bytes.len() == 0 && alive(pid) { found = .Some(pid); break }
+            }
+            if found is .Some(pid) {
+                let record = dict([("pid", uint(pid)), ("process_start", text("old-start")), ("process_start_pid", texts([]))])
+                assert process_state(record, "/") is .Reused
+            }
+        }
+    }
+}
+
 test "a poller is recognized by its session folder resolved, or by its text when it can't be" {
     provide { std.sys.Host } {
         let dir = "${std.sys.temp_dir()}/kit-bg-dir-${uuid_hex()?}"
@@ -230,6 +253,7 @@ test "the poller text understands the escaped forms ps prints with strvis" {
         assert vis_escape_bytes(tilde) == "MM-CM--s ProyM-CM-)ctos"
         assert vis_escape_bytes(enye) == "DiseM-CM-1o"
         assert vis_escape_bytes(emoji) == "Emoji M-pM^_M^XM^@ ok"
+        assert vis_escape_bytes("trà") == "trM-C\\240"
         assert vis_escape_utf8(tilde) == tilde
         assert vis_escape_utf8(enye) == enye
         assert vis_escape_utf8(emoji) == emoji
