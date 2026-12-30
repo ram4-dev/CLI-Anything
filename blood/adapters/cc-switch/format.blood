@@ -38,15 +38,18 @@ fn table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str {
         if i > 0 { head.push("  ") }
         head.push(padded(headers[i], widths[i]))
     }
-    let out = "${head}\n${std.text.repeat("-", head.char_count())}"
+    let lines: Vec<str> = []
+    lines.push(head.clone())
+    lines.push(std.text.repeat("-", head.char_count()))
     for r in rows {
-        out.push("\n")
+        let line = ""
         for i in 0..headers.len() {
-            if i > 0 { out.push("  ") }
-            out.push(padded(r[i], widths[i]))
+            if i > 0 { line.push("  ") }
+            line.push(padded(r[i], widths[i]))
         }
+        lines.push(line)
     }
-    out
+    std.text.join(lines, "\n")
 }
 
 fn resolve_app(app: Option<str>, inv: kit.Invocation) -> Option<str> fails { kit.Exit } {

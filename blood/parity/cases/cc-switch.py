@@ -1234,6 +1234,155 @@ ACCEPTED["codex matrix 12 files x 7 providers"] = ("Codex merges match Python's 
 CASES.append(("codex matrix dotted keys", codex_matrix_steps(CODEX_MATRIX_DOTTED_FILES, CODEX_MATRIX_DOTTED_PROVS, "d")))
 ACCEPTED["codex matrix dotted keys"] = ("Dotted model_providers keys keep their values and compare through tomllib; Blood may format new tables differently and copies hand-edited files", codex_matrix_ok)
 
+
+# ── minors: scientific float formatting, non-UTF-8 live files, protected folders ────────────────
+
+FLOAT_USAGE_SEED = r'''import os, sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+now = int(time.time())
+db.execute("INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?)", ("hermes", "big-float", 200, 1e300, 1e300, 1e-7, 10, now - 5))
+db.execute("INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?)", ("hermes", "neg-float", 200, -1e300, -1e300, 0.0002, 10, now - 4))
+db.execute("INSERT INTO proxy_request_logs VALUES (?,?,?,?,?,?,?,?)", ("hermes", "small-int", 200, 1234567, 7654321, 0.5, 10, now - 3))
+db.commit(); db.close()
+'''
+CASES.append(("usage stats scientific floats", [
+    ("write", "seed.py", SEED), ("write", "float_seed.py", FLOAT_USAGE_SEED),
+    sh_in(SEED_IN + ' && python3 float_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+    *both("usage", "stats"), *both("usage", "stats", "-a", "hermes"), *both("usage", "logs"),
+]))
+
+NONUTF8_HEX_PY = r'''import os, stat, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("missing")
+else:
+    b = open(p, "rb").read()
+    print(b.hex(), oct(stat.S_IMODE(os.stat(p).st_mode)))
+'''
+
+OC_TEXT_SEED = ("import json, sqlite3, sys\n"
+                "db = sqlite3.connect(sys.argv[1])\n"
+                "db.execute('INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)', ('o8', 'opencode', 'OpenCode Text', None, 0, 9, json.dumps({'config': 'provider:\\n  x: 1\\n'})))\n"
+                "db.commit(); db.close()\n")
+
+CASES.append(("files: non-UTF-8 whole replacements", [
+    ("write", "seed.py", SEED), ("write", "oc_text.py", OC_TEXT_SEED),
+    sh_in(SEED_IN + ' && python3 oc_text.py "$HOME/.cc-switch/cc-switch.db"'),
+    ("write", "bakhex.py", NONUTF8_HEX_PY),
+    sh_in('mkdir -p "$HOME/.openclaw" && printf \'\\377\\376OC\' > "$HOME/.openclaw/openclaw.json"'),
+    ["providers", "set-current", "w1", "-a", "openclaw"],
+    sh_in('python3 bakhex.py "$HOME/.openclaw/openclaw.json.bak" > bak_openclaw.txt'),
+    sh_in('mkdir -p "$HOME/.hermes" && printf \'\\377\\376HM\' > "$HOME/.hermes/config.yaml"'),
+    ["providers", "set-current", "h1", "-a", "hermes"],
+    sh_in('python3 bakhex.py "$HOME/.hermes/config.yaml.bak" > bak_hermes.txt'),
+    sh_in('mkdir -p "$HOME/.gemini" && printf \'\\377\\376GS\' > "$HOME/.gemini/settings.json"'),
+    ["providers", "set-current", "g1", "-a", "gemini"],
+    sh_in('python3 bakhex.py "$HOME/.gemini/settings.json.bak" > bak_gemini.txt'),
+    sh_in('mkdir -p "$HOME/.codex" && printf \'\\377\\376CA\' > "$HOME/.codex/auth.json"'),
+    ["providers", "set-current", "x1", "-a", "codex"],
+    sh_in('python3 bakhex.py "$HOME/.codex/auth.json.bak" > bak_codex.txt'),
+    sh_in('mkdir -p "$HOME/.config/opencode" && printf \'\\377\\376OP\' > "$HOME/.config/opencode/opencode.json"'),
+    ["providers", "set-current", "o8", "-a", "opencode"],
+    sh_in('python3 bakhex.py "$HOME/.config/opencode/opencode.json.bak" > bak_opencode.txt'),
+]))
+
+def nonutf8_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    expected = [
+        ("<BOX>/home/.openclaw/openclaw.json.bak", "fffe4f43", "bak_openclaw.txt"),
+        ("<BOX>/home/.hermes/config.yaml.bak", "fffe484d", "bak_hermes.txt"),
+        ("<BOX>/home/.gemini/settings.json.bak", "fffe4753", "bak_gemini.txt"),
+        ("<BOX>/home/.codex/auth.json.bak", "fffe4341", "bak_codex.txt"),
+        ("<BOX>/home/.config/opencode/opencode.json.bak", "fffe4f50", "bak_opencode.txt"),
+    ]
+    if len(pl) != 5 or len(bl) != 5: return False
+    for i, (bak, hexv, bakfile) in enumerate(expected):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
+        if be != "Backed up existing live config to: " + bak + "\n": return False
+        if bf.get("<WORK>/" + bakfile) != hexv + " 0o600\n": return False
+        if pf.get("<WORK>/" + bakfile) != "missing\n": return False
+        if bak in pf or bak not in bf: return False
+    for key in set(pf) | set(bf):
+        if ".bak" in key: continue
+        if key.startswith("<WORK>/bak_") and key.endswith(".txt"): continue
+        if pf.get(key) != bf.get(key): return False
+    return True
+
+ACCEPTED["files: non-UTF-8 whole replacements"] = ("Blood replaces non-UTF-8 whole live files and keeps their raw bytes in a 0600 .bak copy; Python replaces without a copy", nonutf8_ok)
+
+CASES.append(("files: read-only folder hand-edited merge", [
+    ("write", "seed.py", SEED), ("write", "ab.py", AB_PY), sh_in(SEED_IN + " && " + AB_SETUP),
+    *put_in("pf_settings.json", '{"env": {"API_KEY": "hand-api-key"}}', ".claude/settings.json"),
+    *put_in("pf_codex.toml", 'model = "hand-model"\n', ".codex/config.toml"),
+    *put_in("pf_gemini.env", 'GEMINI_API_KEY=hand-gemini\n', ".gemini/.env"),
+    *put_in("pf_opencode.json", json.dumps({"provider": {"o2": {"type": "openai", "options": {"apiKey": "hand-opencode"}}}}, indent=2) + "\n", ".config/opencode/opencode.json"),
+    sh_in('chmod 555 "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode"'),
+    ["providers", "set-current", "c2", "-a", "claude"],
+    ["providers", "set-current", "x2", "-a", "codex"],
+    ["providers", "set-current", "g2", "-a", "gemini"],
+    ["providers", "set-current", "o2", "-a", "opencode"],
+    sh_in('chmod 755 "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" "$HOME/.config/opencode"'),
+    ["providers", "list"],
+]))
+
+def readonly_folder_merge_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 5 or len(bl) != 5: return False
+    specs = [
+        (r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.claude/\.settings\.json\.[a-z0-9_]+'\n$", "<BOX>/home/.claude/settings.json.bak"),
+        (r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.codex/\.config\.toml\.[a-z0-9_]+'\n$", "<BOX>/home/.codex/config.toml.bak"),
+        (r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.gemini/\.\.env\.[a-z0-9_]+'\n$", "<BOX>/home/.gemini/.env.bak"),
+        (r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.config/opencode/\.opencode\.json\.[a-z0-9_]+'\n$", "<BOX>/home/.config/opencode/opencode.json.bak"),
+    ]
+    for i, (pypat, bak) in enumerate(specs):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != 1 or bc != 1 or po != "" or bo != "": return False
+        if not _re.match(pypat, pe): return False
+        if be != _crash("PermissionError", "[Errno 13] Permission denied: '" + bak + "'"): return False
+        if bak in bf or bak in pf: return False
+    if pl[4] != bl[4]: return False
+    if pf != bf: return False
+    return True
+
+ACCEPTED["files: read-only folder hand-edited merge"] = ("With a protected folder, a merge whose old values need a copy fails with PermissionError naming the .bak path and touches no file", readonly_folder_merge_ok)
+
+
+
+def _blood_settings_list_scaling():
+    import os, pathlib, shutil, sqlite3, subprocess, tempfile, time
+    if os.environ.get("PYTHONPATH", ""):
+        return
+    binary = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-cc-switch"
+    assert binary.exists(), f"missing {binary}"
+    box = pathlib.Path(tempfile.mkdtemp(prefix="cc-switch-scale-"))
+    try:
+        home = box / "home"; home.mkdir()
+        cc = box / "cc"; (cc / ".cc-switch").mkdir(parents=True)
+        env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(home), "CCSWITCH_HOME": str(cc), "TMPDIR": str(box), "LANG": "en_US.UTF-8"}
+        def time_for(n):
+            dbp = cc / ".cc-switch" / "cc-switch.db"
+            if dbp.exists(): dbp.unlink()
+            db = sqlite3.connect(dbp)
+            db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            db.executemany("INSERT INTO settings VALUES (?,?)", [(f"key{i:06d}", "v" * 20) for i in range(n)])
+            db.commit(); db.close()
+            best = 999.0
+            for _ in range(4):
+                t = time.perf_counter()
+                p = subprocess.run([str(binary), "--json", "settings", "list"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                best = min(best, time.perf_counter() - t)
+                assert p.returncode == 0
+            return best
+        small = time_for(4000)
+        large = time_for(16000)
+        assert large < 5.0 * max(small, 0.002), (small, large)
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+CASES.append(("settings list scales linearly", [["--help"], ("call", _blood_settings_list_scaling)]))
+
+
 def _blood_concurrency_and_kill():
     import os, pathlib, stat, sqlite3, subprocess, tempfile, shutil, signal, time, json as _json
     if os.environ.get("PYTHONPATH", ""):

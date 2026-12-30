@@ -155,10 +155,7 @@ fn cmd_usage_stats(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> st
     out
 }
 
-fn comma_float_int(x: f64) -> str {
-    if x == x.to_i64().to_f64() && x.abs() < 9.0e15 { comma_digits("${x.to_i64()}") }
-    else { comma(kit.float(x)) }
-}
+fn comma_float_int(x: f64) -> str { comma(kit.float(x)) }
 
 fn cmd_usage_logs(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let limit = inv.args.at("limit")

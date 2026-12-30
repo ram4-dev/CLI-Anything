@@ -97,7 +97,7 @@ fn comma(value: kit.Value) -> str {
                 let whole = comma_digits(p.before.clone())
                 if p.after.is_empty() { return "$whole." } else { return "$whole.${p.after}" }
             }
-            return comma_digits(raw)
+            return raw
         },
         _ => return shown(value),
     }

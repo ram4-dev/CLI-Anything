@@ -52,13 +52,20 @@ fn cmd_proxy_config(mut db: store.sqlite.Db, inv: kit.Invocation) -> str needs {
 fn cmd_settings_list(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
     let rows = rows_of(mut db, "SELECT key, value FROM settings ORDER BY key", [])?
     if js {
-        let d = kit.Dict.new()
+        let keys: Vec<str> = []
+        let values: Vec<kit.Value> = []
         for r in rows {
             let k = col(field(r, "key")?)
             let v = field(r, "value")?
-            d.set(k.clone(), mask_value(v, k))
+            let mv = mask_value(v, k.clone())
+            if !keys.is_empty() && keys[keys.len() - 1] == k {
+                values[values.len() - 1] = mv
+            } else {
+                keys.push(k)
+                values.push(mv)
+            }
         }
-        return kit.dumps(kit.Value.Dict { dict: d }, .{ indent: 2 })
+        return kit.dumps(kit.Value.Dict { dict: kit.Dict { keys: keys, values: values } }, .{ indent: 2 })
     }
     let out: Vec<Vec<str>> = []
     for r in rows {

@@ -102,12 +102,17 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
     let is_file = existing && kit.is_file(full.clone())
     let backup_path = ""
     if existing {
-        let old = read_file(plan.target.clone())?
+        let raw = std.sys.Fs.read(full.clone()) catch { e => fail io_fail(e.kind, shown.clone()) }
+        let old_decoded: Option<str> = try { .Some(kit.decode_text(raw.clone())?) } catch { e => .None }
         if is_file {
             let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
             std.sys.Fs.close_quiet(move fd)
         }
-        if is_file && old != plan.body && plan.backup_if_lost && !plan.old_ok && !plan.candidates.contains(old.clone()) {
+        let (differs, matches_candidate) = match old_decoded {
+            .Some(t) => (t != plan.body, plan.candidates.contains(t.clone())),
+            .None => (true, false),
+        }
+        if is_file && differs && plan.backup_if_lost && !plan.old_ok && !matches_candidate {
             backup_path = make_backup(full.clone(), shown.clone())?
         }
     }
