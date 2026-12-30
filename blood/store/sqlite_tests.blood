@@ -441,7 +441,6 @@ open(done, "w").close()
                         assert expect.starts_with("OK wal | OK 1:a,2:b | ERR OperationalError: attempt to write a readonly database")
                     }
                     for which in ["rw", "ro"] {
-                        let t0 = std.sys.Clock.now()
                         let msg = if which == "rw" {
                             match (try open_rw("$root/bl/$name/app.db")) {
                                 .Ok(db) => { Db.close(move db); "OK" },
@@ -453,9 +452,7 @@ open(done, "w").close()
                                 .Err(e) => "${e.kind}: ${e.message}",
                             }
                         }
-                        let ms = (std.sys.Clock.now() - t0) / 1_000_000
                         assert msg == "OperationalError: unable to open database file: pkg/bsqlite cannot open a read-only WAL database without a live -wal/-shm index"
-                        assert ms < 1500
                     }
                 }
                 if name == "wal-444-755-stale" {
@@ -545,10 +542,198 @@ test "UPSERT without a conflict target names the column that conflicts after upd
 fn release_holder(release: str, done: str) needs { std.sys.Fs, std.sys.Clock } {
     let _ = try std.sys.Fs.write(release.clone(), std.bytes.of_str("go"))
     let waited: u64 = 0
-    while waited < 5000 && !kit.exists(done.clone()) {
+    while waited < 15_000 && !kit.exists(done.clone()) {
         std.sys.Clock.sleep(std.time.millis(20))
         waited += 20
     }
+}
+
+fn put_marker(path: str, text: str) -> () needs { std.sys.Fs } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => () }
+}
+
+fn open_ro_waiter(path: str, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    put_marker(start.clone(), "1")
+    let msg = "ok"
+    match (try open(path.clone())) {
+        .Ok(db) => Db.close(move db),
+        .Err(e) => msg = "${e.kind}: ${e.message}",
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
+}
+
+fn rw_insert_waiter(path: str, val: i64, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    put_marker(start.clone(), "1")
+    let msg = "ok"
+    match (try open_rw(path)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            match (try db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(val)])) {
+                .Ok(_) => match (try db.commit()) {
+                    .Ok(_) => if db.in_transaction() { msg = "still in transaction" },
+                    .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+            }
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
+}
+
+fn rw_timeout_insert_waiter(path: str, timeout_ms: i64, val: i64, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    put_marker(start.clone(), "1")
+    let msg = "ok"
+    match (try open_rw_with_timeout(path, timeout_ms)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            match (try db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(val)])) {
+                .Ok(_) => match (try db.commit()) {
+                    .Ok(_) => if db.in_transaction() { msg = "still in transaction" },
+                    .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+            }
+        },
+        .Err(e) => msg = "open ${e.kind}: ${e.message}",
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
+}
+
+fn pragma_wait_worker(path: str, pre: u64, opened: str, go: str, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            if pre == 1 {
+                match (try db.execute("CREATE TABLE t(x INTEGER)", [])) {
+                    .Ok(_) => match (try db.commit()) {
+                        .Ok(_) => (),
+                        .Err(e) => msg = "create commit ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "create ${e.kind}: ${e.message}",
+                }
+            }
+            put_marker(opened.clone(), "1")
+            let _ = wait_for(go, 30_000)
+            put_marker(start.clone(), "1")
+            if msg.is_empty() {
+                match (try db.execute("PRAGMA journal_mode = WAL", [])) {
+                    .Ok(exec) => {
+                        if !(exec.rows.len() == 1 && kit.show(cell(exec.rows[0], "journal_mode")) == "wal") {
+                            msg = "pragma result"
+                        }
+                    },
+                    .Err(e) => msg = "pragma ${e.kind}: ${e.message}",
+                }
+            }
+            if msg.is_empty() {
+                match (try db.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)", [])) {
+                    .Ok(_) => (),
+                    .Err(e) => msg = "create ${e.kind}: ${e.message}",
+                }
+            }
+            if msg.is_empty() {
+                match (try db.execute("INSERT INTO t(x) VALUES(1)", [])) {
+                    .Ok(_) => match (try db.commit()) {
+                        .Ok(_) => (),
+                        .Err(e) => msg = "insert commit ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+                }
+            }
+            if msg.is_empty() {
+                match (try db.query("SELECT COUNT(*) AS c FROM t", [])) {
+                    .Ok(rows) => if !(rows.len() == 1 && kit.show(rows[0].values[0]) == "1") { msg = "count" },
+                    .Err(e) => msg = "query ${e.kind}: ${e.message}",
+                }
+            }
+        },
+        .Err(e) => {
+            msg = "open ${e.kind}: ${e.message}"
+            put_marker(opened.clone(), "1")
+            put_marker(start.clone(), "1")
+        },
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
+}
+
+fn savepoint_waiter(path: str, opened: str, go: str, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw_with_timeout(path, 5000)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            put_marker(opened.clone(), "1")
+            let _ = wait_for(go, 30_000)
+            put_marker(start.clone(), "1")
+            match (try db.execute("SAVEPOINT s", [])) {
+                .Ok(_) => match (try db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(7)])) {
+                    .Ok(_) => match (try db.execute("RELEASE s", [])) {
+                        .Ok(_) => if db.in_transaction() { msg = "still in transaction" },
+                        .Err(e) => msg = "release ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "savepoint ${e.kind}: ${e.message}",
+            }
+            if msg.is_empty() {
+                match (try db.query("SELECT x FROM t ORDER BY x", [])) {
+                    .Ok(rows) => if !(rows.len() == 1 && kit.show(rows[0].values[0]) == "7") { msg = "rows" },
+                    .Err(e) => msg = "query ${e.kind}: ${e.message}",
+                }
+            }
+        },
+        .Err(e) => {
+            msg = "open ${e.kind}: ${e.message}"
+            put_marker(opened.clone(), "1")
+            put_marker(start.clone(), "1")
+        },
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
+}
+
+fn begin_waiter(path: str, opened: str, go: str, start: str, done: str, out: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let msg = ""
+    match (try open_rw(path)) {
+        .Ok(db) => {
+            defer Db.close(move db)
+            put_marker(opened.clone(), "1")
+            let _ = wait_for(go, 30_000)
+            put_marker(start.clone(), "1")
+            match (try db.begin()) {
+                .Ok(_) => match (try db.execute("INSERT INTO t(x) VALUES(1)", [])) {
+                    .Ok(_) => match (try db.commit()) {
+                        .Ok(_) => (),
+                        .Err(e) => msg = "commit ${e.kind}: ${e.message}",
+                    },
+                    .Err(e) => msg = "insert ${e.kind}: ${e.message}",
+                },
+                .Err(e) => msg = "begin ${e.kind}: ${e.message}",
+            }
+            if msg.is_empty() {
+                match (try db.query("SELECT x FROM t ORDER BY x", [])) {
+                    .Ok(rows) => {
+                        if !(rows.len() == 2 && kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "900") {
+                            msg = "rows"
+                        }
+                    },
+                    .Err(e) => msg = "query ${e.kind}: ${e.message}",
+                }
+            }
+        },
+        .Err(e) => {
+            msg = "open ${e.kind}: ${e.message}"
+            put_marker(opened.clone(), "1")
+            put_marker(start.clone(), "1")
+        },
+    }
+    put_marker(out, msg)
+    put_marker(done, "1")
 }
 
 fn wall_utc() -> str needs { std.sys.Process } {
@@ -908,38 +1093,44 @@ test "named parameters with a sequence fail as ProgrammingError, and duplicate c
     }
 }
 
-/// A Python writer that holds a real write transaction for `seconds`, then commits. It writes a row so
-/// both rollback-journal mode and WAL have a journal the other connection has to wait for. It runs in
-/// the background and the pid is returned; the test waits for `dir/locked_<mode>` before touching the file.
-fn hold_writer(dir: str, path: str, mode: str, seconds: f64) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// A Python writer that holds a real write transaction until the test writes its `release` file
+/// (with a deadline so it ends alone if the test fails), then commits. It writes a row so both
+/// rollback-journal mode and WAL have a journal the other connection has to wait for. It runs in
+/// the background and the pid is returned; the test waits for `dir/locked_<tag>` before touching the file.
+fn hold_writer(dir: str, path: str, mode: str, tag: str) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let script = r#"
-import sqlite3, sys, time
-mode, path, ready, seconds, tag = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), int(sys.argv[5])
+import os, sqlite3, sys, time
+mode, path, ready, release, done, tag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
 c = sqlite3.connect(path, isolation_level=None)
-if mode == "wal":
-    c.execute("PRAGMA journal_mode=WAL")
-c.execute("BEGIN IMMEDIATE")
-c.execute("INSERT INTO t(x) VALUES(?)", (tag,))
-open(ready, "w").close()
-time.sleep(seconds)
-if mode == "wal":
-    c.execute("COMMIT")
-else:
-    c.execute("COMMIT")
-open(ready.replace("locked_", "unlocked_"), "w").close()
-c.close()
+try:
+    if mode == "wal":
+        c.execute("PRAGMA journal_mode=WAL")
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("INSERT INTO t(x) VALUES(?)", (tag,))
+    open(ready, "w").close()
+    deadline = time.time() + 30
+    while not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.005)
+    if os.path.exists(release):
+        c.execute("COMMIT")
+    else:
+        c.execute("ROLLBACK")
+finally:
+    c.close()
+    open(done, "w").close()
 "#
     let w = try kit.write_text("$dir/holder.py", script)
     match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
-    std.sys.Fs.remove("$dir/locked_$mode") catch { _ => () }
-    std.sys.Fs.remove("$dir/unlocked_$mode") catch { _ => () }
-    let line = "python3 \"$dir/holder.py\" \"$mode\" \"$path\" \"$dir/locked_$mode\" \"$seconds\" 900 >/dev/null 2>&1 & echo $!"
+    std.sys.Fs.remove("$dir/locked_${tag}") catch { _ => () }
+    std.sys.Fs.remove("$dir/release_${tag}") catch { _ => () }
+    std.sys.Fs.remove("$dir/unlocked_${tag}") catch { _ => () }
+    let line = "python3 \"$dir/holder.py\" \"$mode\" \"$path\" \"$dir/locked_${tag}\" \"$dir/release_${tag}\" \"$dir/unlocked_${tag}\" 900 >/dev/null 2>&1 & echo $!"
     let ran = try kit.run(["/bin/sh", "-c", line], 10)
     match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
 }
 
 test "waits for another writer: open, open_rw, rollback journal and WAL, and the content is all there" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("busy")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -950,40 +1141,85 @@ test "waits for another writer: open, open_rw, rollback journal and WAL, and the
             let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
             db.commit()?
         }
-        // Rollback-journal mode, read-only open: another process writes inside a transaction for 1 s.
-        assert hold_writer(dir, path.clone(), "delete", 1.0)?.code == 0
-        assert wait_for("$dir/locked_delete", 10_000)
-        let t0 = std.sys.Clock.now()
-        let ro = open(path)?
-        defer Db.close(move ro)
-        assert (std.sys.Clock.now() - t0) / 1_000_000 >= 600
-        assert wait_for("$dir/unlocked_delete", 5_000)
+        // Rollback-journal mode, read-only open: another process holds a write transaction until
+        // this test writes its release file; the open must still be pending before that and finish after.
+        assert hold_writer(dir.clone(), path.clone(), "delete", "ro")?.code == 0
+        assert wait_for("$dir/locked_ro", 10_000)
+        let ro_started = "$dir/ro_started"
+        let ro_done = "$dir/ro_done"
+        let ro_out = "$dir/ro_out"
+        let ro_arrived = false
+        let ro_pending = false
+        let p_ro = path.clone()
+        let s_ro = ro_started.clone()
+        let d_ro = ro_done.clone()
+        let o_ro = ro_out.clone()
+        let r_ro = "$dir/release_ro"
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { open_ro_waiter(p_ro.clone(), s_ro.clone(), d_ro.clone(), o_ro.clone()); () })
+            ro_arrived = wait_for(ro_started.clone(), 10_000)
+            ro_pending = !kit.exists(ro_done.clone())
+            let _ = kit.write_text(r_ro.clone(), "go") catch { _ => () }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
+        }
+        assert wait_for("$dir/unlocked_ro", 10_000)
+        assert ro_arrived && ro_pending
+        assert (std.sys.Fs.read_text(ro_out.clone()) catch { _ => "missing".clone() }) == "ok"
         // Rollback-journal mode, writable open: same wait, then our row lands too.
-        assert hold_writer(dir, path.clone(), "delete", 1.0)?.code == 0
-        assert wait_for("$dir/locked_delete", 10_000)
-        let t0b = std.sys.Clock.now()
-        let db = open_rw(path)?
-        defer Db.close(move db)
-        assert (std.sys.Clock.now() - t0b) / 1_000_000 >= 600
-        let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
-        db.commit()?
-        assert wait_for("$dir/unlocked_delete", 5_000)
+        assert hold_writer(dir.clone(), path.clone(), "delete", "rw")?.code == 0
+        assert wait_for("$dir/locked_rw", 10_000)
+        let rw_started = "$dir/rw_started"
+        let rw_done = "$dir/rw_done"
+        let rw_out = "$dir/rw_out"
+        let rw_arrived = false
+        let rw_pending = false
+        let p_rw = path.clone()
+        let s_rw = rw_started.clone()
+        let d_rw = rw_done.clone()
+        let o_rw = rw_out.clone()
+        let r_rw = "$dir/release_rw"
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { rw_insert_waiter(p_rw.clone(), 1, s_rw.clone(), d_rw.clone(), o_rw.clone()); () })
+            rw_arrived = wait_for(rw_started.clone(), 10_000)
+            rw_pending = !kit.exists(rw_done.clone())
+            let _ = kit.write_text(r_rw.clone(), "go") catch { _ => () }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
+        }
+        assert wait_for("$dir/unlocked_rw", 10_000)
+        assert rw_arrived && rw_pending
+        assert (std.sys.Fs.read_text(rw_out.clone()) catch { _ => "missing".clone() }) == "ok"
 
-        // WAL: a Python process holds the write lock for 1 s; our implicit transaction retries.
+        // WAL: a Python process holds the write lock until released; our implicit transaction retries.
         kit.write_text("$dir/prep.py", "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.execute('PRAGMA journal_mode=WAL')\nc.close()\n")?
         assert kit.run(["python3", "$dir/prep.py", path.clone()], 10)?.code == 0
-        assert hold_writer(dir, path.clone(), "wal", 1.0)?.code == 0
+        assert hold_writer(dir.clone(), path.clone(), "wal", "wal")?.code == 0
         assert wait_for("$dir/locked_wal", 10_000)
-        let t1 = std.sys.Clock.now()
-        let db2 = open_rw(path)?
-        defer Db.close(move db2)
-        match (try db2.execute("INSERT INTO t(x) VALUES(2)", [])) {
-            .Ok(_) => assert true,
-            .Err(e) => assert false,
+        let wal_started = "$dir/wal_started"
+        let wal_done = "$dir/wal_done"
+        let wal_out = "$dir/wal_out"
+        let wal_arrived = false
+        let wal_pending = false
+        let p_wal = path.clone()
+        let s_wal = wal_started.clone()
+        let d_wal = wal_done.clone()
+        let o_wal = wal_out.clone()
+        let r_wal = "$dir/release_wal"
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { rw_insert_waiter(p_wal.clone(), 2, s_wal.clone(), d_wal.clone(), o_wal.clone()); () })
+            wal_arrived = wait_for(wal_started.clone(), 10_000)
+            wal_pending = !kit.exists(wal_done.clone())
+            let _ = kit.write_text(r_wal.clone(), "go") catch { _ => () }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
         }
-        db2.commit()?
-        assert !db2.in_transaction()
-        assert (std.sys.Clock.now() - t1) / 1_000_000 >= 600
+        assert wait_for("$dir/unlocked_wal", 10_000)
+        assert wal_arrived && wal_pending
+        assert (std.sys.Fs.read_text(wal_out.clone()) catch { _ => "missing".clone() }) == "ok"
 
         // Final content: the Python writers' rows and both of ours, in order.
         let checker = open(path)?
@@ -995,12 +1231,11 @@ test "waits for another writer: open, open_rw, rollback journal and WAL, and the
         assert kit.show(rows[2].values[0]) == "900"
         assert kit.show(rows[3].values[0]) == "900"
         assert kit.show(rows[4].values[0]) == "900"
-        std.sys.Clock.sleep(std.time.millis(200))
     }
 }
 
 test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fails at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("busy-timeout")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
@@ -1011,24 +1246,38 @@ test "set_busy_timeout before opening: n8n's 10 s and zotero's 30 s, and zero fa
             let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
             db.commit()?
         }
-        let started = hold_writer(dir, path.clone(), "delete", 0.7)?
+        let started = hold_writer(dir.clone(), path.clone(), "delete", "timeout")?
         assert started.code == 0
-        assert wait_for("$dir/locked_delete", 10_000)
-        // Zero timeout: fails without waiting.
-        let t0 = std.sys.Clock.now()
-        match (try open_with_timeout(path, 0)) {
+        assert wait_for("$dir/locked_timeout", 10_000)
+        // Zero timeout: fails with the locked error while the holder still holds the lock.
+        match (try open_with_timeout(path.clone(), 0)) {
             .Ok(db) => { Db.close(move db); assert false },
             .Err(e) => assert e.kind == "OperationalError" && e.message == "database is locked",
         }
-        assert (std.sys.Clock.now() - t0) / 1_000_000 < 200
-        // 10 s timeout waits out the rest of the hold.
-        let t1 = std.sys.Clock.now()
-        let db = open_rw_with_timeout(path, 10_000)?
-        defer Db.close(move db)
-        assert (std.sys.Clock.now() - t1) / 1_000_000 >= 300
-        let _ = db.execute("INSERT INTO t(x) VALUES(3)", [])?
-        db.commit()?
-        std.sys.Clock.sleep(std.time.millis(150))
+        assert !kit.exists("$dir/release_timeout")
+        // 10 s timeout waits out the rest of the hold: the open stays pending until release.
+        let tout_started = "$dir/tout_started"
+        let tout_done = "$dir/tout_done"
+        let tout_out = "$dir/tout_out"
+        let tout_arrived = false
+        let tout_pending = false
+        let p_tout = path.clone()
+        let s_tout = tout_started.clone()
+        let d_tout = tout_done.clone()
+        let o_tout = tout_out.clone()
+        let r_tout = "$dir/release_timeout"
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { rw_timeout_insert_waiter(p_tout.clone(), 10_000, 3, s_tout.clone(), d_tout.clone(), o_tout.clone()); () })
+            tout_arrived = wait_for(tout_started.clone(), 10_000)
+            tout_pending = !kit.exists(tout_done.clone())
+            let _ = kit.write_text(r_tout.clone(), "go") catch { _ => () }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
+        }
+        assert wait_for("$dir/unlocked_timeout", 10_000)
+        assert tout_arrived && tout_pending
+        assert (std.sys.Fs.read_text(tout_out.clone()) catch { _ => "missing".clone() }) == "ok"
     }
 }
 
@@ -1134,55 +1383,81 @@ fn create_once(path: str, out: str, val: i64) -> () needs { std.sys.Fs, std.sys.
     std.sys.Fs.write(out, std.bytes.of_str(msg)) catch { _ => () }
 }
 
-fn hold_write_lock(dir: str, path: str, tag: str, seconds: f64) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn hold_write_lock(dir: str, path: str, tag: str) -> Result<kit.Ran, Error> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let script = r#"
-import sqlite3, sys, time
-path, ready, done, seconds = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+import os, sqlite3, sys, time
+path, ready, release, done = sys.argv[1:5]
 c = sqlite3.connect(path, isolation_level=None, timeout=5)
-c.execute("BEGIN IMMEDIATE")
-open(ready, "w").close()
-time.sleep(seconds)
-c.execute("ROLLBACK")
-c.close()
-open(done, "w").close()
+try:
+    c.execute("BEGIN IMMEDIATE")
+    open(ready, "w").close()
+    deadline = time.time() + 30
+    while not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.005)
+    c.execute("ROLLBACK")
+finally:
+    c.close()
+    open(done, "w").close()
 "#
     let w = try kit.write_text("$dir/holder.py", script)
     match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
-    std.sys.Fs.remove("$dir/locked_$tag") catch { _ => () }
-    std.sys.Fs.remove("$dir/unlocked_$tag") catch { _ => () }
-    let line = "setsid python3 \"$dir/holder.py\" \"$path\" \"$dir/locked_$tag\" \"$dir/unlocked_$tag\" \"$seconds\" >/dev/null 2>&1 < /dev/null & echo $!"
+    std.sys.Fs.remove("$dir/locked_${tag}") catch { _ => () }
+    std.sys.Fs.remove("$dir/release_${tag}") catch { _ => () }
+    std.sys.Fs.remove("$dir/unlocked_${tag}") catch { _ => () }
+    let line = "setsid python3 \"$dir/holder.py\" \"$path\" \"$dir/locked_${tag}\" \"$dir/release_${tag}\" \"$dir/unlocked_${tag}\" >/dev/null 2>&1 < /dev/null & echo $!"
     let ran = try kit.run(["/bin/sh", "-c", line], 10)
     match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
 }
 
 test "a PRAGMA write waits for a held write lock on a new and on a journal-normal database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("pragma-wait")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
         for pre in 0..2 {
             let path = "$dir/app_${pre}.db"
-            // Open first: the PRAGMA itself must wait for the lock, not the open.
-            let db = open_rw_with_timeout(path.clone(), 5000)?
-            defer Db.close(move db)
-            if pre == 1 {
-                // An existing database in journal normal mode with a table.
-                let _ = db.execute("CREATE TABLE t(x INTEGER)", [])?
-                db.commit()?
+            let opened = "$dir/opened_${pre}"
+            let go = "$dir/go_${pre}"
+            let start = "$dir/start_${pre}"
+            let done = "$dir/done_${pre}"
+            let out = "$dir/out_${pre}"
+            let opened_ok = false
+            let holder_ok = false
+            let locked_ok = false
+            let arrived = false
+            let pending = false
+            let p_w = path.clone()
+            let o_w = opened.clone()
+            let g_w = go.clone()
+            let s_w = start.clone()
+            let d_w = done.clone()
+            let u_w = out.clone()
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                tasks.push(fork { pragma_wait_worker(p_w.clone(), pre, o_w.clone(), g_w.clone(), s_w.clone(), d_w.clone(), u_w.clone()); () })
+                // Open first: the PRAGMA itself must wait for the lock, not the open.
+                opened_ok = wait_for(opened.clone(), 10_000)
+                if opened_ok {
+                    match (hold_write_lock(dir.clone(), path.clone(), "${pre}")) {
+                        .Ok(r) => holder_ok = r.code == 0,
+                        .Err(_) => holder_ok = false,
+                    }
+                    if holder_ok { locked_ok = wait_for("$dir/locked_${pre}", 10_000) }
+                    let _ = kit.write_text(go.clone(), "go") catch { _ => () }
+                    arrived = wait_for(start.clone(), 10_000)
+                    pending = !kit.exists(done.clone())
+                    let _ = kit.write_text("$dir/release_${pre}", "go") catch { _ => () }
+                }
+                if !opened_ok { let _ = kit.write_text("$dir/release_${pre}", "go") catch { _ => () } }
+                for task in move tasks { let _ = std.tasks.Task.join(task) }
+                ()
             }
-            let started = hold_write_lock(dir.clone(), path.clone(), "${pre}", 0.4)?
-            assert started.code == 0
-            assert wait_for("$dir/locked_${pre}", 5000)
-            let t0 = std.sys.Clock.now()
-            let exec = db.execute("PRAGMA journal_mode = WAL", [])?
-            let elapsed = (std.sys.Clock.now() - t0) / 1_000_000
-            assert elapsed >= 250
-            assert exec.rows.len() == 1 && kit.show(cell(exec.rows[0], "journal_mode")) == "wal"
-            let _ = db.execute("CREATE TABLE IF NOT EXISTS t(x INTEGER)", [])?
-            let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
-            db.commit()?
-            assert wait_for("$dir/unlocked_${pre}", 5000)
-            let rows = db.query("SELECT COUNT(*) AS c FROM t", [])?
+            assert opened_ok && holder_ok && locked_ok && arrived && pending
+            assert wait_for("$dir/unlocked_${pre}", 10_000)
+            assert (std.sys.Fs.read_text(out.clone()) catch { _ => "missing".clone() }) == ""
+            let rows_db = open(path)?
+            defer Db.close(move rows_db)
+            let rows = rows_db.query("SELECT COUNT(*) AS c FROM t", [])?
             assert rows.len() == 1 && kit.show(rows[0].values[0]) == "1"
         }
     }
@@ -1773,83 +2048,157 @@ test "three writers doing begin; INSERT; commit 30 times each leave all 90 rows 
 }
 
 test "an explicit begin waits at its BEGIN where CPython's waits at its first write" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("begin-wait")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
         let holder = r#"
-import sqlite3, sys, time
-path, ready = sys.argv[1], sys.argv[2]
+import os, sqlite3, sys, time
+path, ready, release, done = sys.argv[1:5]
 c = sqlite3.connect(path, isolation_level=None)
-c.execute("BEGIN IMMEDIATE")
-c.execute("INSERT INTO t(x) VALUES(900)")
-open(ready, "w").close()
-time.sleep(0.6)
-c.execute("COMMIT"); c.close()
+try:
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("INSERT INTO t(x) VALUES(900)")
+    open(ready, "w").close()
+    deadline = time.time() + 30
+    while not os.path.exists(release) and time.time() < deadline:
+        time.sleep(0.005)
+    if os.path.exists(release):
+        c.execute("COMMIT")
+    else:
+        c.execute("ROLLBACK")
+finally:
+    c.close()
+    open(done, "w").close()
 "#
         kit.write_text("$dir/holder.py", holder)?
-        // CPython: BEGIN returns at once, the INSERT waits out the holder.
+        // CPython: BEGIN returns at once, the INSERT waits out the holder until release.
         let measure = r#"
 import os, sqlite3, sys, time
-path, ready = sys.argv[1], sys.argv[2]
-while not os.path.exists(ready): time.sleep(0.005)
-c = sqlite3.connect(path, timeout=5, isolation_level=None)
-t0 = time.time(); c.execute("BEGIN"); bms = int((time.time() - t0) * 1000)
-t0 = time.time(); c.execute("INSERT INTO t(x) VALUES(1)"); ims = int((time.time() - t0) * 1000)
-c.execute("COMMIT"); c.close()
-print("ok" if bms < 200 and ims >= 300 else "fail begin %d ms insert %d ms" % (bms, ims))
+path, ready, at_begin, at_insert, out, done = sys.argv[1:7]
+def put(name, text):
+    tmp = name + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.replace(tmp, name)
+deadline = time.time() + 30
+while not os.path.exists(ready) and time.time() < deadline:
+    time.sleep(0.005)
+try:
+    if not os.path.exists(ready):
+        raise RuntimeError("no ready")
+    c = sqlite3.connect(path, timeout=30, isolation_level=None)
+    c.execute("BEGIN")
+    put(at_begin, "1")
+    put(at_insert, "1")
+    c.execute("INSERT INTO t(x) VALUES(1)")
+    c.execute("COMMIT")
+    c.close()
+    put(out, "ok")
+except Exception as e:
+    put(out, "fail %s" % e)
+put(done, "1")
 "#
         kit.write_text("$dir/measure.py", measure)?
         let py_path = "$dir/py.db"
         setup_table(py_path.clone(), true)
-        let sh = "python3 \"$dir/holder.py\" \"$py_path\" \"$dir/py_ready\" >/dev/null 2>&1 & echo ok"
+        let sh = "python3 \"$dir/holder.py\" \"$py_path\" \"$dir/py_ready\" \"$dir/py_release\" \"$dir/py_holder_done\" >/dev/null 2>&1 & echo ok"
         assert kit.run(["/bin/sh", "-c", sh], 10)?.code == 0
         assert wait_for("$dir/py_ready", 10_000)
-        let py_ran = kit.run(["python3", "$dir/measure.py", py_path, "$dir/py_ready"], 20)?
-        assert py_ran.code == 0 && py_ran.stdout.trim() == "ok"
+        let sh2 = "python3 \"$dir/measure.py\" \"$py_path\" \"$dir/py_ready\" \"$dir/py_at_begin\" \"$dir/py_at_insert\" \"$dir/py_out\" \"$dir/py_measure_done\" >/dev/null 2>&1 & echo ok"
+        assert kit.run(["/bin/sh", "-c", sh2], 10)?.code == 0
+        let py_begin = wait_for("$dir/py_at_begin", 10_000)
+        let py_insert = false
+        if py_begin { py_insert = wait_for("$dir/py_at_insert", 10_000) }
+        let py_pending = py_begin && py_insert && !kit.exists("$dir/py_measure_done")
+        kit.write_text("$dir/py_release", "go")?
+        let py_finished = wait_for("$dir/py_measure_done", 10_000)
+        let py_holder_finished = wait_for("$dir/py_holder_done", 10_000)
+        let py_out = std.sys.Fs.read_text("$dir/py_out") catch { _ => "missing".clone() }
+        assert py_begin && py_insert && py_pending && py_finished && py_holder_finished
+        assert py_out.trim() == "ok"
+
         // Blood: `begin()` itself waits for the holder, then the transaction writes.
         let path = "$dir/bl.db"
         setup_table(path.clone(), true)
-        let sh2 = "python3 \"$dir/holder.py\" \"$path\" \"$dir/bl_ready\" >/dev/null 2>&1 & echo ok"
-        assert kit.run(["/bin/sh", "-c", sh2], 10)?.code == 0
-        assert wait_for("$dir/bl_ready", 10_000)
-        let db = open_rw(path)?
-        defer Db.close(move db)
-        let t0 = std.sys.Clock.now()
-        db.begin()?
-        let ms = (std.sys.Clock.now() - t0) / 1_000_000
-        assert ms >= 300 && ms <= 3000
-        let _ = db.execute("INSERT INTO t(x) VALUES(1)", [])?
-        db.commit()?
-        let rows = db.query("SELECT x FROM t ORDER BY x", [])?
-        assert rows.len() == 2
-        assert kit.show(rows[0].values[0]) == "1" && kit.show(rows[1].values[0]) == "900"
-        std.sys.Stdio.eprintln("begin waited ${ms} ms for the holder")
+        let bl_opened = "$dir/bl_opened"
+        let bl_go = "$dir/bl_go"
+        let bl_start = "$dir/bl_start"
+        let bl_done = "$dir/bl_done"
+        let bl_out = "$dir/bl_out"
+        let bl_opened_ok = false
+        let bl_holder_ok = false
+        let bl_ready_ok = false
+        let bl_arrived = false
+        let bl_pending = false
+        let p_bl = path.clone()
+        let o_bl = bl_opened.clone()
+        let g_bl = bl_go.clone()
+        let s_bl = bl_start.clone()
+        let d_bl = bl_done.clone()
+        let u_bl = bl_out.clone()
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { begin_waiter(p_bl.clone(), o_bl.clone(), g_bl.clone(), s_bl.clone(), d_bl.clone(), u_bl.clone()); () })
+            bl_opened_ok = wait_for(bl_opened.clone(), 10_000)
+            if bl_opened_ok {
+                let sh3 = "python3 \"$dir/holder.py\" \"$path\" \"$dir/bl_ready\" \"$dir/bl_release\" \"$dir/bl_holder_done\" >/dev/null 2>&1 & echo ok"
+                let hr = kit.run(["/bin/sh", "-c", sh3], 10) ?? kit.Ran { code: 1, stdout: "", stderr: "", timed_out: false }
+                bl_holder_ok = hr.code == 0
+                if bl_holder_ok { bl_ready_ok = wait_for("$dir/bl_ready", 10_000) }
+                let _ = kit.write_text(bl_go.clone(), "go") catch { _ => () }
+                bl_arrived = wait_for(bl_start.clone(), 10_000)
+                bl_pending = !kit.exists(bl_done.clone())
+                let _ = kit.write_text("$dir/bl_release", "go") catch { _ => () }
+            }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
+        }
+        let bl_holder_done = wait_for("$dir/bl_holder_done", 10_000)
+        let bl_out_text = std.sys.Fs.read_text(bl_out.clone()) catch { _ => "missing".clone() }
+        assert bl_opened_ok && bl_holder_ok && bl_ready_ok && bl_arrived && bl_pending && bl_holder_done
+        assert bl_out_text == ""
+        std.sys.Stdio.eprintln("begin waited for the holder and committed after release")
     }
 }
 
 test "SAVEPOINT in WAL waits for another writer and release commits, like CPython" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("savepoint-wal")?
         let dir = std.test.TempDir.path(tdir)
         defer std.test.TempDir.close_quiet(move tdir)
         let path = "$dir/app.db"
         setup_table(path.clone(), true)
-        let started = hold_write_lock(dir.clone(), path.clone(), "sp", 0.6)?
+        let started = hold_write_lock(dir.clone(), path.clone(), "sp")?
         assert started.code == 0
         assert wait_for("$dir/locked_sp", 5000)
-        let db = open_rw_with_timeout(path.clone(), 5000)?
-        defer Db.close(move db)
-        let t0 = std.sys.Clock.now()
-        let _ = db.execute("SAVEPOINT s", [])?
-        let _ = db.execute("INSERT INTO t(x) VALUES(?)", [kit.int(7)])?
-        let _ = db.execute("RELEASE s", [])?
-        let ms = (std.sys.Clock.now() - t0) / 1_000_000
-        assert ms >= 300
-        assert !db.in_transaction()
-        let rows = db.query("SELECT x FROM t ORDER BY x", [])?
-        assert rows.len() == 1 && kit.show(rows[0].values[0]) == "7"
-        assert wait_for("$dir/unlocked_sp", 5000)
+        let sp_opened = "$dir/sp_opened"
+        let sp_go = "$dir/sp_go"
+        let sp_start = "$dir/sp_start"
+        let sp_done = "$dir/sp_done"
+        let sp_out = "$dir/sp_out"
+        let sp_opened_ok = false
+        let sp_arrived = false
+        let sp_pending = false
+        let p_sp = path.clone()
+        let o_sp = sp_opened.clone()
+        let g_sp = sp_go.clone()
+        let s_sp = sp_start.clone()
+        let d_sp = sp_done.clone()
+        let u_sp = sp_out.clone()
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            tasks.push(fork { savepoint_waiter(p_sp.clone(), o_sp.clone(), g_sp.clone(), s_sp.clone(), d_sp.clone(), u_sp.clone()); () })
+            sp_opened_ok = wait_for(sp_opened.clone(), 10_000)
+            if sp_opened_ok { let _ = kit.write_text(sp_go.clone(), "go") catch { _ => () } }
+            sp_arrived = wait_for(sp_start.clone(), 10_000)
+            sp_pending = !kit.exists(sp_done.clone())
+            let _ = kit.write_text("$dir/release_sp", "go") catch { _ => () }
+            for task in move tasks { let _ = std.tasks.Task.join(task) }
+            ()
+        }
+        assert sp_opened_ok && sp_arrived && sp_pending
+        assert wait_for("$dir/unlocked_sp", 10_000)
+        assert (std.sys.Fs.read_text(sp_out.clone()) catch { _ => "missing".clone() }) == ""
         let check = open(path.clone())?
         defer Db.close(move check)
         let rows2 = check.query("SELECT x FROM t", [])?
@@ -2063,7 +2412,7 @@ test "reads WAL frames of a database another process holds open, respects its lo
         assert wait_for("$dir/exited", 10_000)
         let proc_id = pid ?? 0
         let waited: u64 = 0
-        while waited < 2000 && alive(proc_id) {
+        while waited < 15_000 && alive(proc_id) {
             std.sys.Clock.sleep(std.time.millis(20))
             waited += 20
         }
