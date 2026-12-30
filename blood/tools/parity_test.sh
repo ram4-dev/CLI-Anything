@@ -52,4 +52,31 @@ if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q '✖ diff' && printf '%s' "$ou
 else
   bad "parity.py did not report the expected difference (rc=$rc): $(printf '%s' "$out" | tail -n 5)"
 fi
+# A draw.io case that expects no app must search an empty PATH, and when the macOS app file exists it is left out
+# and says so, using a fake app file (the real app is never started).
+if out="$("$root/tools/py.sh" python - "$here" "$box" <<'PY' 2>&1
+import importlib.util, io, os, pathlib, sys
+here, box = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(here / "parity" / "cases"))
+sys.path.insert(0, str(here / "tools"))
+import _drawio
+cases = [("export without the app", []), ("other", [])]
+fake = box / "Fake.app" / "drawio"; fake.parent.mkdir(); fake.write_text("#!/bin/sh\nexit 0\n")
+buf = io.StringIO()
+kept = _drawio.without_app(cases, mac_app=str(fake), out=buf)
+assert [t for t, _ in kept] == ["other"], kept
+assert "NOT RUN: export without the app" in buf.getvalue() and str(fake) in buf.getvalue(), buf.getvalue()
+buf2 = io.StringIO()
+assert _drawio.without_app(cases, mac_app=str(box / "absent"), out=buf2) == cases and buf2.getvalue() == ""
+spec = importlib.util.spec_from_file_location("drawio_case", here / "parity" / "cases" / "drawio.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+for title, steps in m.CASES:
+    if title.startswith("export without the app"):
+        env = steps[0]
+        assert env[0] == "env" and env[1]["PATH"] == str(m.EMPTY), (title, env)
+        assert not any(m.EMPTY.iterdir()), list(m.EMPTY.iterdir())
+print("drawio no-app cases hide installed programs")
+PY
+)"; then ok "$out"; else bad "drawio no-app protection: $out"; fi
+
 [ $fail = 0 ] && echo "✔ parity.py detects a difference" || exit 1
