@@ -16,46 +16,181 @@ fn copy_sel(raw: Vec<std.bytes.Bytes>, sel: Option<Sel>) -> Option<std.bytes.Byt
     .Some(out)
 }
 
-/// The value of the subcommand's --notebook option and its positional argument, if any, as raw bytes.
-fn cmd_raw(raw: Vec<std.bytes.Bytes>, path: str) -> (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) {
-    let n = raw.len()
-    let i: u64 = 0
-    // Root options before the command word.
-    while i < n {
-        let t = tok_text(raw[i])
-        if t == "--" { i += 1; break }
-        if t == "--json" || t == "--help" { i += 1; continue }
-        if t == "--notebook" { i += 2; continue }
-        if t.starts_with("--notebook=") { i += 1; continue }
-        break
+fn sel_text(raw: Vec<std.bytes.Bytes>, sel: Option<Sel>) -> Option<str> {
+    let .Some(s) = sel else { return .None }
+    let out = std.bytes.Bytes.new()
+    if s.at < raw.len() {
+        let b = raw[s.at]
+        if s.from < b.len() { out.push_bytes(b.view_range(s.from, b.len())) }
     }
-    let words = path.split(" ")
-    for w in words { if i < n { i += 1 } }
-    let nb: Option<Sel> = .None
-    let arg: Option<Sel> = .None
-    while i < n {
-        let t = tok_text(raw[i])
-        if t == "--" {
-            i += 1
-            while i < n {
-                if arg is .None { arg = .Some(Sel { at: i, from: 0 }) }
-                i += 1
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn valid_utf8(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+fn any_invalid(raw: Vec<std.bytes.Bytes>) -> bool {
+    for b in raw { if !valid_utf8(b) { return true } }
+    false
+}
+
+fn same_text(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false },
+        .None => b is .None,
+    }
+}
+
+/// One command-line token: its raw argument index and the byte offset of its text inside that argument.
+@derive(Copy) struct Tok { at: u64, from: u64 }
+
+fn Tok.text(t: Tok, raw: Vec<std.bytes.Bytes>) -> str {
+    if t.at >= raw.len() { return "" }
+    let b = raw[t.at]
+    if t.from >= b.len() { return "" }
+    std.text.from_utf8_lossy(b.view_range(t.from, b.len()))
+}
+
+struct Scanned { loose: Vec<Tok>, rest: Vec<Tok>, notebook: Option<Sel> }
+
+fn child(spec: kit.Spec, at: str, name: str) -> Option<u64> {
+    if name.contains(" ") { return .None }
+    let path = if at.is_empty() { name.clone() } else { "$at $name" }
+    for i in 1..spec.nodes.len() { if spec.nodes[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn find_option(node: kit.Node, name: str) -> Option<u64> {
+    for i in 0..node.params.len() {
+        if node.params[i].opts.contains(name) { return .Some(i) }
+    }
+    .None
+}
+
+fn takes_value(p: kit.Param) -> bool { !p.is_flag && !p.count }
+
+/// The same token walk `kit.parse` does (`scan` in kit/click.blood), keeping each token's byte position and the
+/// subcommand's last `--notebook` hit.
+fn scan_level(raw: Vec<std.bytes.Bytes>, spec: kit.Spec, node: kit.Node, move tokens: Vec<Tok>) -> Scanned {
+    let loose: Vec<Tok> = []
+    let rest: Vec<Tok> = []
+    let notebook: Option<Sel> = .None
+    let queue: std.VecDeque<Tok> = std.VecDeque.new()
+    for t in move tokens { queue.push_back(t) }
+    while queue.pop_front() is .Some(t) {
+        let arg = t.text(raw)
+        if arg == "--" { break }
+        if !arg.starts_with("-") || arg.len() < 2 {
+            if node.group { queue.push_front(t); break }
+            loose.push(t)
+            continue
+        }
+        let name = arg.clone()
+        let inline: Option<(str, u64)> = .None
+        if (try arg.split_once("=")) is .Ok(p) {
+            name = p.before.clone()
+            inline = .Some((p.after.clone(), t.from + p.before.len() + 1))
+        }
+        let short = !arg.starts_with("--") && name.char_count() == 2
+        if !short && node.help_opts.contains(name) { continue }
+        if !short && find_option(node, name) is .Some(i) {
+            let p = node.params[i]
+            if takes_value(p) {
+                if inline is .Some(x) {
+                    let (v, off) = x
+                    queue.push_front(Tok { at: t.at, from: off })
+                }
+                let n = std.num.max(p.nargs, 1).to_u64()
+                for k in 0..n {
+                    if queue.pop_front() is .Some(v) {
+                        if k == 0 && p.name == "notebook_id" {
+                            notebook = .Some(Sel { at: v.at, from: v.from })
+                        }
+                    }
+                }
             }
-            break
-        }
-        if t == "--notebook" {
-            if i + 1 < n { nb = .Some(Sel { at: i + 1, from: 0 }) }
-            i += 2
             continue
         }
-        if t.starts_with("--notebook=") {
-            nb = .Some(Sel { at: i, from: 11 })
-            i += 1
+        if arg.starts_with("--") {
+            if node.loose { loose.push(t) }
             continue
         }
-        if t.starts_with("-") && t != "-" { i += 1; continue }
-        if arg is .None { arg = .Some(Sel { at: i, from: 0 }) }
-        i += 1
+        // Bundled short options, as kit's scan: no such option in this spec, but keep the walk aligned.
+        let at: u64 = 1
+        let strange = ""
+        while at < arg.len() {
+            let width = std.text.scalar_len(arg.byte(at))
+            let opt = "-${arg[at..at + width]}"
+            at += width
+            if node.help_opts.contains(opt) { continue }
+            let .Some(i) = find_option(node, opt) else {
+                if node.loose { strange.push(opt[1..opt.len()]); continue }
+                continue
+            }
+            let p = node.params[i]
+            if takes_value(p) {
+                let off = t.from + at
+                if at < arg.len() { queue.push_front(Tok { at: t.at, from: off }) }
+                let n = std.num.max(p.nargs, 1).to_u64()
+                for k in 0..n {
+                    if queue.pop_front() is .Some(v) {
+                        if k == 0 && p.name == "notebook_id" {
+                            notebook = .Some(Sel { at: v.at, from: v.from })
+                        }
+                    }
+                }
+                break
+            }
+        }
+        if !strange.is_empty() { loose.push(t) }
     }
-    (copy_sel(raw, nb), copy_sel(raw, arg))
+    while queue.pop_front() is .Some(t) { rest.push(t) }
+    Scanned { loose: loose, rest: rest, notebook: notebook }
+}
+
+struct Picks { notebook: Option<Sel>, arg: Option<Sel> }
+
+/// Walks the raw arguments as `kit.parse` walks the text ones: root options, command words, groups, `--` and
+/// options in any place. Returns where the subcommand's `--notebook` value and its positional argument came from.
+fn pick_raw(raw: Vec<std.bytes.Bytes>, spec: kit.Spec) -> Picks {
+    let tokens: Vec<Tok> = []
+    for i in 0..raw.len() { tokens.push(Tok { at: i, from: 0 }) }
+    let top = spec.nodes[0]
+    let root = scan_level(raw, spec, top, move tokens)
+    if !top.group { return Picks { notebook: root.notebook, arg: .None } }
+    let cur = root.rest
+    if cur.is_empty() { return Picks { notebook: root.notebook, arg: .None } }
+    let at = ""
+    let owner: u64 = 0
+    while true {
+        let name = cur[0].text(raw)
+        let path = if at.is_empty() { name.clone() } else { "$at $name" }
+        let .Some(i) = child(spec, at, name) else { return Picks { notebook: .None, arg: .None } }
+        let lv = scan_level(raw, spec, spec.nodes[i], cur.slice(1, cur.len()))
+        if !spec.nodes[i].group {
+            let a: Option<Sel> = .None
+            if !lv.loose.is_empty() { a = .Some(Sel { at: lv.loose[0].at, from: lv.loose[0].from }) }
+            else if !lv.rest.is_empty() { a = .Some(Sel { at: lv.rest[0].at, from: lv.rest[0].from }) }
+            return Picks { notebook: lv.notebook, arg: a }
+        }
+        if lv.rest.is_empty() { return Picks { notebook: lv.notebook, arg: .None } }
+        at = path.clone()
+        owner = i
+        cur = lv.rest
+    }
+    Picks { notebook: .None, arg: .None }
+}
+
+/// The original bytes of the subcommand's `--notebook` value and its positional argument. When every argument is
+/// valid UTF-8 the caller uses what `kit` read; only otherwise are these bytes forwarded. In both cases what the
+/// walk selected must decode to what `kit` read, or the command fails instead of sending something else.
+fn cmd_raw(raw: Vec<std.bytes.Bytes>, expected_nb: Option<str>, expected_arg: Option<str>, want_bytes: bool) -> (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) fails { kit.Fail } {
+    let spec = std.json.decode<kit.Spec>(SPEC) catch { std.json.Bad { at, .. } => fail kit.runtime_error("bad spec at $at") }
+    let picks = pick_raw(raw, spec)
+    if !same_text(sel_text(raw, picks.notebook), expected_nb) { fail kit.runtime_error("argument bytes do not match the parsed command line") }
+    if !same_text(sel_text(raw, picks.arg), expected_arg) { fail kit.runtime_error("argument bytes do not match the parsed command line") }
+    if !want_bytes { return (.None, .None) }
+    (copy_sel(raw, picks.arg), copy_sel(raw, picks.notebook))
 }

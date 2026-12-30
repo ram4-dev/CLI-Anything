@@ -89,7 +89,15 @@ fn run_cmd(args: Vec<str>, move last_raw: Option<std.bytes.Bytes>, move nb: Opti
 }
 
 fn execute(inv: kit.Invocation, js: bool, sess: Option<Session>, raw: Vec<std.bytes.Bytes>) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, kit.Exit } {
-    let (sub_raw, arg_raw) = cmd_raw(raw, inv.path)
+    let expected_arg: Option<str> = match inv.path {
+        "notebook create" => .Some(inv.text("name")),
+        "source add-url" => .Some(inv.text("url")),
+        "chat ask" => .Some(inv.text("prompt")),
+        "download report" => .Some(inv.text("output_path")),
+        _ => .None,
+    }
+    let invalid = any_invalid(raw)
+    let (arg_raw, sub_raw) = cmd_raw(raw, inv.opt_text("notebook_id"), expected_arg, invalid)?
     let sub = inv.opt_text("notebook_id")
     match inv.path {
         "auth status" => run_cmd(["auth", "check"], .None, .None, js)?,

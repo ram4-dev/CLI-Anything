@@ -191,6 +191,71 @@ CASES.append(("raw arguments reach the program", [
     ["download", "report", "out-\udce9.md", "--notebook", "nb-\udce9"],
     ["--notebook", "root-ok", "source", "list", "--notebook", "sub-\udce9"],
 ]))
+CASES.append(("dashes, interspersed options and command-like values", [
+    jfake(),
+    # -- in the root
+    ["--", "chat", "ask", "Q"],
+    ["--json", "--", "chat", "ask", "Q"],
+    ["--notebook", "root-a", "--", "chat", "ask", "Q"],
+    ["--", "notebook", "create", "nombre"],
+    ["--json", "--", "download", "report", "out.md"],
+    # -- between group and subcommand
+    ["chat", "--", "ask", "Q"],
+    ["--json", "chat", "--", "ask", "Q"],
+    ["download", "--", "report", "out.md"],
+    ["source", "--", "add-url", "https://x"],
+    ["notebook", "--", "create", "nombre"],
+    ["source", "--", "list", "--notebook", "nb1"],
+    ["chat", "--", "history", "--notebook", "nb2"],
+    ["artifact", "--", "list", "--notebook", "nb3"],
+    ["artifact", "--", "generate-report", "--notebook", "nb4"],
+    ["download", "--", "report", "--notebook", "nb5", "out.md"],
+    ["share", "--", "status", "--notebook", "nb6"],
+    ["--notebook", "root-a", "chat", "--", "ask", "--notebook", "sub-b", "Q"],
+    # -- after the leaf command
+    ["chat", "ask", "--", "Q"],
+    ["chat", "ask", "--notebook", "z", "--", "Q"],
+    ["source", "add-url", "--notebook", "z", "--", "https://x"],
+    ["download", "report", "--", "out.md"],
+    ["chat", "ask", "--", "--notebook"],
+    ["chat", "ask", "--", "ask"],
+    # options interspersed
+    ["chat", "ask", "--notebook", "z", "Q"],
+    ["chat", "ask", "Q", "--notebook", "z"],
+    ["chat", "ask", "--notebook=z", "Q"],
+    ["chat", "ask", "Q", "--notebook=z"],
+    ["--notebook", "root-a", "source", "list", "--notebook", "sub-b"],
+    ["--json", "chat", "ask", "Q", "--notebook", "z"],
+    ["--json", "source", "add-url", "--notebook", "z", "https://x"],
+    ["--json", "download", "report", "out.md", "--notebook=z"],
+    # a value equal to the command word
+    ["notebook", "create", "create"],
+    ["source", "add-url", "add-url"],
+    ["chat", "ask", "ask"],
+    ["download", "report", "report"],
+    ["--json", "chat", "ask", "ask"],
+    # option value equal to a command word and to --
+    ["chat", "ask", "--notebook", "ask", "Q"],
+    ["chat", "ask", "--notebook", "--", "--", "Q"],
+    ["chat", "ask", "--notebook=ask", "Q"],
+]))
+CASES.append(("raw bytes with dashes and interspersed options", [
+    jfake(),
+    ["chat", "--", "ask", "caf\udce9"],
+    ["--json", "chat", "--", "ask", "caf\udce9"],
+    ["download", "--", "report", "out-\udce9.md"],
+    ["source", "--", "add-url", "https://x/\udcff"],
+    ["notebook", "--", "create", "n-\udce9"],
+    ["chat", "ask", "--", "Q\udcff"],
+    ["chat", "ask", "--notebook", "nb-\udce9", "Q"],
+    ["chat", "--", "ask", "--notebook", "nb-\udcff", "Q"],
+    ["chat", "ask", "--notebook=ca\udce9", "Q"],
+    ["--json", "source", "list", "--notebook", "nb-\udce9"],
+    ["--json", "chat", "ask", "Q\udce9", "--notebook", "nb-\udcff"],
+    ["--notebook", "root-ok", "chat", "--", "ask", "caf\udce9"],
+    ["--notebook", "root-ok", "chat", "ask", "--notebook", "nb-\udce9", "Q"],
+    ["chat", "--", "ask", "--", "ask-\udce9"],
+]))
 CTRL_SRC = r"""import os, signal, subprocess, sys, time
 from pathlib import Path
 mode = sys.argv[3] if len(sys.argv) > 3 else "default"
