@@ -463,6 +463,34 @@ test "extract refuses a link already in the folder that leads outside, and keeps
     }
 }
 
+test "read_with checks the archive size before reading a multi-GB file" {
+    provide { std.sys.Host } {
+        let tdir = folder("huge")?
+        let dir = std.test.TempDir.path(tdir)
+        defer std.test.TempDir.close_quiet(move tdir)
+        let huge = "$dir/huge.zip"
+        let fd = std.sys.Fs.open(huge.clone(), .ReadWriteCreate) catch { e => fail std.sys.io(e.kind, huge) }
+        std.sys.Fs.truncate(fd, 3_000_000_000) catch { e => { std.sys.Fs.close_quiet(move fd); fail std.sys.io(e.kind, huge) } }
+        std.sys.Fs.close_quiet(move fd)
+        match (try read(huge.clone())) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message == "ZIP is 3000000000 bytes; pkg/zip reads at most 536870912",
+        }
+        // A small file over a tight limit also fails before parsing it.
+        let small = "$dir/small.zip"
+        std.sys.Fs.write(small.clone(), std.bytes.of_str("not a zip archive, just text"))?
+        match (try read_with(small.clone(), Limits { max_archive_bytes: 10, ..Limits.default() })) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == "LargeZipFile" && e.message == "ZIP is 28 bytes; pkg/zip reads at most 10",
+        }
+        // At the limit, the content is parsed and reported as not a zip.
+        match (try read_with(small, Limits { max_archive_bytes: 28, ..Limits.default() })) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == "BadZipFile",
+        }
+    }
+}
+
 test "limits are configurable, and a rewrite keeps entries but drops metadata" {
     provide { std.sys.Host } {
         let tdir = folder("limits")?

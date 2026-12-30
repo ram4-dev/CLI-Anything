@@ -56,6 +56,10 @@ pub struct Request {
     /// Ceiling on the response body in bytes; `0` is no ceiling, as in requests.
     max_bytes: u64 = 0,
     allow_redirects: bool = true,
+    /// Header names (matched ASCII case-insensitively) that belong to the requested server only:
+    /// like `Authorization`, they are dropped on a redirect that changes host, scheme or port,
+    /// and they never come back on later hops. Empty keeps every header on every hop.
+    own_headers: Vec<str> = [],
 }
 
 pub struct Reply {
@@ -178,6 +182,7 @@ priv struct Prepared {
     timeout: http.ClientTimeout,
     max_bytes: u64,
     allow_redirects: bool,
+    own_headers: Vec<str>,
 }
 
 priv fn choose_auth(r_auth: Auth, session_auth: Auth, url_auth: Option<(str, str)>) -> Auth {
@@ -195,7 +200,7 @@ priv fn choose_auth(r_auth: Auth, session_auth: Auth, url_auth: Option<(str, str
 
 priv fn prepare(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth) -> Prepared fails { Error } {
     let copy: Request = r.clone()
-    let Request { method, url, headers, body, timeout_ms, params, json, data, files, auth, max_bytes, allow_redirects } = move copy
+    let Request { method, url, headers, body, timeout_ms, params, json, data, files, auth, max_bytes, allow_redirects, own_headers } = move copy
     let http_method: http.Method = parse_method(method)?
     let (parts, url_auth): (Parts, Option<(str, str)>) = parse_normalized(url)?
     let with_query: Parts = match encode_params(params) {
@@ -210,7 +215,7 @@ priv fn prepare(r: Request, base_headers: Vec<(str, str)>, base_auth: Auth) -> P
     if maybe_ct is .Some(ct) && !has_header(out_headers, "Content-Type") { set_header(mut out_headers, "Content-Type", ct) }
     let ms: u64 = timeout_ms
     let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: 0 }
-    Prepared { method: http_method, url: full_url, headers: out_headers, body: maybe_body, timeout, max_bytes, allow_redirects }
+    Prepared { method: http_method, url: full_url, headers: out_headers, body: maybe_body, timeout, max_bytes, allow_redirects, own_headers }
 }
 
 /// pkg/http wants a finite limit; requests has none unless asked. 0 means the largest cap.
