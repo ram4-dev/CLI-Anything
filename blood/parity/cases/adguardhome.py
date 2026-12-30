@@ -93,8 +93,8 @@ def mode_sh(modefile, path):
     return ("sh", shlex.quote(sys.executable) + " -c " + shlex.quote(code))
 
 CASES = [
-    ("help everywhere", [["--help"]] + [[g, "--help"] for g in GROUPS] + [[c, "--help"] for c in CMDS]
-        + [["--help", "server", "status"], ["-h"], ["server", "status", "-h"]]),
+    ("help everywhere", [["--help"]] + [g.split() + ["--help"] for g in GROUPS] + [c.split() + ["--help"] for c in CMDS]
+        + [["--help", "server", "status"], ["-h"], ["server", "status", "-h"], ["blocking", "parental", "-h"]]),
     ("usage errors", [["nope"], ["config", "nope"], ["config"], ["server"], ["filter", "toggle"], ["filter", "toggle", "maybe"],
         ["filter", "add"], ["filter", "add", "--url", "u"], ["clients", "add", "--name", "n"], ["blocked-services", "set"],
         ["--port", "abc", "server", "status"], ["--port"], ["--host"], ["--jsn", "config", "show"], ["-x"],
