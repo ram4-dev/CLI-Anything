@@ -1,0 +1,54 @@
+/// The model and voice catalogues the Python harness prints.
+namespace minimax
+
+fn chat_models() -> kit.Value {
+    kit.list([
+        kit.dict([
+            ("id", kit.text("MiniMax-M3")),
+            ("description", kit.text("Next-generation flagship model (default)")),
+            ("context_window", kit.int(1000000)),
+            ("pricing_usd_per_million_tokens", kit.dict([
+                ("input", kit.float(0.6)), ("output", kit.float(2.4)), ("cache_read", kit.float(0.12)), ("cache_write", .Null),
+            ])),
+            ("input_modalities", kit.texts(["text", "image", "video"])),
+            ("thinking", kit.texts(["adaptive", "disabled"])),
+        ]),
+        kit.dict([
+            ("id", kit.text("MiniMax-M2.7")),
+            ("description", kit.text("Peak Performance. Ultimate Value.")),
+            ("context_window", kit.int(204800)),
+            ("pricing_usd_per_million_tokens", kit.dict([
+                ("input", kit.float(0.3)), ("output", kit.float(1.2)), ("cache_read", kit.float(0.06)), ("cache_write", kit.float(0.375)),
+            ])),
+            ("input_modalities", kit.texts(["text"])),
+            ("thinking", kit.texts(["always_on"])),
+        ]),
+    ])
+}
+
+fn tts_models() -> kit.Value {
+    let out: Vec<kit.Value> = []
+    for pair in [
+        ("speech-2.8-hd", "High-definition TTS (recommended default)"),
+        ("speech-2.8-turbo", "Fast TTS"),
+        ("speech-2.6-hd", "High-definition TTS"),
+        ("speech-2.6-turbo", "Fast TTS"),
+        ("speech-02-hd", "High-definition TTS"),
+        ("speech-02-turbo", "Fast TTS"),
+        ("speech-01-hd", "High-definition TTS"),
+        ("speech-01-turbo", "Fast TTS"),
+    ] {
+        out.push(kit.dict([("id", kit.text(pair.0)), ("description", kit.text(pair.1))]))
+    }
+    kit.list(move out)
+}
+
+fn tts_voices() -> Vec<str> {
+    ["English_Graceful_Lady", "English_Insightful_Speaker", "English_radiant_girl", "English_Persuasive_Man", "English_Lucky_Robot", "English_expressive_narrator"]
+}
+
+fn model_lines(models: kit.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models.items() { out.push("${m.at("id").as_text()}  \u{2014} ${m.at("description").as_text()}") }
+    out
+}

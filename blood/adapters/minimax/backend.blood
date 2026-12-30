@@ -1,0 +1,369 @@
+/// The MiniMax backend: environment read as bytes, the endpoint choice and the two API calls.
+namespace minimax
+
+fn env_bytes(name: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => .Some(b.into_vec()),
+        .None => .None,
+    }
+}
+
+/// A byte value as Python's os.environ sees it (surrogates for bytes that aren't UTF-8) and as `requests` puts it
+/// in a URL: valid UTF-8 stays, each invalid byte becomes its lone surrogate U+DCxx, UTF-8 encoded (with
+/// surrogatepass) and percent-encoded in uppercase. A value that isn't UTF-8 is never taken as absent.
+fn bytes_to_url_text(raw: Vec<u8>) -> str {
+    let valid: Option<str> = try std.text.from_utf8_slice(raw.clone())
+    if valid is .Some(s) { return s }
+    let out: Vec<u8> = []
+    let digits = "0123456789ABCDEF"
+    let n = raw.len()
+    let j: u64 = 0
+    while j < n {
+        let b = raw[j]
+        if b < 0x80 { out.push(b); j += 1; continue }
+        let need: u64 = if b >= 0xC2 && b <= 0xDF { 2 } else if b >= 0xE0 && b <= 0xEF { 3 } else if b >= 0xF0 && b <= 0xF4 { 4 } else { 0 }
+        let ok = need > 0 && j + need <= n
+        if ok {
+            let c1 = raw[j + 1]
+            if c1 < 0x80 || c1 > 0xBF { ok = false }
+            if ok && b == 0xE0 && c1 < 0xA0 { ok = false }
+            if ok && b == 0xED && c1 > 0x9F { ok = false }
+            if ok && b == 0xF0 && c1 < 0x90 { ok = false }
+            if ok && b == 0xF4 && c1 > 0x8F { ok = false }
+            for k in 2..need {
+                if ok {
+                    let c = raw[j + k]
+                    if c < 0x80 || c > 0xBF { ok = false }
+                }
+            }
+        }
+        if ok {
+            for k in 0..need { out.push(raw[j + k]) }
+            j += need
+        } else {
+            let e2: u8 = 0xB2 + ((b >> 6) & 1)
+            let e3: u8 = 0x80 | (b & 0x3f)
+            out.push(37)
+            out.push(69)
+            out.push(68)
+            out.push(37)
+            out.push(digits.byte((e2 >> 4).to_u64()))
+            out.push(digits.byte((e2 & 15).to_u64()))
+            out.push(37)
+            out.push(digits.byte((e3 >> 4).to_u64()))
+            out.push(digits.byte((e3 & 15).to_u64()))
+            j += 1
+        }
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+fn rstrip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// MINIMAX_BASE_URL as Python's truthiness sees it: set and not empty (even when it isn't UTF-8).
+fn base_override_present() -> bool needs { std.sys.Env } {
+    match env_bytes("MINIMAX_BASE_URL") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+/// _get_api_base: MINIMAX_BASE_URL without trailing slashes, else the region endpoint.
+fn api_base() -> str needs { std.sys.Env } fails { kit.Fail } {
+    match env_bytes("MINIMAX_BASE_URL") {
+        .Some(raw) => if !raw.is_empty() { return rstrip_slashes(bytes_to_url_text(raw)) },
+        .None => {}
+    }
+    let reg = "global_en"
+    match env_bytes("MINIMAX_REGION") {
+        .Some(raw) => {
+            let s: Option<str> = try std.text.from_utf8_slice(raw)
+            if s is .Some(t) { reg = t }
+        },
+        .None => {}
+    }
+    if reg == "cn_zh" {
+        fail kit.runtime_error("MINIMAX_REGION=cn_zh uses https://api.minimaxi.com, which only speaks TLS 1.2; this build speaks TLS 1.3 only. Use MINIMAX_REGION=global_en (https://api.minimax.io) or set MINIMAX_BASE_URL.")
+    }
+    "https://api.minimax.io/v1"
+}
+
+/// MINIMAX_API_KEY, read as bytes: a non-UTF-8 value is an error, never absent.
+fn env_api_key() -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
+    match env_bytes("MINIMAX_API_KEY") {
+        .Some(raw) => {
+            if raw.is_empty() { return .None }
+            let s: Option<str> = try std.text.from_utf8_slice(raw)
+            if s is .Some(v) { return .Some(v) }
+            fail kit.runtime_error("MINIMAX_API_KEY is not valid UTF-8")
+        },
+        .None => .None,
+    }
+}
+
+fn request_detail(e: net.Error) -> str {
+    match e {
+        .Connect { detail } => detail.clone(),
+        .Timeout => "timed out".clone(),
+        .Other { detail } => detail.clone(),
+    }
+}
+
+fn http_error_text(reply: net.Reply) -> str {
+    let msg = "HTTP error"
+    net.Reply.raise_for_status(reply) catch { kit.Fail { message, .. } => { msg = message.clone() } }
+    msg
+}
+
+/// Python's `resp.text[:500]`, by characters.
+fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= n { break }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+enum TtsPiece { Skip, Audio { bytes: Vec<u8> }, ApiError { message: str } }
+
+fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b.to_i64() - 48 }
+    if b >= 65 && b <= 70 { return b.to_i64() - 55 }
+    if b >= 97 && b <= 102 { return b.to_i64() - 87 }
+    -1
+}
+
+/// bytes.fromhex: ASCII whitespace ignored, an odd count or a non-hex character fails (the caller skips the chunk).
+fn py_hex(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let hi: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == 32 || (b >= 9 && b <= 13) {
+            if hi >= 0 { return .None }
+            continue
+        }
+        if b >= 0x80 { return .None }
+        let v = hex_digit(b)
+        if v < 0 { return .None }
+        if hi < 0 { hi = v } else { out.push(((hi << 4) | v).to_u8()); hi = -1 }
+    }
+    if hi >= 0 { return .None }
+    .Some(out)
+}
+
+fn parse_tts_line(json_str: str) -> TtsPiece fails { kit.Fail } {
+    let event = kit.loads(json_str) catch { kit.BadJson { .. } => return TtsPiece.Skip }
+    let base_resp = kit.get(event, "base_resp", kit.dict([]))?
+    let status_code = kit.get(base_resp, "status_code", kit.int(0))?
+    if !kit.equal(status_code, kit.int(0)) {
+        let status_msg = kit.get(base_resp, "status_msg", kit.text("unknown"))?
+        return TtsPiece.ApiError { message: kit.show(status_msg) }
+    }
+    let data = kit.get(event, "data", kit.dict([]))?
+    let audio = kit.get(data, "audio", kit.text(""))?
+    if audio.truthy() {
+        if audio is .Str(s) {
+            match py_hex(s) {
+                .Some(bytes) => return TtsPiece.Audio { bytes: bytes },
+                .None => return TtsPiece.Skip,
+            }
+        }
+        fail kit.type_error("fromhex() argument must be str, not ${kit.type_name(audio)}")
+    }
+    TtsPiece.Skip
+}
+
+/// open(path, "wb") that refuses to replace an existing file or follow a link.
+fn write_audio_output(path: str, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(info) {
+        if info.kind is .Symlink { fail kit.runtime_error("Output file already exists: $path") }
+        if info.kind is .Dir { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
+        if info.kind is .File { fail kit.runtime_error("Output file already exists: $path") }
+    }
+    if st is .Some(_) {
+        // A device or FIFO: write it as open(path, "wb") would, without replacing a file.
+        let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) } }
+        std.sys.Fs.close_quiet(move fd)
+    } else {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+        std.sys.Fs.write_all(fd, data) catch { e => { std.sys.Fs.close_quiet(move fd); fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) } }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+struct TtsOptions {
+    model: str,
+    text: str,
+    voice: str,
+    output_path: str,
+    speed: f64,
+    vol: f64,
+    pitch: i64,
+    sample_rate: i64,
+    bitrate: i64,
+    audio_format: str,
+    channel: i64,
+}
+
+fn tts_synthesize(api_key: str, o: TtsOptions) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+    for v in [o.speed, o.vol] {
+        if !std.f64.is_finite(v) {
+            fail kit.runtime_error("MiniMax TTS error: Out of range float values are not JSON compliant: ${kit.float_repr(v)}")
+        }
+    }
+    let body = kit.dict([
+        ("model", kit.text(o.model)),
+        ("text", kit.text(o.text)),
+        ("stream", kit.boolean(true)),
+        ("voice_setting", kit.dict([
+            ("voice_id", kit.text(o.voice)), ("speed", kit.float(o.speed)), ("vol", kit.float(o.vol)), ("pitch", kit.int(o.pitch)),
+        ])),
+        ("audio_setting", kit.dict([
+            ("sample_rate", kit.int(o.sample_rate)), ("bitrate", kit.int(o.bitrate)), ("format", kit.text(o.audio_format)), ("channel", kit.int(o.channel)),
+        ])),
+    ])
+    let base = api_base()?
+    let tts_path = if base_override_present() { "/v1/t2a_v2" } else { "/t2a_v2" }
+    let reply = match post_json("$base$tts_path", api_key, body, 120000) {
+        HttpResult.Aborted => fail abort_fail(),
+        HttpResult.Failed { error } => match error {
+            net.Error.Other { detail } => if detail == "connection closed before the response ended" || detail == "malformed response: unexpected EOF before response body completed" {
+                fail kit.Fail { kind: "requests.exceptions.ChunkedEncodingError", message: "Response ended prematurely".clone() }
+            } else { fail kit.runtime_error("MiniMax TTS error: $detail") },
+            net.Error.Connect { detail } => fail kit.runtime_error("MiniMax TTS error: $detail"),
+            net.Error.Timeout => fail kit.runtime_error("MiniMax TTS error: timed out"),
+        },
+        HttpResult.Reply { reply } => reply,
+    }
+    if reply.status >= 400u16 { fail kit.runtime_error("MiniMax TTS error: ${http_error_text(reply)}") }
+    // Python splits the decoded body only on LF and never processes the trailing piece (a line without its LF).
+    let text = std.text.from_utf8_lossy(reply.body.view_of())
+    let pieces = text.split("\n")
+    let audio: Vec<u8> = []
+    let n = pieces.len()
+    if n > 1u64 {
+        for i in 0..n - 1u64 {
+            let line = pieces[i].clone()
+            if !line.starts_with("data:") { continue }
+            let json_str = kit.strip(line[5..line.len()].clone())
+            if json_str.is_empty() || json_str == "[DONE]" { continue }
+            let piece = parse_tts_line(json_str)?
+            match piece {
+                TtsPiece.Skip => {},
+                TtsPiece.Audio { bytes } => { for b in bytes { audio.push(b) } },
+                TtsPiece.ApiError { message } => fail kit.runtime_error("MiniMax TTS API error: $message"),
+            }
+        }
+    }
+    if !o.output_path.is_empty() { write_audio_output(o.output_path, audio.clone())? }
+    audio
+}
+
+/// True when SIGINT was ignored before this process started (Python keeps it ignored; Click never aborts).
+fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(2, old) }
+    old == std.sys.SIG_IGN
+}
+
+/// The outcome of a request that Ctrl-C can abort (Click turns KeyboardInterrupt into "Aborted!" and exit 1).
+enum HttpResult { Reply { reply: net.Reply }, Failed { error: net.Error }, Aborted }
+
+fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
+
+/// Runs one request in a task scope with a watcher for SIGINT; cancelling the scope cancels the HTTP call.
+fn post_json(url: str, key: str, body: kit.Value, timeout_ms: u64) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let out: HttpResult = HttpResult.Aborted
+    // Opening a watcher here blocks SIGINT on this thread before the worker task is made, so every thread of the
+    // process has it blocked while the request runs; the worker's own watcher reads it.
+    let ignored = sigint_ignored()
+    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+            match opened {
+                .Some(w) => {
+                    loop {
+                        if tok.is_cancelled() { break }
+                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
+                        if got is .Some(.Int) { tok.cancel(); break }
+                    }
+                    let _ = try std.sys.Signals.close(w)
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(net.send(net.Request {
+                method: "POST".clone(), url: url.clone(),
+                headers: [("Content-Type", "application/json")], json: body.clone(),
+                timeout_ms: timeout_ms, auth: net.Auth.Bearer { token: key.clone() },
+                own_headers: ["Authorization"],
+            })?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() { out = HttpResult.Aborted } else if reply is .Some(r) { out = HttpResult.Reply { reply: r.clone() } } else if failure is .Some(e) { out = HttpResult.Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    match guard {
+        .Some(w) => { let _ = try std.sys.Signals.close(w) },
+        .None => {},
+    }
+    out
+}
+
+fn stream_post(url: str, key: str, body: kit.Value, timeout_ms: u64, on_line: str -> bool from { on_line }) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+    let out: HttpResult = HttpResult.Aborted
+    // Opening a watcher here blocks SIGINT on this thread before the worker task is made, so every thread of the
+    // process has it blocked while the request runs; the worker's own watcher reads it.
+    let ignored = sigint_ignored()
+    let guard: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.SignalWatcher> = if ignored { Option.None } else { try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None } }
+            match opened {
+                .Some(w) => {
+                    loop {
+                        if tok.is_cancelled() { break }
+                        let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(2_000_000u64)) catch { _ => .None }
+                        if got is .Some(.Int) { tok.cancel(); break }
+                    }
+                    let _ = try std.sys.Signals.close(w)
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(net.stream_lines(net.Request {
+                method: "POST".clone(), url: url.clone(),
+                headers: [("Content-Type", "application/json")], json: body.clone(),
+                timeout_ms: timeout_ms, auth: net.Auth.Bearer { token: key.clone() },
+                own_headers: ["Authorization"],
+            }, on_line)?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() { out = HttpResult.Aborted } else if reply is .Some(r) { out = HttpResult.Reply { reply: r.clone() } } else if failure is .Some(e) { out = HttpResult.Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    match guard {
+        .Some(w) => { let _ = try std.sys.Signals.close(w) },
+        .None => {},
+    }
+    out
+}
