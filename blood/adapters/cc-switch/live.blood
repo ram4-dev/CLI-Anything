@@ -158,6 +158,58 @@ fn text_key_old_safe(old_text: str, key: str, configs: Vec<(str, kit.Value)>) ->
     false
 }
 
+fn opencode_saved_config_text(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
+    for pair in configs {
+        if pair.1 is .Dict(d) && d.has("config".clone()) {
+            let v = pair.1.at("config".clone())
+            if old_text == text_config_body(shown(v)) { return true }
+        }
+    }
+    false
+}
+
+/// The file `opencode_config_body` writes for a settingsConfig provider over `existing_text`, or None if
+/// the existing text is not valid JSON.
+fn opencode_settings_merged(existing_text: str, pid: str, cfg: kit.Value) -> Option<str> {
+    let existing: kit.Value = if existing_text.is_empty() {
+        kit.dict([("$$schema", kit.text("https://opencode.ai/config.json"))])
+    } else {
+        match parse_config_opt(existing_text.clone()) { .Some(v) => v, .None => return .None }
+    }
+    let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    let current = match base.index("provider".clone()) { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+    let providers: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    providers.set(pid, cfg.clone())
+    base.set("provider", kit.Value.Dict { dict: providers })
+    .Some(json_config_body(kit.Value.Dict { dict: base }))
+}
+
+/// Whether `old_text` is a file written by some saved opencode provider: a saved `config` text, a fresh
+/// settingsConfig output, or a settingsConfig merge over a saved `config` text.
+fn opencode_saved_output(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
+    if opencode_saved_config_text(old_text.clone(), configs.clone()) { return true }
+    for pair in configs.clone() {
+        if pair.1 is .Dict(d) && d.has("settingsConfig".clone()) {
+            let pid = pair.0.clone()
+            let cfg = pair.1.at("settingsConfig".clone())
+            match opencode_settings_merged("".clone(), pid.clone(), cfg.clone()) {
+                .Some(out) => if old_text == out { return true },
+                .None => (),
+            }
+            for prior in configs.clone() {
+                if prior.1 is .Dict(pd) && pd.has("config".clone()) {
+                    let prior_text = text_config_body(shown(prior.1.at("config".clone())))
+                    match opencode_settings_merged(prior_text, pid.clone(), cfg.clone()) {
+                        .Some(out) => if old_text == out { return true },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn opencode_settings_values(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     let out: Vec<kit.Value> = []
     for pair in configs {
@@ -168,6 +220,7 @@ fn opencode_settings_values(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
 
 fn opencode_old_safe(old_text: str, provider_id: str, new_cfg: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
+    if opencode_saved_config_text(old_text.clone(), configs.clone()) { return true }
     let old = match parse_config_opt(old_text.clone()) { .Some(v) => v, .None => return false }
     if !(old is .Dict(_)) { return matches_any(old, opencode_settings_values(configs)) }
     if old.has("provider") {
@@ -419,7 +472,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db) -> (str, str) needs { st
                 let body = text_config_body(shown(config.at("config".clone())))
                 let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
-                    .Some(t) => text_key_old_safe(t, "config".clone(), configs),
+                    .Some(t) => opencode_saved_output(t, configs),
                     .None => !reg,
                 }
                 let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?

@@ -1124,6 +1124,32 @@ CASES.append(("set-current backup rule opencode", bk_base("opencode") + [
 ]))
 ACCEPTED["set-current backup rule opencode"] = ("opencode: an untouched root key does not cause a backup; a hand-edited provider entry does before it is replaced", backup_rule_ok(2, [("<BOX>/home/.config/opencode/opencode.json.bak", "<WORK>/old_opencode.json")]))
 
+
+OPENCODE_MIX_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='opencode'")
+rows = [
+ ("oc_list", "opencode", "OC List", None, 0, 1, {"config": "[1, 2]\n"}),
+ ("oc_obj", "opencode", "OC Obj", None, 0, 2, {"config": "{\"model\": \"a\"}\n"}),
+ ("oc_set", "opencode", "OC Set", None, 1, 3, {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-opencode-set-1234567890"}}}),
+]
+for i, app, name, cat, cur, sort, cfg in rows:
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, cat, cur, sort, json.dumps(cfg)))
+db.commit(); db.close()
+'''
+CASES.append(("set-current opencode saved config and settings alternate without copies", [
+    ("write", "seed.py", SEED), ("write", "ocmix.py", OPENCODE_MIX_PY),
+    sh_in(SEED_IN + ' && python3 ocmix.py "$HOME/.cc-switch/cc-switch.db"'),
+    ["providers", "set-current", "oc_set", "-a", "opencode"],
+    ["providers", "set-current", "oc_list", "-a", "opencode"],
+    ["providers", "set-current", "oc_set", "-a", "opencode"],
+    ["providers", "set-current", "oc_list", "-a", "opencode"],
+    ["providers", "set-current", "oc_obj", "-a", "opencode"],
+    ["providers", "set-current", "oc_set", "-a", "opencode"],
+    ["providers", "set-current", "oc_obj", "-a", "opencode"],
+    sh_in('ls -1 "$HOME/.config/opencode" | sort'),
+]))
+
 CASES.append(("set-current backup rule openclaw", bk_base("openclaw") + [
     ["providers", "set-current", "openclaw-a", "-a", "openclaw"],
     ["providers", "set-current", "openclaw-b", "-a", "openclaw"],
