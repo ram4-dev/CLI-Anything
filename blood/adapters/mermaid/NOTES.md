@@ -55,34 +55,50 @@ output or saved file of the port carries the user and password.
   `http://127.1:...`; Blood refuses both with exit 1 (`urllib.error.URLError: <urlopen error unknown url type:
   url>` and `urllib.error.URLError: invalid URL`). A malformed scheme (`1http://` or `h ttp://`) exits 1 in both:
   Python reports `urllib.error.URLError: <urlopen error unknown url type: ...>` and Blood `ValueError: unknown
-  url type: '<redacted URL>'`. A space, tab or newline in the path fails in Python with
-  `http.client.InvalidURL` before connecting; Blood percent-encodes the path and dials, reporting the renderer's
-  HTTP response, also with exit 1.
+  url type: '<redacted URL>'`. A space, tab, newline or `\x01` in the path fails in Python with
+  `http.client.InvalidURL` before connecting; Blood percent-encodes the path (`%20`, `%09`, `%0A`, `%01`) and
+  dials, so it leaves 0 when the server answers 2xx and 1 on an HTTP error.
 - A non-2xx response that is not a followed redirect raises `urllib.error.HTTPError` and no output file is
   written. Like Python's urllib, 301, 302, 303, 307 and 308 with a `Location` header are followed (through net's
   single-hop mode): at most 10 distinct redirect locations and 4 repeats of one, failing with Python's HTTPError
   message for loops (`The HTTP server returned a redirect error that would lead to an infinite loop.`), and a
   disallowed scheme such as `file:` fails with Python's `<status> - Redirection to url ... is not allowed`. A
   redirect `Location` with userinfo is refused before dialing with the same Errno -2 error as an initial URL with
-  userinfo; no output carries it. Redirects without `Location` and statuses 300, 304 and 399 are not followed and
+  userinfo; no output carries it. A `Location` with spaces is followed by Blood, which percent-encodes them (a
+  trailing space is trimmed by Blood where Python requests `%20`, and a tab becomes `%09` in Blood vs `%20` in
+  Python); with spaces in the authority (`http://127.0.0.1:PORT /path`) Python follows while Blood fails with
+  `urllib.error.URLError: invalid redirect`. A redirect to `ftp:` is followed by Python (it tries the FTP
+  connection) while Blood fails with `urllib.error.URLError: invalid redirect`; a redirect whose port is not
+  numeric fails in Python with `http.client.InvalidURL: nonnumeric port: '...'` and in Blood with the same
+  `invalid redirect` error. Redirects without `Location` and statuses 300, 304 and 399 are not followed and
   use Python's standard HTTPStatus phrases (`Multiple Choices`, `Not Modified`, empty for 399) (parity cases `3xx
   responses are HTTP errors`, commit c24327b, and `redirects`). net asks for and decodes gzip, where Python's
   urllib neither asks nor decodes: a response marked `Content-Encoding: gzip` is decoded and saved decompressed by
   Blood while Python saves the compressed bytes, and a response that claims gzip but is not is a `URLError` in
-  Blood while Python saves its bytes (parity case `gzip content encoding`).
+  Blood while Python saves its bytes (parity case `gzip content encoding`). A response header line of 200 KB makes
+  Python fail with `http.client.LineTooLong: got more than 65536 bytes when reading header line` and write no
+  output; Blood accepts it and completes the render (exit 0).
 - net does not expose the server's reason phrase, so a custom 4xx/5xx reason is printed as the standard phrase
   (for example `Not Found` for a server that said `Nope Nada`). HTTP replies that are incomplete or malformed in
   the ways Python names `IncompleteRead`, `BadStatusLine` or `RemoteDisconnected` surface as
   `urllib.error.URLError`; the exit code is still 1.
 - A port above 65535 fails with `urllib.error.URLError: invalid URL: bad port`. A non-ASCII path (`ü`) in the
-  base URL is percent-encoded by net and requested.
+  base URL is percent-encoded by net and requested. Port 0 fails in Python with `urllib.error.URLError: <urlopen
+  error [Errno 111] Connection refused>` and in Blood with `urllib.error.URLError: invalid URL`; `http://:PORT`
+  fails in Python with `urllib.error.URLError: <urlopen error [Errno -2] Name or service not known>` and in Blood
+  with `urllib.error.URLError: invalid URL: no host`. TLS to a plain server fails in Python with `urllib.error.URLError:
+  <urlopen error [SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1010)>` and in Blood with
+  `urllib.error.URLError: <urlopen error tls protocol: Error.Protocol { rule: Rule.BadRecord, at: Phase.ServerHello }>`.
 - Ctrl-C during `export render` cancels the request: stderr gets Click's `Aborted!` line, exit code 1 and no output
   file. A SIGINT ignored when the program starts stays ignored and the render completes (parity case `ctrl-c aborts
   a render`, commit ceef9ad). When the parent starts Blood with SIGINT blocked (signal mask, not ignored), Blood's
   watcher still receives it and aborts the render with `Aborted!` and exit 1, while the Python CLI completes the
   render; that blocked case is not in parity. The watcher is opened in `fetch.blood` on the calling thread before
   the worker task, so the worker inherits the signal state; task cancellation wakes the HTTP client. No child
-  program is launched, so there are no PATH or child-environment cases.
+  program is launched, so there are no PATH or child-environment cases. Outside the HTTP request — while printing
+  output or while waiting to open the output file, such as a FIFO with no reader — a SIGINT kills Blood by the
+  signal itself (no stderr, subprocess return code -2), while Python prints a blank line and `Aborted!` and exits 1.
+  This is left for the common Ctrl-C fix across ports.
 - `export render` writes like Python's `open(output, "wb")`: through links, with the umask. An existing output is
   refused without `--overwrite`; with `--overwrite` it is replaced, including when it is the open project file by
   another path or a symlink (parity case `render`). Output is opened once with truncation, as Python does: a longer
@@ -100,6 +116,9 @@ output or saved file of the port carries the user and password.
   case `save refuses a symlink loop`).
 - Auto-save runs only after a successful command other than `project new`, and only when `--project` opened a
   project (parity case `autosave leaves another project alone`, commit 5f7ac94).
+
+The HTTP, Ctrl-C and symlink-loop details added above were probed against a local stand-in server on commit
+`819f3bc`.
 
 ## Defects kept for compatibility
 
@@ -122,5 +141,5 @@ output or saved file of the port carries the user and password.
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
-with zlib and requiring the same decompressed state (30 cases, 376 commands with the full parity suite green on
+with zlib and requiring the same decompressed state (34 cases, 394 commands with the full parity suite green on
 the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.
