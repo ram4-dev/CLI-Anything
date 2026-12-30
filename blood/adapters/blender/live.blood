@@ -21,6 +21,12 @@ fn live_dir(s: Session, recipe: str, root: Option<str>) -> str needs { std.sys.F
     source.set("recipe", kit.text(recipe))
     "$base/blender/live/${kit.slug(name)}-${kit.fingerprint(source)[7..15]}-${kit.slug(recipe)}"
 }
+/// The folder live sessions must stay inside, matching `kit.bundle_anchor`.
+fn live_anchor(s: Session, root: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if root is .Some(r) { return kit.resolve(r) }
+    if s.file() is .Some(f) { return kit.resolve("${kit.parent(kit.resolve(f))}/.cli-anything") }
+    kit.resolve("${std.sys.Env.var("HOME") ?? ""}/.cli-anything")
+}
 
 /// Adds the paths a caller needs, which aren't stored.
 fn with_refs(dir: str, move v: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } {
@@ -62,6 +68,8 @@ struct Live { recipe: str, root: Option<str>, force: bool, refresh: kit.Value, m
 
 fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { kit.Fail } {
     let dir = live_dir(s, live.recipe, live.root)?
+    let anchor = live_anchor(s, live.root.clone())
+    kit.stay_inside(anchor, dir) catch { e => fail kit.os_fail(e) }
     kit.make_dirs(dir) catch { e => fail kit.os_fail(e) }
     let held = kit.lock_folder(dir)?
     defer std.sys.Fs.close_quiet(move held)
@@ -76,7 +84,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
     let _ = kit.load_trajectory(dir)?
     let info = kit.SessionInfo { software: "blender", recipe: live.recipe.clone(), project_path: kit.opt_text(s.path), project_name: name.clone(), session_name: kit.text(kit.basename(dir)) }
     let step = kit.Step { reason: kit.text(live.reason), command: kit.text(live.command), started_at: now.clone(), finished_at: now.clone() }
-    let path = kit.append_trajectory(dir, info, m, move step)?
+    let path = kit.append_trajectory(dir, info, m, move step, anchor.clone())?
     let latest = path.at("latest_step")
     let history: Vec<kit.Value> = [latest.clone()]
     for item in kit.each(kit.get(old, "history", kit.list([]))?)? {
@@ -113,7 +121,7 @@ fn publish(s: Session, m: kit.Value, live: Live) -> kit.Value needs { std.sys.Fs
         ("start_command", kit.text("cli-anything-blender$project_flag preview live start --recipe ${live.recipe} --mode ${live.mode} --source-poll-ms $poll$root_flag")),
         ("monitor_command", kit.text("cli-anything-blender preview live monitor --session-dir $dir")),
     ])
-    kit.write_session(dir, v)?
+    kit.write_session(dir, v, anchor)?
     with_refs(dir, move v)
 }
 fn file_fingerprint(path: kit.Value) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
@@ -164,7 +172,9 @@ fn live_status(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { 
 }
 
 fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
-    let place = live_dir(s, recipe, root)?
+    let place = live_dir(s, recipe, root.clone())?
+    let anchor = live_anchor(s, root)
+    kit.stay_inside(anchor, place) catch { e => fail kit.os_fail(e) }
     if !kit.is_dir(place) { fail kit.not_found("No Blender live preview session found") }
     let held = kit.lock_folder(place)?
     defer std.sys.Fs.close_quiet(move held)
@@ -194,7 +204,7 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
     let dir = v.at("_session_dir").as_text()
     let kept = kit.dict([])
     if v is .Dict(d) { for i in 0..d.len() { if !d.keys[i].starts_with("_") { kept.set(d.keys[i], d.values[i].clone()) } } }
-    kit.write_session(dir, kept)?
+    kit.write_session(dir, kept, anchor)?
     if left_unverified {
         let pid = kit.show(v.at("poller").at("pid"))
         v.set("warning", kit.text("A live poller (pid $pid) is still running and was not signalled: it has no process_start marker and its command line doesn't name this session."))

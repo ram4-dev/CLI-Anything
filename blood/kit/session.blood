@@ -30,10 +30,12 @@ pub fn load_session(dir: str) -> Value needs { std.sys.Fs, std.sys.Clock } fails
     dict([])
 }
 
-/// Replaces session.json whole: the poller, the viewer and the commands read it at any time. An existing file keeps its
-/// mode; a new one gets 0666 under the umask (the usual 0664), like Python's `open(..., "w")`.
-pub fn write_session(dir: str, v: Value) needs { std.sys.Fs } fails { Fail } {
-    write_new("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
+/// Replaces session.json whole: the poller, the viewer and the commands read it at any time. A final link is replaced,
+/// never written through; an existing file keeps its mode, and a new one gets 0666 under the umask (the usual 0664).
+/// With an anchor, the session folder must stay inside it through any links.
+pub fn write_session(dir: str, v: Value, anchor: str = "") needs { std.sys.Fs } fails { Fail } {
+    stay_inside(anchor, dir) catch { e => fail os_fail(e) }
+    write_owned("$dir/session.json", "${dumps(v, .{ indent: 2, ascii: false })}\n", 0o666) catch { e => fail os_fail(e) }
 }
 
 /// Merges dicts recursively into `into`.
@@ -47,18 +49,18 @@ pub fn merge_session(mut into: Value, more: Value) {
 }
 
 /// Merges `updates` into session.json and writes it, while the caller already holds `dir`.
-pub fn merge_updates(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+pub fn merge_updates(dir: str, updates: Value, anchor: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     let v = load_session(dir)?
     if !v.truthy() { fail not_found("Live preview session not found: $dir") }
     merge_session(mut v, updates)
     v.set("updated_at", text(now_utc()))
-    write_session(dir, v)?
+    write_session(dir, v, anchor)?
 }
 
 /// Reads, merges `updates` into session.json and replaces it whole, under the folder lock.
-pub fn update_session(dir: str, updates: Value) needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+pub fn update_session(dir: str, updates: Value, anchor: str = "") needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
     if !is_dir(dir) { fail not_found("Live preview session not found: $dir") }
     let held = lock_folder(dir)?
     defer std.sys.Fs.close_quiet(move held)
-    merge_updates(dir, updates)?
+    merge_updates(dir, updates, anchor)?
 }

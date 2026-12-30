@@ -14,6 +14,8 @@
 | a crop or zoom coordinate past ±10^15 pixels | `int()` of the float, unbounded | stops at ±10^15 pixels, so sums can't overflow |
 | plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
 
+Trajectories and bundle files the harness owns are replaced whole: a link in place of one is replaced and the file it points at is left untouched. Links in `--root-dir`, the project folder or `.cli-anything` itself are followed; a folder link below them that leads outside is refused with `PermissionError`.
+
 ### Error names
 
 - JSON flag: `json_mode`.

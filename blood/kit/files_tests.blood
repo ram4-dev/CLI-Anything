@@ -74,6 +74,67 @@ test "write_new writes through a link, leaving the link, and follows a broken on
     }
 }
 
+test "a file the tool owns replaces a final link and leaves its target alone" {
+    provide { std.sys.Host } {
+        let dir = folder("owned")?
+        defer { std.sys.Fs.remove_tree(dir)? }
+        let outside = "$dir/outside.json"
+        write_text(outside, "OLD")?
+        chmod(outside, 0o444)?
+        std.sys.Fs.symlink(outside, "$dir/link.json")?
+        write_owned("$dir/link.json", "NEW", 0o666)?
+        let outside_kept = read_text(outside)? == "OLD" && mode_of(outside) == 0o444
+        let replaced = !is_link("$dir/link.json") && read_text("$dir/link.json")? == "NEW"
+        let made = "$dir/made.json"
+        std.sys.Fs.symlink(made, "$dir/broken.json")?
+        write_owned("$dir/broken.json", "CREATED", 0o666)?
+        let broken_ok = !is_link("$dir/broken.json") && !exists(made) && read_text("$dir/broken.json")? == "CREATED"
+        make_dirs("$dir/otra")?
+        let other = "$dir/otra/real.json"
+        write_text(other, "OTHER")?
+        std.sys.Fs.symlink(other, "$dir/another.json")?
+        write_owned("$dir/another.json", "MINE", 0o666)?
+        let other_ok = read_text(other)? == "OTHER" && !is_link("$dir/another.json") && read_text("$dir/another.json")? == "MINE"
+        let ro = "$dir/ro.json"
+        write_text(ro, "R")?
+        chmod(ro, 0o444)?
+        let denied = try { write_owned(ro, "X", 0o666)?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+        let ro_kept = denied && read_text(ro)? == "R"
+        let keep = "$dir/keep.json"
+        write_text(keep, "A")?
+        chmod(keep, 0o640)?
+        write_owned(keep, "B", 0o666)?
+        let keep_ok = read_text(keep)? == "B" && mode_of(keep) == 0o640
+        assert outside_kept && replaced
+        assert broken_ok && other_ok
+        assert ro_kept && keep_ok
+    }
+}
+
+test "links below an anchor that leave it are refused, while the anchor itself may be a link" {
+    provide { std.sys.Host } {
+        let base = folder("anchor")?
+        defer { std.sys.Fs.remove_tree(base)? }
+        let disk = "$base/disk"
+        make_dirs("$disk/.cli-anything/previews")?
+        make_dirs("$base/proj")?
+        std.sys.Fs.symlink("$disk/.cli-anything", "$base/proj/.cli-anything")?
+        let anchor = "$base/proj/.cli-anything"
+        let through_anchor = within(anchor, "$base/proj/.cli-anything/previews/openscreen/quick")
+        let outside = "$base/outside"
+        make_dirs(outside)?
+        std.sys.Fs.symlink(outside, "$disk/.cli-anything/previews/escape")?
+        let denied = try { stay_inside(anchor, "$base/proj/.cli-anything/previews/escape/bundle")?; false } catch { std.sys.IoError { kind, .. } => kind is .Denied }
+        std.sys.Fs.symlink("$base/proj", "$base/proj-link")?
+        let project_link = within("$base/proj-link/.cli-anything", "$base/proj-link/.cli-anything/previews/x")
+        make_dirs("$base/root-disk")?
+        std.sys.Fs.symlink("$base/root-disk", "$base/root-link")?
+        let root_link = within("$base/root-link", "$base/root-link/blender/quick") && !within("$base/root-link", "$outside/x")
+        assert through_anchor && denied
+        assert project_link && root_link
+    }
+}
+
 test "folders that can't be made are blamed" {
     provide { std.sys.Host } {
         let dir = folder("dirs")?

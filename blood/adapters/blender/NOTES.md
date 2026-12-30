@@ -20,6 +20,8 @@
 | a trajectory whose `steps` is a list of items that aren't objects (e.g. `[1,2]`) | `status`, `stop` and `push` fail with `AttributeError` (`'int' object has no attribute 'get'`); `start` appends the next step and succeeds | `status` and `stop` respond (summary omitted); `push` fails with `AttributeError` like Python and leaves the file; `start` appends the next step and succeeds |
 | `preview latest` with two bundles in the same second and different keys | `sorted(rglob)` orders the names lexicographically | equal ordering for different keys; `_10` sorts after `_9` for the same key, which Python's lexicographic order gets wrong |
 
+Session files and trajectories the harness owns are replaced whole: a link in place of one is replaced and the file it points at is left untouched. Links in `--root-dir`, the project folder or `.cli-anything` itself are followed; a folder link below them that leads outside is refused with `PermissionError`.
+
 ## Numbers read from files and options
 
 Number parsing (`kit.parse_int`/`kit.parse_float`) follows Python's `int()`/`float()` for values from a scene file or an option too, not only for Click options: Unicode decimal digits and Unicode White_Space count. So `render script` with location `["١", "1\u2028", " 2 "]` writes `(١, 1 ,  2 )` as Python does (a syntax error in the generated script, never code run: only digits, spaces, underscores and the float words `inf`, `nan` and `Infinity` pass; Python writes those words raw too and they give a `NameError` in Blender); other text that isn't a number is quoted by Blood (Python pastes it raw).
