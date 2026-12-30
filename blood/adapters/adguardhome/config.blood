@@ -128,17 +128,42 @@ fn is_dir_raw(raw: [u8]) -> bool needs { std.sys.Fs } {
 
 fn make_dirs_bytes(raw: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     if is_dir_raw(raw) { return }
-    let at: u64 = 1
-    while at <= raw.len() {
-        if at < raw.len() && raw[at] != 47 { at += 1; continue }
-        let step = bytes_from_slice(raw[0..at])
-        at += 1
-        if exists_raw(step.view_of()) {
-            if !is_dir_raw(step.view_of()) { fail std.sys.IoError { kind: .Exists, path: display_bytes(step.view_of()) } }
-            continue
+    let pending: Vec<std.bytes.Bytes> = []
+    let cur = bytes_from_slice(raw)
+    let searching = true
+    while searching {
+        let tried = bytes_from_slice(cur.view_of())
+        let made = true
+        let again = false
+        std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(tried.view_of())) catch {
+            std.sys.IoError { kind, .. } => {
+                made = false
+                if kind is .Exists {
+                    if !is_dir_raw(tried.view_of()) { fail std.sys.IoError { kind: .Exists, path: display_bytes(tried.view_of()) } }
+                } else if kind is .NotFound {
+                    pending.push(bytes_from_slice(cur.view_of()))
+                    let parent = parent_bytes(cur.view_of())
+                    if parent.view_of().len() == cur.view_of().len() {
+                        fail std.sys.IoError { kind: .NotFound, path: display_bytes(tried.view_of()) }
+                    }
+                    cur = parent
+                    again = true
+                } else {
+                    fail std.sys.IoError { kind, path: display_bytes(tried.view_of()) }
+                }
+            }
         }
+        if made { break }
+        if !again { break }
+    }
+    while !pending.is_empty() {
+        let step = pending.pop() ?? bytes_from_str(".")
         std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(step.view_of())) catch {
-            std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: display_bytes(step.view_of()) },
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists && is_dir_raw(step.view_of())) {
+                    fail std.sys.IoError { kind, path: display_bytes(step.view_of()) }
+                }
+            }
         }
     }
 }
@@ -382,19 +407,28 @@ fn json_body(s: Settings) -> str {
     kit.dumps(data, .{ indent: 2 })
 }
 
-/// Writes the config whole where it can, keeping its permissions and link (like Python, which writes through a link),
-/// refusing a read-only file and a folder. A new file is 0600 (it may hold a password). Errors name the path given.
-fn atomic_write(full: [u8], body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } {
+/// Writes the config whole and replaces the destination in its folder; returns false only when the folder refuses
+/// to create the temporary file. Keeps permissions, refuses a read-only file and a folder. A new file is 0600.
+fn atomic_write(full: [u8], shown: str, body: str, mode: u32, exists: bool) -> bool needs { std.sys.Fs } fails { kit.Fail } {
     let path = std.path.OsPath.from_bytes(full)
-    let new = std.sys.AtomicFile.create_os(path, mode) catch { std.sys.IoError { .. } => return false }
-    std.sys.AtomicFile.write_all(new, body) catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move new); return false } }
+    let new = std.sys.AtomicFile.create_os(path, mode) catch { e => {
+        if e.kind is .Denied || e.kind is .NotPermitted { return false }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
+    std.sys.AtomicFile.write_all(new, body) catch { e => {
+        std.sys.AtomicFile.abort(move new)
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
     if exists {
         let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
         let _ = try std.sys.set_file_mode(fd, mode)
         std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_bytes(full)) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_os(temporary); return false } }
+        std.sys.Fs.rename_os(temporary, std.path.OsPath.from_bytes(full)) catch { e => {
+            let _ = try std.sys.Fs.remove_os(temporary)
+            fail kit.os_fail(std.sys.io(e.kind, shown))
+        } }
     } else {
-        std.sys.AtomicFile.commit(move new) catch { std.sys.IoError { .. } => return false }
+        std.sys.AtomicFile.commit(move new) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
     }
     true
 }
@@ -460,22 +494,109 @@ fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) ne
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
 }
 
+/// The path with its existing prefix resolved by the system, keeping trailing components and `..` as written.
+fn loose_resolve_str(path: str) -> str needs { std.sys.Fs } {
+    let raw = bytes_from_str(path)
+    let full = std.bytes.Bytes.new()
+    if raw.view_of().len() > 0 && raw.view_of()[0] == 47 {
+        full.push_bytes(raw.view_of())
+    } else {
+        let cwd = std.sys.Fs.resolve(".") ?? "."
+        full.push_str(cwd)
+        if cwd != "/" { full.push_byte(47) }
+        full.push_bytes(raw.view_of())
+    }
+    let head = bytes_from_slice(full.view_of())
+    let tail = std.bytes.Bytes.new()
+    while true {
+        let head_s = match (try std.text.from_utf8_slice(head.view_of())) {
+            .Ok(s) => s,
+            .Err(_) => return display_bytes(full.view_of()),
+        }
+        match (try std.sys.Fs.resolve(head_s)) {
+            .Ok(real) => {
+                if tail.is_empty() { return real }
+                if real == "/" { return display_bytes(tail.view_of()) }
+                let out = real
+                out.push(display_bytes(tail.view_of()))
+                return out
+            },
+            .Err(_) => {},
+        }
+        let parent = parent_bytes(head.view_of())
+        if parent.view_of().len() == head.view_of().len() { return display_bytes(full.view_of()) }
+        let next_tail = std.bytes.Bytes.new()
+        next_tail.push_byte(47)
+        next_tail.push_bytes(basename_bytes(head.view_of()).view_of())
+        next_tail.push_bytes(tail.view_of())
+        tail = next_tail
+        head = parent
+    }
+    display_bytes(full.view_of())
+}
+
+/// Follows a link chain by the system, including a dangling final link; none on an invalid or cyclic chain.
+fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let cur = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let hops: u64 = 0
+    while hops < 40u64 {
+        let is_link = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(cur))) {
+            .Ok(st) => st.kind is .Symlink,
+            .Err(_) => false,
+        }
+        if !is_link { break }
+        let target = match (try std.sys.Fs.read_link(cur)) {
+            .Ok(t) => t,
+            .Err(_) => return .None,
+        }
+        if target.starts_with("/") {
+            cur = target
+        } else {
+            let raw_cur = bytes_from_str(cur)
+            let base = display_bytes(parent_bytes(raw_cur.view_of()).view_of())
+            if base.is_empty() { cur = target }
+            else if base == "/" { cur = "/$target" }
+            else { cur = "$base/$target" }
+        }
+        hops += 1
+    }
+    if hops >= 40u64 { return .None }
+    let resolved = loose_resolve_str(cur)
+    .Some(bytes_from_slice(resolved))
+}
+
 /// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
 fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
     if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
     let parent = parent_bytes(raw)
     if !parent.is_empty() {
-        make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, .. } => fail kit.os_fail(std.sys.io(kind, display_bytes(parent.view_of()))) }
+        make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
     }
     let is_link = match lstat_raw(raw) { .Some(st) => st.kind is .Symlink, .None => false }
-    let follow = follow_stat_raw(raw)
+    let dest = bytes_from_slice(raw)
+    if is_link {
+        if resolve_dest_bytes(raw) is .Some(resolved) { dest = resolved }
+    }
+    let dest_stat = lstat_raw(dest.view_of())
+    let dest_is_link = match dest_stat { .Some(st) => st.kind is .Symlink, .None => false }
+    let follow = follow_stat_raw(dest.view_of())
     if follow is .Some(st) && st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
-    if follow is .Some(st) && st.kind is .File && !is_link && st.nlink <= 1u64 {
+    if follow is .Some(st) && st.kind is .File && !dest_is_link {
         let probe = std.path.OsPath.from_bytes(raw)
         let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
         let mode: u32 = st.mode.to_u32() & 0o777
-        if atomic_write(raw, body, mode, true) {
+        let linked = match dest_stat { .Some(ds) => ds.nlink > 1u64, .None => true }
+        if !linked {
+            let written = atomic_write(dest.view_of(), shown, body, mode, true)?
+            if written {
+                if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+                return
+            }
+            write_in_place(raw, shown, body, true)?
             if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
             return
         }
@@ -484,7 +605,7 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         return
     }
     if follow is .Some(st) && st.kind is .File {
-        // A link or a hard link keeps its inode.
+        // An unresolved link keeps its inode.
         let probe = std.path.OsPath.from_bytes(raw)
         let fd = std.sys.Fs.open_os(probe, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
         std.sys.Fs.close_quiet(move fd)
@@ -492,21 +613,23 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return
     }
-    if follow is .Some(_) || is_link {
-        // A FIFO, a device or a link to one; a dangling link is created through the link.
-        if is_link && follow is .None {
-            let probe = std.path.OsPath.from_bytes(raw)
-            let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-            let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
-            defer { std.sys.Fs.close_quiet(move fd) }
-            std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
-            if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
-            return
-        }
+    if follow is .Some(_) {
+        // A FIFO, a device or a link to one.
         write_special_interruptible(raw, shown, body, ctrl)?
         return
     }
-    if atomic_write(raw, body, 0o600, false) {
+    if dest_is_link {
+        // A link that could not be resolved is created through the link, failing as the system does.
+        let probe = std.path.OsPath.from_bytes(raw)
+        let fd = std.sys.Fs.open_mode_os(probe, .Truncate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+        return
+    }
+    let written = atomic_write(dest.view_of(), shown, body, 0o600, false)?
+    if written {
         if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
         return
     }
@@ -515,4 +638,5 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
     let _ = std.sys.set_file_mode(fd, 0o600) catch { _ => {} }
     defer { std.sys.Fs.close_quiet(move fd) }
     std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
 }

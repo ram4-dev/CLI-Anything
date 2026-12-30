@@ -794,6 +794,165 @@ CASES.append(("config save keeps hard links and refuses a self link", [
     *both("--host", "h", "--config", "self.json", "config", "save"),
 ]))
 
+ATOMIC_SAVE_SRC = r"""import ctypes, json, os, resource, signal, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+EXPECTED = {"host": "new", "port": 3000, "username": "", "password": "", "https": False}
+
+def save(args, pre=None, timeout=10):
+    env = dict(os.environ)
+    p = subprocess.run([RUN, *args], cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+def valid_config(path):
+    try:
+        return json.loads(Path(path).read_text()) == EXPECTED
+    except Exception:
+        return False
+
+def reset_dir(name):
+    d = WORK / name
+    if d.exists():
+        for x in d.iterdir():
+            if x.is_symlink() or x.is_file(): x.unlink()
+        d.rmdir()
+    d.mkdir()
+    return d
+
+res = {}
+# Direct link
+d = reset_dir("direct")
+(d / "real.json").write_text('{"old": "direct"}')
+os.symlink("real.json", d / "link.json")
+before = os.stat(d / "real.json").st_ino
+save(["--config", str(d / "link.json"), "--host", "new", "config", "save"])
+after = os.stat(d / "real.json").st_ino
+res["direct"] = {"link_stays": (d / "link.json").is_symlink() and os.readlink(d / "link.json") == "real.json",
+                 "content_ok": valid_config(d / "real.json"), "inode_changed": before != after}
+
+# Chain
+d = reset_dir("chain")
+(d / "real.json").write_text('{"old": "chain"}')
+os.symlink("real.json", d / "link2.json")
+os.symlink("link2.json", d / "link1.json")
+before = os.stat(d / "real.json").st_ino
+save(["--config", str(d / "link1.json"), "--host", "new", "config", "save"])
+after = os.stat(d / "real.json").st_ino
+res["chain"] = {"links_stay": (d / "link1.json").is_symlink() and os.readlink(d / "link1.json") == "link2.json"
+                and (d / "link2.json").is_symlink() and os.readlink(d / "link2.json") == "real.json",
+                "content_ok": valid_config(d / "real.json"), "inode_changed": before != after}
+
+# Folder refuses new files
+d = reset_dir("readonly_dir")
+(d / "real.json").write_text('{"old": "ro"}')
+os.chmod(d, 0o555)
+try:
+    rc, out, err = save(["--config", str(d / "real.json"), "--host", "new", "config", "save"])
+    res["readonly_dir"] = {"content_ok": valid_config(d / "real.json")}
+finally:
+    os.chmod(d, 0o755)
+
+# Disk full
+d = reset_dir("disk_full")
+(d / "real.json").write_text('{"old": "full"}')
+os.symlink("real.json", d / "link.json")
+def limit():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+rc, out, err = save(["--config", str(d / "link.json"), "--host", "new", "config", "save"], pre=limit)
+res["disk_full"] = {"original_kept": (d / "real.json").read_text() == '{"old": "full"}',
+                    "rc_nonzero": rc != 0, "content_ok": valid_config(d / "real.json")}
+
+# SIGKILL in the middle of writing
+d = reset_dir("sigkill")
+(d / "real.json").write_text('{"old": "kill"}')
+os.symlink("real.json", d / "link.json")
+
+class SyscallInfo(ctypes.Structure):
+    _fields_ = [("op", ctypes.c_uint8), ("pad", ctypes.c_uint8 * 3), ("arch", ctypes.c_uint32),
+                ("ip", ctypes.c_uint64), ("sp", ctypes.c_uint64), ("nr", ctypes.c_uint64),
+                ("args", ctypes.c_uint64 * 6), ("ret", ctypes.c_int64)]
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+TRACEME, CONT, SYSCALL, SETOPTIONS, GETINFO = 0, 7, 24, 0x4200, 0x420e
+def save_killed(args):
+    def pre():
+        if libc.ptrace(TRACEME, 0, None, None) != 0:
+            os._exit(126)
+    p = subprocess.Popen([RUN, *args], cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, preexec_fn=pre, start_new_session=True)
+    os.waitpid(p.pid, 0)
+    libc.ptrace(SETOPTIONS, p.pid, None, ctypes.c_void_p(1))
+    killed = False
+    import time
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if libc.ptrace(SYSCALL, p.pid, None, None) != 0:
+            break
+        wpid, st = os.waitpid(p.pid, 0)
+        if os.WIFEXITED(st) or os.WIFSIGNALED(st):
+            break
+        if os.WIFSTOPPED(st):
+            info = SyscallInfo()
+            n = libc.ptrace(GETINFO, p.pid, ctypes.c_void_p(ctypes.sizeof(info)), ctypes.byref(info))
+            if n >= 0 and info.op == 1 and info.nr in (1, 64):
+                fd = int(info.args[0])
+                try: link = os.readlink("/proc/%d/fd/%d" % (p.pid, fd))
+                except OSError: link = ""
+                if str(d) in link:
+                    os.kill(p.pid, signal.SIGKILL)
+                    libc.ptrace(CONT, p.pid, None, None)
+                    killed = True
+                    break
+    if not killed:
+        try: os.kill(p.pid, signal.SIGKILL)
+        except OSError: pass
+        libc.ptrace(CONT, p.pid, None, None)
+    try: os.waitpid(p.pid, 0)
+    except ChildProcessError: pass
+    try: p.stdout.read(); p.stderr.read()
+    except Exception: pass
+    p.stdout.close(); p.stderr.close()
+    return killed
+
+killed = save_killed(["--config", str(d / "link.json"), "--host", "new", "config", "save"])
+kept = (d / "real.json").read_text() == '{"old": "kill"}'
+for x in list(d.iterdir()):
+    if x.name not in ("real.json", "link.json") and x.is_file(): x.unlink()
+res["sigkill"] = {"original_kept": kept, "killed": killed}
+Path("atomic.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+"""
+if sys.platform.startswith("linux"):
+    CASES.append(("config save keeps the original when a save is interrupted or out of space", [
+        ("write", "atomic-save.py", ATOMIC_SAVE_SRC.replace("__RUN__", repr(str(RUN)))),
+        ("sh", shlex.quote(sys.executable) + " atomic-save.py"),
+    ]))
+
+def atomic_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    try:
+        pr = json.loads(pf["<WORK>/atomic.json"])
+        br = json.loads(bf["<WORK>/atomic.json"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    d, c, f, k, ro = br["direct"], br["chain"], br["disk_full"], br["sigkill"], br["readonly_dir"]
+    if not (d["link_stays"] and d["content_ok"] and d["inode_changed"]): return False
+    if not (c["links_stay"] and c["content_ok"] and c["inode_changed"]): return False
+    if not (f["original_kept"] and f["rc_nonzero"] and not f["content_ok"]): return False
+    if not (k["original_kept"] and k["killed"]): return False
+    if not ro["content_ok"]: return False
+    pd, pc, pfull, pk, pro = pr["direct"], pr["chain"], pr["disk_full"], pr["sigkill"], pr["readonly_dir"]
+    if not (pd["link_stays"] and pd["content_ok"] and not pd["inode_changed"]): return False
+    if not (pc["links_stay"] and pc["content_ok"] and not pc["inode_changed"]): return False
+    if not (not pfull["original_kept"] and pfull["rc_nonzero"]): return False
+    if not (not pk["original_kept"] and pk["killed"]): return False
+    if not pro["content_ok"]: return False
+    return True
+
 def nonutf8_host(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl) or [x[0] for x in pl] != [x[0] for x in bl]: return False
@@ -937,6 +1096,7 @@ ACCEPTED = {
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-adguardhome")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-adguardhome", CMDS)),
     "config save new file mode": ("Blood creates new config files 0600", config_mode),
+    "config save keeps the original when a save is interrupted or out of space": ("The port replaces the config atomically and keeps the original if the temporary write fails", atomic_save_check),
     "server down": ("Python reports requests' connection-error detail; Blood reports net's detail", server_down),
     "server closes without an answer": ("Python reports requests' RemoteDisconnected detail; Blood reports net's detail inside the same message", connection_failure("RemoteDisconnected", "connection closed before the response ended")),
     "server answers something that is not HTTP": ("Python reports requests' BadStatusLine detail; Blood reports net's detail inside the same message", connection_failure("BadStatusLine", "malformed response: bad reply at byte 0")),
