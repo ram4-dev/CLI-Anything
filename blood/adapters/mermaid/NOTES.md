@@ -22,6 +22,8 @@ decompressing both sides and comparing the JSON state (commit 694829d). A projec
 counts as no open project, as in Python, in every command and with or without `--json` (parity case `null
 project is not open`).
 
+URL redaction applies only to http/https (and protocol-relative) URLs: a base such as `mailto:me@x` or
+`foo@bar/x` is printed unchanged, as in Python (parity case `non-url bases are not redacted`).
 A renderer URL with userinfo is never dialed and its userinfo is not printed: Blood reports
 `<urlopen error [Errno -2] Name or service not known>` with or without a port. Without a port the Python client
 reports `http.client.InvalidURL: nonnumeric port: 's3cret@host'`, so the earlier claim that both give Errno -2

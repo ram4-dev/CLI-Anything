@@ -155,6 +155,20 @@ CASES = [
         + pr("roto.json", "project", "info") + pr("lista.json", "project", "info") + pr("vac.json", "project", "info")
         + pr("d.json", "project", "save", "dir") + pr("d.json", "project", "save", "dir/x/y.json")
         + [("write", "obj.json", "{\"code\": \"x\\n\\n\", \"mermaid\": \"m\", \"updateDiagram\": false}")] + pr("obj.json", "project", "info")),
+    ("diagram show with null code", [
+        ("write", "ncode.json", '{"code": null, "mermaid": "m", "updateDiagram": false}'),
+        ["--project", "ncode.json", "diagram", "show"],
+        ["--json", "--project", "ncode.json", "diagram", "show"],
+    ]),
+    ("non-url bases are not redacted", [
+        ["project", "new", "-o", "d.json"],
+        ("env", {"MERMAID_LIVE_URL": "mailto:me@x"}),
+        *pr("d.json", "export", "share"),
+        ("env", {"MERMAID_LIVE_URL": "foo@bar/x"}),
+        *pr("d.json", "export", "share"),
+        ("env", {"MERMAID_RENDERER_URL": "foo@bar/x"}),
+        *pr("d.json", "export", "render", "o.svg"),
+    ]),
     ("diagram", [["project", "new", "-o", "d.json"]] + pr("d.json", "diagram", "show") + pr("d.json", "diagram", "set", "--text", "graph TD\n  A --> B")
         + pr("d.json", "diagram", "show") + pr("d.json", "diagram", "set", "--text", "") + pr("d.json", "diagram", "show")
         + pr("d.json", "diagram", "set", "--text", "uno\ndos\ntres ñ 🗺") + pr("d.json", "diagram", "set")
@@ -496,6 +510,7 @@ def gzip_encoding_check(python, blood):
     return True
 
 ACCEPTED = {
+    "non-url bases are not redacted": ("the URLs carry a different zlib stream for the same state", pako_same_check),
     "interactive mode": ("Python opens its REPL; Blood refuses with kit.no_repl (exit 2)", interactive_check),
     "credentials in URLs": ("export share prints the URL without its userinfo", credentials_check),
     "credentials in every URL form": ("URLs have no userinfo and the same decompressed state", creds_variants_check),
