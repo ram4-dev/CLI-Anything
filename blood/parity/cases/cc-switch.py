@@ -1309,7 +1309,7 @@ def nonutf8_ok(python, blood):
         if pf.get(key) != bf.get(key): return False
     return True
 
-ACCEPTED["files: non-UTF-8 whole replacements"] = ("Blood replaces non-UTF-8 whole live files and keeps their raw bytes in a 0600 .bak copy; Python replaces without a copy", nonutf8_ok)
+ACCEPTED["files: non-UTF-8 whole replacements"] = ("Blood replaces non-UTF-8 whole live files and keeps their raw bytes in a 0600 .bak copy", nonutf8_ok)
 
 CASES.append(("files: read-only folder hand-edited merge", [
     ("write", "seed.py", SEED), ("write", "ab.py", AB_PY), sh_in(SEED_IN + " && " + AB_SETUP),
