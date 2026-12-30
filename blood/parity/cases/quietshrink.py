@@ -1147,6 +1147,66 @@ CASES.append(("compress touches the terminal in a pty", [
     ("sh", f'"{sys.executable}" pty_run.py'),
 ]))
 
+IGNORE_SLOW_FAKE = '#!' + sys.executable + '\n' + r"""import json, os, pathlib, sys, time
+args = sys.argv[1:]
+pos = []; i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--quality", "-q", "--gop", "-g", "--audio", "-a"):
+        i += 2; continue
+    if a in ("--replace", "--json", "--verbose"):
+        i += 1; continue
+    pos.append(a); i += 1
+inp = pos[0]; target = pos[1]
+pathlib.Path(os.environ["IGNORE_MARKER"]).write_text(str(os.getpid()))
+time.sleep(float(os.environ.get("IGNORE_SLEEP", "0.5")))
+data = pathlib.Path(inp).read_bytes()
+pathlib.Path(target).write_bytes(b"compressed:" + data)
+print(json.dumps({"ok": 1}))
+"""
+SLOW_IGNORE = folder("ignore-slow")
+(SLOW_IGNORE / "quietshrink").write_text(IGNORE_SLOW_FAKE)
+(SLOW_IGNORE / "quietshrink").chmod(0o755)
+IGNORE_SIG_SRC = r"""import os, pathlib, signal, subprocess, sys, time
+RUN = __RUN__
+sig = int(sys.argv[1]); marker = sys.argv[2]; result = sys.argv[3]; args = sys.argv[4:]
+def ignore():
+    signal.signal(sig, signal.SIG_IGN)
+proc = subprocess.Popen([RUN, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(os.environ), preexec_fn=ignore, start_new_session=True)
+deadline = time.time() + 5
+while not pathlib.Path(marker).exists() and time.time() < deadline:
+    time.sleep(0.02)
+time.sleep(0.2)
+os.kill(proc.pid, sig)
+timed = False
+try:
+    so, se = proc.communicate(timeout=5)
+    rc = proc.returncode
+except subprocess.TimeoutExpired:
+    timed = True
+    try: os.killpg(proc.pid, signal.SIGKILL)
+    except OSError: pass
+    so, se = proc.communicate()
+    rc = None
+outfile = pathlib.Path("out.mov")
+content = outfile.read_text() if outfile.exists() else None
+for name in (marker,):
+    p = pathlib.Path(name)
+    if p.exists(): p.unlink()
+pathlib.Path(result).write_text(f"rc={rc}\ntimed={timed}\nout={so!r}\nerr={se!r}\nfile={content!r}\n")
+""".replace("__RUN__", repr(str(RUN)))
+IGNORE_ENV = {"PATH": f"{SLOW_IGNORE}:{ALL}", "IGNORE_MARKER": "started", "IGNORE_SLEEP": "0.5"}
+CASES.append(("sighup ignored by nohup lets compress finish", [
+    ("write", "in.mov", "orig\n"), ("write", "ignore_sig.py", IGNORE_SIG_SRC),
+    ("env", IGNORE_ENV),
+    ("sh", f'"{sys.executable}" ignore_sig.py 1 started result.txt compress in.mov out.mov'),
+]))
+CASES.append(("sigint ignored in the background lets compress finish", [
+    ("write", "in.mov", "orig\n"), ("write", "ignore_sig.py", IGNORE_SIG_SRC),
+    ("env", IGNORE_ENV),
+    ("sh", f'"{sys.executable}" ignore_sig.py 2 started result.txt compress in.mov out.mov'),
+]))
+
 PATH = str(ALL)
 ENV = {}
 MASKS = []

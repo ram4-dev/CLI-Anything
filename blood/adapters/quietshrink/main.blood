@@ -27,15 +27,26 @@ fn posix_path(s: str) -> str {
     if body.is_empty() { "." } else { body }
 }
 
-fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try std.sys.Signals.close(move w)
+fn close_watch(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match w { .Some(x) => { let _ = try std.sys.Signals.close(move x) }, .None => {} }
 }
 
-fn caught_signal(w: std.sys.SignalWatcher) -> Option<i32> needs { std.sys.Signals } {
-    match std.sys.Signals.try_recv(w) catch { _ => .None } {
-        .Some(s) => .Some(std.sys.Signal.number(s)),
+fn caught_signal(w: Option<std.sys.SignalWatcher>) -> Option<i32> needs { std.sys.Signals } {
+    match w {
+        .Some(x) => match std.sys.Signals.try_recv(x) catch { _ => .None } {
+            .Some(s) => .Some(std.sys.Signal.number(s)),
+            .None => .None,
+        },
         .None => .None,
     }
+}
+
+/// True when this signal arrived ignored (nohup ignores SIGHUP, a background shell command ignores SIGINT); it must
+/// stay ignored. Checked once before the child starts; the probe restores any other disposition.
+fn signal_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
+    let old = std.sys.ProcSys.signal(sig, std.sys.SIG_IGN)
+    if old != std.sys.SIG_IGN { let _ = std.sys.ProcSys.signal(sig, old) }
+    old == std.sys.SIG_IGN
 }
 
 fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
@@ -147,7 +158,9 @@ fn exec_refusal(program: str, display: str) -> Option<kit.Fail> needs { std.sys.
 /// so a program that uses the terminal (ffmpeg's tcsetattr) is in the foreground too.
 fn run_program(program: str, display: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } fails { kit.Fail, Aborted } {
     if exec_refusal(program.clone(), display.clone()) is .Some(f) { fail f }
-    let watch = std.sys.Signals.open([.Int]) catch { e => fail spawn_fail(e, display) }
+    // Only SIGINT is watched (Click's Aborted!); TERM and HUP stay with the inherited disposition. A signal that
+    // arrived ignored, from nohup or a background shell command, is left ignored instead of watched.
+    let watch: Option<std.sys.SignalWatcher> = if signal_ignored(2) { .None } else { .Some(std.sys.Signals.open([.Int]) catch { e => fail spawn_fail(e, display) }) }
     let (err_path, err_fd) = private_temp_file() catch { e => { close_watch(move watch); fail spawn_fail(e, display) } }
     let argv: Vec<std.bytes.Bytes> = [encode(program.clone())]
     for a in args { argv.push(encode(a)) }
