@@ -2,7 +2,7 @@
 namespace comfyui
 
 fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails { kit.Fail } {
-    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
         fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
@@ -125,7 +125,7 @@ fn secure_write(root_real: str, parent_real: str, leaf: str, data: Vec<u8>, outp
     let dir = open_under(move root, relative_parts(parent_real, root_real), 0u64, output_path.clone())?
     let b = dir.borrow_dir()
     let flags = std.sys.open_flags(.ReadWriteCreateNoFollow)
-    let fd = b.open_at_bytes(leaf, flags, 0o644) catch { e => {
+    let fd = b.open_at_bytes(leaf, flags, 0o666) catch { e => {
         std.os.DirFd.close_quiet(move dir)
         if e.code == std.os.ELOOP { fail refusal_link(filename.clone()) }
         fail kit.os_fail(std.sys.io_of(e.code, output_path.clone()))

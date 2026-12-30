@@ -127,6 +127,20 @@ out, err = proc.communicate(timeout=10)
 Path("fifo.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nsha={hashlib.sha256(data).hexdigest()} len={len(data)}\n")
 """.replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
 
+UMASK = r"""import os, pathlib, subprocess, sys
+run, base = sys.argv[1], sys.argv[2]
+lines = []
+for um in (0o002, 0o022, 0o077, 0o000):
+    d = pathlib.Path(f"m{um:o}")
+    d.mkdir()
+    def pre(um=um): os.umask(um)
+    a = subprocess.run([run, "--url", base, "images", "download", "--filename", "ok.png", "--output", str(d / "a" / "b" / "x.png")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre)
+    b = subprocess.run([run, "--url", base, "images", "download-all", "--prompt-id", "done", "--output-dir", str(d / "c")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre)
+    modes = [f"{oct(os.stat(d / rel).st_mode & 0o777)}" for rel in ["a", "a/b", "a/b/x.png", "c", "c/ok.png"]]
+    lines.append(f"{um:o} {a.returncode} {b.returncode} {' '.join(modes)}")
+pathlib.Path("modes.txt").write_text("\n".join(lines) + "\n")
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
 NOHOME = r"""import os, subprocess, sys
 from pathlib import Path
 BASE = __BASE__
@@ -423,6 +437,10 @@ CASES = [
           ([["--url", BASE, "images", "list", "--prompt-id", pid], ["--url", BASE, "--json", "images", "list", "--prompt-id", pid]])],
         *both("images", "download-all", "--prompt-id", "badimages", "--output-dir", "x"),
         *both("images", "download-all", "--prompt-id", "nulllist", "--output-dir", "x"),
+    ]),
+    ("file modes follow umask", [
+        ("write", "umask.py", UMASK),
+        ("sh", f'"{sys.executable}" umask.py "{RUN}" "{BASE}"'),
     ]),
     ("no HOME", [
         ("write", "wf.json", WF), ("write", "nohome.py", NOHOME),
