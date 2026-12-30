@@ -296,6 +296,8 @@ CASES.append(("session other keys keep lone surrogates when saving", [
     session_step('{"active_notebook": "viejo", "x": "b\\udce9b", "\\udcff": "c\\ud800d", "ok": "ñ 🗺️"}'),
     ["--notebook", "nuevo", "auth", "status"],
     ["--json", "auth", "status"],
+    session_step('{"active_notebook": "viejo", "x": "b\\udce9b", "bloques": "\\ue000\\ue800\\uf000"}'),
+    ["--notebook", "nuevo", "auth", "status"],
 ]))
 CASES.append(("dashes, interspersed options and command-like values", [
     jfake(),

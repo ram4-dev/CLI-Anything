@@ -10,18 +10,21 @@
 
 Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
 and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
-says the command is not found; a lone surrogate in the program's `--json` output is printed as `\ufffd`; a `--json`
+says the command is not found; `kit.which` does not find `notebooklm` in a `PATH` folder whose name is not UTF-8, where Python finds and runs it; a lone surrogate in the program's `--json` output is printed as `\ufffd`; a `--json`
 answer with an integer of 5000 digits or 3000 nested levels is printed, where Python's json gives `ValueError` or
-`RecursionError`; a JSON document nested about 100,000 levels deep (`session.json` or the program's `--json` output)
+`RecursionError`; an integer of 5001 digits in `session.json` is read by Blood and, with a root `--notebook`, the file is rewritten preserving it, where Python's json raises `ValueError` and does not touch the file; a JSON document nested about 100,000 levels deep (`session.json` or the program's `--json` output)
 crashes the process with SIGSEGV in `kit.loads`, where Python raises `RecursionError`; saving a session with about
 1000 or more nested levels in a key other than `active_notebook` writes the file in Blood, where Python's
-`json.dumps(indent=2)` raises `RecursionError`.
+`json.dumps(indent=2)` raises `RecursionError`; saving a session through `kit.save_project` replaces the file, so a hard link to `session.json` is broken and the other name keeps the old content, where Python writes in place.
 Raw non-UTF-8 bytes given as arguments, as a subcommand `--notebook` value and as a root `--notebook` value do reach
 the wrapped program unchanged, including after `--` and with options interspersed; the byte positions come from the
 same walk as the parser and are checked against what `kit` read before sending. A root `--notebook` value is saved in
 `session.json` with Python's `\udcXX` escapes and read back the same way; lone surrogates in other keys are preserved
-when the session is saved. Other lone surrogates in `active_notebook` fail with Python's `UnicodeEncodeError` before
-anything is sent.
+when the session is saved unless the file also contains characters in each of the placeholder blocks `U+E000`,
+`U+E800`, `U+F000` and `U+F800`..`U+FFFF` (then they are saved as `\ufffd`). Other lone surrogates in
+`active_notebook` fail with Python's `UnicodeEncodeError` before anything is sent; when two or more surrogates are next
+to each other, the port names only the first (`character '\ud800' in position 0`) where Python gives the range
+(`characters in position 0-1`).
 
 ### Error names
 
@@ -48,6 +51,7 @@ anything is sent.
   `std.os.args_bytes()`, at positions the same walk as the parser finds, and checked against `kit`'s value before
   sending (parity cases `raw arguments reach the program`, `raw bytes with dashes and interspersed options` and
   `dashes, interspersed options and command-like values`).
+- Creating the session folder from two processes at once can fail; that race is in shared `kit` and depends on the fix tracked in #4 (not touched here).
 - Any argument containing a NUL byte fails before the program is launched with Python's `ValueError` (`embedded null
   byte`) (parity case `session active notebook with a NUL byte`).
 - The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed

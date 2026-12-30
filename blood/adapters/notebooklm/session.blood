@@ -220,7 +220,7 @@ fn text_has_block(s: str, base: u32) -> bool {
 fn protect_surrogates(s: str) -> (str, u32) {
     if !has_lone_surrogate(s) { return (s.clone(), 0) }
     let base: u32 = 0
-    for candidate in [0xe000u32, 0xe800u32, 0xf000u32] {
+    for candidate in [0xe000u32, 0xe800u32, 0xf000u32, 0xf800u32] {
         if base == 0 && !text_has_block(s, candidate) { base = candidate }
     }
     if base == 0 { return (s.clone(), 0) }
