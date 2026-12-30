@@ -6,19 +6,22 @@
 |---|---|---|
 | no arguments or `repl` | prints the placeholder banner (two lines, exit 0) | refuses like every port (`kit.no_repl`, exit 2); there is no `repl` command (the generated spec drops it); accepted in parity |
 | `--describe` | exit 2, `No such option: --describe` | answers Blood's own description, like every adapter; accepted in parity |
+| `HOME` unset, relative or not UTF-8 | uses the system user's home, the relative path, or surrogates decoded from the bytes | refuses with `RuntimeError` before opening the session; accepted in parity |
 
 Shared kit differences seen through this adapter, not touched here: `kit.which` searches only the folders `PATH` names
 and has no `CS_PATH` fallback when `PATH` is unset; a file executable only by others is accepted by `kit.which` and then fails as `PermissionError`, where Python
-says the command is not found; a lone surrogate in session JSON that is a raw-byte low surrogate (`\udc80`-`\udcff`,
-where Python keeps it and passes its byte on) becomes U+FFFD, so non-UTF-8 bytes in the value saved by root
-`--notebook` are not preserved in `session.json`; other lone surrogates in `active_notebook` fail with Python's
-`UnicodeEncodeError` before anything is sent; a lone surrogate in the program's `--json` output is printed as
-`\ufffd`; a `--json` answer with an integer of 5000 digits or 3000 nested levels is printed, where Python's json gives
-`ValueError` or `RecursionError`.
-Raw non-UTF-8 bytes given as arguments and as a subcommand `--notebook` value do reach the wrapped program unchanged,
-including after `--` and with options interspersed; the byte positions come from the same walk as the parser and are
-checked against what `kit` read before sending. A root `--notebook` value that is not UTF-8 is saved in `session.json`
-and reaches the program as U+FFFD.
+says the command is not found; a lone surrogate in the program's `--json` output is printed as `\ufffd`; a `--json`
+answer with an integer of 5000 digits or 3000 nested levels is printed, where Python's json gives `ValueError` or
+`RecursionError`; a JSON document nested about 100,000 levels deep (`session.json` or the program's `--json` output)
+crashes the process with SIGSEGV in `kit.loads`, where Python raises `RecursionError`; saving a session with about
+1000 or more nested levels in a key other than `active_notebook` writes the file in Blood, where Python's
+`json.dumps(indent=2)` raises `RecursionError`.
+Raw non-UTF-8 bytes given as arguments, as a subcommand `--notebook` value and as a root `--notebook` value do reach
+the wrapped program unchanged, including after `--` and with options interspersed; the byte positions come from the
+same walk as the parser and are checked against what `kit` read before sending. A root `--notebook` value is saved in
+`session.json` with Python's `\udcXX` escapes and read back the same way; lone surrogates in other keys are preserved
+when the session is saved. Other lone surrogates in `active_notebook` fail with Python's `UnicodeEncodeError` before
+anything is sent.
 
 ### Error names
 
@@ -33,6 +36,12 @@ and reaches the program as U+FFFD.
 
 ## Environment, temp file and Ctrl-C
 
+- The session path is `Path.home() / ".cli-anything-notebooklm" / "session.json"`: `HOME` is read as bytes and an
+  empty `HOME` becomes `/`, as in Python. Without `HOME`, `std.sys.home_dir()` gives no directory here, so Blood fails
+  with a clear `RuntimeError`; a relative or non-UTF-8 `HOME` fails the same way. It never reads or writes
+  `./.cli-anything-notebooklm/session.json`; parity cases `HOME empty is root, not the current folder`, `HOME unset
+  does not read or write the current folder`, `HOME relative does not read or write the current folder` and `HOME not
+  UTF-8 does not read or write the current folder` plant a session in the current folder and check it is untouched.
 - The child is launched through `RawCommand` with `env = .Some(std.sys.Env.snapshot())`, inside the adapter.
   Non-UTF-8 environment values and names reach the program byte for byte (parity case `stdin and environment`). When
   every argument is valid UTF-8 the values `kit` read are used; only with non-UTF-8 arguments are they restored from
@@ -40,7 +49,7 @@ and reaches the program as U+FFFD.
   sending (parity cases `raw arguments reach the program`, `raw bytes with dashes and interspersed options` and
   `dashes, interspersed options and command-like values`).
 - An `active_notebook` containing a NUL byte fails with `OSError` (`Invalid argument`), where Python raises
-  `ValueError` (`embedded null byte`).
+  `ValueError` (`embedded null byte`) (parity case `session active notebook with a NUL byte`, accepted).
 - The wrapper looks for `notebooklm` only in the folders `PATH` names (`kit.which`). A file that can't be executed
   (empty, bad format), a missing interpreter and a permissions refusal are reported with Python's class and words
   (parity case `program missing or not runnable`). It never runs a program installed on the machine or uses the
@@ -85,10 +94,11 @@ and reaches the program as U+FFFD.
 
 ## Tried on the real thing
 
-`notebooklm-py` 0.8.7 was installed in a temporary venv with its own `HOME` and nothing fetched or logged in:
+At commit `6b910b2`, `notebooklm-py` 0.8.7 was installed in a temporary venv with its own `HOME` and nothing fetched or logged in:
 `auth check`, `--json auth check`, `--json auth status`, `source list` and `chat history` gave byte-identical
 stdout, stderr, exit code (1, unauthenticated) and files with the Python wrapper, including the sanitized storage
 path in the error and JSON error envelope. Nothing that needs a Google session or network (login, notebooks,
 sources, chat, artifacts, sharing) was tried on the real CLI; those are covered against `parity/fake_notebooklm.py`
-(all commands, environment bytes, raw arguments, stdin, signals, Ctrl-C, invalid output). No real NotebookLM
-account, key or profile was touched.
+(all commands, environment bytes, raw arguments, stdin, signals, Ctrl-C, invalid output). The `HOME` and session JSON
+fixes from review were checked against `parity/fake_notebooklm.py` and the parity cases only, not again on the real CLI.
+No real NotebookLM account, key or profile was touched.
