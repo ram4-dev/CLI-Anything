@@ -5,6 +5,12 @@ import importlib, json, os, sys
 from py_iso import ensure; ensure(pythonpath=os.environ.get("PYTHONPATH"))
 os.environ["COLUMNS"] = "80"; os.environ.pop("PYTHONPATH_EXTRA", None)
 import click
+# Click lists the help option names out of a set, so `-h` and `--help` swap places with PYTHONHASHSEED. Keep the
+# order the command declares (context_settings' help_option_names, default ["--help"]), without names it uses itself.
+def _ordered_help_option_names(self, ctx):
+    used = {o for p in self.params for o in (*p.opts, *p.secondary_opts)}
+    return [n for n in dict.fromkeys(ctx.help_option_names) if n not in used]
+click.Command.get_help_option_names = _ordered_help_option_names
 
 mod, _, attr = sys.argv[1].partition(":"); prog, ns = sys.argv[2], sys.argv[3]
 module = importlib.import_module(mod)
