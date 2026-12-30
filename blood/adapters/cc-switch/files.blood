@@ -95,13 +95,87 @@ fn env_value(v: kit.Value) -> str {
 fn parse_env_file(content: str) -> kit.Dict {
     let parsed = kit.Dict.new()
     for raw_line in content.lines() {
-        let line = kit.strip(raw_line.clone())
-        if line.is_empty() || line.starts_with("#") || !line.contains("=") { continue }
-        let p = line.split_once("=") catch { _ => continue }
-        let key = kit.strip(p.before.clone())
-        if is_valid_env_key(key.clone()) { parsed.set(key, kit.text(p.after.clone())) }
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => parsed.set(pair.0, kit.text(pair.1)),
+            .None => (),
+        }
     }
     parsed
+}
+
+/// The value of a dotenv line: trims spaces, strips matching quotes, and drops a trailing `# comment`.
+fn env_parse_value(raw: str) -> str {
+    let n = raw.len()
+    let start: u64 = 0
+    while start < n && (raw.byte(start) == ' ' || raw.byte(start) == '\t' || raw.byte(start) == '\r') { start += 1 }
+    let end: u64 = n
+    while end > start && (raw.byte(end - 1) == '\r' || raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') { end -= 1 }
+    if start >= end { return "".clone() }
+    let first = raw.byte(start)
+    if first == '"' || first == '\'' {
+        let quote = first
+        let out = ""
+        let seg = start + 1
+        let i = start + 1
+        while i < end {
+            let b = raw.byte(i)
+            if b == '\\' && quote == '"' && i + 1 < end {
+                out.push(raw[seg..i].clone())
+                let next = raw.byte(i + 1)
+                if next == 'n' { out.push("\n") }
+                else if next == 'r' { out.push("\r") }
+                else if next == 't' { out.push("\t") }
+                else { out.push(raw[i + 1..i + 2].clone()) }
+                i += 2
+                seg = i
+                continue
+            }
+            if b == quote {
+                out.push(raw[seg..i].clone())
+                return out
+            }
+            i += 1
+        }
+        out.push(raw[seg..end].clone())
+        return out
+    }
+    let v_end = end
+    let i = start
+    while i < end {
+        if raw.byte(i) == '#' && (i == start || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
+            v_end = i
+            break
+        }
+        i += 1
+    }
+    while v_end > start && (raw.byte(v_end - 1) == ' ' || raw.byte(v_end - 1) == '\t') { v_end -= 1 }
+    raw[start..v_end].clone()
+}
+
+/// Key and parsed value of a `.env` assignment, accepting `export`, spaces around `=` and trailing comments.
+fn env_line_parts(raw_line: str) -> Option<(str, str)> {
+    let line = kit.strip(raw_line.clone())
+    if line.is_empty() || line.starts_with("#") || !line.contains("=") { return .None }
+    let rest = line.clone()
+    if rest.starts_with("export") && rest.len() > 6 && (rest.byte(6) == ' ' || rest.byte(6) == '\t') {
+        rest = kit.strip(rest[6..rest.len()].clone())
+    }
+    let p = rest.split_once("=") catch { _ => return .None }
+    let key = kit.strip(p.before.clone())
+    if !is_valid_env_key(key.clone()) { return .None }
+    .Some((key, env_parse_value(p.after.clone())))
+}
+
+/// Every old value a `.env` file gives to `key`, in line order.
+fn env_file_values(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in text.lines() {
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => if pair.0 == key { out.push(pair.1) },
+            .None => (),
+        }
+    }
+    out
 }
 
 /// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
@@ -119,20 +193,22 @@ fn env_config_body(path: str, env: kit.Value) -> str  needs { std.sys.Fs } fails
     let seen = kit.Dict.new()
     let lines: Vec<str> = []
     for raw_line in existing_text.lines() {
-        let line = kit.strip(raw_line.clone())
-        let key_line = !line.is_empty() && !line.starts_with("#") && line.contains("=")
-        if key_line {
-            let p = line.split_once("=") catch { _ => continue }
-            let key = kit.strip(p.before.clone())
-            if is_valid_env_key(key.clone()) && incoming.has(key.clone()) && !seen.has(key.clone()) {
-                let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
-                lines.push("$key=${shown(v)}")
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => {
+                let key = pair.0
+                if incoming.has(key.clone()) {
+                    if !seen.has(key.clone()) {
+                        let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
+                        lines.push("$key=${shown(v)}")
+                        seen.set(key, kit.boolean(true))
+                    }
+                    continue
+                }
                 seen.set(key, kit.boolean(true))
-                continue
-            }
-            if is_valid_env_key(key.clone()) { seen.set(key, kit.boolean(true)) }
+                lines.push(raw_line.clone())
+            },
+            .None => lines.push(raw_line.clone()),
         }
-        lines.push(raw_line.clone())
     }
     let fresh: Vec<str> = []
     for key in incoming.keys.clone() {

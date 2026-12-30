@@ -47,14 +47,9 @@ fn claude_effective_env(cfg: kit.Value) -> Option<kit.Value> {
 }
 
 fn env_file_first_value(text: str, key: str) -> Option<str> {
-    for raw_line in text.lines() {
-        let line = kit.strip(raw_line.clone())
-        if line.is_empty() || line.starts_with("#") || !line.contains("=") { continue }
-        let p = line.split_once("=") catch { _ => continue }
-        let k = kit.strip(p.before.clone())
-        if k == key { return .Some(p.after.clone()) }
-    }
-    .None
+    let vals = env_file_values(text.clone(), key)
+    if vals.is_empty() { return .None }
+    .Some(vals[0].clone())
 }
 
 fn gemini_effective_env(cfg: kit.Value) -> Option<kit.Value> {
@@ -126,11 +121,10 @@ fn gemini_env_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Val
             let k = inc.keys[i].clone()
             if !is_valid_env_key(k.clone()) { continue }
             let newv = env_value(inc.values[i].clone())
-            match env_file_first_value(old_text.clone(), k.clone()) {
-                .Some(oldv) => if oldv != newv {
-                    if !gemini_saved_env_has(configs.clone(), k, oldv) { return false }
-                },
-                .None => (),
+            for oldv in env_file_values(old_text.clone(), k.clone()) {
+                if oldv != newv {
+                    if !gemini_saved_env_has(configs.clone(), k.clone(), oldv) { return false }
+                }
             }
         }
     }

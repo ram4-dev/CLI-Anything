@@ -1142,6 +1142,80 @@ CASES.append(("set-current backup rule hermes", bk_base("hermes") + [
 ]))
 ACCEPTED["set-current backup rule hermes"] = ("hermes: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.hermes/config.yaml.bak", "<WORK>/old_hermes.yaml")]))
 
+# ── .env: every line of an overridden key is replaced; all old values decide the copy ───────────
+
+ENV1 = '# keep this comment\nexport GEMINI_API_KEY = "sk-alpha-1234567890"  # alpha one\nOTHER = "yes"\n  GEMINI_API_KEY = \'sk-alpha-1234567890\' # alpha two\n'
+ENV2 = '# keep this comment\nexport GEMINI_API_KEY = "sk-personal-1234567890"  # added by hand\nOTHER=1\n  GEMINI_API_KEY = sk-beta-1234567890 # old provider\n'
+
+CASES.append(("env replaces every line of a key", bk_base("gemini") + [
+    *put_in("env1.env", ENV1, ".gemini/.env"),
+    ["providers", "set-current", "gemini-b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" env1.out && if [ -e "$HOME/.gemini/.env.bak" ]; then echo bak > step0.bak; else echo none > step0.bak; fi'),
+    *put_in("env2.env", ENV2, ".gemini/.env"),
+    ["providers", "set-current", "gemini-a", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" env2.out'),
+]))
+
+def env_dotenv(text):
+    out = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line: continue
+        if line.startswith("export") and len(line) > 6 and line[6] in " \t":
+            line = line[6:].strip()
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if not k or not all(c == "_" or c.isascii() and c.isalnum() for c in k): continue
+        v = v.strip()
+        if v[:1] in ("\"", "'"):
+            q = v[0]; j = 1; val = []
+            while j < len(v) and v[j] != q:
+                if q == '"' and v[j] == "\\" and j + 1 < len(v):
+                    j += 1; c = v[j]
+                    val.append({"n": "\n", "r": "\r", "t": "\t"}.get(c, c))
+                else:
+                    val.append(v[j])
+                j += 1
+            v = "".join(val)
+        else:
+            m = _re.search(r"\s+#", v)
+            if m: v = v[:m.start()].rstrip()
+        out[k] = v
+    return out
+
+def env_reader_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in range(2):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != bc or po != bo: return False
+    if bl[0][3] != "": return False
+    bak = "<BOX>/home/.gemini/.env.bak"
+    if bl[1][3] != "Backed up existing live config to: " + bak + "\n": return False
+    if pf.get("<WORK>/step0.bak") != "none\n" or bf.get("<WORK>/step0.bak") != "none\n": return False
+    if bf.get(bak) != ENV2 or bak in pf: return False
+    if pf.get("<WORK>/env1.out") != "GEMINI_API_KEY=sk-beta-1234567890\nOTHER= \"yes\"\n": return False
+    import sys as _sys, pathlib as _pathlib
+    hp = str(_pathlib.Path(__file__).resolve().parents[3] / "cc-switch" / "agent-harness")
+    if hp not in _sys.path: _sys.path.insert(0, hp)
+    from cli_anything.ccswitch.ccswitch_cli import _parse_env_file
+    for text, want in ((pf.get("<WORK>/env1.out"), "sk-beta-1234567890"), (bf.get("<WORK>/env1.out"), "sk-beta-1234567890"),
+                       (pf.get("<WORK>/env2.out"), "sk-alpha-1234567890"), (bf.get("<WORK>/env2.out"), "sk-alpha-1234567890")):
+        if text is None: return False
+        if _parse_env_file(text).get("GEMINI_API_KEY") != want: return False
+        if env_dotenv(text).get("GEMINI_API_KEY") != want: return False
+    b1 = bf.get("<WORK>/env1.out")
+    if b1 != '# keep this comment\nGEMINI_API_KEY=sk-beta-1234567890\nOTHER = "yes"\n': return False
+    b2 = bf.get("<WORK>/env2.out")
+    if b2 != '# keep this comment\nGEMINI_API_KEY=sk-alpha-1234567890\nOTHER=1\n': return False
+    for side, text, old in (("py1", pf.get("<WORK>/env1.out"), "sk-alpha"), ("py2", pf.get("<WORK>/env2.out"), "sk-personal"),
+                             ("b1", b1, "sk-alpha"), ("b2", b2, "sk-personal")):
+        if text is None or old in text: return False
+    if b1.count("GEMINI_API_KEY") != 1 or b2.count("GEMINI_API_KEY") != 1: return False
+    return True
+
+ACCEPTED["env replaces every line of a key"] = ("heterogeneous .env lines are parsed by dotenv rules, every line of an overridden key is replaced, the copy is decided from all old values while comments and other lines stay", env_reader_ok)
+
 
 # ── Codex config.toml merge matrix: 12 existing shapes x 7 providers, compared through tomllib ────
 
