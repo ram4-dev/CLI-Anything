@@ -5,7 +5,11 @@ fn write_bytes_file(path: str, data: Vec<u8>) -> () needs { std.sys.Fs } fails {
     let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
     std.sys.Fs.write_all(fd, data) catch { e => {
         std.sys.Fs.close_quiet(move fd)
-        fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() })
+        let msg = match e.kind {
+            .Other(code) => "[Errno $code] ${std.sys.IoKind.message(e.kind)}",
+            k => std.sys.IoKind.message(k),
+        }
+        fail kit.Fail { kind: "OSError", message: msg }
     } }
     std.sys.Fs.close_quiet(move fd)
 }
@@ -43,9 +47,22 @@ fn download_image(base: str, filename: str, output_path: str, subfolder: str, im
     ])
 }
 
+/// Whether a server-supplied image name stays inside the output directory: no absolute path and no ".." part.
+fn safe_image_name(filename: str) -> bool {
+    if filename.starts_with("/") { return false }
+    for part in filename.split("/") { if part == ".." { return false } }
+    true
+}
+
 fn download_prompt_images(base: str, prompt_id: str, output_dir: str, overwrite: bool) -> kit.Value needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let images = list_output_images(base, prompt_id)?
     if !images.truthy() { fail kit.runtime_error("No output images found for prompt: $prompt_id") }
+    for img in kit.each(images.clone())? {
+        let name = kit.member(img, "filename")?.as_text()
+        if !safe_image_name(name) {
+            fail kit.runtime_error("Refusing image filename outside the output directory: $name")
+        }
+    }
     let out_dir = py_path(output_dir)
     kit.make_dirs(out_dir) catch { e => fail kit.os_fail(e) }
     let results: Vec<kit.Value> = []

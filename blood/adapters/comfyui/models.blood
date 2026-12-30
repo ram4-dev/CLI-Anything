@@ -13,7 +13,7 @@ fn parse_model_list(result: kit.Value, node: str, field: str, label: str) -> kit
         let c = kit.member(b, "required")?
         let d = kit.member(c, field)?
         let first = kit.nth(d, 0)?
-        if !(first is .List(_)) { fail kit.value_error("Expected list of $label") }
+        if !(first is .List(_)) { fail kit.value_error("Expected list of $label names") }
         first
     }
     match got {

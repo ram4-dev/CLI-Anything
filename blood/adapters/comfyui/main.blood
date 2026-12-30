@@ -6,23 +6,25 @@ fn done_render(v: kit.Value, message: str, js: bool) -> kit.Outcome {
     kit.Outcome.Done { out: kit.render(v, message, js) }
 }
 
-enum Confirm { Yes, No, Aborted }
+enum Confirm { Yes, No, Aborted, WriteFailed { kind: std.sys.IoKind } }
 enum LineWait { Line { s: str }, Eof, Aborted }
 
 const PROMPT_HEAD: str = "Clear the queue? [y/N]:"
 
-fn prompt_write(s: str, err: bool) -> bool needs { std.sys.Stdio } {
+fn prompt_write(s: str, err: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
     try {
         if err { std.sys.Stdio.write_err_bytes_no_sigpipe(s)? } else { std.sys.Stdio.write_out_no_sigpipe(s)? }
-        true
-    } catch { _ => false }
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
 }
 
 /// Click writes the prompt except its last character to the chosen stream and that last character to stdout.
-fn write_question(js: bool) -> bool needs { std.sys.Stdio } {
-    if !prompt_write(PROMPT_HEAD, js) { return false }
-    if !prompt_write(" ", false) { return false }
-    true
+fn write_question(js: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
+    match prompt_write(PROMPT_HEAD, js) {
+        .Some(k) => return .Some(k),
+        .None => (),
+    }
+    prompt_write(" ", false)
 }
 
 fn confirm_line(value: str) -> Option<Confirm> {
@@ -34,12 +36,18 @@ fn confirm_line(value: str) -> Option<Confirm> {
 
 fn confirm_direct(mut r: std.io.StdinLineReader, js: bool) -> Confirm needs { std.sys.Stdio } {
     while true {
-        if !write_question(js) { return .Aborted }
+        match write_question(js) {
+            .Some(k) => return .WriteFailed { kind: k },
+            .None => (),
+        }
         let bytes = (r.next_line_bytes() catch { _ => return .Aborted }) ?? return .Aborted
         let line = std.text.from_utf8_lossy(bytes.view_of())
         match confirm_line(line) {
             .Some(c) => return c,
-            .None => if !prompt_write("Error: invalid input\n", js) { return .Aborted },
+            .None => match prompt_write("Error: invalid input\n", js) {
+                .Some(k) => return .WriteFailed { kind: k },
+                .None => (),
+            },
         }
     }
     .Aborted
@@ -86,13 +94,19 @@ fn wait_confirmation_line(mut p: std.sys.Poller, w: std.sys.SignalWatcher, mut p
 fn confirm_watched(mut p: std.sys.Poller, w: std.sys.SignalWatcher, js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
     let pending = std.bytes.Bytes.new()
     while true {
-        if !write_question(js) { return .Aborted }
+        match write_question(js) {
+            .Some(k) => return .WriteFailed { kind: k },
+            .None => (),
+        }
         match wait_confirmation_line(mut p, w, mut pending) {
             .Aborted => return .Aborted,
             .Eof => return .Aborted,
             .Line { s } => match confirm_line(s) {
                 .Some(c) => return c,
-                .None => if !prompt_write("Error: invalid input\n", js) { return .Aborted },
+                .None => match prompt_write("Error: invalid input\n", js) {
+                    .Some(k) => return .WriteFailed { kind: k },
+                    .None => (),
+                },
             },
         }
     }
@@ -169,8 +183,13 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             if !inv.flag("confirm") {
                 match confirm_clear(js) {
                     .Yes => (),
-                    .No => return kit.Outcome.Done { err: "Aborted!\n", code: 1 },
-                    .Aborted => return kit.Outcome.Done { err: "Aborted!\n", code: 1 },
+                    .No => fail kit.Fail { kind: "Abort", message: "" },
+                    .Aborted => fail kit.Fail { kind: "Abort", message: "" },
+                    .WriteFailed { kind } => {
+                        if js { fail kit.Fail { kind: "Abort", message: "" } }
+                        let msg = match kind { .Other(code) => "[Errno $code] ${std.sys.IoKind.message(kind)}", k => std.sys.IoKind.message(k) }
+                        return kit.Outcome.Done { err: "Error: $msg\n", code: 120 }
+                    },
                 }
             }
             done_render(clear_queue(base)?, "Queue cleared.", js)
@@ -231,6 +250,19 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
     }
 }
 
+/// The error envelope of handle_error: plain Error: on stderr (a closed pipe exits 1, a full disk 120),
+/// and with --json the two-key object on stdout.
+fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if js {
+        let line = "${kit.dumps(kit.dict([("error", kit.text(e.message)), ("type", kit.text(e.kind))]))}\n"
+        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, false) } }
+        return kit.Outcome.Done { code: 1 }
+    }
+    let line = "Error: ${e.message}\n"
+    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: if kind is .BrokenPipe { 1u8 } else { 120u8 } } }
+    kit.Outcome.Done { code: 1 }
+}
+
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     let result: Result<kit.Outcome, kit.Fail> = try {
@@ -240,7 +272,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
             if kind == "Aborted" {
                 .Ok(kit.Outcome.Done { err: "\nAborted!\n".clone(), code: 1 })
             } else {
-                .Err(kit.Fail { kind, message })
+                .Ok(report_fail(kit.Fail { kind, message }, js))
             }
         },
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),

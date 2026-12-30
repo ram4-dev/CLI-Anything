@@ -1,4 +1,4 @@
-import sys
+import atexit, json, pathlib, shutil, subprocess, sys
 from _server import start
 from _checks import answers_describe, interactive_not_ported
 from tmpdir import mkdtemp
@@ -7,6 +7,144 @@ PORT = start("fake_comfyui.py")
 BASE = f"http://127.0.0.1:{PORT}"
 BINARY = "bytes"
 IDS = [r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"]
+MASKS = [(r"/proc/\d+/fd/pipe:\[\d+\]", "<PIPE>")]
+
+BIN = pathlib.Path(mkdtemp("comfyui-run-"))
+atexit.register(shutil.rmtree, BIN, True)
+BLOOD = pathlib.Path(__file__).resolve().parents[2] / "dist" / "cli-anything-comfyui"
+HARNESS = pathlib.Path(__file__).resolve().parents[3] / "comfyui" / "agent-harness"
+RUN = BIN / "run-comfyui"
+RUN.write_text(f"""#!/bin/sh
+if [ -n "$PYTHONPATH" ]; then
+  PYTHONPATH="$PYTHONPATH:{HARNESS}" exec "{sys.executable}" -c "import sys; sys.argv[0]='cli-anything-comfyui'; from cli_anything.comfyui.comfyui_cli import main; main()" "$@"
+else
+  exec "{BLOOD}" "$@"
+fi
+""")
+RUN.chmod(0o755)
+
+CTRL = r"""import os, signal, subprocess, sys, time
+from pathlib import Path
+BASE = __BASE__
+mode = sys.argv[2]
+marker = Path("arrived").resolve()
+try: marker.unlink()
+except FileNotFoundError: pass
+def default_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+def ignore_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+args = ["--url", BASE]
+if mode == "json": args += ["--json", "images", "list", "--prompt-id", "slow:" + str(marker)]
+elif mode == "get": args += ["images", "list", "--prompt-id", "slow:" + str(marker)]
+elif mode == "post": args += ["queue", "prompt", "-w", "wf.json", "--client-id", "slow:" + str(marker)]
+elif mode == "body": args += ["images", "download", "--filename", "slowbody:" + str(marker), "--output", "out.bin"]
+elif mode == "ignored": args += ["--json", "images", "list", "--prompt-id", "slow:" + str(marker)]
+proc = subprocess.Popen([__RUN__, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=ignore_sigint if mode == "ignored" else default_sigint)
+deadline = time.time() + 15
+while not marker.exists() and time.time() < deadline:
+    time.sleep(0.02)
+os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+try:
+    out, err = proc.communicate(timeout=8)
+except subprocess.TimeoutExpired:
+    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    out, err = proc.communicate()
+Path(sys.argv[1]).write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\n")
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
+PTY = r"""import os, pty, select, signal, subprocess, sys, time
+from pathlib import Path
+BASE = __BASE__
+mode = sys.argv[2]
+args = ["--url", BASE]
+if mode.startswith("json"): args.append("--json")
+args += ["queue", "clear"]
+def pre():
+    os.setsid()
+master, slave = pty.openpty()
+proc = subprocess.Popen([__RUN__, *args], stdin=slave, stdout=slave, stderr=slave, close_fds=True, preexec_fn=pre)
+os.close(slave)
+buf = b""
+def drain(timeout):
+    global buf
+    r, _, _ = select.select([master], [], [], timeout)
+    if not r: return False
+    try: data = os.read(master, 4096)
+    except OSError: return False
+    if not data: return False
+    buf += data
+    return True
+PROMPT = b"Clear the queue? [y/N]: "
+def wait_for(pat, count=1, deadline=10):
+    end = time.time() + deadline
+    while buf.count(pat) < count and time.time() < end:
+        drain(0.1)
+    return buf.count(pat) >= count
+def finish(deadline=10):
+    end = time.time() + deadline
+    while time.time() < end:
+        drain(0.05)
+        if proc.poll() is not None:
+            while drain(0.05): pass
+            break
+    if proc.poll() is None:
+        try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.wait()
+    os.close(master)
+wait_for(PROMPT)
+if mode == "yes" or mode == "json_yes": os.write(master, b"y\n")
+elif mode == "no" or mode == "json_no": os.write(master, b"n\n")
+elif mode == "empty": os.write(master, b"\n")
+elif mode == "upper": os.write(master, b"Y\n")
+elif mode == "spaces": os.write(master, b"  yes  \n")
+elif mode == "no_upper": os.write(master, b"NO\n")
+elif mode == "invalid":
+    os.write(master, b"maybe\n")
+    wait_for(PROMPT, 2)
+    os.write(master, b"yes\n")
+elif mode == "json_invalid":
+    os.write(master, b"what\n")
+    wait_for(PROMPT, 2)
+    os.write(master, b"y\n")
+elif mode == "eof": os.write(master, b"\x04")
+elif mode == "sigint": os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+finish()
+Path(sys.argv[1]).write_text(f"rc={proc.returncode}\ntty={buf!r}\n")
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
+FIFO = r"""import hashlib, os, subprocess, sys
+from pathlib import Path
+BASE = __BASE__
+fifo = "pipe"
+try: os.unlink(fifo)
+except FileNotFoundError: pass
+os.mkfifo(fifo)
+proc = subprocess.Popen([__RUN__, "--url", BASE, "--json", "images", "download", "--filename", "ok.png", "--output", fifo, "--overwrite"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+data = open(fifo, "rb").read()
+out, err = proc.communicate(timeout=10)
+Path("fifo.txt").write_text(f"rc={proc.returncode}\nout={out!r}\nerr={err!r}\nsha={hashlib.sha256(data).hexdigest()} len={len(data)}\n")
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
+NOHOME = r"""import os, subprocess, sys
+from pathlib import Path
+BASE = __BASE__
+env = {k: v for k, v in os.environ.items() if k != "HOME"}
+def run(args):
+    p = subprocess.run([__RUN__, "--url", BASE, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=10)
+    return p.returncode, p.stdout.decode("utf8", "replace"), p.stderr.decode("utf8", "replace")
+out = []
+for args in (["system", "stats"], ["workflow", "load", "wf.json"], ["images", "download", "--filename", "ok.png", "--output", "out.png"]):
+    rc, so, se = run(args)
+    out.append(f"{args}: rc={rc}\nout={so!r}\nerr={se!r}\n")
+Path("nohome.txt").write_text("".join(out))
+""".replace("__RUN__", repr(str(RUN))).replace("__BASE__", repr(BASE))
+
+SHAPES = ["shape_missing_node", "shape_result_list", "shape_no_input", "shape_no_required", "shape_no_field",
+    "shape_field_empty", "shape_field_int", "shape_field_dict", "shape_not_list", "shape_str_field",
+    "shape_empty_str", "shape_nested_null", "shape_mixed_list", "shape_mixed_types", "shape_empty_list",
+    "shape_unicode", "shape_nested_lists"]
 
 def both(*a):
     return [["--url", BASE, *a], ["--url", BASE, "--json", *a]]
@@ -96,6 +234,7 @@ CASES = [
         *both("images", "download-all", "--prompt-id", "noimages", "--output-dir", "n"),
     ]),
     ("server scenarios", [
+        ("write", "wf.json", WF),
         [ "--url", f"{BASE}/e500", "system", "stats"], ["--url", f"{BASE}/e500", "--json", "system", "stats"],
         [ "--url", f"{BASE}/e404", "queue", "status"], ["--url", f"{BASE}/e404", "--json", "queue", "status"],
         [ "--url", f"{BASE}/badjson", "system", "info"], ["--url", f"{BASE}/badjson", "--json", "system", "info"],
@@ -109,8 +248,160 @@ CASES = [
     ]),
     ("connection errors", [
         ["--url", "http://127.0.0.1:1", "system", "stats"], ["--url", "http://127.0.0.1:1", "--json", "system", "stats"],
-        ["--url", "http://user:hunter2@127.0.0.1:1", "system", "info"], ["--url", "", "system", "stats"],
+        ["--url", "http://user:hunter2@127.0.0.1:1", "system", "info"],
+        ["--url", "http://user:hunter2@127.0.0.1:1", "--json", "system", "stats"],
+        ["--url", "http://user:hunter2@", "system", "stats"], ["--url", "http://user:hunter2@:bad/queue", "system", "stats"],
+        ["--url", "user:hunter2@host", "system", "stats"], ["--url", "", "system", "stats"],
         ["--url", "notaurl", "system", "stats"], ["--url", "ftp://x/queue", "system", "stats"],
+    ]),
+    ("usage errors", [
+        ["--url", BASE, "workflow", "load"], ["--url", BASE, "workflow", "list", "a", "b"],
+        ["--url", BASE, "workflow", "validate"], ["--url", BASE, "queue", "prompt"],
+        ["--url", BASE, "queue", "prompt", "--workflow", "nope.json"], ["--url", BASE, "queue", "prompt", "-w"],
+        ["--url", BASE, "queue", "history", "--max-items", "x"], ["--url", BASE, "queue", "history", "--max-items", "1.5"],
+        ["--url", BASE, "queue", "history", "--max-items"],
+        ["--url", BASE, "images", "download", "--filename", "x"],
+        ["--url", BASE, "images", "download", "--filename", "x", "--output", "o", "--type", "bogus"],
+        ["--url", BASE, "images", "download", "--filename", "x", "--output", "o", "--type", "OUTPUT"],
+        ["--url", BASE, "images", "download", "--output", "o"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "x"],
+        ["--url", BASE, "images", "download-all", "--output-dir", "x"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "x", "--output-dir", "y", "--overwrite=yes"],
+        ["--url", BASE, "models", "node-info"], ["--url", BASE, "models", "node-info", "a", "b"],
+        ["--url", BASE, "models", "nope"], ["--url", BASE, "images", "nope"], ["--url", BASE, "queue", "nope"],
+        ["--url", BASE, "workflow", "nope"], ["--url", BASE, "system", "nope"],
+        ["workflow", "list", "--json"], ["--jsn", "workflow", "list"], ["--url"], ["--json=true", "workflow", "list"],
+        ["-w", "x", "queue", "prompt"], ["--url", BASE, "queue", "clear", "--confirm=1"],
+        ["--url", BASE, "queue", "clear", "--confirm", "extra"],
+        ["--url", BASE, "images", "download", "--type", "bogus"],
+        ["--help", "extra"], ["workflow", "--help", "extra"],
+    ]),
+    ("order of errors", [
+        ("write", "wf.json", WF), ("write", "broken.json", "{oops"), ("write", "bean.json", b"\xff\xfe"),
+        ["--url", f"{BASE}/e500", "queue", "prompt", "-w", "broken.json", "--client-id", "x"],
+        ["--url", f"{BASE}/e500", "queue", "prompt", "-w", "bean.json", "--client-id", "x"],
+        ["--url", f"{BASE}/e500", "workflow", "load", "broken.json"],
+        ["--url", f"{BASE}/e500", "images", "download", "--filename", "ok.png", "--output", "o.png", "--type", "bogus"],
+        ["--url", f"{BASE}/e500", "queue", "prompt", "-w", "nope.json", "--client-id", "x"],
+        ["--url", f"{BASE}/e500", "queue", "prompt", "-w", "wf.json", "--client-id", "x"],
+        ["--url", f"{BASE}/e500", "queue", "clear", "--confirm"],
+        ["--url", f"{BASE}/e500", "images", "download", "--filename", "missing.png", "--output", "o.png"],
+        ["--url", f"{BASE}/e500", "images", "list", "--prompt-id", "done"],
+        ["--url", "http://127.0.0.1:1", "queue", "prompt", "-w", "nope.json"],
+        ["--url", "http://127.0.0.1:1", "workflow", "load", "nope.json"],
+    ]),
+    ("queue clear stdin answers", [
+        ("stdin", "y\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "yes\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "  Y  \n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "n\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "NO\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "maybe\nyes\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", "what\nno\n"), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", ""), ["--url", BASE, "queue", "clear"], ["--url", BASE, "--json", "queue", "clear"],
+        ("stdin", None), ["--url", BASE, "queue", "clear"],
+    ]),
+    ("confirm in a terminal", [
+        ("write", "ttycase.py", PTY),
+        *[("sh", f'"{sys.executable}" ttycase.py {m}.txt {m}') for m in
+          ["yes", "no", "empty", "upper", "spaces", "no_upper", "invalid", "eof", "sigint", "json_yes", "json_no", "json_invalid"]],
+    ]),
+    ("ctrl-c on slow requests", [
+        ("write", "wf.json", WF), ("write", "ctrl.py", CTRL),
+        *[("sh", f'"{sys.executable}" ctrl.py {m}.txt {m}') for m in ["get", "json", "post", "body", "ignored"]],
+    ]),
+    ("person files", [
+        ("write", "old.png", "old contents"),
+        *both("images", "download", "--filename", "ok.png", "--output", "old.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "old.png", "--overwrite"),
+        ("sh", "printf T > target.png && ln -s target.png link.png && ln -s dangling.png broken.png && mkdir outdir && printf f > afile && mkdir -p pdir && chmod 555 pdir && printf ro > ro.png && chmod 444 ro.png && mkdir -p sub"),
+        *both("images", "download", "--filename", "ok.png", "--output", "link.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "link.png", "--overwrite"),
+        *both("images", "download", "--filename", "ok.png", "--output", "broken.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "outdir"),
+        *both("images", "download", "--filename", "ok.png", "--output", "outdir", "--overwrite"),
+        *both("images", "download", "--filename", "ok.png", "--output", "afile/out.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "pdir/x.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "ro.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "ro.png", "--overwrite"),
+        *both("images", "download", "--filename", "ok.png", "--output", "a/b/c/new.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "sub/../after.png"),
+        ["--url", BASE, "--json", "images", "download", "--filename", "ok.png", "--output", "sub//./after2.png"],
+        *both("images", "download", "--filename", "echo.png", "--output", "~"),
+        *both("images", "download", "--filename", "echo.png", "--output", "~", "--overwrite"),
+        *both("images", "download", "--filename", "ok.png", "--output", ""),
+        *both("images", "download", "--filename", "ok.png", "--output", "", "--overwrite"),
+        *both("images", "download", "--filename", "ok.png", "--output", "no_such_dir/sub/out.png"),
+        *both("images", "download", "--filename", "big.bin", "--output", "big.bin"),
+    ]),
+    ("special outputs", [
+        ("write", "fifo.py", FIFO),
+        ("sh", f'"{sys.executable}" fifo.py'),
+        *both("images", "download", "--filename", "ok.png", "--output", "/dev/null"),
+        *both("images", "download", "--filename", "ok.png", "--output", "/dev/null", "--overwrite"),
+        ["--url", BASE, "images", "download", "--filename", "ok.png", "--output", "/dev/stdout", "--overwrite"],
+        ["--url", BASE, "--json", "images", "download", "--filename", "ok.png", "--output", "/dev/stdout", "--overwrite"],
+        ["--url", BASE, "images", "download", "--filename", "ok.png", "--output", "/dev/full", "--overwrite"],
+        ["--url", BASE, "--json", "images", "download", "--filename", "ok.png", "--output", "/dev/full", "--overwrite"],
+    ]),
+    ("odd server responses", [
+        ("write", "wf.json", WF),
+        *[step for s in ["s302", "s302n", "gzip", "cutchar", "badutf8body", "truncated"]
+          for step in ([["--url", f"{BASE}/{s}", "system", "stats"], ["--url", f"{BASE}/{s}", "--json", "system", "stats"]])],
+        *[step for s in ["e401", "n204", "empty", "badjson", "text"] for step in
+          ([["--url", f"{BASE}/{s}", "queue", "prompt", "-w", "wf.json", "--client-id", "x"], ["--url", f"{BASE}/{s}", "--json", "queue", "prompt", "-w", "wf.json", "--client-id", "x"]])],
+    ]),
+    ("damaged model shapes", [
+        *[step for s in SHAPES for step in
+          ([["--url", f"{BASE}/{s}", "models", "checkpoints"], ["--url", f"{BASE}/{s}", "--json", "models", "checkpoints"],
+            ["--url", f"{BASE}/{s}", "models", "list-nodes"]])],
+        *[step for s in ["shape_missing_node", "shape_no_field", "shape_field_empty", "shape_field_int"] for step in
+          ([["--url", f"{BASE}/{s}", "models", "loras"], ["--url", f"{BASE}/{s}", "models", "vaes"], ["--url", f"{BASE}/{s}", "models", "controlnets"]])],
+    ]),
+    ("damaged queue and history shapes", [
+        *[step for s in ["q_notdict", "q_missing", "q_null", "q_int", "q_pending_null", "q_weird"] for step in
+          ([["--url", f"{BASE}/{s}", "queue", "status"], ["--url", f"{BASE}/{s}", "--json", "queue", "status"]])],
+        *[step for s in ["h_notdict", "h_entry_notdict", "h_status_notdict", "h_outputs_notdict", "h_images_notlist", "h_img_notdict", "h_odd"] for step in
+          ([["--url", f"{BASE}/{s}", "queue", "history"], ["--url", f"{BASE}/{s}", "--json", "queue", "history"],
+            ["--url", f"{BASE}/{s}", "models", "list-nodes"], ["--url", f"{BASE}/{s}", "--json", "models", "list-nodes"]])],
+        *[step for pid in ["badentry", "badoutputs", "badimages", "badimg", "oddvalues", "unknownshape", "noimages", "nulllist"] for step in
+          ([["--url", BASE, "images", "list", "--prompt-id", pid], ["--url", BASE, "--json", "images", "list", "--prompt-id", pid]])],
+        *both("images", "download-all", "--prompt-id", "badimages", "--output-dir", "x"),
+        *both("images", "download-all", "--prompt-id", "nulllist", "--output-dir", "x"),
+    ]),
+    ("no HOME", [
+        ("write", "wf.json", WF), ("write", "nohome.py", NOHOME),
+        ("sh", f'"{sys.executable}" nohome.py'),
+    ]),
+    ("download-all safe names and refused escapes", [
+        ["--url", BASE, "images", "download-all", "--prompt-id", "nested", "--output-dir", "n"],
+        ("sh", "rm -rf n"),
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "nested", "--output-dir", "n"],
+        ["--url", BASE, "images", "download-all", "--prompt-id", "escape", "--output-dir", "o"],
+        ("sh", "rm -f escape.png"),
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "escape", "--output-dir", "o"],
+        ("sh", "rm -f escape.png"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "escape2", "--output-dir", "p"],
+        ("sh", "rm -f escape2.png"),
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "escape2", "--output-dir", "p"],
+        ("sh", "rm -f escape2.png"),
+        ["--url", BASE, "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
+        ["--url", BASE, "--json", "images", "download-all", "--prompt-id", "escape", "--output-dir", "q", "--overwrite"],
+    ]),
+    ("workflow symlinks and odd paths", [
+        ("write", "wf.json", WF), ("write", "file.json", WF),
+        ("sh", "ln -s wf.json slink.json && ln -s absent.json broken.json && mkdir dir.json && printf '{}' > '~.json'"),
+        *both("workflow", "load", "slink.json"), *both("workflow", "load", "broken.json"),
+        *both("workflow", "load", "dir.json"), *both("workflow", "load", "~.json"),
+        *both("workflow", "validate", "slink.json"), *both("workflow", "list"),
+        ["--url", BASE, "workflow", "load", "~/wf.json"],
+    ]),
+    ("api path data stays one segment", [
+        *[step for nc in ["echo/a", "echo?x=1", "echo%2Fq", "echo#frag", "echo/a/../b", "echo..", "echo.", "echo ñ 🗺️", "echo%201"] for step in
+          ([["--url", BASE, "models", "node-info", nc], ["--url", BASE, "--json", "models", "node-info", nc]])],
+        *[step for pid in ["echo/a", "echo?x=1", "echo%2Fq", "echo#frag", "echo/a/../b", "echo..", "echo ñ 🗺️"] for step in
+          ([["--url", BASE, "images", "list", "--prompt-id", pid]])],
     ]),
     ("interactive mode", [["--url", BASE], ["--url", BASE, "--json"], ["--url", BASE, "repl"], ["--url", BASE, "--json", "repl"]]),
     ("--describe", [["--describe"]]),
@@ -144,17 +435,98 @@ def interactive_comfyui(python, blood):
     return True
 
 def userinfo_redacted(python, blood):
-    """Python echoes the URL's userinfo in its connection error; Blood never shows credentials."""
+    """The port never shows the URL's userinfo in an error; Python prints the URL it was given."""
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != len(bl): return False
+    seen = 0
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or po != bo: return False
-        if any("hunter2" in x for x in pa):
-            if pc != 1 or po != "" or "user:hunter2@" not in pe: return False
-            if be != "Error: Cannot connect to ComfyUI at http://127.0.0.1:1. Is ComfyUI running? Start it with: python main.py\n": return False
-        elif pe != be:
+        if pa != ba: return False
+        if any("hunter2" in str(x) for x in pa):
+            seen += 1
+            if "hunter2" in bo + be or "hunter2" in bo or "hunter2" in be: return False
+            if bc != 1: return False
+            if "--json" in pa and bc == pc and bo != po and json.loads(bo).get("type") != "MissingSchema" and "Cannot connect" not in bo: return False
+        elif (pc, po, pe) != (bc, bo, be):
             return False
-    return True
+    return seen == 5
+
+def pct_segment(s):
+    dots = s in (".", "..")
+    out = []
+    for b in s.encode("utf-8"):
+        c = chr(b)
+        if (("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9") or c in "-_~" or (c == "." and not dots)):
+            out.append(c)
+        else:
+            out.append("%%%02X" % b)
+    return "".join(out)
+
+def api_paths_stay_one_segment(python, blood):
+    """Every value in a path goes as one escaped/encoded segment: Blood keeps slash, question, hash, percent and
+    dot-dot inside the segment; Python lets them change the request route."""
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 25 or len(bl) != 25: return False
+    safe_node = {"echo..", "echo.", "echo ñ 🗺️"}
+    safe_pid = {"echo..", "echo ñ 🗺️"}
+    differ = 0
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba: return False
+        if "node-info" in pa:
+            nc = pa[-1]; prefix = "/object_info/"; safe = nc in safe_node
+        else:
+            nc = pa[-1]; prefix = "/history/"; safe = nc in safe_pid
+        want = prefix + pct_segment(nc)
+        if bc != 0 or be != "" or bo.count(want) < 1: return False
+        same = (pc, po, pe) == (bc, bo, be)
+        if safe and not same: return False
+        if not safe:
+            if same or want in po: return False
+            differ += 1
+    return differ == 17
+
+def truncated_response_is_a_connection_error(python, blood):
+    """A response cut mid-body reaches net as the same BodyRead error as a dropped connection, so Blood reports
+    the connection failure wording while Python reports ChunkedEncodingError with its IncompleteRead counts."""
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 22 or len(bl) != 22: return False
+    seen = 0
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba: return False
+        if any("/truncated" in str(x) for x in pa):
+            seen += 1
+            if pc != 1 or bc != 1: return False
+            if "--json" in pa:
+                if pe != be or pe != "": return False
+                pj, bj = json.loads(po or "{}"), json.loads(bo or "{}")
+                if pj.get("type") != "ChunkedEncodingError" or "Connection broken: IncompleteRead(" not in pj.get("error", "") or "more expected" not in pj.get("error", ""): return False
+                if bj.get("type") != "RuntimeError" or not bj.get("error", "").endswith("/truncated. Is ComfyUI running? Start it with: python main.py") or "Cannot connect to ComfyUI at " not in bj.get("error", ""): return False
+            else:
+                if po != bo or po != "": return False
+                if not pe.startswith("Error: ('Connection broken: IncompleteRead(") or "more expected" not in pe: return False
+                if not be.endswith("/truncated. Is ComfyUI running? Start it with: python main.py\n") or "Cannot connect to ComfyUI at " not in be: return False
+        elif (pc, po, pe) != (bc, bo, be):
+            return False
+    return seen == 2
+
+def escaping_filenames_refused(python, blood):
+    """The port refuses a server-supplied image name with ".." or an absolute path; Python writes it (here
+    inside the case's box) and exits 0."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 8 or len(bl) != 8: return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if i < 2:  # nested safe names match
+            if (pc, po, pe) != (bc, bo, be): return False
+        else:
+            if pc != 0 or pe != "" or bc != 1: return False
+            if "--json" in pa:
+                if be != "": return False
+                if json.loads(bo).get("type") != "RuntimeError" or "Refusing image filename outside the output directory" not in json.loads(bo).get("error", ""): return False
+            else:
+                if bo != "" or not be.startswith("Error: Refusing image filename outside the output directory: "): return False
+    # Python wrote the escaped files inside the box; Blood did not.
+    extra = set(pf) - set(bf)
+    return any("escape" in k for k in extra) and all("escape" not in k for k in bf)
 
 ACCEPTED = {
     "interactive mode": ("Python's REPL runs click.prompt and aborts on EOF; Blood refuses the interactive mode with kit.no_repl (exit 2)", interactive_comfyui),
@@ -164,4 +536,22 @@ ACCEPTED = {
         "queue interrupt", "queue prompt", "queue status", "system info", "system stats", "workflow list",
         "workflow load", "workflow validate"])),
     "connection errors": ("credentials in --url are never shown in Blood's connection error", userinfo_redacted),
+    "api path data stays one segment": ("route data stays one escaped segment in Blood where Python lets it change the request", api_paths_stay_one_segment),
+    "odd server responses": ("a body cut mid-response reaches net as a body read failure, reported as the connection error wording", truncated_response_is_a_connection_error),
+    "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
+}
+
+IO = {
+    "plain": ["--url", BASE, "system", "stats"],
+    "json": ["--json", "--url", BASE, "system", "stats"],
+    "bad": ["--url", BASE, "nope"],
+    "own": [
+        {"name": "runtime error plain stderr /dev/full", "args": ["--url", BASE, "workflow", "list", "nope"], "err": "full", "exit": 120},
+        {"name": "runtime error plain stderr closed pipe", "args": ["--url", BASE, "workflow", "list", "nope"], "err": "closed", "exit": 1},
+        {"name": "runtime error --json stdout /dev/full", "args": ["--json", "--url", BASE, "workflow", "list", "nope"], "out": "full", "exit": 120},
+        {"name": "runtime error --json stdout closed pipe", "args": ["--json", "--url", BASE, "workflow", "list", "nope"], "out": "closed", "exit": 1},
+        {"name": "confirm prompt plain stdout /dev/full", "args": ["--url", BASE, "queue", "clear"], "out": "full", "exit": 120},
+        {"name": "confirm prompt plain stdout closed pipe", "args": ["--url", BASE, "queue", "clear"], "out": "closed", "exit": 120},
+        {"name": "confirm EOF plain", "args": ["--url", BASE, "queue", "clear"], "exit": 1, "contains": "Clear the queue? [y/N]:"},
+    ],
 }

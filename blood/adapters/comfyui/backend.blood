@@ -56,22 +56,33 @@ fn safe_base(base: str) -> str {
     "${base[0..start].clone()}$clean$tail"
 }
 
+/// A URL without userinfo or password, for any message.
+fn safe_url(url: str) -> str {
+    let u = safe_base(url)
+    if u.contains("://") { return u }
+    let slash = u.find("/") catch { std.NotFound { .. } => u.len }
+    let head = u[0..slash].clone()
+    let at = head.rfind("@") catch { std.NotFound { .. } => return u.clone() }
+    "${head[at + 1u64..head.len].clone()}${u[slash..u.len].clone()}"
+}
+
 fn connect_fail(base: str) -> kit.Fail {
     kit.runtime_error("Cannot connect to ComfyUI at ${safe_base(base)}. Is ComfyUI running? Start it with: python main.py")
 }
 
 fn other_fail(detail: str, base: str, url: str) -> kit.Fail {
+    let shown = safe_url(url)
     if detail == "invalid URL: no host" {
-        return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(url)}: No host supplied" }
+        return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(shown.clone())}: No host supplied" }
     }
     if detail == "invalid URL: only http and https" {
-        return kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(url)}" }
+        return kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(shown.clone())}" }
     }
     if detail == "invalid URL: bad port" || detail == "invalid URL: invalid character in host" || detail == "invalid URL: invalid host name" {
-        return kit.Fail { kind: "InvalidURL", message: "Failed to parse: $url" }
+        return kit.Fail { kind: "InvalidURL", message: "Failed to parse: $shown" }
     }
     if detail == "invalid URL" {
-        return kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(url)}: No scheme supplied. Perhaps you meant https://$url?" }
+        return kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(shown.clone())}: No scheme supplied. Perhaps you meant https://$shown?" }
     }
     if detail == "connection closed before the response ended" || detail == "malformed response: unexpected EOF before response body completed" {
         return connect_fail(base)

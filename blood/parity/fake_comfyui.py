@@ -4,7 +4,7 @@ The first path segment can name a scenario (e500, badjson, empty, n204, ...) tha
 Special values triggered by the request (client_id, filename, prompt_id, node_class) make the stand-in echo
 what it received, sleep until a signal, touch a marker file, or answer with a damaged shape.
 """
-import hashlib, http.server, json, sys, time, urllib.parse
+import gzip, hashlib, http.server, json, sys, time, urllib.parse
 
 PORT = 0
 
@@ -36,12 +36,15 @@ HISTORY = {
     "unknownshape": {"outputs": {"1": {"images": [{}]}}, "status": {"status_str": None, "completed": 0}},
     "noimages": {"outputs": {"1": {"other": [1]}}, "status": {"status_str": "success", "completed": True}},
     "nulllist": {"outputs": {"1": {"images": None}}, "status": {}},
+    "nested": {"outputs": {"1": {"images": [{"filename": "sub/inner.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
+    "escape": {"outputs": {"1": {"images": [{"filename": "../escape.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
+    "escape2": {"outputs": {"1": {"images": [{"filename": "a/../../escape2.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}},
 }
 
 IMG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) + " ñandú 🗺️ ".encode("utf-8")
 
 SCENARIOS = {"e500", "e404", "e401", "badjson", "empty", "n204", "text", "latin1", "bom", "html",
-             "drop", "truncated", "slow", "slowbody"}
+             "drop", "truncated", "slow", "slowbody", "s302", "s302n", "gzip", "cutchar", "badutf8body", "big"}
 SHAPES = {
     "shape_missing_node": {},
     "shape_result_list": [],
@@ -149,6 +152,24 @@ class H(http.server.BaseHTTPRequestHandler):
             except OSError: pass
             self.close_connection = True
             return True
+        if scenario == "s302":
+            self.send_response(302); self.send_header("Location", "/system_stats"); self.send_header("Content-Length", "0"); self.end_headers()
+            return True
+        if scenario == "s302n":
+            self.reply(302, {"stopped": True})
+            return True
+        if scenario == "gzip":
+            raw = json.dumps({"name": "ñandú", "gzipped": True}, ensure_ascii=False).encode("utf-8")
+            b = gzip.compress(raw)
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Encoding", "gzip"); self.send_header("Content-Length", str(len(b))); self.end_headers()
+            try: self.wfile.write(b)
+            except OSError: pass
+            return True
+        if scenario == "cutchar": self.reply(500, b"bad \xc3", "text/plain"); return True
+        if scenario == "badutf8body": self.reply(200, b'{"s": "a\xc3"}', "application/json"); return True
+        if scenario == "big":
+            self.reply(200, {"items": [{"i": i, "text": "x" * 100} for i in range(3000)]})
+            return True
         return False
     def do_GET(self):
         scenario, path, raw, query = self.split()
@@ -171,13 +192,16 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, dict(items))
         if path.startswith("/history/"):
             pid = urllib.parse.unquote(path[len("/history/"):])
+            if pid.startswith("echo"):
+                return self.reply(200, {pid: {"outputs": {raw.split("?")[0]: {"images": [{"filename": raw, "subfolder": "", "type": "output"}]}}, "status": {"status_str": "echo", "completed": True}}})
             if pid.startswith("slow:"):
-                touch(pid[len("slow:"):]); time.sleep(10); return self.reply(200, {})
+                touch(pid[len("slow:"):]); time.sleep(3)
+                return self.reply(200, {pid: {"outputs": {"9": {"images": [{"filename": "ok.png", "subfolder": "", "type": "output"}]}}, "status": {"status_str": "success", "completed": True}}})
             if pid.startswith("slowbody:"):
                 self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", "1000"); self.end_headers()
                 try: self.wfile.write(b'{"a":'); self.wfile.flush()
                 except OSError: pass
-                touch(pid[len("slowbody:"):]); time.sleep(10); return
+                touch(pid[len("slowbody:"):]); time.sleep(3); return
             if pid == "flat": return self.reply(200, HISTORY["done"])
             if pid in HISTORY: return self.reply(200, {pid: HISTORY[pid]})
             return self.reply(200, {})
@@ -185,21 +209,25 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, OBJECTS)
         if path.startswith("/object_info/"):
             cls = urllib.parse.unquote(path[len("/object_info/"):])
+            if cls.startswith("echo"):
+                return self.reply(200, {cls: {"display_name": self.path, "description": "", "category": "", "input": {}, "output": [], "output_name": []}})
             if cls.startswith("slow:"):
-                touch(cls[len("slow:"):]); time.sleep(10); return self.reply(200, {})
+                touch(cls[len("slow:"):]); time.sleep(3)
+                return self.reply(200, {cls: {"display_name": cls, "input": {}, "output": []}})
             if cls in OBJECTS: return self.reply(200, {cls: OBJECTS[cls]})
             return self.reply(200, {})
         if path == "/view":
             filename = q.get("filename", [""])[0]
             if filename.startswith("slow:"):
-                touch(filename[len("slow:"):]); time.sleep(10); return self.reply(200, IMG, "application/octet-stream")
+                touch(filename[len("slow:"):]); time.sleep(3); return self.reply(200, IMG, "application/octet-stream")
             if filename.startswith("slowbody:"):
                 self.send_response(200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", "1000"); self.end_headers()
                 try: self.wfile.write(b"partial"); self.wfile.flush()
                 except OSError: pass
-                touch(filename[len("slowbody:"):]); time.sleep(10); return
+                touch(filename[len("slowbody:"):]); time.sleep(3); return
             if filename == "empty.png": return self.reply(200, b"", "application/octet-stream")
             if filename == "missing.png": return self.reply(404, b"no such image", "text/plain")
+            if filename == "big.bin": return self.reply(200, bytes((i * 37 + 11) % 256 for i in range(300000)), "application/octet-stream")
             if filename.startswith("echo") or filename == "echo.png":
                 return self.reply(200, ("Q:" + query).encode("utf-8"), "application/octet-stream")
             return self.reply(200, IMG, "application/octet-stream")
@@ -231,7 +259,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(400, b"bad prompt body", "text/plain")
             cid = parsed.get("client_id") if isinstance(parsed, dict) else None
             if isinstance(cid, str) and cid.startswith("slow:"):
-                touch(cid[len("slow:"):]); time.sleep(10)
+                touch(cid[len("slow:"):]); time.sleep(3)
                 return self.reply(200, {"prompt_id": "pid-slow", "number": 1, "node_errors": {}})
             if cid == "reject": return self.reply(200, {"error": {"message": "Prompt outputs failed validation", "type": "prompt_outputs_failed_validation", "details": "Node 1"}})
             if cid == "rejectstr": return self.reply(200, {"error": "bad thing"})
