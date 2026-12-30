@@ -4,6 +4,7 @@
 
 | Command | Python | Blood |
 |---|---|---|
+| an existing `config.json` or `session.json` that can't be read or parsed | — | refuses with a clear error naming the file, before any request or save, and leaves it untouched |
 | `tts --output` pointing to an existing regular file or symlink (also a dangling link) | — | refuses with `Output file already exists: <path>` (exit 1, also `--json`) and leaves the file, link and target untouched |
 | `tts --output` pointing to an existing read-only file | uncaught `PermissionError` traceback | the same refusal as an existing file, with no traceback |
 | connection errors of `stream` and `tts` | the `requests` exception text (`HTTPConnectionPool(...)`) | `net`'s detail (`Connection refused`, `timed out`, ...) after the same `MiniMax streaming error: ` / `MiniMax TTS error: ` prefix; `chat` still reports the exact same empty detail |
@@ -57,8 +58,8 @@ which Blood's unaudited TLS does not have. No real MiniMax endpoint was contacte
   appended by any command (`save_history` is unused); `session history` only shows entries already in the file.
 - `session history` slices `history[-limit:]` with Python's negative/zero rules (e.g. `--limit 0` shows all,
   `--limit -1` drops the first entry) and, without `--json`, prints `str(data)` (Python repr) after the message.
-- A session file that isn't JSON or can't be opened is treated as empty; an invalid UTF-8 session or config file
-  propagates `UnicodeDecodeError`. A JSON value that isn't an object raises `AttributeError` on `.get`.
+- An invalid UTF-8 session or config file propagates `UnicodeDecodeError`. A JSON value that isn't an object raises
+  `AttributeError` on `.get`. A missing session file is still an empty session.
 - `test` ignores the root `--api-key` and `--model`; it uses the key from env/config and its own `--model`.
 - `chat`/`stream` save the user and assistant messages as two writes; a failure in the request saves nothing.
 - `tts` treats invalid hex chunks and invalid JSON events as skipped, does not stop at `data: [DONE]` (it keeps

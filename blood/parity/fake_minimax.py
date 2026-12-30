@@ -73,6 +73,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return True
         return False
 
+    def notify(self, value):
+        if isinstance(value, str) and value.startswith("notify:"):
+            try:
+                open(value[7:], "w").write("request")
+            except OSError:
+                pass
+            return True
+        return False
+
     def last_content(self, body):
         msgs = body.get("messages")
         if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
@@ -85,6 +94,7 @@ class H(http.server.BaseHTTPRequestHandler):
         model = body.get("model", "")
         if body.get("stream"):
             return self.chat_stream(body, prompt)
+        self.notify(prompt)
         if self.marker(prompt):
             time.sleep(30)
         if prompt.startswith("marker-delay:"):
@@ -160,6 +170,7 @@ class H(http.server.BaseHTTPRequestHandler):
             marker = prompt.split(":", 1)[1]
         if prompt in ("status-500", "status-404"):
             return self.send(500 if prompt == "status-500" else 404, "stream boom ñ")
+        self.notify(prompt)
         if marker is not None:
             self.protocol_version = "HTTP/1.1"
             self.send_response(200)
@@ -239,6 +250,7 @@ class H(http.server.BaseHTTPRequestHandler):
         text = body.get("text", "")
         if text in ("status-500", "status-404"):
             return self.send(500 if text == "status-500" else 404, "tts boom ñ")
+        self.notify(text)
         if text.startswith("tts-marker:"):
             try:
                 open(text.split(":", 1)[1], "w").write("started")

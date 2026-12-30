@@ -23,6 +23,14 @@ both = lambda *a: [list(a), ["--json", *a]]
 def tts2(text, name, *extra):
     return [["tts", "-t", text, "-o", name + "-p.mp3", *extra], ["--json", "tts", "-t", text, "-o", name + "-j.mp3", *extra]]
 ALL_ARGS = []
+CONFIG_REL = ".config/cli-anything-minimax/config.json"
+SESSION_REL = ".cli-anything-minimax/session.json"
+CONFIG_FILE = "<BOX>/home/" + CONFIG_REL
+SESSION_FILE = "<BOX>/home/" + SESSION_REL
+CONFIG_OK = '{"api_key": "sk-keep", "default_model": "MiniMax-M3"}'
+CONFIG_BAD = '{"api_key": "sk-keep", "default_model": "MiniMax-M3",}'
+SESSION_OK = '{"messages": [{"role": "user", "content": "keep"}], "history": ["h1"]}'
+SESSION_BAD = '{"messages": [{"role": "user", "content": "keep"}], "history": ["h1"],}'
 
 def tts_existing_output(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -122,6 +130,165 @@ def config_api_key_masked(python, blood):
         if not any(x in joined for x in secrets_in_python):
             return False
     return True
+
+def file_json_error(noun, path, line, col, ch):
+    return f"Invalid JSON in {noun} file {path}: Expecting property name enclosed in double quotes: line {line} column {col} (char {ch})"
+
+def config_error(path):
+    return f"Cannot read config file {path}: [Errno 13] Permission denied: '{path}'"
+
+def session_error(path):
+    return f"Cannot read session file {path}: [Errno 13] Permission denied: '{path}'"
+
+def config_fail_log(msg):
+    return ("", f"CRASH RuntimeError: {msg}\n", 1)
+
+def session_fail_log(args, msg):
+    if "--json" in args:
+        return (json.dumps({"error": msg, "type": "RuntimeError"}) + "\n", "", 1)
+    return ("", f"Error: {msg}\n", 1)
+
+def config_damaged_file(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = file_json_error("config", CONFIG_FILE, 1, 54, 53)
+    want_py = [
+        (["config", "get"], 0, "No configuration set\n", ""),
+        (["config", "set", "default_model", "MiniMax-M2.7"], 0,
+         "\u2713 Set default_model = MiniMax-M2.7\nkey: default_model\nvalue: MiniMax-M2.7\n", ""),
+        (["config", "delete", "api_key"], 0, "api_key not found in config\nerror: api_key not found\n", ""),
+        (["--json", "config", "get"], 0, '{\n  "default_model": "MiniMax-M2.7"\n}\n', ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        args = exp[0]
+        out, err, code = config_fail_log(msg)
+        if (ba, bc, bo, be) != (args, code, out, err):
+            return False
+    if bf.get("<BOX>/home/" + CONFIG_REL) != CONFIG_BAD:
+        return False
+    if pf.get("<BOX>/home/" + CONFIG_REL) != '{\n  "default_model": "MiniMax-M2.7"\n}':
+        return False
+    return True
+
+def config_protected_file(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = config_error(CONFIG_FILE)
+    want_py = [
+        (["config", "get"], 0, "No configuration set\n", ""),
+        (["config", "set", "default_model", "x"], 1, "", "CRASH PermissionError: [Errno 13] Permission denied: '" + CONFIG_FILE + "'\n"),
+        (["config", "delete", "api_key"], 0, "api_key not found in config\nerror: api_key not found\n", ""),
+        (["--json", "config", "get"], 0, "{}\n", ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = config_fail_log(msg)
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    return pf.get("<BOX>/home/" + CONFIG_REL) == bf.get("<BOX>/home/" + CONFIG_REL) == CONFIG_OK
+
+def config_writeonly_file(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = config_error(CONFIG_FILE)
+    want_py = [
+        (["config", "get"], 0, "No configuration set\n", ""),
+        (["config", "set", "default_model", "MiniMax-M2.7"], 0,
+         "\u2713 Set default_model = MiniMax-M2.7\nkey: default_model\nvalue: MiniMax-M2.7\n", ""),
+        (["--json", "config", "get"], 0, '{\n  "default_model": "MiniMax-M2.7"\n}\n', ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = config_fail_log(msg)
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    if bf.get("<BOX>/home/" + CONFIG_REL) != CONFIG_OK:
+        return False
+    if pf.get("<BOX>/home/" + CONFIG_REL) != '{\n  "default_model": "MiniMax-M2.7"\n}':
+        return False
+    return True
+
+def session_damaged_file(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = file_json_error("session", SESSION_FILE, 1, 71, 70)
+    want_py = [
+        (["session", "status"], 0,
+         "Session status\nmessage_count: 0\nhistory_count: 0\nmodified: False\nsession_file: " + SESSION_FILE + "\n", ""),
+        (["session", "history"], 0, "History (0 entries)\n[]\n", ""),
+        (["session", "clear"], 0, "Session cleared\ncleared: True\n", ""),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = session_fail_log(exp[0], msg)
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    if bf.get("<BOX>/home/" + SESSION_REL) != SESSION_BAD:
+        return False
+    if pf.get("<BOX>/home/" + SESSION_REL) != '{\n  "messages": [],\n  "history": []\n}':
+        return False
+    return True
+
+def session_damaged_request(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = file_json_error("session", SESSION_FILE, 1, 71, 70)
+    if len(pl) != len(bl) or len(pl) != 2:
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != 0 or pe != "":
+            return False
+        if bf.get("<WORK>/chat-sent" if "chat" in pa else "<WORK>/stream-sent") is not None:
+            return False
+        out, err, code = session_fail_log(pa, msg)
+        if (bc, bo, be) != (code, out, err):
+            return False
+    if pf.get("<WORK>/chat-sent") != "request" or pf.get("<WORK>/stream-sent") != "request":
+        return False
+    if bf.get("<BOX>/home/" + SESSION_REL) != SESSION_BAD:
+        return False
+    return True
+
+def session_protected_file(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    msg = session_error(SESSION_FILE)
+    want_py = [
+        (["session", "status"], 0,
+         "Session status\nmessage_count: 0\nhistory_count: 0\nmodified: False\nsession_file: " + SESSION_FILE + "\n", ""),
+        (["session", "history"], 0, "History (0 entries)\n[]\n", ""),
+        (["session", "clear"], 1, "", "CRASH PermissionError: [Errno 13] Permission denied: '" + SESSION_FILE + "'\n"),
+        (["chat", "-p", "notify:<WORK>/chat-sent"], 1, "", "CRASH PermissionError: [Errno 13] Permission denied: '" + SESSION_FILE + "'\n"),
+        (["--json", "stream", "-p", "notify:<WORK>/stream-sent"], 1, "", "CRASH PermissionError: [Errno 13] Permission denied: '" + SESSION_FILE + "'\n"),
+    ]
+    if len(pl) != len(bl) or len(pl) != len(want_py):
+        return False
+    for (pa, pc, po, pe), exp in zip(pl, want_py):
+        if (pa, pc, po, pe) != exp:
+            return False
+    for (ba, bc, bo, be), exp in zip(bl, want_py):
+        out, err, code = session_fail_log(exp[0], msg)
+        if (ba, bc, bo, be) != (exp[0], code, out, err):
+            return False
+    if pf.get("<WORK>/chat-sent") != "request" or pf.get("<WORK>/stream-sent") != "request":
+        return False
+    if "<WORK>/chat-sent" in bf or "<WORK>/stream-sent" in bf:
+        return False
+    return pf.get("<BOX>/home/" + SESSION_REL) == bf.get("<BOX>/home/" + SESSION_REL) == SESSION_OK
+
+def session_writeonly_file(python, blood):
+    return session_protected_file(python, blood)
 
 def stream_invalid_utf8(python, blood):
     """Python decodes each streamed line strictly and fails; net.stream_lines decodes with U+FFFD and Blood finishes."""
@@ -244,8 +411,6 @@ CASES = [
         *tts2("audio-num", "h5"), *tts2("bad-event", "h6"),
         *tts2("status-500", "h7"), *tts2("status-404", "h8")]),
     ("session broken files", [setenv(),
-        whome(".cli-anything-minimax/session.json", "{"), *both("session", "status"), *both("session", "history"),
-        ["chat", "-p", "hola"], *both("session", "status"),
         whome(".cli-anything-minimax/session.json", '{"messages": 5}'), *both("session", "status"), ["session", "clear"],
         whome(".cli-anything-minimax/session.json", '{"messages": "abc", "history": "xyz"}'), *both("session", "status"),
         *both("session", "history", "--limit", "2"), ["chat", "-p", "hola"],
@@ -257,7 +422,6 @@ CASES = [
         *both("config", "get", "api_key"),
         *both("config", "delete", "default_model"), *both("config", "delete", "default_model"),
         *both("config", "delete", "api_key"), *both("config", "get"), *both("config", "delete", "api_key"),
-        whome(".config/cli-anything-minimax/config.json", "{"), *both("config", "get"), *both("config", "set", "default_model", "x"),
         whome(".config/cli-anything-minimax/config.json", b"\xff"), *both("config", "get"), *both("config", "set", "default_model", "x")]),
     ("config api key", [setenv(),
         *both("config", "set", "api_key", "sk-corta"),
@@ -318,6 +482,36 @@ CASES = [
         ("sh", "ln -s missing.mp3 dangling.mp3"), ["tts", "-t", "hola", "-o", "dangling.mp3"]]),
     ("tts output read-only", [setenv(), ("write", "ro.mp3", "ro"),
         ("sh", "chmod 444 ro.mp3"), ["tts", "-t", "hola", "-o", "ro.mp3"]]),
+    ("config damaged file", [setenv(), whome(CONFIG_REL, CONFIG_BAD),
+        ["config", "get"], ["config", "set", "default_model", "MiniMax-M2.7"],
+        ["config", "delete", "api_key"], ["--json", "config", "get"]]),
+    ("config protected file", [setenv(), whome(CONFIG_REL, CONFIG_OK),
+        ("sh", 'chmod 000 "$HOME/.config/cli-anything-minimax/config.json"'),
+        ["config", "get"], ["config", "set", "default_model", "x"],
+        ["config", "delete", "api_key"], ["--json", "config", "get"],
+        ("sh", 'chmod 600 "$HOME/.config/cli-anything-minimax/config.json"')]),
+    ("config write-only file", [setenv(), whome(CONFIG_REL, CONFIG_OK),
+        ("sh", 'chmod 200 "$HOME/.config/cli-anything-minimax/config.json"'),
+        ["config", "get"], ["config", "set", "default_model", "MiniMax-M2.7"],
+        ["--json", "config", "get"],
+        ("sh", 'chmod 600 "$HOME/.config/cli-anything-minimax/config.json"')]),
+    ("session damaged file", [setenv(), whome(SESSION_REL, SESSION_BAD),
+        ["session", "status"], ["session", "history"], ["session", "clear"]]),
+    ("session damaged request", [setenv(), whome(SESSION_REL, SESSION_BAD),
+        ["chat", "-p", "notify:{WORK}/chat-sent"],
+        ["--json", "stream", "-p", "notify:{WORK}/stream-sent"]]),
+    ("session protected file", [setenv(), whome(SESSION_REL, SESSION_OK),
+        ("sh", 'chmod 000 "$HOME/.cli-anything-minimax/session.json"'),
+        ["session", "status"], ["session", "history"], ["session", "clear"],
+        ["chat", "-p", "notify:{WORK}/chat-sent"],
+        ["--json", "stream", "-p", "notify:{WORK}/stream-sent"],
+        ("sh", 'chmod 600 "$HOME/.cli-anything-minimax/session.json"')]),
+    ("session write-only file", [setenv(), whome(SESSION_REL, SESSION_OK),
+        ("sh", 'chmod 200 "$HOME/.cli-anything-minimax/session.json"'),
+        ["session", "status"], ["session", "history"], ["session", "clear"],
+        ["chat", "-p", "notify:{WORK}/chat-sent"],
+        ["--json", "stream", "-p", "notify:{WORK}/stream-sent"],
+        ("sh", 'chmod 600 "$HOME/.cli-anything-minimax/session.json"')]),
     ("read-only config and session", [setenv(),
         whome(".config/cli-anything-minimax/config.json", '{"default_model": "x"}'),
         ("sh", 'chmod 444 "$HOME/.config/cli-anything-minimax/config.json"'),
@@ -387,6 +581,13 @@ ACCEPTED = {
     "tts output dangling symlink": ("an output that is a dangling link is refused", tts_dangling_symlink),
     "tts output read-only": ("Python fails with an uncaught PermissionError; Blood refuses the existing file with a clean error", tts_readonly_output),
     "api key not utf-8": ("A non-UTF-8 MINIMAX_API_KEY is refused before any request", api_key_not_utf8),
+    "config damaged file": ("Blood refuses to read or overwrite a config file it cannot parse", config_damaged_file),
+    "config protected file": ("Blood refuses an unreadable config file with a clear error and leaves it untouched", config_protected_file),
+    "config write-only file": ("Blood refuses an unreadable config file before overwriting it", config_writeonly_file),
+    "session damaged file": ("Blood refuses to read or overwrite a session file it cannot parse", session_damaged_file),
+    "session damaged request": ("Blood refuses a damaged session before sending a paid request", session_damaged_request),
+    "session protected file": ("Blood refuses an unreadable session before sending a request and leaves it untouched", session_protected_file),
+    "session write-only file": ("Blood refuses a write-only session before sending a request and leaves it untouched", session_writeonly_file),
     "config api key": ("Blood shows an API key only as *** in config output", config_api_key_masked),
     "invalid utf-8 from server": ("Python raises UnicodeDecodeError on a streamed line; net.stream_lines decodes it with U+FFFD and Blood finishes", stream_invalid_utf8),
     "interactive": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-minimax")),

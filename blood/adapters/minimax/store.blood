@@ -16,13 +16,16 @@ fn empty_session() -> kit.Value {
     kit.dict([("messages", kit.list([])), ("history", kit.list([]))])
 }
 
-/// ChatSession.__init__: a missing, unreadable or broken session file is an empty one, but invalid UTF-8 is an error
-/// the harness reports.
+/// ChatSession.__init__: a missing session file is an empty one, but an existing file that can't be read or parsed
+/// is refused with an error naming it so it is never overwritten. Invalid UTF-8 keeps the harness's own error.
 fn load_session() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let path = session_path()
     if !kit.exists(path) { return empty_session() }
-    let text = kit.read_text(path) catch { f => { if f.kind == "UnicodeDecodeError" { fail f }; return empty_session() } }
-    let data = kit.loads(text) catch { kit.BadJson { .. } => return empty_session() }
+    let text = kit.read_text(path) catch { f => {
+        if f.kind == "UnicodeDecodeError" { fail f }
+        fail kit.runtime_error("Cannot read session file $path: ${f.message}")
+    } }
+    let data = kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in session file $path: $message") }
     let messages = kit.get(data, "messages", kit.list([]))?
     let history = kit.get(data, "history", kit.list([]))?
     kit.dict([("messages", messages), ("history", history)])
@@ -41,12 +44,16 @@ fn session_append(mut messages: kit.Value, move item: kit.Value) fails { kit.Fai
     messages.push(item)
 }
 
-/// load_config: a missing, unreadable or broken file is `{}`; invalid UTF-8 is an error.
+/// load_config: a missing file is `{}`; an existing file that can't be read or parsed is refused with an error naming
+/// it, so it is never overwritten. Invalid UTF-8 keeps the harness's own error.
 fn load_config() -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let path = config_path()
     if !kit.exists(path) { return kit.dict([]) }
-    let text = kit.read_text(path) catch { f => { if f.kind == "UnicodeDecodeError" { fail f }; return kit.dict([]) } }
-    kit.loads(text) catch { kit.BadJson { .. } => return kit.dict([]) }
+    let text = kit.read_text(path) catch { f => {
+        if f.kind == "UnicodeDecodeError" { fail f }
+        fail kit.runtime_error("Cannot read config file $path: ${f.message}")
+    } }
+    kit.loads(text) catch { kit.BadJson { message } => fail kit.runtime_error("Invalid JSON in config file $path: $message") }
 }
 
 /// save_config: makes the folder, writes `indent=2` JSON and restricts the file to the owner (`0600`).
