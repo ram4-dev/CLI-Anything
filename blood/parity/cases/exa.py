@@ -143,6 +143,9 @@ CASES = [
     *((f"damaged responses table {i + 1}", damaged(BAD_BODIES[i * 6:(i + 1) * 6])) for i in range(4)),
     ("results shapes", both("search", "multi") + both("search", "odd") + both("search", "long")
         + both("contents", "https://multi") + both("contents", "https://odd") + both("contents", "https://empty")),
+    ("non-text result fields fail like Python", [step for q in ("nontext_date", "nontext_date_list", "nontext_date_obj",
+        "nontext_hl", "nontext_hl_item", "nontext_summary", "nontext_text", "nontext_text_list", "nontext_second")
+        for step in both("search", q) + both("contents", q)]),
     ("server absent", [("env", {"EXA_BASE_URL": "http://127.0.0.1:1"}), *both("search", "q"), *both("contents", "https://x"), *both("server", "status")]),
     ("key kept on a same-server redirect", [
         *both("search", "same302"), *both("search", "same307"),

@@ -270,58 +270,111 @@ fn py_iter(v: kit.Value) -> Vec<kit.Value> {
     }
 }
 
-/// `_print_results` of the Python harness.
-fn print_results(data: kit.Value) -> str {
-    let results = data.at("results").items()
-    if results.is_empty() { return "No results returned.\n" }
-    let out = "${std.text.repeat("─", 72)}\n"
-    let n: i64 = 0
-    for r in results {
-        n += 1
-        let num = "$n"
-        let title_val = r.at("title")
-        let title = if title_val.truthy() { kit.show(title_val) } else { "(no title)" }
-        let url = if r.has("url") { kit.show(r.at("url")) } else { "" }
-        let date_val = if r.has("published_date") { r.at("published_date") } else { kit.Value.Null }
-        let author_val = if r.has("author") { r.at("author") } else { kit.Value.Null }
-        let date = if date_val is .Str(s) { first_chars(s, 10) } else if date_val.truthy() { kit.show(date_val) } else { "" }
-        let author = if author_val.truthy() { kit.show(author_val) } else { "" }
-        out.push(if num.len() < 2 { " $num" } else { num })
-        out.push(". $title\n")
-        out.push("    $url\n")
-        let meta: Vec<str> = []
-        if !date.is_empty() { meta.push(date) }
-        if !author.is_empty() { meta.push("by $author") }
-        if !meta.is_empty() { out.push("    ${std.text.join(meta, " · ")}\n") }
-        let highlights = r.at("highlights")
-        if highlights.truthy() {
-            for h in py_iter(highlights) {
-                out.push("    › ${kit.strip(kit.show(h))}\n")
-            }
-        } else if r.at("summary").truthy() {
-            out.push("    ${kit.strip(kit.show(r.at("summary")))}\n")
-        } else if r.at("text").truthy() {
-            let text_val = r.at("text")
-            let raw_text = if text_val is .Str(s) { s.clone() } else { kit.show(text_val) }
-            let snippet = kit.strip(first_chars(raw_text, 300).replace("\n", " "))
-            out.push("    $snippet…\n")
+/// Python `v[:n]` for the value types JSON can hold.
+fn py_head(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.text(first_chars(s, n)),
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            let lim = if items.len() < n { items.len() } else { n }
+            for i in 0..lim { out.push(items[i].clone()) }
+            kit.list(out)
+        },
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(None, $n, None)" },
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+/// Python `v.strip()` on a response field.
+fn py_strip_value(v: kit.Value) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.strip(s),
+        _ => fail kit.no_attribute(v, "strip"),
+    }
+}
+
+/// Python `v.replace(a, b)` on a sliced response field.
+fn py_replace_value(v: kit.Value, from: str, to: str) -> str fails { kit.Fail } {
+    match v {
+        .Str(s) => s.replace(from, to),
+        _ => fail kit.no_attribute(v, "replace"),
+    }
+}
+
+/// Python `sep.join(items)` with the error it gives for a non-str item.
+fn py_join(items: Vec<kit.Value>, sep: str) -> str fails { kit.Fail } {
+    let out = ""
+    for i in 0..items.len() {
+        match items[i] {
+            .Str(s) => { if i > 0 { out.push(sep.clone()) }; out.push(s) },
+            _ => fail kit.type_error("sequence item $i: expected str instance, ${kit.type_name(items[i])} found"),
         }
-        out.push("\n")
     }
-    let cost = data.at("cost_dollars")
-    if cost.truthy() {
-        out.push("Cost: $")
-        out.push(kit.show(cost))
-        out.push("\n")
-    }
-    out.push("${std.text.repeat("─", 72)}\n")
     out
 }
 
-fn pretty(data: kit.Value) -> str {
+/// `_print_results` of the Python harness; on a failure it returns the lines Python already printed.
+fn print_results(data: kit.Value) -> (str, Option<kit.Fail>) {
+    let results = data.at("results").items()
+    if results.is_empty() { return ("No results returned.\n".clone(), .None) }
+    let out = "${std.text.repeat("─", 72)}\n"
+    let n: i64 = 0
+    try {
+        for r in results {
+            n += 1
+            let num = "$n"
+            let title_val = r.at("title")
+            let title = if title_val.truthy() { kit.show(title_val) } else { "(no title)" }
+            let url = if r.has("url") { kit.show(r.at("url")) } else { "" }
+            let date_val = if r.has("published_date") { r.at("published_date") } else { kit.Value.Null }
+            let author_val = if r.has("author") { r.at("author") } else { kit.Value.Null }
+            out.push(if num.len() < 2 { " $num" } else { num })
+            out.push(". $title\n")
+            out.push("    $url\n")
+            let meta: Vec<kit.Value> = []
+            if date_val.truthy() { meta.push(py_head(date_val, 10u64)?) }
+            if author_val.truthy() { meta.push(kit.text("by ${kit.show(author_val)}")) }
+            if !meta.is_empty() { out.push("    ${py_join(meta, " · ")?}\n") }
+            let highlights = r.at("highlights")
+            if highlights.truthy() {
+                for h in kit.each(highlights)? {
+                    let stripped = py_strip_value(h)?
+                    out.push("    › $stripped\n")
+                }
+            } else if r.at("summary").truthy() {
+                let summary = py_strip_value(r.at("summary"))?
+                out.push("    $summary\n")
+            } else if r.at("text").truthy() {
+                let sliced = py_head(r.at("text"), 300u64)?
+                let replaced = py_replace_value(sliced, "\n", " ")?
+                let snippet = kit.strip(replaced)
+                out.push("    $snippet…\n")
+            }
+            out.push("\n")
+        }
+        let cost = data.at("cost_dollars")
+        if cost.truthy() {
+            out.push("Cost: $")
+            out.push(kit.show(cost))
+            out.push("\n")
+        }
+        out.push("${std.text.repeat("─", 72)}\n")
+    } catch {
+        e => return (out.clone(), .Some(e))
+    }
+    (out, .None)
+}
+
+fn pretty(data: kit.Value) -> str fails { kit.Fail } {
     match data {
         .Dict(_) => {
-            if data.has("results") { return print_results(data) }
+            if data.has("results") {
+                let (text, failure) = print_results(data)
+                match failure {
+                    .Some(e) => fail e,
+                    .None => return text,
+                }
+            }
             if data.has("ok") {
                 let ok = data.at("ok").truthy()
                 let status = if ok { "OK" } else { "ERROR" }
@@ -336,7 +389,7 @@ fn pretty(data: kit.Value) -> str {
         },
         .List(_) => {
             let out = ""
-            for item in data.items() { out.push(pretty(item)) }
+            for item in data.items() { out.push(pretty(item)?) }
             out
         },
         _ => "${kit.show(data)}\n",
@@ -726,12 +779,12 @@ fn contents_body(inv: kit.Invocation) -> kit.Value {
     kit.Value.Dict { dict: d }
 }
 
-fn out_value(v: kit.Value, js: bool) -> str {
-    if js { kit.render(v, "", true) } else { pretty(v) }
+fn out_value(v: kit.Value, js: bool) -> str fails { kit.Fail } {
+    if js { kit.render(v, "", true) } else { pretty(v)? }
 }
 
 /// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
-fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     let ok = false
     let message = ""
     let warnings = ""
@@ -778,12 +831,12 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
     }
     if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
-    kit.Outcome.Done { out: out_value(result, js), code: if ok { 0 } else { 1 } }
+    kit.Outcome.Done { out: out_value(result, js)?, code: if ok { 0 } else { 1 } }
 }
 
 fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
     match inv.path {
-        "server status" => status(inv, js),
+        "server status" => status(inv, js)?,
         "search" => {
             let key = api_key()?
             let base = base_url()
@@ -792,14 +845,14 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let wcode = emit_warnings(warnings)
             if wcode != 0 { return kit.Outcome.Done { code: wcode } }
             let data = response_to_dict(raw, false)?
-            kit.Outcome.Done { out: out_value(data, js) }
+            if js { kit.Outcome.Done { out: out_value(data, true)? } } else { plain_outcome(data) }
         },
         "contents" => {
             let key = api_key()?
             let base = base_url()
             let raw = api(base, key, "/contents", contents_body(inv))?
             let data = response_to_dict(raw, true)?
-            kit.Outcome.Done { out: out_value(data, js) }
+            if js { kit.Outcome.Done { out: out_value(data, true)? } } else { plain_outcome(data) }
         },
         _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
     }
@@ -808,6 +861,20 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
 /// `_handle_errors` of the Python harness: RuntimeError prints its message directly, anything else says
 /// "Unexpected error: ..."; both leave 1, with `{"error": ...}` on stdout when --json. A failed write there is
 /// uncaught in Python: a closed pipe leaves 1 and a full disk 120, the same code as writing to stdout.
+fn plain_error_line(e: kit.Fail) -> str {
+    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
+    "Error: $msg\n"
+}
+
+/// Plain results; a non-text field fails after the lines Python already printed.
+fn plain_outcome(data: kit.Value) -> kit.Outcome {
+    let (text, failure) = print_results(data)
+    match failure {
+        .Some(e) => kit.Outcome.Done { out: text, err: plain_error_line(e), code: 1 },
+        .None => kit.Outcome.Done { out: text },
+    }
+}
+
 fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
     if e.kind == "Aborted" { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
@@ -816,7 +883,7 @@ fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
         try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
         return kit.Outcome.Done { code: 1 }
     }
-    let line = "Error: $msg\n"
+    let line = plain_error_line(e)
     try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
     kit.Outcome.Done { code: 1 }
 }
