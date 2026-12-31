@@ -87,7 +87,7 @@ mkdir -p "$box/repo/blood/tools" "$box/repo/plain/agent-harness"
 cp "$here/tools/entry.py" "$box/repo/blood/tools/"
 eb="$box/repo/blood/tools/entry.py"
 expect_fail "$eb" plain
-expect_fail "$here/tools/entry.py" sketch
+expect_fail_saying "$here/tools/entry.py" sketch "not a Python harness"
 # The console script is read safely: comments, gui_scripts and the folder name don't confuse it.
 mkdir -p "$box/repo/comment/agent-harness" "$box/repo/guiscript/agent-harness" "$box/repo/variable/agent-harness" \
   "$box/repo/cfg/agent-harness" "$box/repo/noprefix/agent-harness"
