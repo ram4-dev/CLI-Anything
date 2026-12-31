@@ -117,14 +117,15 @@ fn set_source_property(mut project: kit.Value, source_index: kit.Value, prop: st
             let low = kit.lower(s)
             low == "true" || low == "1" || low == "yes"
         } else { value.truthy() }
-        source.set(prop, kit.boolean(b))
+        kit.put(mut source, prop.clone(), kit.boolean(b))?
     } else if prop == "opacity" {
-        source.set("opacity", validate_range(value, 0.0, 1.0, "Opacity")?)
+        let opacity = validate_range(value, 0.0, 1.0, "Opacity")?
+        kit.put(mut source, "opacity", opacity)?
     } else if prop == "rotation" {
         let x = kit.to_float(value)?
-        source.set("rotation", kit.float(x))
+        kit.put(mut source, "rotation", kit.float(x))?
     } else {
-        source.set("name", kit.text(kit.show(value)))
+        kit.put(mut source, "name", kit.text(kit.show(value)))?
     }
     let updated = sources
     if updated is .List(_) {

@@ -300,6 +300,13 @@ CASES += [
         ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "filters": [{"id": 1.0, "name": "F"}, {"id": 0.5, "name": "G"}]}]}])), P + ["filter", "add", "gain"],
         ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "filters": [{"id": None, "name": "F"}]}]}])), P + ["filter", "add", "gain"],
     ]),
+    ("source set non-object", [
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": "ab"}])),
+        P + ["source", "set", "0", "name", "x"], ["--json", *P, "source", "set", "1", "name", "y"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [1, None, "x", {}]}])),
+        P + ["source", "set", "0", "name", "x"], P + ["source", "set", "1", "visible", "1"],
+        P + ["source", "set", "2", "opacity", "0.5"], P + ["source", "set", "0", "name", "x"],
+    ]),
 ]
 
 ACCEPTED = {
