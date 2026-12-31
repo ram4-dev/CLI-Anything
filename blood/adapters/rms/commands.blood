@@ -1,0 +1,385 @@
+/// The commands of cli-anything-rms: the REST table plus the local config and session commands.
+namespace rms
+
+fn blank_dict() -> kit.Value { kit.dict([]) }
+
+fn params_paging(inv: kit.Invocation, with_device: bool) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("limit", inv.args.at("limit"))
+    d.set("offset", inv.args.at("offset"))
+    if with_device {
+        match inv.opt_text("device_id") {
+            .Some(s) => d.set("device_id", kit.text(s)),
+            .None => {},
+        }
+    }
+    kit.Value.Dict { dict: d }
+}
+
+fn params_devices(inv: kit.Invocation) -> kit.Value {
+    let d = kit.Dict.new()
+    d.set("limit", inv.args.at("limit"))
+    d.set("offset", inv.args.at("offset"))
+    match inv.opt_text("status") {
+        .Some(s) => if !s.is_empty() { d.set("status", kit.text(s)) },
+        .None => {},
+    }
+    let tags = inv.texts("tag")
+    if !tags.is_empty() { d.set("tag", kit.text(std.text.join(tags, ","))) }
+    match inv.opt_text("sort") {
+        .Some(s) => if !s.is_empty() { d.set("sort", kit.text(s)) },
+        .None => {},
+    }
+    kit.Value.Dict { dict: d }
+}
+
+fn auth_token(inv: kit.Invocation) -> str needs { std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+    let res = token_resolve(inv)?
+    token_header(res)?
+}
+
+fn parse_json_option(inv: kit.Invocation, name: str) -> kit.Value fails { kit.Fail } {
+    let v = kit.loads(inv.text(name)) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message } }
+    check_json_big(v.clone())?
+    v
+}
+
+fn usage_no_fields(command: str, arg: str) -> kit.Exit {
+    kit.Exit { code: 2, err: "Usage: cli-anything-rms $command [OPTIONS] $arg\nTry 'cli-anything-rms $command --help' for help.\n\nError: No fields to update\n" }
+}
+
+/// `sys.stdin.readline().rstrip("\n")`, with the universal newlines of Python's text stdin.
+fn read_password_line() -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let raw: Vec<u8> = []
+    let done = false
+    let fd = std.os.from_raw(0)
+    while !done {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        let view = chunk.view_range(0, n)
+        for i in 0..n {
+            let b = view[i]
+            if b == 10u8 { done = true; break }
+            raw.push(b)
+        }
+    }
+    std.os.into_raw(fd)
+    let decoded: Option<str> = try std.text.from_utf8_slice(raw)
+    let text = match decoded {
+        .Some(s) => s,
+        .None => { let _ = kit.decode_text(raw)?; "".clone() },
+    }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    text[0..end].clone()
+}
+
+fn stdin_or_fail() -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let password = read_password_line()?
+    if password.is_empty() { fail kit.runtime_error("No password provided on stdin") }
+    password
+}
+
+fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { kit.Fail } {
+    std.sys.Fs.read(path) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+}
+
+fn config_get(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let cfg = config_load(false)?
+    match inv.opt_text("key") {
+        .Some(key) => {
+            let val = kit.get(cfg.clone(), key.clone(), kit.Value.Null)?
+            if val.truthy() {
+                let shown = if key == "api_token" {
+                    let n = kit.size(val.clone())?
+                    if n > 10u64 { plus_dots(py_slice_head_n(val.clone(), 10u64)?)? } else { val.clone() }
+                } else { val.clone() }
+                respond(kit.dict([("key", kit.text(key.clone())), ("value", shown.clone())]), "$key = ${kit.show(shown)}", js)
+            } else {
+                respond(kit.dict([("key", kit.text(key.clone())), ("value", kit.Value.Null)]), "$key is not set", js)
+            }
+        },
+        .None => {
+            let d = match cfg { .Dict(d) => d.clone(), _ => fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(cfg)}' object has no attribute 'items'" } }
+            let masked = kit.Dict.new()
+            for i in 0..d.len() {
+                let k = d.keys[i]
+                let v = d.values[i]
+                if k == "api_token" && v is .Str(_) && kit.size(v.clone())? > 10u64 {
+                    masked.set(k, plus_dots(kit.text(kit.first_chars(v.as_text().clone(), 10u64)))?)
+                } else {
+                    masked.set(k, v.clone())
+                }
+            }
+            let out = kit.Value.Dict { dict: masked }
+            let empty = !out.truthy()
+            respond(out, if empty { "No configuration set".clone() } else { "Configuration".clone() }, js)
+        },
+    }
+}
+
+fn py_slice_head_n(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.text(kit.first_chars(s, n)),
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            let lim = if items.len() < n { items.len() } else { n }
+            for i in 0..lim { out.push(items[i].clone()) }
+            kit.list(out)
+        },
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(None, $n, None)" },
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+fn py_slice_tail_n(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.text(kit.last_chars(s, n)),
+        .List(items) => {
+            let out: Vec<kit.Value> = []
+            let start = if items.len() > n { items.len() - n } else { 0u64 }
+            for i in start..items.len() { out.push(items[i].clone()) }
+            kit.list(out)
+        },
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(-$n, None, None)" },
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
+    }
+}
+
+/// `value[:n] + "..."` as Python does it.
+fn plus_dots(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.text("${s}..."),
+        .List(_) => fail kit.type_error("can only concatenate list (not \"str\") to list"),
+        _ => fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(v)}' and 'str'"),
+    }
+}
+
+fn config_set(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let key = inv.text("key")
+    let value = inv.text("value")
+    let cfg = config_load(true)?
+    let d = match cfg {
+        .Dict(d) => d.clone(),
+        .List(_) => fail kit.type_error("list indices must be integers or slices, not str"),
+        _ => fail kit.type_error("'${kit.type_name(cfg)}' object does not support item assignment"),
+    }
+    let out = kit.Dict.new()
+    for i in 0..d.len() {
+        if d.keys[i] == key { out.set(key.clone(), kit.text(value.clone())) }
+        else { out.set(d.keys[i], d.values[i].clone()) }
+    }
+    if !out.has(key.clone()) { out.set(key.clone(), kit.text(value.clone())) }
+    let updated = kit.Value.Dict { dict: out }
+    config_save(updated)?
+    let display = if key == "api_token" && value.char_count() > 10u64 { "${kit.first_chars(value.clone(), 10u64)}..." } else { value.clone() }
+    respond(kit.dict([("key", kit.text(key.clone())), ("value", kit.text(display.clone()))]), "Set $key = $display", js)
+}
+
+fn config_delete(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let key = inv.text("key")
+    let cfg = config_load(false)?
+    let present = match cfg {
+        .Dict(_) => cfg.has(key.clone()),
+        .List(items) => {
+            let found = false
+            for item in items { if kit.equal(item, kit.text(key.clone())) { found = true } }
+            found
+        },
+        .Str(s) => s.contains(key.clone()),
+        _ => fail kit.type_error("argument of type '${kit.type_name(cfg)}' is not iterable"),
+    }
+    if present {
+        match cfg {
+            .Dict(d) => {
+                let out = kit.Dict.new()
+                for i in 0..d.len() { if d.keys[i] != key { out.set(d.keys[i], d.values[i].clone()) } }
+                config_save(kit.Value.Dict { dict: out })?
+                return respond(kit.dict([("deleted", kit.text(key.clone()))]), "Deleted $key", js)
+            },
+            .List(_) => fail kit.type_error("list indices must be integers or slices, not str"),
+            _ => fail kit.type_error("'${kit.type_name(cfg)}' object doesn't support item deletion"),
+        }
+    }
+    respond(kit.dict([("error", kit.text("$key not found"))]), "$key not found in config", js)
+}
+
+fn config_path(js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let loc = locations()?
+    respond(kit.dict([("path", kit.text(loc.config_file.clone()))]), "Config file: ${loc.config_file}", js)
+}
+
+fn mask_token(v: kit.Value) -> str fails { kit.Fail } {
+    let n = kit.size(v)?
+    if n <= 12u64 { return "***".clone() }
+    let head = py_slice_head_n(v, 8u64)?
+    let tail = py_slice_tail_n(v, 4u64)?
+    match head {
+        .Str(h) => match tail {
+            .Str(t) => "$h...$t",
+            _ => fail kit.type_error("can only concatenate str (not \"${kit.type_name(tail)}\") to str"),
+        },
+        .List(_) => fail kit.type_error("can only concatenate list (not \"str\") to list"),
+        _ => fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(head)}' and 'str'"),
+    }
+}
+
+fn json_quote_cps(cps: Vec<u32>) -> str {
+    let out = "\""
+    for c in cps {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 8u32 { out.push("\\b") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 12u32 { out.push("\\f") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c >= 32u32 && c <= 126u32 { std.text.push_scalar(mut out, c) }
+        else if c > 0xFFFFu32 {
+            let v = c - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10u32)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push("\\u${hex_digits(hi, 4u64)}\\u${hex_digits(lo, 4u64)}")
+        } else {
+            out.push("\\u${hex_digits(c, 4u64)}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn cps_to_str(cps: Vec<u32>) -> str {
+    let out = ""
+    for c in cps { std.text.push_scalar(mut out, c) }
+    out
+}
+
+fn is_surrogate(c: u32) -> bool { c >= 0xD800u32 && c <= 0xDFFFu32 }
+
+fn utf8_encode_error_for_cps(cps: Vec<u32>, first: u64) -> str {
+    let run: u64 = 0
+    while first + run < cps.len() && is_surrogate(cps[first + run]) { run += 1 }
+    if run == 1u64 {
+        let esc = "\\u${hex_digits(cps[first], 4u64)}"
+        return "'utf-8' codec can't encode character '$esc' in position $first: surrogates not allowed"
+    }
+    "'utf-8' codec can't encode characters in position $first-${first + run - 1u64}: surrogates not allowed"
+}
+
+fn auth_status_bad_utf8(raw: [u8], js: bool) -> kit.Outcome needs { std.sys.Stdio } fails { kit.Fail } {
+    let (cps, _) = surrogate_cps(raw)
+    if cps.len() <= 12u64 {
+        return respond(kit.dict([("authenticated", kit.boolean(true)), ("token", kit.text("***"))]), "Token: ***", js)
+    }
+    let masked: Vec<u32> = []
+    for i in 0..8u64 { masked.push(cps[i]) }
+    masked.push(46u32); masked.push(46u32); masked.push(46u32)
+    let start = cps.len() - 4u64
+    for i in start..cps.len() { masked.push(cps[i]) }
+    let first: Option<u64> = .None
+    for i in 0..masked.len() { if is_surrogate(masked[i]) { first = .Some(i); break } }
+    match first {
+        .Some(idx) => {
+            if js {
+                return kit.Outcome.Done { out: "{\n  \"authenticated\": true,\n  \"token\": ${json_quote_cps(masked)}\n}\n" }
+            }
+            let prefix: Vec<u32> = [84u32, 111u32, 107u32, 101u32, 110u32, 58u32, 32u32]
+            let message_cps: Vec<u32> = []
+            for c in prefix { message_cps.push(c) }
+            for c in masked { message_cps.push(c) }
+            let pos = 7u64 + idx
+            fail kit.Fail { kind: "UnicodeEncodeError", message: utf8_encode_error_for_cps(message_cps, pos) }
+        },
+        .None => {
+            let masked_str = cps_to_str(masked)
+            respond(kit.dict([("authenticated", kit.boolean(true)), ("token", kit.text(masked_str.clone()))]), "Token: $masked_str", js)
+        },
+    }
+}
+
+fn auth_status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { kit.Fail } {
+    let res = token_resolve(inv)?
+    if res.bad_utf8 is .Some(raw) {
+        return auth_status_bad_utf8(raw.view_of(), js)?
+    }
+    let token = res.value
+    if token.truthy() {
+        let masked = mask_token(token)?
+        respond(kit.dict([("authenticated", kit.boolean(true)), ("token", kit.text(masked.clone()))]), "Token: $masked", js)
+    } else {
+        respond(kit.dict([("authenticated", kit.boolean(false))]), "No token configured", js)
+    }
+}
+
+fn auth_test(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let tok = auth_token(inv)?
+    let result = api_get("/devices", kit.dict([("limit", kit.int(1))]), tok)?
+    if !(result is .Dict(_)) { fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(result)}' object has no attribute 'get'" } }
+    let flag = if result.has("success") { result.at("success") } else { kit.Value.Null }
+    if flag.truthy() {
+        respond(kit.dict([("status", kit.text("ok")), ("message", kit.text("API connection successful"))]), "RMS API test passed", js)
+    } else {
+        let errors = if result.has("errors") { result.at("errors") } else { kit.list([]) }
+        respond(kit.dict([("status", kit.text("error")), ("errors", errors)]), "RMS API test failed", js)
+    }
+}
+
+fn slice_tail(v: kit.Value, limit: kit.Value) -> kit.Value fails { kit.Fail } {
+    let is_dict = v is .Dict(_)
+    if is_dict { fail kit.type_error("unhashable type: 'slice'") }
+    if !(v is .Str(_) || v is .List(_)) { fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable") }
+    let big_negative = false
+    let big_positive = false
+    let n: i64 = 0
+    match limit {
+        .Int(x) => n = x,
+        .Big(d) => { if d.starts_with("-") { big_negative = true } else { big_positive = true } },
+        _ => n = 0,
+    }
+    match v {
+        .Str(s) => {
+            let chars: Vec<u32> = []
+            for c in s.chars() { let cp: u32 = c; chars.push(cp) }
+            let total = chars.len()
+            let start: u64 = if big_negative { total } else if big_positive { 0u64 } else if n == 0 { 0u64 } else if n > 0 { let k = n.to_u64(); if k >= total { 0u64 } else { total - k } } else { let k = (-n).to_u64(); if k >= total { total } else { k } }
+            let out = ""
+            for i in start..total { std.text.push_scalar(mut out, chars[i]) }
+            kit.text(out)
+        },
+        .List(items) => {
+            let total = items.len()
+            let start: u64 = if big_negative { total } else if big_positive { 0u64 } else if n == 0 { 0u64 } else if n > 0 { let k = n.to_u64(); if k >= total { 0u64 } else { total - k } } else { let k = (-n).to_u64(); if k >= total { total } else { k } }
+            let out: Vec<kit.Value> = []
+            for i in start..total { out.push(items[i].clone()) }
+            kit.list(out)
+        },
+        _ => kit.list([]),
+    }
+}
+
+fn session_status(js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let s = session_load(false)?
+    let count = kit.size(s.history.clone())?
+    let data = kit.dict([
+        ("last_device_id", s.last_device_id.clone()),
+        ("history_count", kit.int(count.to_i64())),
+        ("preferences", s.preferences.clone()),
+        ("session_file", kit.text(s.file.clone())),
+    ])
+    respond(data, "Session status", js)
+}
+
+fn session_clear(js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let s = session_load(true)?
+    let cleared = Session { file: s.file, last_device_id: kit.Value.Null, history: kit.list([]), preferences: kit.dict([]) }
+    session_save(cleared)?
+    respond(kit.dict([("cleared", kit.boolean(true))]), "Session cleared", js)
+}
+
+fn session_history(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let s = session_load(false)?
+    let sliced = slice_tail(s.history.clone(), inv.args.at("limit"))?
+    let n = kit.size(sliced.clone())?
+    respond(sliced, "History ($n entries)", js)
+}
