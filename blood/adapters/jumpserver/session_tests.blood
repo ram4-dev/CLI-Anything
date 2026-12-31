@@ -1,0 +1,120 @@
+namespace jumpserver
+
+fn test_mode_of(path: str) -> u32 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st { .Some(s) => s.mode.to_u32() & 0o777, .None => 0u32 }
+}
+
+fn test_is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    match st { .Some(s) => s.kind is .Symlink, .None => false }
+}
+
+fn test_chmod(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, mode)?
+}
+
+fn mode_probe() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let td = std.test.TempDir.with_prefix("jumpserver-session-mode-")?
+    defer std.test.TempDir.close_quiet(move td)
+    let home = std.test.TempDir.path(td)
+    let dir = "$home/.jumpserver-cli"
+    let path = "$dir/session.json"
+    save_private_session(path.clone(), r#"{"a": 1}"#)?
+    let fresh = test_mode_of(path.clone()) == 0o600 && test_mode_of(dir.clone()) == 0o700
+    test_chmod(path.clone(), 0o666)?
+    save_private_session(path.clone(), r#"{"a": 2}"#)?
+    let tightened = test_mode_of(path.clone()) == 0o600 && std.sys.Fs.read_text(path)? == r#"{"a": 2}"#
+    fresh && tightened
+}
+
+test "a new session file is 0600 inside a 0700 folder and an existing wider file is saved 0600" {
+    provide { std.sys.Host } {
+        assert mode_probe()?
+    }
+}
+
+fn link_probe() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    for kind in ["direct", "chain", "broken"] {
+        let td = std.test.TempDir.with_prefix("jumpserver-session-link-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let home = std.test.TempDir.path(td)
+        let outside = "$home/outside.json"
+        kit.write_text(outside.clone(), "old")?
+        test_chmod(outside.clone(), 0o666)?
+        let path = "$home/session.json"
+        if kind == "direct" {
+            std.sys.Fs.symlink(outside.clone(), path.clone())?
+        } else if kind == "chain" {
+            std.sys.Fs.symlink(outside.clone(), "$home/mid.json")?
+            std.sys.Fs.symlink("$home/mid.json", path.clone())?
+        } else {
+            std.sys.Fs.symlink("$home/made.json", path.clone())?
+        }
+        save_private_session(path.clone(), "new")?
+        let kept_link = test_is_link(path.clone())
+        let target = if kind == "broken" { "$home/made.json" } else { outside.clone() }
+        let written = kit.exists(target.clone()) && std.sys.Fs.read_text(target.clone())? == "new" && test_mode_of(target) == 0o600
+        if !(kept_link && written) { return false }
+    }
+    true
+}
+
+test "saving through a direct, chained or broken link keeps the link and writes its target 0600" {
+    provide { std.sys.Host } {
+        assert link_probe()?
+    }
+}
+
+fn read_only_probe() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let td = std.test.TempDir.with_prefix("jumpserver-session-ro-")?
+    defer std.test.TempDir.close_quiet(move td)
+    let home = std.test.TempDir.path(td)
+    let dir = "$home/.jumpserver-cli"
+    let path = "$dir/session.json"
+    make_session_dirs(dir.clone())?
+    kit.write_text(path.clone(), "old")?
+    test_chmod(path.clone(), 0o444)?
+    let refused = try { let _ = save_private_session(path.clone(), "new")?; false } catch { _ => true }
+    refused && std.sys.Fs.read_text(path)? == "old" && test_mode_of(path) == 0o444
+}
+
+test "a read-only session file is refused untouched" {
+    provide { std.sys.Host } {
+        assert read_only_probe()?
+    }
+}
+
+test "certificate errors hide internal formats and --insecure is explained" {
+    let detail = r#"tls bad certificate: Error.Cert { fault: CertError.CaAsLeaf, depth: 0 }"#
+    let url = "https://127.0.0.1:443/api/v1/authentication/auth/"
+    let plain = map_net_error(url.clone(), net.Error.Connect { detail: detail.clone() }, true)
+    let insecure = map_net_error(url.clone(), net.Error.Connect { detail: detail.clone() }, false)
+    let expired = map_net_error("https://127.0.0.1:443/x", net.Error.Connect { detail: r#"tls expired certificate: Error.Cert { fault: CertError.Expired, depth: 0 }"# }, false)
+    let clean = !plain.message.contains("Error.Cert") && !plain.message.contains("CertError") && !insecure.message.contains("Error.Cert") && !insecure.message.contains("CertError") && !expired.message.contains("Error.Cert") && !expired.message.contains("CertError")
+    let explained = insecure.message.contains("--insecure does not disable certificate verification yet (#137)") && insecure.message.contains("no connection was made")
+    let only_insecure = !plain.message.contains("--insecure") && expired.message.contains("#137")
+    assert clean && explained && only_insecure
+}
+
+test "retry waits match urllib3 backoff and Retry-After" {
+    let now = 784111777.0
+    assert retry_wait_seconds(1u64, .None, 0.0) == 0.0
+    assert retry_wait_seconds(2u64, .None, 0.0) == 1.0
+    assert retry_wait_seconds(1u64, .Some("3".clone()), 0.0) == 3.0
+    assert retry_wait_seconds(2u64, .Some(" 2 ".clone()), 0.0) == 2.0
+    assert retry_wait_seconds(2u64, .Some("0".clone()), 0.0) == 1.0
+    assert retry_wait_seconds(1u64, .Some("99999".clone()), 0.0) == 21600.0
+    assert retry_wait_seconds(1u64, .Some("Sun, 06 Nov 1994 08:49:40 GMT".clone()), now) == 3.0
+    assert retry_wait_seconds(2u64, .Some("Sun, 06 Nov 1994 08:49:37 GMT".clone()), now) == 1.0
+    assert retry_wait_seconds(1u64, .Some("not a date".clone()), now) == 0.0
+}
+
+test "an empty id is refused with a clear message" {
+    let refused = try { let _ = require_id("".clone(), "asset id")?; false } catch { _ => true }
+    let message = try { let _ = require_id("".clone(), "asset id")?; "".clone() } catch { kit.Fail { message, .. } => message }
+    assert refused && message.contains("asset id cannot be empty")
+    assert require_id("a1".clone(), "asset id")? == "a1"
+}
