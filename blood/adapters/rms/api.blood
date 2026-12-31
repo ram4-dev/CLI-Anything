@@ -4,11 +4,6 @@ namespace rms
 const DEFAULT_BASE: str = "https://api.rms.teltonika-networks.com"
 const MISSING_TOKEN: str = "RMS API token not found. Provide one via:\n  1. --token <token>\n  2. export RMS_API_TOKEN=<token>\n  3. cli-anything-rms config set api_token <token>\nGet a token at https://rms.teltonika-networks.com (Settings > Applications > Personal Access Tokens)\nNote: 2FA must be enabled on your account."
 
-fn is_space_cp(c: u32) -> bool {
-    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
-}
-fn is_space_byte(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 }
-
 /// Decodes UTF-8 with Python's surrogateescape: an invalid byte is one surrogate character 0xDC80..0xDCFF.
 fn surrogate_cps(bytes: [u8]) -> (Vec<u32>, bool) {
     let out: Vec<u32> = []
@@ -115,17 +110,55 @@ fn token_resolve(inv: kit.Invocation) -> TokenRes needs { std.sys.Env, std.sys.F
     TokenRes { value, bad_utf8: .None }
 }
 
-fn latin1_error_message(cps: Vec<u32>, start: u64) -> str {
-    let first = start
+fn latin1_error_message(cps: Vec<u32>, first: u64) -> str {
     let run: u64 = 0
     while first + run < cps.len() && cps[first + run] > 255u32 { run += 1 }
-    let pos = 7u64 + (first - start)
+    let pos = 7u64 + first
     if run == 1u64 {
         let c = cps[first]
         let esc = if c <= 0xFFFFu32 { "\\u${hex_digits(c, 4u64)}" } else { "\\U${hex_digits(c, 8u64)}" }
         return "'latin-1' codec can't encode character '$esc' in position $pos: ordinal not in range(256)"
     }
     "'latin-1' codec can't encode characters in position $pos-${pos + run - 1u64}: ordinal not in range(256)"
+}
+
+fn big_digits(d: str) -> u64 {
+    if d.starts_with("-") { d.len() - 1u64 } else { d.len() }
+}
+
+/// Python's int-to-str / json.loads digit limit (4300 by default).
+fn int_limit_message(n: u64) -> str {
+    "Exceeds the limit (4300 digits) for integer string conversion: value has $n digits; use sys.set_int_max_str_digits() to increase the limit"
+}
+
+fn check_json_big(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Big(d) => {
+            let n = big_digits(d.clone())
+            if n > 4300u64 { fail kit.value_error(int_limit_message(n)) }
+        },
+        .List(items) => for x in items { check_json_big(x)? },
+        .Dict(d) => for x in d.values { check_json_big(x.clone())? },
+        _ => {},
+    }
+}
+
+/// requests' json=dumps(allow_nan=False): a NaN or infinity fails before any byte is sent.
+fn check_json_encodable(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Float(x) => {
+            if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+                fail kit.Fail { kind: "requests.exceptions.InvalidJSONError", message: "Out of range float values are not JSON compliant: ${kit.show(v)}" }
+            }
+        },
+        .Big(d) => {
+            let n = big_digits(d.clone())
+            if n > 4300u64 { fail kit.value_error(int_limit_message(n)) }
+        },
+        .List(items) => for x in items { check_json_encodable(x)? },
+        .Dict(d) => for x in d.values { check_json_encodable(x.clone())? },
+        _ => {},
+    }
 }
 
 /// The token for the Authorization header: Python's missing-token RuntimeError, then its latin-1 check.
@@ -303,28 +336,47 @@ fn has_http_scheme(url: str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url.starts_with("HTTP://") || url.starts_with("HTTPS://") || url.starts_with("Http://") || url.starts_with("Https://")
 }
 
-/// Whether the URL starts with some other `scheme://`.
+/// The scheme `urllib.parse.urlsplit` sees: letters, digits, +-. before the first colon, which must come before /?#.
 fn other_scheme(url: str) -> Option<str> {
-    let at = url.find("://") catch { std.NotFound { .. } => return .None }
-    if at == 0 { return .None }
-    let scheme = url[0..at].clone()
-    let first = scheme.byte(0)
+    let bytes: [u8] = url
+    let first = if bytes.len() > 0 { bytes[0] } else { return .None }
     if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return .None }
-    for i in 1..scheme.len {
-        let b = scheme.byte(i)
+    for i in 1..bytes.len {
+        let b = bytes[i]
+        if b == ':' { return .Some(url[0..i].clone()) }
+        if b == '/' || b == '?' || b == '#' { return .None }
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
         if !ok { return .None }
     }
-    .Some(scheme)
+    .None
+}
+
+/// A URL as it may be shown in an error: everything through the last `@` of the authority is left out.
+fn shown_url(url: str) -> str {
+    let start = url.find("://") catch { std.NotFound { .. } => 0u64 }
+    let authority_start = if start == 0u64 && !url.starts_with("://") { 0u64 } else { start + 3u64 }
+    let bytes: [u8] = url[authority_start..url.len()]
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= bytes.len { break bytes.len }
+        let b = bytes[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority = url[authority_start..authority_start + auth_end]
+    match (try authority.rfind("@")) {
+        .Ok(p) => "${url[0..authority_start]}${authority[p + 1..authority.len]}${url[authority_start + auth_end..url.len()]}",
+        .Err(_) => url.clone(),
+    }
 }
 
 fn send_with_token(method: str, path: str, params: kit.Value, json: kit.Value, move files: Vec<net.File>, timeout_ms: u64, tok: str) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let base = base_url()
     let full = "${base}${path}"
     if !has_http_scheme(full) {
+        let shown = shown_url(full.clone())
         match other_scheme(full) {
-            .Some(_) => fail kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(full)}" },
-            .None => fail kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(full)}: No scheme supplied. Perhaps you meant https://${full}?" },
+            .Some(_) => fail kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(shown)}" },
+            .None => fail kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(shown)}: No scheme supplied. Perhaps you meant https://${shown}?" },
         }
     }
     let req = net.Request {
@@ -342,7 +394,11 @@ fn send_with_token(method: str, path: str, params: kit.Value, json: kit.Value, m
             net.Error.Timeout => fail kit.Fail { kind: "requests.exceptions.ReadTimeout", message: timeout_message(base, path, params, timeout_ms) },
             net.Error.Other { detail } => {
                 if detail == "invalid URL" || detail.starts_with("invalid URL:") {
-                    fail kit.Fail { kind: "InvalidURL", message: "Failed to parse: ${kit.str_repr(full)}" }
+                    let shown = shown_url(full.clone())
+                    if detail == "invalid URL: no host" {
+                        fail kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(shown)}: No host supplied" }
+                    }
+                    fail kit.Fail { kind: "InvalidURL", message: "Failed to parse: $shown" }
                 }
                 fail kit.Fail { kind: "requests.exceptions.ConnectionError", message: detail }
             },
@@ -362,6 +418,9 @@ fn py_iter(v: kit.Value) -> Vec<kit.Value> fails { kit.Fail } {
 /// The detail of an error reply, exactly as `_handle_response` builds it.
 fn error_detail(reply: net.Reply) -> str fails { kit.Fail } {
     let parsed = kit.loads(reply.text) catch { kit.BadJson { .. } => return if reply.text.is_empty() { "".clone() } else { kit.first_chars(reply.text, 500u64) } }
+    let too_big = false
+    check_json_big(parsed.clone()) catch { _ => too_big = true }
+    if too_big { return if reply.text.is_empty() { "".clone() } else { kit.first_chars(reply.text, 500u64) } }
     if !(parsed is .Dict(_)) { fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(parsed)}' object has no attribute 'get'" } }
     let errors = if parsed.has("errors") { parsed.at("errors") } else { kit.list([]) }
     if !errors.truthy() { return "".clone() }
@@ -397,12 +456,17 @@ fn handle_response(reply: net.Reply) -> kit.Value fails { kit.Fail } {
     }
     let parsed: Option<kit.Value> = try kit.loads(reply.text)
     match parsed {
-        .Some(v) => v,
+        .Some(v) => {
+            let too_big = false
+            check_json_big(v.clone()) catch { _ => too_big = true }
+            if too_big { kit.dict([("success", kit.boolean(true)), ("data", kit.text(reply.text))]) } else { v }
+        },
         .None => kit.dict([("success", kit.boolean(true)), ("data", kit.text(reply.text))]),
     }
 }
 
 fn api_call(method: str, path: str, params: kit.Value, body: kit.Value, move files: Vec<net.File>, timeout_ms: u64, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    check_json_encodable(body.clone())?
     let reply = send_with_token(method, path, params, body, move files, timeout_ms, tok)?
     handle_response(reply)?
 }

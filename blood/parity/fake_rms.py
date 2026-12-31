@@ -88,6 +88,31 @@ def echo_info(method, path, query, headers, raw):
 
 def answer(mode, method, path, query, headers, raw, handler):
     info = echo_info(method, path, query, headers, raw)
+    if mode == "auth_ok1": return handler.reply(200, {"success": 1})
+    if mode == "auth_okstr": return handler.reply(200, {"success": "yes"})
+    if mode == "auth_false": return handler.reply(200, {"success": False, "errors": ["bad"]})
+    if mode == "auth_missing": return handler.reply(200, {"data": []})
+    if mode == "auth_errint": return handler.reply(200, {"success": 0, "errors": 5})
+    if mode == "auth_errstr": return handler.reply(200, {"success": 0, "errors": "boom"})
+    if mode == "auth_errnone": return handler.reply(200, {"success": None, "errors": None})
+    if mode == "hugeint":
+        return handler.reply(200, b'{"success": true, "data": ' + b"9" * 4301 + b"}", "application/json")
+    if mode == "hugeint_error":
+        return handler.reply(400, b'{"errors": [{"message": "x"}], "big": ' + b"9" * 4301 + b"}") 
+    if mode == "bomjson":
+        return handler.reply(200, b"\xef\xbb\xbf" + b'{"success": true, "data": "ok"}', "application/json")
+    if mode == "latinjson":
+        return handler.reply(200, '{"success": true, "data": "a\u00f1b"}'.encode("latin-1"), "application/json; charset=iso-8859-1")
+    if mode == "utf8json":
+        return handler.reply(200, '{"success": true, "data": "ñandú 🗺"}'.encode("utf-8"), "application/json")
+    if mode.startswith("redirto-"):
+        target_port = mode[len("redirto-"):]
+        endpoint = path[len("/m/") + len(mode):]
+        handler.send_response(302)
+        handler.send_header("Location", f"http://127.0.0.1:{target_port}/m/ok{endpoint}")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
     if mode == "r429":
         return handler.reply(429, {"error": "slow down"})
     if mode == "r429ra":
@@ -186,7 +211,13 @@ class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def reply(self, code, raw, kind="application/json", extra=None):
-        b = raw if isinstance(raw, bytes) else json.dumps(raw, ensure_ascii=False).encode("utf-8")
+        if isinstance(raw, bytes):
+            b = raw
+        else:
+            try:
+                b = json.dumps(raw, ensure_ascii=False).encode("utf-8")
+            except UnicodeEncodeError:
+                b = json.dumps(raw, ensure_ascii=True).encode("ascii")
         self.send_response(code)
         if b:
             self.send_header("Content-Type", kind)

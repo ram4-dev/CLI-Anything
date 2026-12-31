@@ -39,7 +39,9 @@ fn auth_token(inv: kit.Invocation) -> str needs { std.sys.Env, std.sys.Fs } fail
 }
 
 fn parse_json_option(inv: kit.Invocation, name: str) -> kit.Value fails { kit.Fail } {
-    kit.loads(inv.text(name)) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message } }
+    let v = kit.loads(inv.text(name)) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message } }
+    check_json_big(v.clone())?
+    v
 }
 
 fn usage_no_fields(command: str, arg: str) -> kit.Exit {
@@ -81,10 +83,6 @@ fn stdin_or_fail() -> str needs { std.sys.Fs } fails { kit.Fail } {
 
 fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { kit.Fail } {
     std.sys.Fs.read(path) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
-}
-
-fn get_str(d: kit.Value, key: str, default: str) -> str {
-    if d.has(key) { kit.show(d.at(key)) } else { default.clone() }
 }
 
 fn config_get(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
@@ -130,7 +128,7 @@ fn py_slice_head_n(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
             for i in 0..lim { out.push(items[i].clone()) }
             kit.list(out)
         },
-        .Dict(_) => fail kit.type_error("unhashable type: 'slice'"),
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(None, $n, None)" },
         _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
     }
 }
@@ -144,7 +142,7 @@ fn py_slice_tail_n(v: kit.Value, n: u64) -> kit.Value fails { kit.Fail } {
             for i in start..items.len() { out.push(items[i].clone()) }
             kit.list(out)
         },
-        .Dict(_) => fail kit.type_error("unhashable type: 'slice'"),
+        .Dict(_) => fail kit.Fail { kind: "KeyError", message: "slice(-$n, None, None)" },
         _ => fail kit.type_error("'${kit.type_name(v)}' object is not subscriptable"),
     }
 }
@@ -181,7 +179,7 @@ fn config_set(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, 
 
 fn config_delete(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let key = inv.text("key")
-    let cfg = config_load(true)?
+    let cfg = config_load(false)?
     let present = match cfg {
         .Dict(_) => cfg.has(key.clone()),
         .List(items) => {
@@ -227,10 +225,83 @@ fn mask_token(v: kit.Value) -> str fails { kit.Fail } {
     }
 }
 
-fn auth_status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn json_quote_cps(cps: Vec<u32>) -> str {
+    let out = "\""
+    for c in cps {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 8u32 { out.push("\\b") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 12u32 { out.push("\\f") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c >= 32u32 && c <= 126u32 { std.text.push_scalar(mut out, c) }
+        else if c > 0xFFFFu32 {
+            let v = c - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10u32)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            out.push("\\u${hex_digits(hi, 4u64)}\\u${hex_digits(lo, 4u64)}")
+        } else {
+            out.push("\\u${hex_digits(c, 4u64)}")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn cps_to_str(cps: Vec<u32>) -> str {
+    let out = ""
+    for c in cps { std.text.push_scalar(mut out, c) }
+    out
+}
+
+fn is_surrogate(c: u32) -> bool { c >= 0xD800u32 && c <= 0xDFFFu32 }
+
+fn utf8_encode_error_for_cps(cps: Vec<u32>, first: u64) -> str {
+    let run: u64 = 0
+    while first + run < cps.len() && is_surrogate(cps[first + run]) { run += 1 }
+    if run == 1u64 {
+        let esc = "\\u${hex_digits(cps[first], 4u64)}"
+        return "'utf-8' codec can't encode character '$esc' in position $first: surrogates not allowed"
+    }
+    "'utf-8' codec can't encode characters in position $first-${first + run - 1u64}: surrogates not allowed"
+}
+
+fn auth_status_bad_utf8(raw: [u8], js: bool) -> kit.Outcome needs { std.sys.Stdio } fails { kit.Fail } {
+    let (cps, _) = surrogate_cps(raw)
+    if cps.len() <= 12u64 {
+        return respond(kit.dict([("authenticated", kit.boolean(true)), ("token", kit.text("***"))]), "Token: ***", js)
+    }
+    let masked: Vec<u32> = []
+    for i in 0..8u64 { masked.push(cps[i]) }
+    masked.push(46u32); masked.push(46u32); masked.push(46u32)
+    let start = cps.len() - 4u64
+    for i in start..cps.len() { masked.push(cps[i]) }
+    let first: Option<u64> = .None
+    for i in 0..masked.len() { if is_surrogate(masked[i]) { first = .Some(i); break } }
+    match first {
+        .Some(idx) => {
+            if js {
+                return kit.Outcome.Done { out: "{\n  \"authenticated\": true,\n  \"token\": ${json_quote_cps(masked)}\n}\n" }
+            }
+            let prefix: Vec<u32> = [84u32, 111u32, 107u32, 101u32, 110u32, 58u32, 32u32]
+            let message_cps: Vec<u32> = []
+            for c in prefix { message_cps.push(c) }
+            for c in masked { message_cps.push(c) }
+            let pos = 7u64 + idx
+            fail kit.Fail { kind: "UnicodeEncodeError", message: utf8_encode_error_for_cps(message_cps, pos) }
+        },
+        .None => {
+            let masked_str = cps_to_str(masked)
+            respond(kit.dict([("authenticated", kit.boolean(true)), ("token", kit.text(masked_str.clone()))]), "Token: $masked_str", js)
+        },
+    }
+}
+
+fn auth_status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { kit.Fail } {
     let res = token_resolve(inv)?
-    if res.bad_utf8 is .Some(_) {
-        let _ = token_header(res)?
+    if res.bad_utf8 is .Some(raw) {
+        return auth_status_bad_utf8(raw.view_of(), js)?
     }
     let token = res.value
     if token.truthy() {

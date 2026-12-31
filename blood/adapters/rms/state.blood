@@ -52,7 +52,7 @@ fn config_load_at(path: str, saving: bool) -> kit.Value needs { std.sys.Fs } fai
     if !kit.exists(path) { return kit.dict([]) }
     let text = kit.read_text(path) catch {
         e => {
-            if e.kind == "UnicodeDecodeError" { fail e }
+            if e.kind == "UnicodeDecodeError" || (saving && e.kind == "IsADirectoryError") { fail e }
             if saving { fail kit.runtime_error("Config file $path is not readable; refusing to overwrite it") }
             return kit.dict([])
         },

@@ -10,9 +10,12 @@ fn basename_of(path: str) -> str {
     p.after.clone()
 }
 
-fn no_data(tag: str) -> kit.Value {
-    let _ = tag
-    .Null
+/// The config commands are not wrapped by handle_error in Python: an invalid UTF-8 config file crashes with a
+/// traceback even when it is a ValueError subclass.
+fn config_failure(e: kit.Fail) -> kit.Outcome fails { kit.Fail } {
+    if e.kind == "UnicodeDecodeError" {
+        kit.Outcome.Done { err: "Traceback (most recent call last):\nUnicodeDecodeError: ${e.message}\n", code: 1 }
+    } else { fail e.clone() }
 }
 
 fn has_text(v: Option<str>) -> Option<str> {
@@ -22,7 +25,33 @@ fn has_text(v: Option<str>) -> Option<str> {
     }
 }
 
+fn check_int_args(inv: kit.Invocation) fails { kit.Exit } {
+    let d = match inv.args { .Dict(d) => d, _ => return }
+    for i in 0..d.len() {
+        let key = d.keys[i]
+        let v = d.values[i]
+        if !(v is .Big(_)) { continue }
+        let n = big_digits(kit.show(v))
+        if n <= 4300u64 { continue }
+        let hint = if key == "limit" {
+            if inv.path == "session history" { "'--limit' / '-n'".clone() } else { "'--limit'".clone() }
+        } else if key == "offset" { "'--offset'".clone() } else if key == "port" { "'--port'".clone() } else { "'$key'".clone() }
+        let suffix = if inv.path == "location history" { " DEVICE_ID".clone() } else if inv.path == "smtp update" { " CONFIG_ID".clone() } else { "".clone() }
+        let message = "Invalid value for $hint: ${kit.str_repr(kit.show(v))} is not a valid integer."
+        fail kit.Exit { code: 2, err: "Usage: cli-anything-rms ${inv.path} [OPTIONS]$suffix\nTry 'cli-anything-rms ${inv.path} --help' for help.\n\nError: $message\n" }
+    }
+}
+
+fn ensure_upload_readable(path: str) needs { std.sys.Fs } fails { kit.Exit } {
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path.clone(), .ReadNonBlock)?) } catch { _ => .None }
+    match opened {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => fail kit.Exit { code: 2, err: "Usage: cli-anything-rms files upload [OPTIONS] FILE_PATH\nTry 'cli-anything-rms files upload --help' for help.\n\nError: Invalid value for 'FILE_PATH': Path ${kit.str_repr(path)} is not readable.\n" },
+    }
+}
+
 fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    check_int_args(inv)?
     match inv.path {
         // ── devices ──
         "devices list" => {
@@ -123,13 +152,13 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "alerts delete" => { let tok = auth_token(inv)?; let id = inv.text("alert_id"); let r = api_delete("/device_alerts/${path_segment(id.clone())}", tok)?; respond(r, "Deleted alert $id", js) },
         "alerts configs list" => { let tok = auth_token(inv)?; let r = api_get("/device_alert_configurations", params_paging(inv, false), tok)?; respond(r, "Alert configurations", js) },
         "alerts configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_alert_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Alert config $id", js) },
-        "alerts configs create" => { let tok = auth_token(inv)?; let data = parse_json_option(inv, "data_json")?; let r = api_post("/device_alert_configurations", data, tok)?; respond(r, "Created alert configuration", js) },
-        "alerts configs update" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let r = api_put("/device_alert_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated alert config $id", js) },
+        "alerts configs create" => { let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_post("/device_alert_configurations", data, tok)?; respond(r, "Created alert configuration", js) },
+        "alerts configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_alert_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated alert config $id", js) },
         "alerts configs delete" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_delete("/device_alert_configurations/${path_segment(id.clone())}", tok)?; respond(r, "Deleted alert config $id", js) },
         // ── configs ──
         "configs list" => { let tok = auth_token(inv)?; let r = api_get("/device_configurations", params_paging(inv, true), tok)?; respond(r, "Device configurations", js) },
         "configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Config $id", js) },
-        "configs update" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let r = api_put("/device_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated config $id", js) },
+        "configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated config $id", js) },
         // ── remote-access ──
         "remote-access list" => { let tok = auth_token(inv)?; let r = api_get("/device_remote_access", params_paging(inv, true), tok)?; respond(r, "Remote access sessions", js) },
         "remote-access get" => { let tok = auth_token(inv)?; let id = inv.text("session_id"); let r = api_get("/device_remote_access/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Session $id", js) },
@@ -160,8 +189,9 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "files list" => { let tok = auth_token(inv)?; let r = api_get("/files", params_paging(inv, false), tok)?; respond(r, "Files", js) },
         "files get" => { let tok = auth_token(inv)?; let id = inv.text("file_id"); let r = api_get("/files/${path_segment(id.clone())}", .Null, tok)?; respond(r, "File $id", js) },
         "files upload" => {
-            let tok = auth_token(inv)?
             let file_path = inv.text("file_path")
+            ensure_upload_readable(file_path.clone())?
+            let tok = auth_token(inv)?
             let data = read_file_bytes(file_path.clone())?
             let part = net.file("file".clone(), basename_of(file_path.clone()), data)
             let r = api_call("POST".clone(), "/files", .Null, .Null, [part], 60_000u64, tok)?
@@ -183,8 +213,8 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "reports delete" => { let tok = auth_token(inv)?; let id = inv.text("report_id"); let r = api_delete("/reports/${path_segment(id.clone())}", tok)?; respond(r, "Deleted report $id", js) },
         "reports templates list" => { let tok = auth_token(inv)?; let r = api_get("/report_templates", params_paging(inv, false), tok)?; respond(r, "Report templates", js) },
         "reports templates get" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_get("/report_templates/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Template $id", js) },
-        "reports templates create" => { let tok = auth_token(inv)?; let data = parse_json_option(inv, "data_json")?; let r = api_post("/report_templates", data, tok)?; respond(r, "Created report template", js) },
-        "reports templates update" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let data = parse_json_option(inv, "data_json")?; let r = api_put("/report_templates/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated template $id", js) },
+        "reports templates create" => { let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_post("/report_templates", data, tok)?; respond(r, "Created report template", js) },
+        "reports templates update" => { let id = inv.text("template_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/report_templates/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated template $id", js) },
         "reports templates delete" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_delete("/report_templates/${path_segment(id.clone())}", tok)?; respond(r, "Deleted template $id", js) },
         // ── hotspots ──
         "hotspots list" => { let tok = auth_token(inv)?; let r = api_get("/device_hotspots", params_paging(inv, true), tok)?; respond(r, "Hotspots", js) },
@@ -259,9 +289,9 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "auth test" => auth_test(inv, js)?,
         "auth status" => auth_status(inv, js)?,
         // ── config ──
-        "config set" => config_set(inv, js)?,
-        "config get" => config_get(inv, js)?,
-        "config delete" => config_delete(inv, js)?,
+        "config set" => try { config_set(inv, js)? } catch { e => config_failure(e)? },
+        "config get" => try { config_get(inv, js)? } catch { e => config_failure(e)? },
+        "config delete" => try { config_delete(inv, js)? } catch { e => config_failure(e)? },
         "config path" => config_path(js)?,
         // ── session ──
         "session status" => session_status(js)?,
