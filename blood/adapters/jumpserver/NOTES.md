@@ -3,7 +3,7 @@
 All 66 commands and their options are ported, with table, JSON and YAML output, dry runs and the
 confirmation prompts. The Python harness keeps its session in `$HOME/.jumpserver-cli/session.json`
 (`state.py` is imported but never used, so no `state.json` is written by either side). The stand-in
-server is `parity/fake_jumpserver.py`; the comparison is `parity/cases/jumpserver.py` (659 commands
+server is `parity/fake_jumpserver.py`; the comparison is `parity/cases/jumpserver.py` (698 commands
 plus pipe and pty confirmation cases).
 
 ## Different from Python on purpose
@@ -123,3 +123,11 @@ confirmation on a pipe and on a pty (yes, no, invalid then yes, empty, EOF), API
 200 bodies, every list/get/create/update/delete body with accents and emoji, big integers and the
 4300-digit limit, login/logout/status/organization flows, seeded sessions, read-only session files,
 damaged session files, unsafe `HOME` values and non-UTF-8 `JUMPSERVER_*` variables.
+
+The review fixes were verified at commit `590b7b9121db732cacb8b38dc435153be0df190a` (this notes-only
+update is the only change after it) with `blood/verify.sh jumpserver` under `heavy-turn --mem 2G`: the
+private session file and folder modes, links and read-only refusal, same-origin and cross-origin 307/308
+body redirects, retry waits with `Retry-After`, empty ids before any request, and the certificate error
+wording with `--insecure` against a local self-signed HTTPS stand-in. `strace` showed folder creation
+with mode 0700 and the temporary file created with mode 0600; 20 concurrent session saves left one
+whole 0600 file.
