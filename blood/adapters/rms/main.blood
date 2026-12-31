@@ -101,11 +101,11 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             respond(r, "Created company: $name", js)
         },
         "companies update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("company_id")
             let body = kit.Dict.new()
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("companies update".clone(), "COMPANY_ID".clone()) }
+            let tok = auth_token(inv)?
             let r = api_put("/companies/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated company $id", js)
         },
@@ -123,11 +123,11 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             respond(r, "Invited $email", js)
         },
         "users update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("user_id")
             let body = kit.Dict.new()
             match has_text(inv.opt_text("role")) { .Some(s) => body.set("role", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("users update".clone(), "USER_ID".clone()) }
+            let tok = auth_token(inv)?
             let r = api_put("/users/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated user $id", js)
         },
@@ -137,11 +137,11 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "tags get" => { let tok = auth_token(inv)?; let id = inv.text("tag_id"); let r = api_get("/tags/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Tag $id", js) },
         "tags create" => { let tok = auth_token(inv)?; let name = inv.text("name"); let r = api_post("/tags", kit.dict([("name", kit.text(name.clone()))]), tok)?; respond(r, "Created tag: $name", js) },
         "tags update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("tag_id")
             let body = kit.Dict.new()
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("tags update".clone(), "TAG_ID".clone()) }
+            let tok = auth_token(inv)?
             let r = api_put("/tags/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated tag $id", js)
         },
@@ -227,11 +227,11 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             respond(r, "Created hotspot: $name", js)
         },
         "hotspots update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("hotspot_id")
             let body = kit.Dict.new()
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("hotspots update".clone(), "HOTSPOT_ID".clone()) }
+            let tok = auth_token(inv)?
             let r = api_put("/device_hotspots/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated hotspot $id", js)
         },
@@ -239,7 +239,6 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         // ── passwords ──
         "passwords get" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_passwords/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Password for device $id", js) },
         "passwords update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("device_id")
             let password = inv.opt_text("password")
             let chosen = if inv.flag("password_stdin") {
@@ -249,6 +248,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
                 match password { .Some(s) => s, .None => "".clone() }
             }
             if chosen.is_empty() { fail kit.runtime_error("Provide --password or --password-stdin") }
+            let tok = auth_token(inv)?
             let r = api_put("/device_passwords/${path_segment(id.clone())}", kit.dict([("password", kit.text(chosen))]), tok)?
             respond(r, "Updated password for device $id", js)
         },
@@ -256,7 +256,6 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
         "smtp list" => { let tok = auth_token(inv)?; let r = api_get("/smtp_configurations", params_paging(inv, false), tok)?; respond(r, "SMTP configurations", js) },
         "smtp get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/smtp_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "SMTP config $id", js) },
         "smtp create" => {
-            let tok = auth_token(inv)?
             let host = inv.text("host")
             let password = inv.opt_text("password")
             let chosen = if inv.flag("password_stdin") { stdin_or_fail()? } else { match password { .Some(s) => s, .None => "".clone() } }
@@ -266,11 +265,11 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             if port.truthy() { body.set("port", port.clone()) }
             match has_text(inv.opt_text("username")) { .Some(s) => body.set("username", kit.text(s)), .None => {} }
             if !chosen.is_empty() { body.set("password", kit.text(chosen)) }
+            let tok = auth_token(inv)?
             let r = api_post("/smtp_configurations", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Created SMTP config: $host", js)
         },
         "smtp update" => {
-            let tok = auth_token(inv)?
             let id = inv.text("config_id")
             let password = inv.opt_text("password")
             let chosen = if inv.flag("password_stdin") { stdin_or_fail()? } else { match password { .Some(s) => s, .None => "".clone() } }
@@ -281,6 +280,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             match has_text(inv.opt_text("username")) { .Some(s) => body.set("username", kit.text(s)), .None => {} }
             if !chosen.is_empty() { body.set("password", kit.text(chosen)) }
             if body.is_empty() { fail usage_no_fields("smtp update".clone(), "CONFIG_ID".clone()) }
+            let tok = auth_token(inv)?
             let r = api_put("/smtp_configurations/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated SMTP config $id", js)
         },
