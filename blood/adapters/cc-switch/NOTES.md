@@ -124,8 +124,8 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 
 ## Tests
 
-Tested at commit `e581549` (code and cases; the commit after it only updates these notes): `heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
-`parity/cases/cc-switch.py` with 64 cases and 615 commands, and `io_test.py cc-switch` with 10 checks). The parity
+Tested at commit `ba425d1` (code and cases; the commit after it only updates these notes): `heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
+`parity/cases/cc-switch.py` with 76 cases and 673 commands, and `io_test.py cc-switch` with 10 checks). The parity
 cases cover help, usage errors, empty/odd/old databases, masking of fields (one character per Unicode 15 block),
 masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, small and over 4096 bytes,
 commented keys, damaged quotes and backticks, escaped names, `\r`, U+0085 and U+2028 separators, text without
