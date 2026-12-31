@@ -12,6 +12,8 @@ The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version
 | userinfo in `--host` | — | left out of URL parse and connection errors |
 | any command | creates `~/.cli-anything-chromadb/` (the REPL history folder) at startup | writes nothing to `HOME` |
 | subcommand environment variables | Click reads `CHROMADB_CLI_<COMMAND>_...` | refused before any request with `Subcommand environment variables are not supported yet: NAME` (plain `  ✗ ...` on stderr, JSON `{"error": ...}`, exit 1) |
+| an argument whose bytes aren't UTF-8 | decodes it with `surrogateescape` and sends it | refused before any request with `  ✗ Argument is not valid UTF-8` (JSON `{"error": ...}`), exit 1 |
+| `CHROMADB_CLI_HOST` or `CHROMADB_CLI_USE_JSON` set to bytes that aren't UTF-8 | not compared | refused before any request with `  ✗ Environment variable NAME is not valid UTF-8` (JSON `{"error": ...}`), exit 1; a CLI option still overrides that variable |
 
 ### Error names
 

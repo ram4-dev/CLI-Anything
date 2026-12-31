@@ -388,6 +388,16 @@ fn run(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { h
     }
 }
 
+fn valid_utf8_bytes(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+fn bytes_text(b: std.bytes.Bytes) -> Option<str> {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s
+}
+
 /// An environment value as UTF-8 text, or None when unset or not UTF-8.
 fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var_bytes(name) is .Some(b) {
@@ -486,29 +496,48 @@ fn error_exit(message: str, js: bool) -> kit.Exit needs { std.sys.Env, std.sys.S
 }
 
 /// Click's auto_envvar_prefix="CHROMADB_CLI" for the root options: inject their values first so the CLI wins.
-fn prepared_args() -> Result<Vec<str>, kit.Exit> needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
+fn prepared_args(args: Vec<str>) -> Result<Vec<str>, kit.Exit> needs { std.sys.Env, std.sys.Stdio } {
     let json_cli = root_option_given(args.clone(), "--json")
     let root_help = root_help_given(args.clone())
+    let any_help = args.contains("--help")
+    let host_b = std.sys.Env.var_bytes("CHROMADB_CLI_HOST")
+    let json_b = std.sys.Env.var_bytes("CHROMADB_CLI_USE_JSON")
     let out: Vec<str> = []
-    if env_text("CHROMADB_CLI_HOST") is .Some(host) {
-        if !host.is_empty() { out.push("--host"); out.push(host) }
-    }
     let env_json = false
+    let json_invalid_raw: Option<str> = .None
     if !json_cli {
-        if env_text("CHROMADB_CLI_USE_JSON") is .Some(raw) {
-            match env_truthy(raw.clone()) {
-                .Some(true) => { env_json = true; out.push("--json") },
-                .Some(false) => {},
-                .None => if !root_help {
-                    let msg = "Usage: cli-anything-chromadb [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-chromadb --help' for help.\n\nError: Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes\n"
-                    return .Err(kit.Exit { code: 2, err: msg })
-                },
+        if json_b is .Some(jb) {
+            if valid_utf8_bytes(jb) {
+                let raw = bytes_text(jb) ?? ""
+                match env_truthy(raw.clone()) {
+                    .Some(true) => { env_json = true },
+                    .Some(false) => {},
+                    .None => if !root_help { json_invalid_raw = .Some(raw) },
+                }
+            } else if !root_help {
+                return .Err(error_exit("Environment variable CHROMADB_CLI_USE_JSON is not valid UTF-8", false))
             }
         }
     }
     let js = json_cli || env_json
-    if !root_help && !args.contains("--help") {
+    let host_text: Option<str> = .None
+    let host_bad = false
+    if host_b is .Some(hb) {
+        if valid_utf8_bytes(hb) { host_text = bytes_text(hb) }
+        else { host_bad = true }
+    }
+    if host_bad && !root_option_given(args.clone(), "--host") && !root_help && !any_help {
+        return .Err(error_exit("Environment variable CHROMADB_CLI_HOST is not valid UTF-8", js))
+    }
+    if json_invalid_raw is .Some(raw) {
+        let msg = "Usage: cli-anything-chromadb [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-chromadb --help' for help.\n\nError: Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes\n"
+        return .Err(kit.Exit { code: 2, err: msg })
+    }
+    if host_text is .Some(host) {
+        if !host.is_empty() { out.push("--host"); out.push(host) }
+    }
+    if env_json { out.push("--json") }
+    if !root_help && !any_help {
         let path = command_path(args.clone())
         if path.contains(" ") {
             let prefix = path_env_prefix(path.clone())
@@ -517,6 +546,9 @@ fn prepared_args() -> Result<Vec<str>, kit.Exit> needs { std.sys.Env, std.sys.St
                 let key: Option<str> = try std.text.from_utf8_slice(e.key.view_of())
                 if key is .Some(k) {
                     if k.starts_with(prefix.clone()) {
+                        if !valid_utf8_bytes(e.value) {
+                            return .Err(error_exit("Environment variable $k is not valid UTF-8", js))
+                        }
                         return .Err(error_exit("Subcommand environment variables are not supported yet: $k", js))
                     }
                 }
@@ -538,7 +570,22 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = match prepared_args() {
+        let raw = std.os.args_bytes()
+        let args: Vec<str> = []
+        let bad = false
+        let json_hint = false
+        for b in raw {
+            let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            if s is .Some(v) {
+                if v == "--json" { json_hint = true }
+                args.push(v)
+            } else { bad = true }
+        }
+        if bad {
+            let js = json_hint || (env_text("CHROMADB_CLI_USE_JSON") is .Some(rawj) && env_truthy(rawj) is .Some(true))
+            return kit.leave(error_exit("Argument is not valid UTF-8", js))
+        }
+        let args = match prepared_args(args) {
             .Ok(a) => a,
             .Err(e) => return kit.leave(e),
         }

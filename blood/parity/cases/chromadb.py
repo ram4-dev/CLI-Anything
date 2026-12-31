@@ -273,6 +273,21 @@ CASES += [
         ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_COLLECTION_DELETE_NAME": ""}),
         ["collection", "delete"],
     ]),
+    ("non-UTF-8 arguments", [RESET,
+        H + ["collection", "create", "--name", "docs"],
+        H + ["document", "delete", "--collection", "docs", "--id", "caf\udce8"],
+        H + ["--json", "document", "delete", "--collection", "docs", "--id", "caf\udce8"],
+    ]),
+    ("non-UTF-8 environment", [RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE + "/x\udce8"}),
+        ["server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": "http://127.0.0.1:1\udce8"}),
+        ["--host", BASE, "server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_USE_JSON": "1\udce8"}),
+        ["server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": BASE + "/x\udce8", "CHROMADB_CLI_USE_JSON": "1"}),
+        ["server", "heartbeat"],
+    ]),
     ("userinfo in unsupported host", [
         *at("ftp://user:hunter2@x", "server", "heartbeat"),
         *at("localhost:1", "server", "version"),
@@ -420,6 +435,29 @@ def check_subcommand_env_cli(python, blood):
     if tuple(pl[1][1:]) != (0, "  ✓ Collection 'victim' deleted\n", ""): return False
     return tuple(bl[1][1:]) == (1, "", "  ✗ Subcommand environment variables are not supported yet: CHROMADB_CLI_COLLECTION_DELETE_NAME\n")
 
+def check_non_utf8_args(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 3 or len(bl) != 3 or pl[0] != bl[0]: return False
+    for i in (1, 2):
+        if pl[i][0] != bl[i][0]: return False
+    if pl[1][1] != 0 or pl[2][1] != 0: return False
+    if tuple(bl[1][1:]) != (1, "", "  ✗ Argument is not valid UTF-8\n"): return False
+    if tuple(bl[2][1:]) != (1, json.dumps({"error": "Argument is not valid UTF-8"}, indent=2) + "\n", ""): return False
+    return True
+
+def check_non_utf8_env(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 4 or len(bl) != 4: return False
+    if pl[1] != bl[1] or pl[1][1] != 0: return False
+    for i in (0, 2, 3):
+        if pl[i][0] != bl[i][0]: return False
+    if tuple(bl[0][1:]) != (1, "", "  ✗ Environment variable CHROMADB_CLI_HOST is not valid UTF-8\n"): return False
+    if tuple(bl[2][1:]) != (1, "", "  ✗ Environment variable CHROMADB_CLI_USE_JSON is not valid UTF-8\n"): return False
+    if tuple(bl[3][1:]) != (1, json.dumps({"error": "Environment variable CHROMADB_CLI_HOST is not valid UTF-8"}, indent=2) + "\n", ""): return False
+    for i in (0, 2, 3):
+        if pl[i][1:] == bl[i][1:]: return False
+    return True
+
 ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-chromadb")),
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option",
@@ -431,6 +469,8 @@ ACCEPTED = {
     "userinfo in unsupported host": ("userinfo is left out of connection parse errors", check_userinfo),
     "subcommand env value": ("subcommand environment variables are refused before any request", check_subcommand_env_value),
     "subcommand env with --name": ("subcommand environment variables are refused before any request", check_subcommand_env_cli),
+    "non-UTF-8 arguments": ("non-UTF-8 argument bytes are refused before any request", check_non_utf8_args),
+    "non-UTF-8 environment": ("non-UTF-8 environment values that would be used are refused before any request", check_non_utf8_env),
 }
 
 IO = {
