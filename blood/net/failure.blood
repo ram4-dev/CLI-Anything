@@ -2,8 +2,7 @@
 namespace net
 
 pub enum Phase {
-    /// Before a request byte left this hop: invalid URL, header or credentials, or a
-    /// redirect that could not be planned.
+    /// Before a request byte left this hop: invalid URL, header or credentials.
     Prepare,
     /// Resolving the host name.
     Resolve,
@@ -13,7 +12,8 @@ pub enum Phase {
     Tls,
     /// Writing the request.
     Send,
-    /// Waiting for the status line and headers.
+    /// Waiting for the status line and headers, or planning a redirect after reading them
+    /// (an invalid `Location` fails on the hop that answered, a redirect loop on hop 30).
     Response,
     /// Reading the response body (or decoding it).
     Body,

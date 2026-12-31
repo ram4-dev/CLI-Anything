@@ -46,9 +46,10 @@ retries a `GET` or `HEAD` whose pooled keep-alive connection drops before any re
 fresh connection, and does not say that it retried; a `Resolve` or `Connect` failure (including a
 connect timeout) for those methods may belong to that retry, after the first request was already
 received, so `net` reports `maybe_sent=true`. Repeating a `GET` or `HEAD` is safe. `phase` says where in that hop the
-request failed (`Prepare` while building a hop or planning its redirect, `Resolve` host name,
+request failed (`Prepare` while building a hop, `Resolve` host name,
 `Connect` TCP, `Tls` handshake, `Send` writing the request, `Response` waiting for the status line
-and headers, `Body` reading or decoding the body, `Cancelled` when the scope was cancelled); it
+and headers or planning a redirect after reading them, `Body` reading or decoding the body,
+`Cancelled` when the scope was cancelled); it
 does not promise whether the request arrived. A TLS error after the handshake (`at: Phase.Connected`)
 is `Response` or `Body`, and cancellation is `Cancelled`, never `Prepare`.
 
