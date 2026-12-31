@@ -11,6 +11,41 @@ fn texture_to_data_uri(tex_path: str) -> str needs { std.sys.Fs } fails { kit.Fa
     "data:$mime;base64,$b64"
 }
 
+/// Text for HTML: the five characters that can leave their place in text or an attribute.
+fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+/// A URL for an HTML attribute: escaped, and no `javascript:` scheme (browsers ignore case, tabs, newlines and
+/// surrounding controls in it).
+fn html_url(url: str) -> str {
+    let clean = ""
+    for c in url.chars() {
+        if c == '\t' || c == '\n' || c == '\r' { continue }
+        std.text.push_scalar(mut clean, c)
+    }
+    let from = clean.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in clean.chars() {
+        let width = std.text.from_scalar(c).len()
+        if c > 32 { if from == clean.len() { from = at }; to = at + width }
+        at += width
+    }
+    let trimmed = if from >= to { "" } else { clean[from..to].clone() }
+    let colon: i64 = -1
+    let i: u64 = 0
+    for c in trimmed.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit = c >= '0' && c <= '9'
+        if c == ':' { if i > 0 { colon = i.to_i64() }; break }
+        if i == 0 { if !letter { break } } else if !(letter || digit || c == '+' || c == '-' || c == '.') { break }
+        i += 1
+    }
+    if colon > 0 && std.text.ascii_lower_str(trimmed[0..colon.to_u64()].clone()) == "javascript" { return "" }
+    html_escape(url)
+}
+
 struct PreviewTexture { path: str, src: str, exists: bool }
 
 fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
@@ -24,7 +59,7 @@ fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sy
         } else if exists {
             relative_to(tex_path.clone(), model_dir.clone())
         } else { "" }
-        textures.push(PreviewTexture { path: vshow(tex.clone()), src: src, exists: exists })
+        textures.push(PreviewTexture { path: html_escape(vshow(tex.clone())), src: html_url(src), exists: exists })
     }
     let motions_html = ""
     for g in info.motions.clone() {
@@ -34,9 +69,9 @@ fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sy
             let motion_path = join_typed(model_dir.clone(), m.file.clone())?
             let exists = kit.exists(motion_path)
             let status = if exists { "✅" } else { "❌" }
-            rows.push("<tr><td>$i</td><td>${vshow(m.file.clone())}</td><td>${vshow(m.fade_in.clone())}s</td><td>${vshow(m.fade_out.clone())}s</td><td>$status</td></tr>\n")
+            rows.push("<tr><td>$i</td><td>${html_escape(vshow(m.file.clone()))}</td><td>${html_escape(vshow(m.fade_in.clone()))}s</td><td>${html_escape(vshow(m.fade_out.clone()))}s</td><td>$status</td></tr>\n")
         }
-        motions_html.push("\n        <h3>[${g.0}] (${g.1.len()} motions)</h3>\n        <table>\n            <tr><th>#</th><th>File</th><th>Fade In</th><th>Fade Out</th><th>Status</th></tr>\n            $rows\n        </table>")
+        motions_html.push("\n        <h3>[${html_escape(g.0.clone())}] (${g.1.len()} motions)</h3>\n        <table>\n            <tr><th>#</th><th>File</th><th>Fade In</th><th>Fade Out</th><th>Status</th></tr>\n            $rows\n        </table>")
     }
     let expr_html = ""
     if !info.expressions.is_empty() {
@@ -45,7 +80,7 @@ fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sy
             let expr_path = join_typed(model_dir.clone(), e.file.clone())?
             let exists = kit.exists(expr_path)
             let status = if exists { "✅" } else { "❌" }
-            rows.push("<tr><td>${vshow(e.name.clone())}</td><td>${vshow(e.file.clone())}</td><td>$status</td></tr>\n")
+            rows.push("<tr><td>${html_escape(vshow(e.name.clone()))}</td><td>${html_escape(vshow(e.file.clone()))}</td><td>$status</td></tr>\n")
         }
         expr_html = "\n        <h3>Expressions (${info.expressions.len()})</h3>\n        <table>\n            <tr><th>Name</th><th>File</th><th>Status</th></tr>\n            $rows\n        </table>"
     }
@@ -61,15 +96,15 @@ fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sy
     let local = t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000
     let iso = kit.iso(local)
     let stamp = "${iso[0..10].clone()} ${iso[11..16].clone()}"
-    let stem = path_stem(info.path.clone())
-    let name = path_name(info.path.clone())
-    let version = if info.version.truthy() { vshow(info.version.clone()) } else { "N/A" }
+    let stem = html_escape(path_stem(info.path.clone()))
+    let name = html_escape(path_name(info.path.clone()))
+    let version = html_escape(if info.version.truthy() { vshow(info.version.clone()) } else { "N/A".clone() })
     let moc3_badge = if info.moc3.truthy() { "ok" } else { "missing" }
-    let moc3_text = if info.moc3.truthy() { vshow(info.moc3.clone()) } else { "none" }
+    let moc3_text = html_escape(if info.moc3.truthy() { vshow(info.moc3.clone()) } else { "none".clone() })
     let physics_badge = if info.physics.truthy() { "ok" } else { "missing" }
-    let physics_text = if info.physics.truthy() { vshow(info.physics.clone()) } else { "none" }
+    let physics_text = html_escape(if info.physics.truthy() { vshow(info.physics.clone()) } else { "none".clone() })
     let pose_badge = if info.pose.truthy() { "ok" } else { "missing" }
-    let pose_text = if info.pose.truthy() { vshow(info.pose.clone()) } else { "none" }
+    let pose_text = html_escape(if info.pose.truthy() { vshow(info.pose.clone()) } else { "none".clone() })
     let out = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\"/>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>\n<title>Live2D Preview — $stem</title>\n<style>\n"
     out.push("    * { margin: 0; padding: 0; box-sizing: border-box; }\n")
     out.push("    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #eee; padding: 24px; }\n")
@@ -119,7 +154,7 @@ fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sy
     } else {
         out.push("    $expr_html\n\n")
     }
-    out.push("    <footer>\n        Generated by cli-anything-live2d · ${info.path.clone()}\n    </footer>\n</body>\n</html>")
+    out.push("    <footer>\n        Generated by cli-anything-live2d · ${html_escape(info.path.clone())}\n    </footer>\n</body>\n</html>")
     out
 }
 

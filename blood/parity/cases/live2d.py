@@ -1,5 +1,6 @@
 """live2d model files: inspect, validate, edit and the rest, on models made in the case folder."""
 import atexit, json, pathlib, re, shutil, sys
+from html.parser import HTMLParser
 from tmpdir import mkdtemp
 
 MASKS = [
@@ -77,6 +78,56 @@ for path in sys.argv[2:]:
             out.append("%s method=%d crc=%08x size=%d sha256=%s" % (info.filename, info.compress_type, info.CRC, len(data), hashlib.sha256(data).hexdigest()))
 open(sys.argv[1], "w").write("\\n".join(out) + "\\n")
 """
+
+HTMLEVIL = {
+    "Version": "v<&>\"'",
+    "FileReferences": {
+        "Moc": "moc<&>\"'",
+        "Textures": ["t<&>\"'.png", "javascript:alert(1)", "missing\"><p>&'"],
+        "Physics": "ph<script>x</script>&\"'",
+        "Pose": "po<&>\"'",
+        "Expressions": [{"Name": "e<script>alert(1)</script>&\"'", "File": "ex<&>\"'.exp3.json"}],
+        "Motions": {"g<script>alert(1)</script>&\"'": [{"File": "mo<&>\"'.motion3.json", "FadeInTime": "fi<&>\"'", "FadeOutTime": "fo<&>\"'"}]},
+    },
+}
+HTMLGOOD = {
+    "Version": "3",
+    "FileReferences": {
+        "Moc": "g.moc3",
+        "Textures": ["textures/a.png", "textures/b.png", "textures/missing.png"],
+        "Physics": "g.physics3.json",
+        "Pose": "g.pose3.json",
+        "Expressions": [{"Name": "happy", "File": "expressions/g.exp3.json"}],
+        "Motions": {"Idle": [{"File": "motions/g.motion3.json", "FadeInTime": 0.5, "FadeOutTime": 0.5}]},
+    },
+}
+HTMLNORM = """import re, sys
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    text = re.sub(r"Generated \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d", "Generated DATE", text)
+    open(path, "w", encoding="utf-8").write(text)
+"""
+EVIL_TEXT = ["evil<&>\"'", "v<&>\"'", "moc<&>\"'", "ph<script>x</script>&\"'", "po<&>\"'",
+             "t<&>\"'.png", "javascript:alert(1)", "missing\"><p>&'",
+             "e<script>alert(1)</script>&\"'", "ex<&>\"'.exp3.json",
+             "g<script>alert(1)</script>&\"'", "mo<&>\"'.motion3.json", "fi<&>\"'", "fo<&>\"'"]
+HTML_ALLOWED = {"html": {"lang"}, "meta": {"charset", "name", "content"}, "div": {"class"}, "span": {"class"},
+                "img": {"src", "alt"}, "p": {"style"}}
+
+class _HTMLScan(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tags = []; self.data = []; self.attrs = []
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, tuple(sorted(k for k, _ in attrs))))
+        self.attrs.extend((tag, k, v or "") for k, v in attrs)
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+    def handle_data(self, data):
+        self.data.append(data)
+
+def html_scan(text):
+    scan = _HTMLScan(); scan.feed(text); scan.close(); return scan
 
 MODEL = {
     "Version": 3,
@@ -531,6 +582,21 @@ CASES = [
         ["watch", ".", "--interval", "-1"],
         ["watch", ".", "--interval", "nan"],
     ]),
+    ("snapshot escapes model text", [
+        ("write", "evil<&>\"'.model3.json", json.dumps(HTMLEVIL, ensure_ascii=False)),
+        ("write", "t<&>\"'.png", png(8, 8)),
+        ("write", "javascript:alert(1)", png(8, 8)),
+        ("write", "ex<&>\"'.exp3.json", json.dumps(EXPR)),
+        ("write", "mo<&>\"'.motion3.json", json.dumps(MOTION)),
+        ("write", "g.model3.json", json.dumps(HTMLGOOD, ensure_ascii=False)),
+        ("write", "textures/a.png", png(8, 8)), ("write", "textures/b.png", png(8, 8)),
+        ("write", "expressions/g.exp3.json", json.dumps(EXPR)),
+        ("write", "motions/g.motion3.json", json.dumps(MOTION)),
+        ("write", "htmlnorm.py", HTMLNORM),
+        ["snapshot", "evil<&>\"'.model3.json", "-o", "evil.html"],
+        ["snapshot", "g.model3.json", "-o", "good.html"],
+        ("sh", f'"{sys.executable}" htmlnorm.py evil.html good.html'),
+    ]),
     ("restore backup path", [*base(),
         ("write", "outside.model3.json", json.dumps({"Version": 7, "FileReferences": {}})),
         ("write", ".live2d-backups/m.model3/20240101_000000_000000.model3.json", json.dumps({"Version": 8, "FileReferences": {}})),
@@ -632,4 +698,24 @@ def backup_path_ok(python, blood):
     if _wf(pf, "m.model3.json") != "": return False
     return True
 
-ACCEPTED["restore backup path"] = ("Blood only takes a backup name inside the backup folder; Python follows the path", backup_path_ok)
+ACCEPTED["restore backup path"] = ("Blood only takes a backup name inside the backup folder", backup_path_ok)
+
+def snapshot_escape_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pl != bl: return False
+    evil_html = bf.get("<WORK>/evil.html"); good_html = bf.get("<WORK>/good.html")
+    if not evil_html or not good_html: return False
+    evil = html_scan(evil_html); good = html_scan(good_html)
+    if evil.tags != good.tags: return False
+    for tag, name, value in evil.attrs:
+        if name.startswith("on"): return False
+        if name not in HTML_ALLOWED.get(tag, set()): return False
+        most = value.replace("\t", "").replace("\n", "").replace("\r", "").strip("".join(chr(i) for i in range(33)))
+        if tag == "img" and name == "src" and most.lower().startswith("javascript:"): return False
+    if any(tag in ("script", "iframe", "object", "embed", "svg", "a") for tag, _ in evil.tags): return False
+    text = "\n".join(evil.data)
+    if not all(t in text for t in EVIL_TEXT): return False
+    if "<WORK>" in evil_html: return False
+    return True
+
+ACCEPTED["snapshot escapes model text"] = ("Blood escapes model names, paths and texts in the snapshot HTML and neutralizes javascript: URLs", snapshot_escape_ok)
