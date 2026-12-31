@@ -70,7 +70,9 @@ fn join_path(dir: str, rel: str) -> str {
 fn relative_to(p: str, base: str) -> str {
     if base == "." { return p.clone() }
     if p == base { return ".".clone() }
-    if p.starts_with(base) && p.byte(base.len()) == '/' { return p[base.len() + 1..p.len()].clone() }
+    if base == "/" && p.starts_with("/") { return p[1..p.len()].clone() }
+    if base == "//" && p.starts_with("//") { return p[2..p.len()].clone() }
+    if p.starts_with(base) && p.len() > base.len() && p.byte(base.len()) == '/' { return p[base.len() + 1..p.len()].clone() }
     p.clone()
 }
 

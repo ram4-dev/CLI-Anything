@@ -31,10 +31,15 @@ fn inspect_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails 
 }
 
 /// Runs the command and returns what it prints.
+fn with_code(res: (str, u8)) -> str fails { kit.Exit } {
+    if res.1 != 0 { fail kit.Exit { code: res.1, out: res.0.clone(), err: "" } }
+    res.0.clone()
+}
+
 fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "inspect" => inspect_cmd(inv, js)?,
-        "validate" => { let (out, code) = validate_cmd(inv, js)?; if code != 0 { fail kit.Exit { code: code, out: out.clone(), err: "" } }; out },
+        "validate" => with_code(validate_cmd(inv, js)?)?,
         "motions" => motions_cmd(inv, js)?,
         "motion-info" => motion_info_cmd(inv, js)?,
         "expressions" => expressions_cmd(inv, js)?,
@@ -46,6 +51,14 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
         "scan" => scan_cmd(inv, js)?,
         "stats" => stats_cmd(inv, js)?,
         "atlas" => atlas_cmd(inv, js)?,
+        "deps" => deps_cmd(inv, js)?,
+        "compare" => compare_cmd(inv, js)?,
+        "diff" => diff_cmd(inv, js)?,
+        "lint" => with_code(lint_cmd(inv, js)?)?,
+        "orphan" => orphan_cmd(inv, js)?,
+        "param-list" => param_list_cmd(inv, js)?,
+        "runtime-check" => with_code(runtime_cmd(inv, js)?)?,
+        "yoyo-check" => with_code(yoyo_cmd(inv, js)?)?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
