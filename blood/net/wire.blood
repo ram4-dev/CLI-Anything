@@ -22,33 +22,6 @@ priv fn tls_error_detail(kind: http.TlsErrorKind, detail: str) -> str {
     "tls $label: $detail"
 }
 
-priv fn map_client_error(e: http.ClientError) -> Error {
-    match e {
-        .Request { kind, .. } => match kind {
-            .Connect { detail } => Error.Connect { detail: "$detail" },
-            .Dns { host, detail } => Error.Connect { detail: "cannot resolve $host: $detail" },
-            .Tls { kind, detail } => Error.Connect { detail: tls_error_detail(kind, detail) },
-            .Timeout { .. } => Error.Timeout,
-            .BodyRead { .. } => Error.Other { detail: "connection closed before the response ended" },
-            .Transport { detail } => Error.Other { detail: "connection lost: $detail" },
-            .InvalidUrl { .. } => Error.Other { detail: "invalid URL" },
-            .InvalidHeader { .. } => Error.Other { detail: "invalid header" },
-            .Insecure => Error.Other { detail: "http is not allowed" },
-            .PrivateAddress { .. } => Error.Other { detail: "private address is not allowed" },
-            .Downgrade { .. } => Error.Other { detail: "https redirect to http is not allowed" },
-            .BadRedirect { .. } => Error.Other { detail: "invalid redirect" },
-            .TooManyRedirects { max } => Error.Other { detail: "Exceeded $max redirects." },
-            .Cancelled => Error.Other { detail: "cancelled" },
-        },
-        .Response { status, kind, .. } => match kind {
-            .Status => Error.Other { detail: "HTTP $status" },
-            .BodyTooLarge { .. } => Error.Other { detail: "response body too large" },
-            .Decode { .. } => Error.Other { detail: "response decoding failed" },
-            .Malformed { detail } => Error.Other { detail: "malformed response: $detail" },
-        },
-    }
-}
-
 // ── Response helpers ─────────────────────────────────────────────────────────
 
 priv fn headers_of(h: http.ClientHeaders) -> Vec<(str, str)> {
