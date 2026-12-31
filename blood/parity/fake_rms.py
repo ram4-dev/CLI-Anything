@@ -165,6 +165,12 @@ def answer(mode, method, path, query, headers, raw, handler):
         handler.send_header("Content-Length", "0")
         handler.end_headers()
         return
+    if mode == "redirloop":
+        handler.send_response(302)
+        handler.send_header("Location", handler.path)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
     if mode == "cutclose":
         handler.close_connection = True
         try: handler.connection.close()

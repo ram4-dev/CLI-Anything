@@ -394,6 +394,9 @@ fn send_with_token(method: str, path: str, params: kit.Value, json: kit.Value, m
             net.Error.Connect { detail } => fail kit.Fail { kind: "requests.exceptions.ConnectionError", message: connect_message(base, path, params, detail) },
             net.Error.Timeout => fail kit.Fail { kind: "requests.exceptions.ReadTimeout", message: timeout_message(base, path, params, timeout_ms) },
             net.Error.Other { detail } => {
+                if detail.starts_with("Exceeded ") && detail.ends_with(" redirects.") {
+                    fail kit.Fail { kind: "requests.exceptions.TooManyRedirects", message: detail }
+                }
                 if detail == "invalid URL" || detail.starts_with("invalid URL:") {
                     let shown = shown_url(full.clone())
                     if detail == "invalid URL: no host" {

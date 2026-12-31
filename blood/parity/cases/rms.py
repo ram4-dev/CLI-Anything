@@ -627,6 +627,7 @@ CASES += [
         mode(f"redirto-{OTHER_PORT}"), *both("devices", "list"),
         *both("--token", "test-token-123", "devices", "get", "d-1"),
     ]),
+    ("redirect loop", [at(), mode("redirloop"), *both("devices", "list")]),
     ("token control characters", [at(),
         ("env", {"RMS_API_TOKEN": "tok\nabc", "RMS_API_BASE": BASE}), *both("devices", "list"), *both("auth", "status"),
         ("env", {"RMS_API_TOKEN": "tok\rabc", "RMS_API_BASE": BASE}), *both("devices", "list"),
