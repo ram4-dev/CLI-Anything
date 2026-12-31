@@ -108,4 +108,4 @@ cross-server redirect) in `parity/cases/rms.py`:
 
 Not tested: a live server, TLS (Blood's TLS is unaudited and speaks only TLS 1.3), the 30 s / 60 s timeout
 against a stalled server, proxies or `.netrc` (ignored by `net`), Ctrl-C (#117). Code and tests were checked at
-commit `CODE_COMMIT_PLACEHOLDER`; this note is the only change after it.
+commit `ccad2a67c63e3098a8a9a1f78b643bf27b9ad628`; this note is the only change after it.
