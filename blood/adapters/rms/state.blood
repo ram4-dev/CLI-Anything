@@ -1,0 +1,126 @@
+/// Local state of cli-anything-rms: HOME paths, config file and session file, read and written as Python does.
+namespace rms
+
+/// `str(PosixPath(p))` for the ordinary home paths: collapses empty and "." segments, keeps "..".
+fn norm_path(p: str) -> str {
+    let absolute = p.starts_with("/")
+    let out = ""
+    let first = true
+    for part in p.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if !first { out.push("/") }
+        out.push(part)
+        first = false
+    }
+    if absolute {
+        if out.is_empty() { "/".clone() } else { "/$out" }
+    } else if out.is_empty() { ".".clone() } else { out }
+}
+
+fn join_home(home: str, rest: str) -> str {
+    if home == "/" { "/$rest" } else { "$home/$rest" }
+}
+
+struct Locations { home: str, config_file: str, session_file: str }
+
+/// Path.home() as this port allows it: HOME unset, empty or not UTF-8 is refused, never the current folder or /.
+fn locations() -> Locations needs { std.sys.Env } fails { kit.Fail } {
+    let bytes = match std.sys.Env.var_bytes("HOME") {
+        .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
+        .Some(b) => b,
+    }
+    if bytes.view_of().len() == 0 { fail kit.runtime_error("HOME is not set and no home directory is available") }
+    let decoded: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    let raw = match decoded {
+        .Some(h) => h,
+        .None => fail kit.runtime_error("HOME is not valid UTF-8"),
+    }
+    let home = norm_path(raw)
+    let config_file = join_home(join_home(home.clone(), ".config"), "cli-anything-rms/config.json")
+    let session_file = join_home(home.clone(), ".cli-anything-rms/session.json")
+    Locations { home, config_file, session_file }
+}
+
+/// `load_config()`: on a broken or unreadable file Python returns {} (and a later save overwrites it).
+/// When `saving`, such a file is refused before anything touches it; an invalid UTF-8 file fails as in Python.
+fn config_load(saving: bool) -> kit.Value needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let loc = locations()?
+    config_load_at(loc.config_file, saving)?
+}
+
+fn config_load_at(path: str, saving: bool) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { return kit.dict([]) }
+    let text = kit.read_text(path) catch {
+        e => {
+            if e.kind == "UnicodeDecodeError" { fail e }
+            if saving { fail kit.runtime_error("Config file $path is not readable; refusing to overwrite it") }
+            return kit.dict([])
+        },
+    }
+    let parsed = kit.loads(text) catch {
+        e => {
+            if saving { fail kit.runtime_error("Config file $path is not valid JSON; refusing to overwrite it") }
+            return kit.dict([])
+        },
+    }
+    parsed
+}
+
+fn chmod_600(path: str) needs { std.sys.Fs } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+    let failed: Option<std.sys.IoError> = .None
+    let res = try { std.sys.set_file_mode(fd, 0o600)?; true } catch { e => { failed = .Some(e); false } }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) { fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
+}
+
+/// `save_config(config)`: writes indent=2 JSON through kit.save_project and chmods 0600.
+fn config_save(v: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let loc = locations()?
+    let body = kit.dumps(v, .{ indent: 2 })
+    kit.save_project(loc.config_file.clone(), body) catch { e => fail kit.os_fail(e) }
+    chmod_600(loc.config_file)?
+}
+
+struct Session { file: str, last_device_id: kit.Value, history: kit.Value, preferences: kit.Value }
+
+fn session_defaults(file: str) -> Session {
+    Session { file: file.clone(), last_device_id: .Null, history: kit.list([]), preferences: kit.dict([]) }
+}
+
+/// The Session constructor: broken JSON or an unreadable file is silently ignored unless `saving`, where it is
+/// refused so an existing file is never overwritten; a non-object crashes like Python's `data.get`.
+fn session_load(saving: bool) -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let loc = locations()?
+    let file = loc.session_file
+    if !kit.exists(file.clone()) { return session_defaults(file) }
+    let text = kit.read_text(file.clone()) catch {
+        e => {
+            if e.kind == "UnicodeDecodeError" { fail e }
+            if saving { fail kit.runtime_error("Session file $file is not readable; refusing to overwrite it") }
+            return session_defaults(file)
+        },
+    }
+    let parsed = kit.loads(text) catch {
+        e => {
+            if saving { fail kit.runtime_error("Session file $file is not valid JSON; refusing to overwrite it") }
+            return session_defaults(file)
+        },
+    }
+    if !(parsed is .Dict(_)) {
+        fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(parsed)}' object has no attribute 'get'" }
+    }
+    let last = if parsed.has("last_device_id") { parsed.at("last_device_id") } else { kit.Value.Null }
+    let history = if parsed.has("history") { parsed.at("history") } else { kit.list([]) }
+    let prefs = if parsed.has("preferences") { parsed.at("preferences") } else { kit.dict([]) }
+    Session { file, last_device_id: last, history, preferences: prefs }
+}
+
+fn session_save(s: Session) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let body = kit.dumps(kit.dict([
+        ("last_device_id", s.last_device_id.clone()),
+        ("history", s.history.clone()),
+        ("preferences", s.preferences.clone()),
+    ]), .{ indent: 2 })
+    kit.save_project(s.file.clone(), body) catch { e => fail kit.os_fail(e) }
+}

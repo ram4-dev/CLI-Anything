@@ -1,0 +1,421 @@
+/// The RMS REST API client: token, base URL, path segments and the replies exactly as rms_backend.py reads them.
+namespace rms
+
+const DEFAULT_BASE: str = "https://api.rms.teltonika-networks.com"
+const MISSING_TOKEN: str = "RMS API token not found. Provide one via:\n  1. --token <token>\n  2. export RMS_API_TOKEN=<token>\n  3. cli-anything-rms config set api_token <token>\nGet a token at https://rms.teltonika-networks.com (Settings > Applications > Personal Access Tokens)\nNote: 2FA must be enabled on your account."
+
+fn is_space_cp(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+fn is_space_byte(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || c == 0x85 || c == 0xa0 }
+
+/// Decodes UTF-8 with Python's surrogateescape: an invalid byte is one surrogate character 0xDC80..0xDCFF.
+fn surrogate_cps(bytes: [u8]) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = []
+    let invalid = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let need: u64 = if b < 0x80u8 { 1u64 } else if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 } else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 } else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 } else { 0u64 }
+        if need > 0u64 && i + need <= bytes.len {
+            let decoded: Option<str> = try std.text.from_utf8_slice(bytes[i..i + need])
+            if decoded is .Some(s) && s.char_count() == 1u64 {
+                for c in s.chars() { let n: u32 = c; out.push(n) }
+                i += need
+                continue
+            }
+        }
+        out.push(0xDC00u32 + b.to_u32())
+        invalid = true
+        i += 1u64
+    }
+    (out, invalid)
+}
+
+fn hex_digits(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..width {
+        let d = ((n >> ((width - 1u64 - i) * 4u64).to_u32()) & 15u32).to_u64()
+        out.push(digits[d..d + 1u64])
+    }
+    out
+}
+
+fn hex2_upper(b: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u32).to_u64()
+    let lo = (b & 15u32).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+/// `os.environ` decodes bytes with surrogateescape; requests then UTF-8-encodes a surrogate with surrogatepass and
+/// percent-encodes it, so an invalid byte 0xFF becomes %ED%B3%BF in the URL.
+fn base_from_bytes(raw: [u8]) -> str {
+    let (cps, _) = surrogate_cps(raw)
+    let out = ""
+    for i in 0..cps.len() {
+        let c = cps[i]
+        if c >= 0xDC80u32 && c <= 0xDCFFu32 {
+            let b1 = 0xE0u32 | (c >> 12u32)
+            let b2 = 0x80u32 | ((c >> 6u32) & 0x3Fu32)
+            let b3 = 0x80u32 | (c & 0x3Fu32)
+            out.push("%${hex2_upper(b1)}%${hex2_upper(b2)}%${hex2_upper(b3)}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+fn rstrip_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+/// RMS_API_BASE, read in bytes: empty or invalid UTF-8 is never taken as unset.
+fn base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_bytes("RMS_API_BASE") {
+        .Some(b) => rstrip_slash(base_from_bytes(b.view_of())),
+        .None => DEFAULT_BASE.clone(),
+    }
+}
+
+struct TokenRes { value: kit.Value, bad_utf8: Option<Vec<u8>> }
+
+fn utf8_text(raw: [u8]) -> Option<str> {
+    let s: Option<str> = try std.text.from_utf8_slice(raw)
+    s
+}
+
+/// --token, then RMS_API_TOKEN, then the api_token of the config file.
+fn token_resolve(inv: kit.Invocation) -> TokenRes needs { std.sys.Env, std.sys.Fs } fails { kit.Fail } {
+    let cli = inv.root.at("token_opt")
+    if cli is .Str(_) && cli.truthy() { return TokenRes { value: cli.clone(), bad_utf8: .None } }
+    match std.sys.Env.var_bytes("RMS_API_TOKEN") {
+        .Some(b) => {
+            if b.view_of().len() > 0 {
+                let raw = b.view_of()
+                match utf8_text(raw) {
+                    .Some(s) => return TokenRes { value: kit.text(s), bad_utf8: .None },
+                    .None => {
+                        let copy: Vec<u8> = []
+                        for i in 0..raw.len { copy.push(raw[i]) }
+                        return TokenRes { value: kit.text(std.text.from_utf8_lossy(raw)), bad_utf8: .Some(copy) }
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    let cfg = config_load(false)?
+    if !(cfg is .Dict(_)) { fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(cfg)}' object has no attribute 'get'" } }
+    let value = if cfg.has("api_token") { cfg.at("api_token") } else { kit.Value.Null }
+    TokenRes { value, bad_utf8: .None }
+}
+
+fn latin1_error_message(cps: Vec<u32>, start: u64) -> str {
+    let first = start
+    let run: u64 = 0
+    while first + run < cps.len() && cps[first + run] > 255u32 { run += 1 }
+    let pos = 7u64 + (first - start)
+    if run == 1u64 {
+        let c = cps[first]
+        let esc = if c <= 0xFFFFu32 { "\\u${hex_digits(c, 4u64)}" } else { "\\U${hex_digits(c, 8u64)}" }
+        return "'latin-1' codec can't encode character '$esc' in position $pos: ordinal not in range(256)"
+    }
+    "'latin-1' codec can't encode characters in position $pos-${pos + run - 1u64}: ordinal not in range(256)"
+}
+
+/// The token for the Authorization header: Python's missing-token RuntimeError, then its latin-1 check.
+/// A header value with CR/LF or other control characters is refused without repeating it.
+fn token_header(res: TokenRes) -> str fails { kit.Fail } {
+    if res.bad_utf8 is .Some(raw) {
+        let (cps, _) = surrogate_cps(raw.view_of())
+        let start: u64 = 0
+        while start < cps.len() && cps[start] <= 255u32 { start += 1 }
+        fail kit.Fail { kind: "UnicodeEncodeError", message: latin1_error_message(cps, start) }
+    }
+    if !res.value.truthy() { fail kit.runtime_error(MISSING_TOKEN.clone()) }
+    let text = match res.value {
+        .Str(s) => s.clone(),
+        other => kit.show(other),
+    }
+    let cps: Vec<u32> = []
+    for c in text.chars() { let n: u32 = c; cps.push(n) }
+    let start: u64 = 0
+    while start < cps.len() && cps[start] <= 255u32 { start += 1 }
+    if start < cps.len() {
+        fail kit.Fail { kind: "UnicodeEncodeError", message: latin1_error_message(cps, start) }
+    }
+    for c in cps {
+        if c == 10u32 || c == 13u32 || c < 32u32 || c == 127u32 {
+            fail kit.value_error("Invalid header value")
+        }
+    }
+    text
+}
+
+/// `urllib.parse.quote(name, safe='')`: every byte except letters, digits and `_.-~`.
+fn quote_segment(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(s.clone())
+    for b in bytes.view_of() {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { std.text.push_scalar(mut out, b.to_u32()) } else {
+            out.push("%")
+            std.text.push_scalar(mut out, hex.byte((b >> 4).to_u64()).to_u32())
+            std.text.push_scalar(mut out, hex.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+/// One path segment, escaped whole. Dot-only segments are double-encoded so URL dot-segment removal cannot turn
+/// them into a different endpoint.
+fn path_segment(s: str) -> str {
+    let q = quote_segment(s)
+    if q == "." || q == ".." { return q.replace(".", "%252E") }
+    q
+}
+
+fn quote_plus(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(s.clone())
+    for b in bytes.view_of() {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { std.text.push_scalar(mut out, b.to_u32()) } else if b == ' ' { out.push("+") } else {
+            out.push("%")
+            std.text.push_scalar(mut out, hex.byte((b >> 4).to_u64()).to_u32())
+            std.text.push_scalar(mut out, hex.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+/// requests' urlencode of the dict params, for that part of the message requests puts in connection errors.
+fn encoded_query(params: kit.Value) -> str {
+    let out = ""
+    let first = true
+    match params {
+        .Dict(d) => {
+            for i in 0..d.len() {
+                let v = d.values[i]
+                if v is .Null { continue }
+                if !first { out.push("&") }
+                first = false
+                out.push(quote_plus(d.keys[i]))
+                out.push("=")
+                out.push(quote_plus(kit.show(v)))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The pieces requests shows in a connection error, from the assembled URL without its userinfo.
+fn message_url(full: str) -> (str, str, str, str) {
+    let url = net.requote_uri(full)
+    let sep = url.find("://") ?? 0u64
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let rest = if sep + 3u64 <= url.len() { url[sep + 3u64..url.len()].clone() } else { "" }
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rb.len].clone()
+    let hostport = match (try authority.rsplit_once("@")) {
+        .Ok(p) => p.after.clone(),
+        .Err(_) => authority.clone(),
+    }
+    let host_raw: str = ""
+    let port_raw: str = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len - 1u64
+        host_raw = hostport[1u64..close].clone()
+        let after = hostport[close + 1u64..hostport.len].clone()
+        if after.starts_with(":") { port_raw = after[1u64..after.len].clone() }
+    } else {
+        match (try hostport.split_once(":")) {
+            .Ok(p) => { host_raw = p.before.clone(); port_raw = p.after.clone() },
+            .Err(_) => host_raw = hostport.clone(),
+        }
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let port = if port_raw.is_empty() { default_port.clone() } else {
+        let digits: [u8] = port_raw
+        let trimmed: u64 = 0u64
+        while trimmed + 1u64 < digits.len && digits[trimmed] == '0' { trimmed += 1u64 }
+        port_raw[trimmed..port_raw.len].clone()
+    }
+    let before_frag = match (try tail.split_once("#")) {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => tail.clone(),
+    }
+    let (path_part, query_part): (str, str) = match (try before_frag.split_once("?")) {
+        .Ok(p) => (p.before.clone(), p.after.clone()),
+        .Err(_) => (before_frag.clone(), "".clone()),
+    }
+    let path = if path_part.is_empty() { "/".clone() } else { path_part.clone() }
+    let target = if query_part.is_empty() { path } else { "$path?$query_part" }
+    (scheme, host, port, target)
+}
+
+fn connect_message(base: str, path: str, params: kit.Value, detail: str) -> str {
+    let full = "${base}${path}"
+    let q = encoded_query(params)
+    let assembled = if q.is_empty() { full.clone() } else if full.contains("?") { "$full&$q" } else { "$full?$q" }
+    let (scheme, host, port, target) = message_url(assembled)
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    let cause: str = if detail.contains("refused") || detail.contains("Refused") {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: [Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused\")"
+    } else if detail.contains("cannot resolve") {
+        let reason = if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }
+        "NameResolutionError(\"${kind}Connection(host='$host', port=$port): Failed to resolve '$host' ($reason)\")"
+    } else {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $detail\")"
+    }
+    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
+}
+
+fn timeout_message(base: str, path: str, params: kit.Value, timeout_ms: u64) -> str {
+    let full = "${base}${path}"
+    let q = encoded_query(params)
+    let assembled = if q.is_empty() { full.clone() } else if full.contains("?") { "$full&$q" } else { "$full?$q" }
+    let (scheme, host, port, _target) = message_url(assembled)
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    let secs = if timeout_ms % 1000u64 == 0u64 { "${timeout_ms / 1000u64}" } else { "${timeout_ms}.0" }
+    "${kind}ConnectionPool(host='$host', port=$port): Read timed out. (read timeout=$secs)"
+}
+
+fn has_http_scheme(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("HTTP://") || url.starts_with("HTTPS://") || url.starts_with("Http://") || url.starts_with("Https://")
+}
+
+/// Whether the URL starts with some other `scheme://`.
+fn other_scheme(url: str) -> Option<str> {
+    let at = url.find("://") catch { std.NotFound { .. } => return .None }
+    if at == 0 { return .None }
+    let scheme = url[0..at].clone()
+    let first = scheme.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return .None }
+    for i in 1..scheme.len {
+        let b = scheme.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return .None }
+    }
+    .Some(scheme)
+}
+
+fn send_with_token(method: str, path: str, params: kit.Value, json: kit.Value, move files: Vec<net.File>, timeout_ms: u64, tok: str) -> net.Reply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let base = base_url()
+    let full = "${base}${path}"
+    if !has_http_scheme(full) {
+        match other_scheme(full) {
+            .Some(_) => fail kit.Fail { kind: "InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(full)}" },
+            .None => fail kit.Fail { kind: "MissingSchema", message: "Invalid URL ${kit.str_repr(full)}: No scheme supplied. Perhaps you meant https://${full}?" },
+        }
+    }
+    let req = net.Request {
+        method: method.clone(),
+        url: full.clone(),
+        params: params.clone(),
+        json: json.clone(),
+        files: files,
+        timeout_ms: timeout_ms,
+        auth: net.Auth.Bearer { token: tok.clone() },
+    }
+    net.send(req) catch {
+        e => match e {
+            net.Error.Connect { detail } => fail kit.Fail { kind: "requests.exceptions.ConnectionError", message: connect_message(base, path, params, detail) },
+            net.Error.Timeout => fail kit.Fail { kind: "requests.exceptions.ReadTimeout", message: timeout_message(base, path, params, timeout_ms) },
+            net.Error.Other { detail } => {
+                if detail == "invalid URL" || detail.starts_with("invalid URL:") {
+                    fail kit.Fail { kind: "InvalidURL", message: "Failed to parse: ${kit.str_repr(full)}" }
+                }
+                fail kit.Fail { kind: "requests.exceptions.ConnectionError", message: detail }
+            },
+        },
+    }
+}
+
+fn py_iter(v: kit.Value) -> Vec<kit.Value> fails { kit.Fail } {
+    match v {
+        .List(items) => items.clone(),
+        .Dict(d) => d.keys.map({ k => kit.text(k) }),
+        .Str(s) => { let out: Vec<kit.Value> = []; for c in s.chars() { out.push(kit.text(std.text.from_scalar(c))) }; out },
+        _ => fail kit.type_error("'${kit.type_name(v)}' object is not iterable"),
+    }
+}
+
+/// The detail of an error reply, exactly as `_handle_response` builds it.
+fn error_detail(reply: net.Reply) -> str fails { kit.Fail } {
+    let parsed = kit.loads(reply.text) catch { kit.BadJson { .. } => return if reply.text.is_empty() { "".clone() } else { kit.first_chars(reply.text, 500u64) } }
+    if !(parsed is .Dict(_)) { fail kit.Fail { kind: "AttributeError", message: "'${kit.type_name(parsed)}' object has no attribute 'get'" } }
+    let errors = if parsed.has("errors") { parsed.at("errors") } else { kit.list([]) }
+    if !errors.truthy() { return "".clone() }
+    let items = py_iter(errors)?
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    for item in items {
+        if item is .Dict(_) {
+            let v = if item.has("message") { item.at("message") } else { kit.text(kit.show(item)) }
+            match v {
+                .Str(s) => parts.push(s),
+                other => fail kit.type_error("sequence item $i: expected str instance, ${kit.type_name(other)} found"),
+            }
+        } else {
+            parts.push(kit.show(item))
+        }
+        i += 1
+    }
+    std.text.join(parts, "; ")
+}
+
+fn handle_response(reply: net.Reply) -> kit.Value fails { kit.Fail } {
+    if reply.status == 429u16 {
+        let retry = match reply.header("Retry-After") {
+            .Some(v) => v,
+            .None => "unknown".clone(),
+        }
+        fail kit.runtime_error("Rate limit exceeded. Retry after $retry seconds. RMS allows 100,000 requests/month per application.")
+    }
+    if reply.status >= 400u16 && reply.status < 600u16 {
+        let detail = error_detail(reply)?
+        fail kit.runtime_error("RMS API error (${reply.status}): $detail")
+    }
+    let parsed: Option<kit.Value> = try kit.loads(reply.text)
+    match parsed {
+        .Some(v) => v,
+        .None => kit.dict([("success", kit.boolean(true)), ("data", kit.text(reply.text))]),
+    }
+}
+
+fn api_call(method: str, path: str, params: kit.Value, body: kit.Value, move files: Vec<net.File>, timeout_ms: u64, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let reply = send_with_token(method, path, params, body, move files, timeout_ms, tok)?
+    handle_response(reply)?
+}
+
+fn api_get(path: str, params: kit.Value, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    api_call("GET".clone(), path, params, .Null, [], 30_000u64, tok)?
+}
+fn api_post(path: str, body: kit.Value, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    api_call("POST".clone(), path, .Null, body, [], 30_000u64, tok)?
+}
+fn api_put(path: str, body: kit.Value, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    api_call("PUT".clone(), path, .Null, body, [], 30_000u64, tok)?
+}
+fn api_delete(path: str, tok: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    api_call("DELETE".clone(), path, .Null, .Null, [], 30_000u64, tok)?
+}
