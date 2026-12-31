@@ -9,7 +9,7 @@ The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version
 | no subcommand | opens the interactive REPL | refused with `kit.no_repl`: one line on stderr, nothing on stdout, exit 2 |
 | `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
 | collection names and ids | — | percent-encoded as one path segment; `.` and `..` are refused with `Refusing path segment '<name>'` |
-| userinfo in `--host` | — | left out of URL parse and connection errors |
+| userinfo in `--host` | — | left out of URL parse, connection and HTTP status error messages |
 | any command | creates `~/.cli-anything-chromadb/` (the REPL history folder) at startup | writes nothing to `HOME` |
 | subcommand environment variables | Click reads `CHROMADB_CLI_<COMMAND>_...` | refused before any request with `Subcommand environment variables are not supported yet: NAME` (plain `  ✗ ...` on stderr, JSON `{"error": ...}`, exit 1) |
 | an argument whose bytes aren't UTF-8 | decodes it with `surrogateescape` and sends it | refused before any request with `  ✗ Argument is not valid UTF-8` (JSON `{"error": ...}`), exit 1 |

@@ -232,6 +232,14 @@ def action_errors_case():
     return ("action errors", steps)
 CASES.append(action_errors_case())
 
+def userinfo_status_case():
+    steps = [RESET]
+    for code in ("404", "500"):
+        for args in (("server", "heartbeat"), ("collection", "list")):
+            steps += at("http://user:hunter2@127.0.0.1:" + str(PORT) + "/status/" + code, *args)
+    return ("userinfo in status errors", steps)
+CASES.append(userinfo_status_case())
+
 CASES += [
     ("root environment", [
         RESET,
@@ -439,6 +447,17 @@ def check_subcommand_env_cli(python, blood):
     if tuple(pl[1][1:]) != (0, "  ✓ Collection 'victim' deleted\n", ""): return False
     return tuple(bl[1][1:]) == (1, "", "  ✗ Subcommand environment variables are not supported yet: CHROMADB_CLI_COLLECTION_DELETE_NAME\n")
 
+def check_userinfo_status(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 8 or len(bl) != 8: return False
+    for i in range(8):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba: return False
+        if "hunter2" not in po + pe: return False
+        if (pc, po.replace("user:hunter2@", ""), pe.replace("user:hunter2@", "")) != (bc, bo, be): return False
+        if "hunter2" in bo + be or "user:" in bo + be: return False
+    return True
+
 def check_non_utf8_args(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != 3 or len(bl) != 3 or pl[0] != bl[0]: return False
@@ -473,6 +492,7 @@ ACCEPTED = {
     "userinfo in unsupported host": ("userinfo is left out of connection parse errors", check_userinfo),
     "subcommand env value": ("subcommand environment variables are refused before any request", check_subcommand_env_value),
     "subcommand env with --name": ("subcommand environment variables are refused before any request", check_subcommand_env_cli),
+    "userinfo in status errors": ("userinfo is left out of HTTP status error messages", check_userinfo_status),
     "non-UTF-8 arguments": ("non-UTF-8 argument bytes are refused before any request", check_non_utf8_args),
     "non-UTF-8 environment": ("non-UTF-8 environment values that would be used are refused before any request", check_non_utf8_env),
 }
