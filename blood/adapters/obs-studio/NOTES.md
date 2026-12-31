@@ -57,6 +57,6 @@ commits `3feb985e73509b609b3e262ad6f6fe1f44259b17` and `31cffd6d0327398909e00337
 ## Tried on the real thing
 
 The real OBS Studio application was not available on this machine; only the JSON scene collections were tried.
-Parity covers every command with and without `--json`, with 27 cases and 2,154 commands green on commit
-`31cffd6d0327398909e00337ffd758bd648912bf`; `blood/verify.sh obs-studio` was run there with `heavy-turn --mem 2G` on
+Parity covers every command with and without `--json`, with 27 cases and 2,156 commands green on commit
+`12d370d966e8f76fe7259e3e5190f03e73043edf`; `blood/verify.sh obs-studio` was run there with `heavy-turn --mem 2G` on
 the HEAD reported in the PR.
