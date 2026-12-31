@@ -101,7 +101,7 @@ fn claude_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>
     }
     true
 }
-fn gemini_env_old_safe(old_text: str, env: kit.Value, old_config: Option<kit.Value>, configs: Vec<(str, kit.Value)>) -> bool {
+fn gemini_env_old_safe(old_text: str, env: kit.Value, old_config: Option<kit.Value>, old_dup: bool, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
     let old_env = kit.Dict.new()
     if old_config is .Some(oc) {
@@ -118,7 +118,7 @@ fn gemini_env_old_safe(old_text: str, env: kit.Value, old_config: Option<kit.Val
                 let k = pair.0
                 let incoming = if env is .Dict(inc) { inc.has(k.clone()) } else { false }
                 let remove = false
-                if !incoming && old_env.has(k.clone()) {
+                if !incoming && !old_dup && old_env.has(k.clone()) {
                     let oldv = match old_env.index(k.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
                     if strict_equal(kit.text(pair.1.clone()), oldv) { remove = true }
                 }
@@ -263,7 +263,8 @@ fn codex_auth_present(target: str) -> bool needs { std.sys.Fs } {
 }
 /// `auth.json` is removed only when it is a regular readable and writable file, its folder allows
 /// removing entries, and its parsed content is strictly equal (no duplicate names) to the saved auth.
-fn codex_auth_delete_safe(target: str, expected: kit.Value) -> bool needs { std.sys.Fs } {
+fn codex_auth_delete_safe(target: str, expected: kit.Value, saved_dup: bool) -> bool needs { std.sys.Fs } {
+    if saved_dup { return false }
     let st = std.sys.Fs.lstat(target.clone()) catch { _ => return false }
     if !(st.kind is .File) { return false }
     let raw = std.sys.Fs.read(target.clone()) catch { _ => return false }
@@ -370,7 +371,7 @@ fn backup_warnings(backups: Vec<str>) -> str {
 // ── the live config dispatch ─────────────────────────────────────────────────
 /// `_write_live_config`: writes the current provider's config for the app and answers what it echoed and any
 /// stderr warning for a backup made beside a hand-written file.
-fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.Value>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.Value>, old_config_dup: bool) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
     let rows = rows_of(mut db, "SELECT * FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
     if rows.is_empty() { return ("".clone(), "".clone()) }
     let row = rows[0].clone(); let config = loads_text(field(row.clone(), "settings_config")?)?; let home = user_home()?
@@ -386,7 +387,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
     let out = ""; let err = ""
     match app {
         "claude" => {
-            let env = env_config(config)?; let (body, _reset) = claude_config_body(target.clone(), env.clone(), old_config.clone())?; let configs = provider_configs(mut db, "claude".clone())?
+            let env = env_config(config)?; let (body, _reset) = claude_config_body(target.clone(), env.clone(), old_config.clone(), old_config_dup)?; let configs = provider_configs(mut db, "claude".clone())?
             let (reg, old_text) = read_old_for_safe(target.clone())?;
             let old_ok = match old_text {
                 .Some(t) => claude_old_safe(t, env, configs),
@@ -422,7 +423,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                             if oa is .Dict(_) {
                                 let auth_target = join_path(home.clone(), ".codex/auth.json")
                                 if codex_auth_present(auth_target.clone()) {
-                                    if codex_auth_delete_safe(auth_target.clone(), oa) {
+                                    if codex_auth_delete_safe(auth_target.clone(), oa, old_config_dup) {
                                         ops.push(live_delete(auth_target)); wrote = true
                                     } else {
                                         delete_warn.push("Kept existing live config: $auth_target\n")
@@ -459,19 +460,19 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                 .None => false,
             }
             if env.truthy() {
-                let body = env_config_body(target.clone(), env.clone(), old_config.clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
+                let body = env_config_body(target.clone(), env.clone(), old_config.clone(), old_config_dup)?; let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
-                    .Some(t) => gemini_env_old_safe(t, env, old_config.clone(), configs.clone()),
+                    .Some(t) => gemini_env_old_safe(t, env, old_config.clone(), old_config_dup, configs.clone()),
                     .None => !reg,
                 }
                 ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(target.clone())
             } else if old_has_env {
                 let (reg, old_text) = read_old_for_safe(target.clone())?
                 if old_text is .Some(old_raw) {
-                    let body = env_config_body(target.clone(), env.clone(), old_config.clone())?
+                    let body = env_config_body(target.clone(), env.clone(), old_config.clone(), old_config_dup)?
                     let unchanged = body == old_raw || body == text_config_body(old_raw.clone())
                     if !unchanged {
-                        let old_ok = gemini_env_old_safe(old_raw, env.clone(), old_config.clone(), configs.clone())
+                        let old_ok = gemini_env_old_safe(old_raw, env.clone(), old_config.clone(), old_config_dup, configs.clone())
                         if body.is_empty() {
                             ops.push(live_delete_kept(target.clone(), true, old_ok))
                         } else {

@@ -137,7 +137,8 @@ verification net fires, live config files, damaged JSON/TOML/UTF-8, non-UTF-8 wh
 raw-byte `.bak` copies, read-only files/folders including protected folders whose merge needs a copy, links, empty
 HOME, `set-current` A -> B -> A for all six apps, switching provider removing departing Claude/Gemini env keys and
 Codex `auth.json` while keeping hand changes, a Claude `env` or Codex `auth.json` whose value has a different JSON
-type or a repeated object key staying, an unreadable, symlinked, read-only or folder-unremovable `auth.json`
+type, or a repeated object key in the live file or saved provider config, staying, an unreadable, symlinked,
+read-only or folder-unremovable `auth.json`
 staying with a stderr line while the switch continues, `.env` key overrides replacing every line of the key (with `export`,
 quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments, which make an overridden or removed
 line count as hand-edited for the `.bak` copy) and deciding the copy from all old values, Gemini messages naming

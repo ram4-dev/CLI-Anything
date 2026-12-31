@@ -2208,6 +2208,40 @@ ACCEPTED["switch with codex folder not writable leaves auth"] = (
     "When the codex folder cannot remove auth.json, the config.toml write still succeeds and auth.json stays with a warning",
     dir_readonly_auth_ok)
 
+SAVED_DUP_SEED = r'''import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='codex'")
+def prov_raw(i, name, raw):
+    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, "codex", name, None, 0, 60, raw))
+prov_raw("sd_a", "Saved Dup A", '{"config": "model = \\"gpt-5\\"\\n", "auth": {"K": "m\\u00eda", "K": "guardada"}}')
+prov_raw("sd_b", "Saved Dup B", '{"config": "model = \\"gpt-5\\"\\n"}')
+db.commit(); db.close()
+'''
+
+CASES.append(("switch keeps codex auth when saved config repeats a key", [
+    ("write", "seed.py", SEED), ("write", "saved_dup_seed.py", SAVED_DUP_SEED),
+    sh_in(SEED_IN + ' && python3 saved_dup_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+    ["providers", "set-current", "sd_a", "-a", "codex"],
+    ["providers", "set-current", "sd_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/auth.json" saved_dup_auth.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+def saved_dup_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if pa[:2] == ["providers", "set-current"] and pa[2] == "sd_b":
+            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+        elif pe != be: return False
+    if 'guardada' not in (bf.get("<BOX>/home/.codex/auth.json") or ""): return False
+    return True
+
+ACCEPTED["switch keeps codex auth when saved config repeats a key"] = (
+    "A saved provider auth object with repeated keys never matches live auth.json, so Blood keeps it with a warning",
+    saved_dup_auth_ok)
+
 GEMINI_MSG_SEED_PY = r'''import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("DELETE FROM providers WHERE app_type='gemini'")

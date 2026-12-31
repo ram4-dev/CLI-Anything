@@ -33,7 +33,7 @@ fn json_config_body(config: kit.Value) -> str {
 }
 /// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
 /// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
-fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
+fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>, old_dup: bool) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
     let raw_existing = read_file_opt(path)?
     let existing_dup = match raw_existing.clone() {
@@ -58,7 +58,7 @@ fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) 
                     let k = od.keys[j].clone()
                     if !incoming.has(k.clone()) {
                         match existing_env.index(k.clone()) {
-                            .Some(idx) => if !existing_dup && strict_equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
+                            .Some(idx) => if !existing_dup && !old_dup && strict_equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
                             .None => (),
                         }
                     }
@@ -236,7 +236,7 @@ fn env_file_values(text: str, key: str) -> Vec<str> {
 }
 /// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
 /// they are, overridden keys take the new value and new keys are appended sorted.
-fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> str  needs { std.sys.Fs } fails { kit.Fail } {
+fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>, old_dup: bool) -> str  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "items") }
     let incoming = kit.Dict.new()
     let d = if env is .Dict(x) { x } else { kit.Dict.new() }
@@ -267,7 +267,7 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
                     }
                     continue
                 }
-                if old_env.has(key.clone()) {
+                if old_env.has(key.clone()) && !old_dup {
                     let oldv = match old_env.index(key.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
                     if strict_equal(kit.text(pair.1.clone()), oldv) { continue }
                 }
