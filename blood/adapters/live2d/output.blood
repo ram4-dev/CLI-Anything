@@ -27,11 +27,27 @@ fn guard_output(path: str, inputs: Vec<str>) needs { std.sys.Fs } fails { kit.Fa
     }
 }
 
+/// A special target (/dev/null, /dev/stdout, a FIFO): write through the open descriptor as Python's open does.
+fn write_special(path: str, bytes: [u8]) needs { std.sys.Fs } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Truncate) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path.clone()) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path.clone()) }
+}
+
 fn write_output_text(path: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
+    if kit.exists(path.clone()) && !kit.is_file(path.clone()) {
+        let bytes = std.bytes.of_str(body)
+        write_special(path, bytes.view_of())?
+        return
+    }
     kit.write_new(path, body, 0o666) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
 }
 
 fn write_output_bytes(path: str, body: Vec<u8>) needs { std.sys.Fs } fails { kit.Fail } {
+    if kit.exists(path.clone()) && !kit.is_file(path.clone()) {
+        write_special(path, body.view_of())?
+        return
+    }
     std.sys.Fs.write(path, body) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path) }
 }
 

@@ -330,14 +330,20 @@ fn restore_backup(model_path: str, backup_name: Option<str>) -> str needs { std.
         .None => Option.None,
     }
     let src = match chosen {
-        .Some(name) => if name.starts_with("/") { posix_path(name) } else { join_path(bdir.clone(), name) },
+        .Some(name) => {
+            if name.contains("/") || name == "." || name == ".." {
+                fail kit.value_error("Backup name must be a file name in the backup folder: $name")
+            }
+            let path = "$bdir/$name"
+            if !kit.exists(path.clone()) { fail kit.not_found("Backup not found: $path") }
+            path
+        },
         .None => {
             let backups = backups_in(bdir)
             if backups.is_empty() { fail kit.not_found("No backups found for $pname") }
             "$bdir/${backups[0]}"
         },
     }
-    if !kit.exists(src.clone()) { fail kit.not_found("Backup not found: $src") }
     copy_restore(src.clone(), model_path)?
     src
 }

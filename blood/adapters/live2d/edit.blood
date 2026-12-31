@@ -24,7 +24,16 @@ fn keys_list_repr(groups: Vec<(str, Vec<MotionRef>)>) -> str {
 }
 
 fn confirm_action(prompt: str) -> () needs { std.sys.Stdio } fails { kit.Exit } {
-    kit.echo(prompt) catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind), out: "", err: "" } }
+    // Click 8.3 writes the prompt without its last character with click.echo and the last one with input():
+    // in a terminal input() writes that last space to stderr, and to stdout otherwise.
+    let prefix = prompt[0..prompt.len() - 1].clone()
+    let last = prompt[prompt.len() - 1..prompt.len()].clone()
+    kit.echo(prefix) catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind), out: "", err: "" } }
+    if std.sys.Stdio.is_tty(0) {
+        kit.echo_err(last) catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind, true), out: "", err: "" } }
+    } else {
+        kit.echo(last) catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind), out: "", err: "" } }
+    }
     let line = std.bytes.Bytes.new()
     let done = false
     while !done {
@@ -503,14 +512,20 @@ fn restore_file_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, s
         .None => Option.None,
     }
     let backup_path = match chosen {
-        .Some(name) => if name.starts_with("/") { posix_path(name) } else { join_path(bdir.clone(), name) },
+        .Some(name) => {
+            if name.contains("/") || name == "." || name == ".." {
+                fail kit.value_error("Backup name must be a file name in the backup folder: $name")
+            }
+            let path = "$bdir/$name"
+            if !kit.exists(path.clone()) { fail kit.not_found("Backup not found: $path") }
+            path
+        },
         .None => {
             let backups = backups_in(bdir.clone())
             if backups.is_empty() { fail kit.not_found("No backups found") }
             "$bdir/${backups[0]}"
         },
     }
-    if !kit.exists(backup_path.clone()) { fail kit.not_found("Backup not found: $backup_path") }
     let out = ""
     if target_file == pname {
         copy_restore(backup_path.clone(), p.clone())?

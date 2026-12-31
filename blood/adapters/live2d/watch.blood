@@ -1,0 +1,82 @@
+/// `watch`: watch a folder for changes and validate the models again.
+///
+/// Ctrl-C handling waits for kit's shared signal watchdog (#117): without it the process ends by the signal
+/// instead of printing "Stopped watching." and leaving 0. See NOTES.md, Pending.
+namespace live2d
+
+fn file_mtime_s(path: str) -> Option<f64> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st {
+        .Some(s) => .Some(s.modified.ns.to_f64() / 1_000_000_000.0),
+        .None => .None,
+    }
+}
+
+fn clock_hms() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let local = t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000
+    let iso = kit.iso(local)
+    iso[11..19].clone()
+}
+
+fn map_get(files: Vec<(str, f64)>, key: str) -> Option<f64> {
+    for f in files { if f.0 == key { return .Some(f.1) } }
+    .None
+}
+
+fn map_set(mut files: Vec<(str, f64)>, key: str, mtime: f64) {
+    for i in 0..files.len() { if files[i].0 == key { files[i].1 = mtime; return } }
+    files.push((key.clone(), mtime))
+}
+
+fn watch_echo(s: str) needs { std.sys.Stdio } fails { kit.Fail } {
+    kit.echo(s) catch { std.sys.IoError { .. } => fail kit.Fail { kind: "RuntimeError", message: "write failed" } }
+}
+
+fn watch_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { kit.Fail } {
+    let d = posix_path(inv.text("directory"))
+    let interval = inv.float("interval")
+    watch_echo("\n  👁️  Watching: $d\n")?
+    watch_echo("  Interval: ${kit.float_repr(interval)}s  (Ctrl+C to stop)\n\n")?
+    let last: Vec<(str, f64)> = []
+    while true {
+        let models = scan_directory(d.clone())?
+        let current: Vec<(str, f64)> = []
+        for m in models {
+            let related: Vec<str> = [m.path.clone()]
+            let model_dir = path_parent(m.path.clone())
+            for tex in value_items(m.info.textures.clone())? {
+                related.push(join_typed(model_dir.clone(), tex.clone())?)
+            }
+            for g in m.info.motions.clone() {
+                for mot in g.1 { related.push(join_typed(model_dir.clone(), mot.file.clone())?) }
+            }
+            for e in m.info.expressions.clone() {
+                related.push(join_typed(model_dir.clone(), e.file.clone())?)
+            }
+            for f in related {
+                if !kit.exists(f.clone()) { continue }
+                let .Some(mtime) = file_mtime_s(f.clone()) else { continue }
+                let key = f.clone()
+                map_set(mut current, key.clone(), mtime)
+                if map_get(last.clone(), key.clone()) is .Some(old) {
+                    if old != mtime {
+                        watch_echo("  🔄 Changed: ${relative_to(f.clone(), d.clone())}  (${clock_hms()})\n")?
+                        let result = validate_model(m.info.clone(), false, kit.int(1024))?
+                        if !result.errors.is_empty() {
+                            for e in result.errors { watch_echo("     ❌ $e\n")? }
+                        } else {
+                            watch_echo("     ✅ Valid\n")?
+                        }
+                    }
+                }
+            }
+        }
+        last.clear()
+        for item in current.clone() { map_set(mut last, item.0.clone(), item.1) }
+        if std.f64.is_nan(interval) { fail kit.value_error("Invalid value NaN (not a number)") }
+        if interval < 0.0 { fail kit.value_error("sleep length must be non-negative") }
+        std.sys.Clock.sleep(std.time.Duration { ns: (interval * 1_000_000_000.0).to_i64() })
+    }
+    ""
+}

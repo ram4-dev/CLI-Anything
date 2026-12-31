@@ -104,6 +104,7 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
         "pack" => pack_cmd(inv, js)?,
         "manifest" => manifest_cmd(inv, js)?,
         "snapshot" => snapshot_cmd(inv, js)?,
+        "watch" => watch_cmd(inv, js)?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
