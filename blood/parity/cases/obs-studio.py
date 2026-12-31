@@ -284,6 +284,22 @@ CASES += [
         ("stdin", "texto por stdin\n"), P + ["scene", "list"], ["--json", *P, "scene", "list"],
         ("stdin", None), ["--project", "q.json", "--json", "project", "info"],
         ["--json", P + ["project", "info"]] if False else ["--json", "--project", "q.json", "project", "info"]]),
+    ("odd ids", [
+        ("write", "p.json", _mkproj(scenes=[{"id": 1.0, "name": "A", "sources": []}, {"id": 0.5, "name": "B", "sources": []}], active_scene=0)),
+        P + ["scene", "add", "-n", "C"], P + ["scene", "duplicate", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 2.5, "name": "A", "sources": []}])), P + ["scene", "add", "-n", "C"],
+        ("write", "p.json", _mkproj(scenes=[{"id": "a", "name": "A", "sources": []}])), P + ["scene", "add", "-n", "C"],
+        ("write", "p.json", _mkproj(scenes=[{"id": None, "name": "A", "sources": []}])), P + ["scene", "duplicate", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": [1], "name": "A", "sources": []}])), P + ["scene", "add", "-n", "C"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 1.0, "name": "A"}, {"id": 0.5, "name": "B"}]}])),
+        P + ["source", "add", "color", "-n", "C"], P + ["source", "duplicate", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": "a", "name": "A"}]}])), P + ["source", "add", "color", "-n", "C"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": None, "name": "A"}]}])), P + ["source", "duplicate", "0"],
+        ("write", "p.json", _mkproj(audio_sources=[{"id": 1.0, "name": "A"}, {"id": 0.5, "name": "B"}])), P + ["audio", "add", "-n", "Mic"],
+        ("write", "p.json", _mkproj(audio_sources=[{"id": [1], "name": "A"}])), P + ["audio", "add", "-n", "Mic"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "filters": [{"id": 1.0, "name": "F"}, {"id": 0.5, "name": "G"}]}]}])), P + ["filter", "add", "gain"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "filters": [{"id": None, "name": "F"}]}]}])), P + ["filter", "add", "gain"],
+    ]),
 ]
 
 ACCEPTED = {
