@@ -42,6 +42,7 @@ fails = fake("fails", "#!/bin/sh\nprintf 'line 1\\r\\nbad ñ\\n' >&2; exit 3\n")
 long = fake("long", "#!/bin/sh\ni=0; while [ $i -lt 200 ]; do printf 'ñ%s ' $i; i=$((i+1)); done; exit 0\n")
 killed = fake("killed", "#!/bin/sh\nkill -9 $$\n")
 pretends = fake("pretends", "#!/bin/sh\necho 'codec not installed' >&2; exit 1\n")
+exits126 = fake("exits126", "#!/bin/sh\necho 'cannot execute binary file' >&2; exit 126\n")
 not_program = fake("format", "\0\0garbage")
 not_executable = fake("plain", NOTE, mode=0o644)
 not_executable = ("env", {"PATH": f"{FAKES / 'plain'}:{EMPTY}"})  # nothing else on PATH can be found either
@@ -93,6 +94,7 @@ CASES = [
     ("one bad session record", [("write", "../home/.drawio-cli/sessions/a.json", "[1]"), ("write", "../home/.drawio-cli/sessions/b.json", '{"timestamp": 1}')] + both("session", "list")),
     ("export without the app over another diagram", [NO_APP, ("write", "d.drawio", ONE), ("write", "other.drawio", "<mxfile/>"), *p("export", "render", "other.png")]),
     ("an app that isn't a program", [("write", "d.drawio", ONE), not_program, *p("export", "render", "z.png")]),
+    ("an app that exits 126 saying it cannot execute binary file", [("write", "d.drawio", ONE), exits126, one("export", "render", "z.png"), js("export", "render", "z2.png")]),
     ("interactive mode", [[], ["repl"]]),
 ]
 CASES = without_app(CASES)

@@ -29,6 +29,42 @@ fn write_temporary(file: kit.Element) -> str needs { std.sys.Fs, std.sys.Env, st
     path
 }
 
+fn read_head(path: str, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let opened: Option<u64> = try {
+        let fd = std.sys.Fs.open(path.clone(), .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let total: u64 = 0
+        while total < want {
+            let chunk = std.bytes.Bytes.with_capacity(want - total)
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            out.push_bytes(chunk.view_of())
+            total += n
+        }
+        .Some(total)
+    } catch { _ => .None }
+    if opened is .None { return .None }
+    .Some(out.into_vec())
+}
+
+fn starts_with_bytes(head: Vec<u8>, magic: [u8]) -> bool {
+    if head.len() < magic.len() { return false }
+    for i in 0..magic.len() { if head[i] != magic[i] { return false } }
+    true
+}
+
+/// Whether macOS can exec `path` directly: a Mach-O (thin or fat, either byte order) or a `#!` script.
+fn runs_directly(path: str) -> bool needs { std.sys.Fs } {
+    let head = match read_head(path, 4) { .Some(h) => h, .None => return false }
+    if head.len() >= 2 && head[0] == '#' && head[1] == '!' { return true }
+    for magic in [[0xcfu8, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xce], [0xfe, 0xed, 0xfa, 0xcf],
+        [0xca, 0xfe, 0xba, 0xbe], [0xbe, 0xba, 0xfe, 0xca], [0xca, 0xfe, 0xba, 0xbf], [0xbf, 0xba, 0xfe, 0xca]] {
+        if starts_with_bytes(head.clone(), magic) { return true }
+    }
+    false
+}
+
 /// Asks the app to render `source`, a file, to `target`.
 fn render_with_app(inv: kit.Invocation, source: str, target: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { kit.Fail } {
     let argv: Vec<str> = [find_app()?, "--export", source.clone(), "--output", target.clone(), "--format", inv.text("fmt")]
@@ -37,11 +73,13 @@ fn render_with_app(inv: kit.Invocation, source: str, target: str) -> kit.Value n
         if !inv.args.at(name).is_null() { argv.push(flag.clone()); argv.push(kit.show(inv.args.at(name))) }
     }
     for (name, flag) in [("transparent", "--transparent"), ("crop", "--crop")] { if inv.flag(name) { argv.push(flag.clone()) } }
-    let ran = kit.run(argv, 60) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, argv[0])) }
     // On macOS execvp falls back to /bin/sh for a file that isn't a program; Python's subprocess raises ENOEXEC.
-    if std.os.macos() && ran.code == 126 && ran.stderr.contains("cannot execute binary file") {
+    // Refuse only a file that isn't one macOS can run (no Mach-O and no `#!`), so a real app or wrapper exiting
+    // 126 with its own message keeps Python's export failure.
+    if std.os.macos() && !runs_directly(argv[0].clone()) {
         fail kit.Fail { kind: "OSError", message: "[Errno 8] Exec format error: ${kit.str_repr(argv[0])}" }
     }
+    let ran = kit.run(argv, 60) catch { std.sys.IoError { kind, .. } => fail os_failure(std.sys.io(kind, argv[0])) }
     if ran.timed_out { fail kit.Fail { kind: "TimeoutExpired", message: "Command '${kit.repr(kit.texts(argv))}' timed out after 60 seconds" } }
     if ran.code != 0 { fail kit.runtime_error("draw.io export failed (exit ${ran.code}):\n  stderr: ${last_500(ran.stderr)}") }
     if !kit.exists(target) { fail kit.runtime_error("draw.io produced no output file.\n  Expected: $target\n  stdout: ${last_500(ran.stdout)}") }
