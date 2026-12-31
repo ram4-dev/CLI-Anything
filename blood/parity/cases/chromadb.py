@@ -229,6 +229,50 @@ def action_errors_case():
 CASES.append(action_errors_case())
 
 CASES += [
+    ("root environment", [
+        RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE}),
+        ["collection", "list"],
+        ["--json", "collection", "list"],
+        ["collection", "create", "--name", "env-c", "--metadata", '{"k": 1}'],
+        ["collection", "info", "env-c"],
+        ["collection", "delete", "--name", "env-c"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_USE_JSON": "1"}),
+        ["server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_USE_JSON": "false"}),
+        ["server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_USE_JSON": "  "}),
+        ["server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_USE_JSON": "maybe"}),
+        ["server", "heartbeat"],
+        ["--json", "server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": "", "CHROMADB_CLI_USE_JSON": "maybe"}),
+        ["--help"],
+        ("env", {"CHROMADB_CLI_HOST": "", "CHROMADB_CLI_USE_JSON": ""}),
+        ["--host", BASE, "server", "heartbeat"],
+        ("env", {"CHROMADB_CLI_HOST": "http://127.0.0.1:1"}),
+        ["--host", BASE, "server", "heartbeat"],
+    ]),
+    ("subcommand env value", [RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE}),
+        ["collection", "create", "--name", "victim"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_COLLECTION_DELETE_NAME": "victim"}),
+        ["collection", "delete"],
+    ]),
+    ("subcommand env with --name", [RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE}),
+        ["collection", "create", "--name", "victim"],
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_COLLECTION_DELETE_NAME": "victim"}),
+        ["collection", "delete", "--name", "victim"],
+    ]),
+    ("unrelated subcommand env", [RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_COLLECTION_DELETE_NAME": "victim"}),
+        ["collection", "list"],
+    ]),
+    ("empty subcommand env", [RESET,
+        ("env", {"CHROMADB_CLI_HOST": BASE, "CHROMADB_CLI_COLLECTION_DELETE_NAME": ""}),
+        ["collection", "delete"],
+    ]),
     ("userinfo in unsupported host", [
         *at("ftp://user:hunter2@x", "server", "heartbeat"),
         *at("localhost:1", "server", "version"),
@@ -363,6 +407,19 @@ def check_userinfo(python, blood):
         if pl[i] != bl[i]: return False
     return True
 
+def check_subcommand_env_value(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 2 or len(bl) != 2 or pl[0] != bl[0]: return False
+    if tuple(pl[1][1:]) != (0, "  ✓ Collection 'victim' deleted\n", ""): return False
+    return tuple(bl[1][1:]) == (1, "", "  ✗ Subcommand environment variables are not supported yet: CHROMADB_CLI_COLLECTION_DELETE_NAME\n")
+
+def check_subcommand_env_cli(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != 2 or len(bl) != 2 or pl[0] != bl[0]: return False
+    if pl[1][0] != bl[1][0]: return False
+    if tuple(pl[1][1:]) != (0, "  ✓ Collection 'victim' deleted\n", ""): return False
+    return tuple(bl[1][1:]) == (1, "", "  ✗ Subcommand environment variables are not supported yet: CHROMADB_CLI_COLLECTION_DELETE_NAME\n")
+
 ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-chromadb")),
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option",
@@ -372,6 +429,8 @@ ACCEPTED = {
     "collection id in path": ("the collection id returned by the server is encoded as one path segment", check_odd_ids),
     "cut after send": ("a response cut mid-body reports the shared network layer's wording and never says it could not connect", check_cut),
     "userinfo in unsupported host": ("userinfo is left out of connection parse errors", check_userinfo),
+    "subcommand env value": ("subcommand environment variables are refused before any request", check_subcommand_env_value),
+    "subcommand env with --name": ("subcommand environment variables are refused before any request", check_subcommand_env_cli),
 }
 
 IO = {

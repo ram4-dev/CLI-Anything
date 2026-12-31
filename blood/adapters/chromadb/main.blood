@@ -388,6 +388,145 @@ fn run(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { h
     }
 }
 
+/// An environment value as UTF-8 text, or None when unset or not UTF-8.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(b) {
+        let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+        if s is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Click's boolean conversion of CHROMADB_CLI_USE_JSON; None when the value is not a boolean.
+fn env_truthy(raw: str) -> Option<bool> {
+    let low = kit.lower(kit.strip(raw.clone()))
+    if low.is_empty() || low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return .Some(false) }
+    if low == "1" || low == "true" || low == "t" || low == "yes" || low == "y" || low == "on" { return .Some(true) }
+    .None
+}
+
+/// Whether a root option appears before the command word.
+fn root_option_given(args: Vec<str>, opt: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return false }
+        if a == "--host" {
+            if opt == "--host" { return true }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--host=") {
+            if opt == "--host" { return true }
+            i += 1u64
+            continue
+        }
+        if a == "--json" {
+            if opt == "--json" { return true }
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1u64 { i += 1u64; continue }
+        return false
+    }
+    false
+}
+
+/// Whether root help is asked before any command, which Click answers before converting options.
+fn root_help_given(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return false }
+        if a == "--help" { return true }
+        if a == "--host" { i += 2u64; continue }
+        if a.starts_with("--host=") || (a.starts_with("-") && a.len() > 1u64) { i += 1u64; continue }
+        return false
+    }
+    false
+}
+
+/// The command words before the leaf command's options, as far as the arguments name one.
+fn command_path(args: Vec<str>) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { i += 1u64; break }
+        if a == "--host" { i += 2u64; continue }
+        if a.starts_with("--host=") || (a.starts_with("-") && a.len() > 1u64) { i += 1u64; continue }
+        break
+    }
+    if i >= args.len() { return "" }
+    let first = args[i].clone()
+    if first == "collection" || first == "document" || first == "query" || first == "server" {
+        let j = i + 1u64
+        while j < args.len() && args[j].starts_with("-") && args[j].len() > 1u64 { j += 1u64 }
+        if j < args.len() { return "$first ${args[j]}" }
+        return first
+    }
+    first
+}
+
+/// CHROMADB_CLI_<COMMAND>_<OPTION>: the prefix Click's auto_envvar_prefix gives a subcommand's options.
+fn path_env_prefix(path: str) -> str {
+    let out = "CHROMADB_CLI_"
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == ' ' { out.push("_") }
+        else if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) }
+        else { out.push_byte(b) }
+    }
+    out.push("_")
+    out
+}
+
+fn error_exit(message: str, js: bool) -> kit.Exit needs { std.sys.Env, std.sys.Stdio } {
+    if js { kit.Exit { code: 1, out: json_error_out(message), err: "" } }
+    else { kit.Exit { code: 1, err: skin_error(message, color_on()) } }
+}
+
+/// Click's auto_envvar_prefix="CHROMADB_CLI" for the root options: inject their values first so the CLI wins.
+fn prepared_args() -> Result<Vec<str>, kit.Exit> needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let json_cli = root_option_given(args.clone(), "--json")
+    let root_help = root_help_given(args.clone())
+    let out: Vec<str> = []
+    if env_text("CHROMADB_CLI_HOST") is .Some(host) {
+        if !host.is_empty() { out.push("--host"); out.push(host) }
+    }
+    let env_json = false
+    if !json_cli {
+        if env_text("CHROMADB_CLI_USE_JSON") is .Some(raw) {
+            match env_truthy(raw.clone()) {
+                .Some(true) => { env_json = true; out.push("--json") },
+                .Some(false) => {},
+                .None => if !root_help {
+                    let msg = "Usage: cli-anything-chromadb [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-chromadb --help' for help.\n\nError: Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes\n"
+                    return .Err(kit.Exit { code: 2, err: msg })
+                },
+            }
+        }
+    }
+    let js = json_cli || env_json
+    if !root_help && !args.contains("--help") {
+        let path = command_path(args.clone())
+        if path.contains(" ") {
+            let prefix = path_env_prefix(path.clone())
+            for e in std.sys.Env.vars_bytes() {
+                if e.value.is_empty() { continue }
+                let key: Option<str> = try std.text.from_utf8_slice(e.key.view_of())
+                if key is .Some(k) {
+                    if k.starts_with(prefix.clone()) {
+                        return .Err(error_exit("Subcommand environment variables are not supported yet: $k", js))
+                    }
+                }
+            }
+        }
+    }
+    for a in args { out.push(a.clone()) }
+    .Ok(out)
+}
+
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     match huge_int_usage(inv.clone()) {
@@ -399,10 +538,19 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = match prepared_args() {
+            .Ok(a) => a,
+            .Err(e) => return kit.leave(e),
+        }
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
             let naming = kit.Naming { json_flag: "use_json" }
-            kit.start(SPEC, naming, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+            let inv = kit.parse(SPEC, args) catch { kit.Exit { code, out, err } => return kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }) }
+            let js = inv.root.at("use_json").truthy()
+            match serve(inv, js) {
+                .Ok(o) => kit.write_done(o),
+                .Err(e) => kit.report(naming, e, js),
+            }
         }
     }
 }

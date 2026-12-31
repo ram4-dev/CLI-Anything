@@ -11,10 +11,11 @@ The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version
 | collection names and ids | — | percent-encoded as one path segment; `.` and `..` are refused with `Refusing path segment '<name>'` |
 | userinfo in `--host` | — | left out of URL parse and connection errors |
 | any command | creates `~/.cli-anything-chromadb/` (the REPL history folder) at startup | writes nothing to `HOME` |
+| subcommand environment variables | Click reads `CHROMADB_CLI_<COMMAND>_...` | refused before any request with `Subcommand environment variables are not supported yet: NAME` (plain `  ✗ ...` on stderr, JSON `{"error": ...}`, exit 1) |
 
 ### Error names
 
-- JSON flag: `use_json` (`--json`, root only).
+- JSON flag: `use_json` (`--json`, root only; the root environment variables `CHROMADB_CLI_HOST` and `CHROMADB_CLI_USE_JSON` work as with Click's `auto_envvar_prefix`, and CLI options win).
 - In JSON: each command catches its own exceptions and prints `{"error": "..."}` on stdout, without a type and without the command prefix, exit 1.
 - In Python: the same, and in plain mode `  ✗ <prefix>: <message>` on stderr, exit 1; the prefix is `Server unreachable`, `Failed to create collection`, `Failed to list collections`, `Failed to get collection info`, `Failed to delete collection`, `Failed to add documents`, `Failed to get documents`, `Failed to delete documents`, `Failed to count documents` or `Query failed`. Click's usage errors leave 2 with the usage text.
 - Unknown class in Blood: none reaches the common envelope; command failures are the harness's own messages (plain on stderr, or `{"error": ...}` with `--json`).
@@ -39,6 +40,7 @@ The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version
 
 ## Pending
 
+- #120 (shared environment options): root `CHROMADB_CLI_HOST` and `CHROMADB_CLI_USE_JSON` are reproduced here; a subcommand environment variable (for example `CHROMADB_CLI_COLLECTION_DELETE_NAME`) is refused before any request, where Python reads it.
 - #117 (shared Ctrl-C and output pieces): this adapter has no signal watcher and does not test Ctrl-C. Click's `\nAborted!\n` with exit 1 during an in-flight request is not reproduced yet; the plain outcome is `kit.Outcome.Done` with `raw`/`err` and will be replaced by the shared output piece when it lands.
 - #118 and #119 do not apply: the harness edits no files and launches no programs.
 
