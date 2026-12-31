@@ -13,7 +13,7 @@ El trabajo del port a Blood vive en la rama `blood`, la principal de este fork. 
 | verificar | `blood/verify.sh`, sin argumentos: compara contra `origin/blood` y corre lo que el cambio toca. Con `heavy-turn --mem 2G` si está: el pico medido es 1,5 GB, y un adaptador solo tarda menos de un minuto. `heavy-turn` puede hacer cola varios minutos: si mandás la salida a un archivo, mirala ahí antes de creer que se colgó |
 | verificar formal | ninguna |
 | UI | no hay |
-| probar la PR | `gh pr checkout <PR> && . blood/env.sh && blood/build.sh NOMBRE && blood/dist/cli-anything-NOMBRE --help` |
+| probar la PR | `gh pr checkout <PR> && . blood/env.sh && blood/build.sh NOMBRE && "blood/dist/$(python3 blood/tools/entry.py --prog NOMBRE)" --help` |
 | merge | `gh pr merge <PR> --squash --match-head-commit <HEAD>` hacia `blood`, con `PASS` en ese HEAD y el check `linux` en verde. `macos` corre una vez por día sobre todo y a pedido: si falla, se abre un issue. Nunca hacia `main` ni hacia el repo original |
 | checks a ignorar | ninguno |
 | checks solo en lista | ninguno |

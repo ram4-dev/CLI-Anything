@@ -11,12 +11,13 @@ Reads each adapter's declaration from parity/cases/NAME.py, so adding an adapter
   }
 A declaration with an unknown key (also inside an "own" case), an empty list or command, a mode that isn't "pipe",
 "full" or "closed", or that ends up running no checks fails, saying what is wrong.
-Runs each dist/cli-anything-NAME with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
+Runs each built program (dist/<command name from the harness's setup.py>) with its stdout or stderr on /dev/full (ENOSPC: exit 120, like CPython) and on a pipe
 whose reader is already closed (EPIPE: exit 1 on stdout, 120 on stderr, like the Python harnesses), plain and --json,
 plus a usage error on stderr. "contains", "nonempty" and "output" (the whole text) on an own case are checks too. /dev/full doesn't exist on macOS: those checks are skipped there, the pipe checks run."""
 import importlib.util, os, pathlib, shutil, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from py_iso import ensure; ensure()
+from entry import program
 from tmpdir import mkdtemp
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -155,7 +156,7 @@ if not names:
 if not FULL.exists():
     print("/dev/full not available (macOS?): full-disk checks skipped, pipe checks only")
 for name in names:
-    binary = str(DIST / f"cli-anything-{name}")
+    binary = str(DIST / program(name))
     if not pathlib.Path(binary).is_file():
         problems.append(f"✖ {name}: no binary at {binary}"); continue
     io, err = load(name)

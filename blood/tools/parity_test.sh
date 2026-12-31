@@ -29,6 +29,11 @@ root="$box/blood"; mkdir -p "$root/parity/cases" "$root/tools" "$root/dist" "$bo
 cp "$here/parity/parity.py" "$root/parity/parity.py"
 cp "$here/tools/py_iso.py" "$here/tools/entry.py" "$here/tools/tmpdir.py" "$here/tools/py.sh" "$here/tools/requirements.txt" "$root/tools/"
 mkdir -p "$box/zz/agent-harness/cli_anything/zz"
+cat > "$box/zz/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+setup(name="cli-anything-zz", version="0.1.0",
+      entry_points={"console_scripts": ["cli-anything-zz=cli_anything.zz.zz_cli:main"]})
+PY
 : > "$box/zz/agent-harness/cli_anything/__init__.py"
 : > "$box/zz/agent-harness/cli_anything/zz/__init__.py"
 cat > "$box/zz/agent-harness/cli_anything/zz/zz_cli.py" <<'PY'
