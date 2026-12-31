@@ -2208,6 +2208,55 @@ ACCEPTED["switch with codex folder not writable leaves auth"] = (
     "When the codex folder cannot remove auth.json, the config.toml write still succeeds and auth.json stays with a warning",
     dir_readonly_auth_ok)
 
+GEMINI_MSG_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='gemini'")
+def prov(i, name, cfg):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (i, "gemini", name, None, 0, 70, json.dumps(cfg)))
+prov("g9_env", "G9 Env", {"env": {"GEMINI_API_KEY": "sk-g9-old-1234567890"}})
+prov("g9_cfg", "G9 Config", {"config": {"theme": "light"}})
+prov("g9_auth", "G9 Auth", {"auth": {"token": "x"}})
+db.commit(); db.close()
+'''
+GEMINI_MSG_BASE = [("write", "seed.py", SEED), ("write", "gem9_seed.py", GEMINI_MSG_SEED_PY),
+                   sh_in(SEED_IN + ' && python3 gem9_seed.py "$HOME/.cc-switch/cc-switch.db"')]
+
+CASES.append(("gemini auth-only provider prints note and creates no env", GEMINI_MSG_BASE + [
+    ["providers", "set-current", "g9_env", "-a", "gemini"],
+    sh_in('rm "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "g9_auth", "-a", "gemini"],
+]))
+
+CASES.append(("gemini config-only message names only settings", GEMINI_MSG_BASE + [
+    ["providers", "set-current", "g9_env", "-a", "gemini"],
+    ["providers", "set-current", "g9_cfg", "-a", "gemini"],
+]))
+
+def gemini_drop_env_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for a, b in zip(pl, bl):
+        if a != b: return False
+    if "<BOX>/home/.gemini/.env" in bf: return False
+    if pf.get("<BOX>/home/.gemini/.env") != "GEMINI_API_KEY=sk-g9-old-1234567890\n": return False
+    for k in set(pf) | set(bf):
+        if k == "<BOX>/home/.gemini/.env": continue
+        if pf.get(k) != bf.get(k): return False
+    return True
+
+ACCEPTED["gemini config-only message names only settings"] = (
+    "Blood prints only the settings.json target for a config-only provider and removes the emptied .env",
+    gemini_drop_env_ok)
+
+CASES.append(("gemini auth-only switch removes emptied env", GEMINI_MSG_BASE + [
+    ["providers", "set-current", "g9_env", "-a", "gemini"],
+    ["providers", "set-current", "g9_auth", "-a", "gemini"],
+]))
+
+ACCEPTED["gemini auth-only switch removes emptied env"] = (
+    "Blood prints the Python note for a provider writing nothing and removes a .env left empty by departing keys",
+    gemini_drop_env_ok)
+
 # ── minors: .env ':' lines and backticks, hermes final newline, checks refuse PYTHONPATH ────────
 
 MINOR_ENV_SEED = r'''import json, sqlite3, sys

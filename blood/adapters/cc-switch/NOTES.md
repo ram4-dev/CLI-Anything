@@ -14,7 +14,7 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 | `providers set-current` over an existing read-only live config | — | refuses with `PermissionError`, leaves the file untouched and rolls the database back |
 | `providers set-current` over merge targets (claude `settings.json` `env`, codex `config.toml`, gemini `.env`, opencode `settingsConfig`) | — | merges keeping the rest; examines only the existing values it will change or remove, and if any does not match that value in some saved provider for the app, copies the whole old file first to the first free `ARCHIVO.bak`, `ARCHIVO.bak.1`, ... beside it with mode 0600, without following links, and prints `Backed up existing live config to: <path>` on stderr; if all match or nothing changes, no copy is made |
 | `providers set-current` switching provider, claude `env` | — | removes keys the departing provider set and the new provider does not define when the live value is strictly equal to the departing provider's saved value (same JSON type, `1` is not `true`, and no repeated object keys); hand-changed and hand-added keys stay |
-| `providers set-current` switching provider, gemini `.env` | — | removes keys the departing provider set and the new provider does not define when the live value is strictly equal to the departing provider's saved value; hand-changed and hand-added keys stay; `KEY=value` and `KEY: value` lines and quoted or backquoted values are read as assignments, and every line of an overridden key is rewritten as one `KEY=value` line |
+| `providers set-current` switching provider, gemini `.env` | — | removes keys the departing provider set and the new provider does not define when the live value is strictly equal to the departing provider's saved value; hand-changed and hand-added keys stay; `KEY=value` and `KEY: value` lines and quoted or backquoted values are read as assignments, and every line of an overridden key is rewritten as one `KEY=value` line; if removing departing keys leaves the existing `.env` empty it is deleted, and a new provider writing nothing prints Python's note and creates no `.env` |
 | `providers set-current` switching provider, codex `auth.json` | — | deletes `auth.json` only when it is a common readable and writable file, its folder allows removing entries, and its content is strictly equal to the departing provider's saved `auth` (same JSON types, no repeated object keys) while the new provider defines no `auth`; otherwise the file stays (a symlink and its target too) and one line `Kept existing live config: <path>` goes to stderr while the switch continues |
 | `providers set-current` replacing hand-written content (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text, and a non-object JSON or `env`/`provider` replaced) | — | copies the old bytes first to the first free `.bak` beside it with mode 0600, created exclusively without following links, and prints `Backed up existing live config to: <path>` on stderr; stdout and `--json` are unchanged |
 | `providers set-current` over a non-UTF-8 whole live file (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text) | — | replaces it and keeps the old raw bytes in the 0600 `.bak` copy instead of refusing with a decode error |
@@ -58,7 +58,9 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
   `SELECT *` columns; tables print trailing spaces exactly like `_table`, and rows are sorted by SQL only.
 - `proxy config` prints JSON with a trailing newline in human mode and ignores `--json` after the command.
 - `settings set` echoes the masked value and stores the real value in SQLite.
-- `gemini` `set-current` still lists `.gemini/.env` before `settings.json` in its stdout, but both files are
+- `gemini` `set-current` lists only the files the new provider writes, in Python's order (`.gemini/.env` before
+  `settings.json`), and prints Python's `(Note: ...)` when it writes nothing; it still removes departing `.env`
+  keys in that case, and if that leaves the file empty it deletes it, while printing the note. Both files are
   prepared before either is replaced, and a refusal leaves both untouched and rolls the database transaction back.
 - `usage logs` formats NULL token counts as `None`, `usage stats` turns NULL sums into `0`, and negative or zero
   limits/days are passed to SQLite unchanged.
@@ -138,7 +140,9 @@ Codex `auth.json` while keeping hand changes, a Claude `env` or Codex `auth.json
 type or a repeated object key staying, an unreadable, symlinked, read-only or folder-unremovable `auth.json`
 staying with a stderr line while the switch continues, `.env` key overrides replacing every line of the key (with `export`,
 quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments, which make an overridden or removed
-line count as hand-edited for the `.bak` copy) and deciding the copy from all old values, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
+line count as hand-edited for the `.bak` copy) and deciding the copy from all old values, Gemini messages naming
+only what the new provider writes, a provider writing nothing printing Python's note without creating an `.env`,
+and an emptied `.env` removed, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
 `settingsConfig` providers without extra copies, one backup-rule case per app with and without hand edits
 (including untouched values), hand-written replacements keeping `.bak` copies (first free name, 0600, no
 overwrite or following of links, stderr warning, unchanged `--json`, no secrets in stderr), backup failure leaving

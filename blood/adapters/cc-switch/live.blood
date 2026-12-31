@@ -458,13 +458,27 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                 },
                 .None => false,
             }
-            if env.truthy() || old_has_env {
+            if env.truthy() {
                 let body = env_config_body(target.clone(), env.clone(), old_config.clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
                     .Some(t) => gemini_env_old_safe(t, env, old_config.clone(), configs.clone()),
                     .None => !reg,
                 }
                 ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(target.clone())
+            } else if old_has_env {
+                let (reg, old_text) = read_old_for_safe(target.clone())?
+                if old_text is .Some(old_raw) {
+                    let body = env_config_body(target.clone(), env.clone(), old_config.clone())?
+                    let unchanged = body == old_raw || body == text_config_body(old_raw.clone())
+                    if !unchanged {
+                        let old_ok = gemini_env_old_safe(old_raw, env.clone(), old_config.clone(), configs.clone())
+                        if body.is_empty() {
+                            ops.push(live_delete_kept(target.clone(), true, old_ok))
+                        } else {
+                            ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok))
+                        }
+                    }
+                }
             }
             if config is .Dict(d) && d.has("config".clone()) {
                 let settings_target = join_path(home.clone(), ".gemini/settings.json"); let cfg = config.at("config".clone())
@@ -476,10 +490,13 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                 }
                 ops.push(live_plan(settings_target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(settings_target)
             }
+            if !ops.is_empty() {
+                let backups = run_ops(ops)?; err = backup_warnings(backups)
+            }
             if written.is_empty() {
                 out.push("  (Note: no supported $app live config payload found)\n")
             } else {
-                let backups = run_ops(ops)?; err = backup_warnings(backups); out.push("  Written live config to: ${std.text.join(written, ", ")}\n")
+                out.push("  Written live config to: ${std.text.join(written, ", ")}\n")
             }
         },
         "opencode" => {

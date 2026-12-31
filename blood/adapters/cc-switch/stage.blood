@@ -24,6 +24,9 @@ fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>,
 fn live_delete(target: str) -> LivePlan {
     LivePlan { target: target.clone(), body: "".clone(), backup_if_lost: false, candidates: Vec<str>.new(), old_ok: true, delete_file: true }
 }
+fn live_delete_kept(target: str, backup_if_lost: bool, old_ok: bool) -> LivePlan {
+    LivePlan { target: target.clone(), body: "".clone(), backup_if_lost: backup_if_lost, candidates: Vec<str>.new(), old_ok: old_ok, delete_file: true }
+}
 fn remove_quiet(path: str) needs { std.sys.Fs } {
     if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
 }
@@ -92,7 +95,11 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
     let full = kit.resolve(plan.target.clone()); let shown = kit.abspath(plan.target.clone())
     if plan.delete_file {
         if kit.exists(full.clone()) && kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
-        return PreparedOp { target: plan.target.clone(), full: full, shown: shown, body: "".clone(), backup_path: "".clone(), temp: "".clone(), in_place: false, delete_file: true }
+        let backup_path = ""
+        if plan.backup_if_lost && !plan.old_ok && kit.exists(full.clone()) && kit.is_file(full.clone()) {
+            backup_path = make_backup(full.clone(), shown.clone())?
+        }
+        return PreparedOp { target: plan.target.clone(), full: full, shown: shown, body: "".clone(), backup_path: backup_path, temp: "".clone(), in_place: false, delete_file: true }
     }
     kit.make_dirs(kit.parent(shown.clone())) catch { e => fail kit.os_fail(e) }
     if kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
@@ -180,6 +187,7 @@ fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } 
                 }
             }
             done.push(shown.clone())
+            if !prepared[i].backup_path.is_empty() { warnings.push(prepared[i].backup_path.clone()) }
             i += 1
             continue
         }
