@@ -1,0 +1,216 @@
+/// cli-anything-slay_the_spire_ii: the Slay the Spire 2 bridge CLI, command for command as in Python.
+namespace slay_the_spire_ii
+
+fn body_with_action(move pairs: Vec<(str, kit.Value)>, action: str) -> kit.Value {
+    let body = kit.dict(move pairs)
+    body.set("action", kit.text(action))
+    body
+}
+
+/// Click's int conversion refuses more than 4300 decimal digits before running the command.
+fn int_too_long(inv: kit.Invocation, name: str, shown: str) -> kit.Exit fails { kit.Fail } {
+    let spec = std.json.decode<kit.Spec>(SPEC) catch { std.json.Bad { at, .. } => fail kit.Fail { kind: "RuntimeError", message: "bad spec at $at" } }
+    let ni: u64 = 0
+    for i in 0..spec.nodes.len() { if spec.nodes[i].path == inv.path { ni = i; break } }
+    let hint = name.clone()
+    for p in spec.nodes[ni].params { if p.name == name { hint = p.hint.clone(); break } }
+    let where = if inv.path.is_empty() { inv.prog.clone() } else { "${inv.prog} ${inv.path}" }
+    kit.Exit { code: 2, err: "${spec.nodes[ni].usage}\nTry '$where --help' for help.\n\nError: Invalid value for $hint: ${kit.str_repr(shown)} is not a valid integer.\n" }
+}
+
+/// CPython's 4300-digit limit counts the decimal digits of the text as written, not the converted value.
+fn digit_count(s: str) -> u64 {
+    let count: u64 = 0
+    for c in s.chars() {
+        let cp: u32 = c
+        if kit.decimal_value(cp) is .Some(_) { count += 1 }
+    }
+    count
+}
+
+/// A raw argument (whole, or what follows its first '=') that spells the same integer with too many digits.
+fn overlong_arg(v: kit.Value) -> Option<str> needs { std.sys.Env } {
+    let argv = std.os.args()
+    let i: u64 = 0
+    while i < argv.len() {
+        let text = argv[i].clone()
+        if (try argv[i].split_once("=")) is .Ok(p) { text = p.after.clone() }
+        if digit_count(text) > 4300 {
+            if kit.parse_int(text) is .Some(n) {
+                if kit.equal(v.clone(), n) { return .Some(text) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn int_arg(inv: kit.Invocation, name: str) -> kit.Value needs { std.sys.Env } fails { kit.Fail, kit.Exit } {
+    let v = inv.args.at(name)
+    if overlong_arg(v) is .Some(shown) { fail int_too_long(inv, name, shown)? }
+    v
+}
+
+fn run(inv: kit.Invocation, base: str, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+    let path = inv.path
+    if path.is_empty() { fail kit.no_repl(inv.prog) }
+    match path {
+        "raw-state" => get_state(base, timeout, watch)?,
+        "state" => {
+            let raw = get_state(base, timeout, watch)?
+            normalize_state(raw)?
+        },
+        "action" => {
+            let name = inv.text("name")
+            let (payload, conflict) = parse_kv(inv.texts("kv"))?
+            if conflict is .Some(name) {
+                fail kit.Fail { kind: "TypeError", message: "Sts2RawClient.post_action() got multiple values for argument '$name'" }
+            }
+            payload.set("action", kit.text(name))
+            post_action(base, timeout, payload, watch)?
+        },
+        "play-card" => {
+            let pairs: Vec<(str, kit.Value)> = [("card_index", int_arg(inv, "card_index")?)]
+            match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
+            post_action(base, timeout, body_with_action(move pairs, "play_card"), watch)?
+        },
+        "use-potion" => {
+            let pairs: Vec<(str, kit.Value)> = [("slot", int_arg(inv, "slot")?)]
+            match inv.opt_text("target") { .Some(t) => pairs.push(("target", kit.text(t))), .None => {} }
+            post_action(base, timeout, body_with_action(move pairs, "use_potion"), watch)?
+        },
+        "end-turn" => post_action(base, timeout, body_with_action([], "end_turn"), watch)?,
+        "continue-game" => post_action(base, timeout, body_with_action([], "continue_game"), watch)?,
+        "abandon-game" => post_action(base, timeout, body_with_action([], "abandon_game"), watch)?,
+        "return-to-main-menu" => post_action(base, timeout, body_with_action([], "return_to_main_menu"), watch)?,
+        "start-game" => {
+            let pairs: Vec<(str, kit.Value)> = [
+                ("character", kit.text(inv.text("character"))),
+                ("ascension", int_arg(inv, "ascension")?),
+            ]
+            post_action(base, timeout, body_with_action(move pairs, "start_new_game"), watch)?
+        },
+        "choose-map" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_map_node"), watch)?,
+        "claim-reward" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_reward"), watch)?,
+        "pick-card-reward" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "index")?)], "select_card_reward"), watch)?,
+        "skip-card-reward" => post_action(base, timeout, body_with_action([], "skip_card_reward"), watch)?,
+        "proceed" => post_action(base, timeout, body_with_action([], "proceed"), watch)?,
+        "event" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_event_option"), watch)?,
+        "advance-dialogue" => post_action(base, timeout, body_with_action([], "advance_dialogue"), watch)?,
+        "rest" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "choose_rest_option"), watch)?,
+        "shop-buy" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "shop_purchase"), watch)?,
+        "select-card" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_card"), watch)?,
+        "confirm-selection" => post_action(base, timeout, body_with_action([], "confirm_selection"), watch)?,
+        "cancel-selection" => post_action(base, timeout, body_with_action([], "cancel_selection"), watch)?,
+        "combat-select-card" => post_action(base, timeout, body_with_action([("card_index", int_arg(inv, "card_index")?)], "combat_select_card"), watch)?,
+        "combat-confirm-selection" => post_action(base, timeout, body_with_action([], "combat_confirm_selection"), watch)?,
+        "select-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "select_relic"), watch)?,
+        "skip-relic-selection" => post_action(base, timeout, body_with_action([], "skip_relic_selection"), watch)?,
+        "claim-treasure-relic" => post_action(base, timeout, body_with_action([("index", int_arg(inv, "index")?)], "claim_treasure_relic"), watch)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try (std.sys.Signals.close(move w))
+}
+
+fn close_opt_watch(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watch {
+        .Some(w) => { let _ = try std.sys.Signals.close(move w) },
+        .None => {},
+    }
+}
+
+fn emit_outcome_text(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
+    let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
+    emit_with_watch(out_text, raw, err_text, code, w)
+}
+
+fn emit_watched_outcome(o: kit.Outcome, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    match o {
+        .Done { out, raw, err, code } => emit_outcome_text(out, raw, err, code, w),
+        .Leave { exit } => emit_outcome_text(exit.out, "", exit.err, exit.code, w),
+    }
+}
+
+/// Prints an Outcome the way kit.write_done does, but watching Ctrl-C while writing.
+fn emit_outcome(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.tasks.Tasks } {
+    let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
+    let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
+    if sigint_ignored() { return emit_direct_all(out_text, raw, err_text, code) }
+    let wo: Option<std.sys.SignalWatcher> = try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None }
+    match wo {
+        .None => emit_direct_all(out_text, raw, err_text, code),
+        .Some(w) => {
+            let result = emit_with_watch(out_text, raw, err_text, code, w)
+            let extra = pending_signal(w)
+            let final_code = if extra { write_aborted() } else { result }
+            close_watch(move w)
+            final_code
+        },
+    }
+}
+
+fn render_code(o: kit.Outcome) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.tasks.Tasks } {
+    match o {
+        .Done { out, raw, err, code } => emit_outcome(out, raw, err, code),
+        .Leave { exit } => emit_outcome(exit.out, "", exit.err, exit.code),
+    }
+}
+
+fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.tasks.Tasks } {
+    kit.Outcome.Done { code: render_code(o) }
+}
+
+fn resolve(inv: kit.Invocation, base: str, timeout: f64, watch: Option<std.sys.SignalWatcher>) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Env, std.tasks.Tasks } {
+    let o: Result<kit.Outcome, kit.Fail> = try {
+        let value = run(inv, base, timeout, watch)?
+        .Ok(kit.Outcome.Done { out: "${kit.dumps(value, .{ indent: 2, ascii: false })}
+" })
+    } catch {
+        kit.Fail { kind, message } => if kind == "__aborted" {
+            .Ok(kit.Outcome.Done { err: "
+Aborted!
+", code: 1 })
+        } else {
+            .Err(kit.Fail { kind, message })
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+    o
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let base = inv.root.at("base_url").as_text()
+    let timeout = inv.root.at("timeout").as_f64()
+    inv.ready() catch { e => return .Ok(render_outcome(kit.Outcome.Leave { exit: e })) }
+    let watch: Option<std.sys.SignalWatcher> = if sigint_ignored() { Option.None } else {
+        try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None }
+    }
+    let res = resolve(inv, base, timeout, watch)
+    match res {
+        .Err(e) => {
+            let pending = if watch is .Some(w) { pending_signal(w) } else { false }
+            close_opt_watch(move watch)
+            if pending { return .Ok(kit.Outcome.Done { err: "
+Aborted!
+", code: 1 }) }
+            .Err(e)
+        },
+        .Ok(o) => {
+            let code = if watch is .Some(w) { emit_watched_outcome(o, w) } else { render_code(o) }
+            let pending = if watch is .Some(w) { pending_signal(w) } else { false }
+            close_opt_watch(move watch)
+            let final_code = if pending { write_aborted() } else { code }
+            .Ok(kit.Outcome.Done { code: final_code })
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "", keep: ["RuntimeError", "ValueError"], traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
