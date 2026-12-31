@@ -1,0 +1,93 @@
+/// Audio commands: add, remove, volume, mute, unmute, monitor, list.
+namespace obs_studio
+
+fn monitor_types() -> Vec<str> { let v: Vec<str> = ["none", "monitor_only", "monitor_and_output"]; v }
+
+fn audio_sources(mut project: kit.Value) -> kit.Value fails { kit.Fail } {
+    setdefault(mut project, "audio_sources", kit.list([]))?
+}
+
+fn add_audio_source(mut project: kit.Value, name: str, audio_type: str, device: str, volume: kit.Value) -> kit.Value fails { kit.Fail } {
+    if audio_type != "input" && audio_type != "output" {
+        fail kit.value_error("Invalid audio type: $audio_type. Use 'input' or 'output'.")
+    }
+    let vol = validate_range(volume, 0.0, 3.0, "Volume")?
+    let list = audio_sources(mut project)?
+    let unique = unique_name(name, list.clone())?
+    let id = generate_id(list.clone())?
+    let source = kit.dict([
+        ("id", id), ("name", kit.text(unique)), ("type", kit.text(audio_type)), ("device", kit.text(device)),
+        ("volume", vol), ("muted", kit.boolean(false)), ("monitor", kit.text("none")),
+        ("balance", kit.float(0.0)), ("sync_offset", kit.int(0)), ("filters", kit.list([])),
+    ])
+    list_append(mut list, source.clone())?
+    project.set("audio_sources", move list)
+    source
+}
+
+fn replace_audio(mut list: kit.Value, at: u64, item: kit.Value) fails { kit.Fail } {
+    if list is .List(_) {
+        let items = list.items()
+        items[at] = item.clone()
+        list = kit.list(move items)
+    } else { fail kit.type_error("'${kit.type_name(list)}' object does not support item assignment") }
+}
+
+fn remove_audio_source(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let list = audio_sources(mut project)?
+    let (at, _s) = item_at(list.clone(), index, "audio source")?
+    let removed = list_pop(mut list, at)?
+    project.set("audio_sources", move list)
+    removed
+}
+
+fn set_volume(mut project: kit.Value, index: kit.Value, volume: kit.Value) -> kit.Value fails { kit.Fail } {
+    let list = audio_sources(mut project)?
+    let (at, source) = item_at(list.clone(), index, "audio source")?
+    let vol = validate_range(volume, 0.0, 3.0, "Volume")?
+    kit.put(mut source, "volume", vol)?
+    replace_audio(mut list, at, source.clone())?
+    project.set("audio_sources", move list)
+    source
+}
+
+fn set_muted(mut project: kit.Value, index: kit.Value, muted: bool) -> kit.Value fails { kit.Fail } {
+    let list = audio_sources(mut project)?
+    let (at, source) = item_at(list.clone(), index, "audio source")?
+    kit.put(mut source, "muted", kit.boolean(muted))?
+    replace_audio(mut list, at, source.clone())?
+    project.set("audio_sources", move list)
+    source
+}
+
+fn set_monitor(mut project: kit.Value, index: kit.Value, monitor_type: str) -> kit.Value fails { kit.Fail } {
+    if !monitor_types().contains(monitor_type) {
+        fail kit.value_error("Invalid monitor type: $monitor_type. Valid: ${std.text.join(monitor_types(), ", ")}")
+    }
+    let list = audio_sources(mut project)?
+    let (at, source) = item_at(list.clone(), index, "audio source")?
+    kit.put(mut source, "monitor", kit.text(monitor_type))?
+    replace_audio(mut list, at, source.clone())?
+    project.set("audio_sources", move list)
+    source
+}
+
+fn list_audio(project: kit.Value) -> kit.Value fails { kit.Fail } {
+    let p = project.clone()
+    let list = audio_sources(mut p)?
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for s in kit.each(list)? {
+        rows.push(kit.dict([
+            ("index", kit.uint(i)),
+            ("id", kit.get(s.clone(), "id", kit.uint(i))?),
+            ("name", kit.get(s.clone(), "name", kit.text("Audio $i"))?),
+            ("type", kit.get(s.clone(), "type", kit.text("input"))?),
+            ("volume", kit.get(s.clone(), "volume", kit.float(1.0))?),
+            ("muted", kit.get(s.clone(), "muted", kit.boolean(false))?),
+            ("monitor", kit.get(s, "monitor", kit.text("none"))?),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}

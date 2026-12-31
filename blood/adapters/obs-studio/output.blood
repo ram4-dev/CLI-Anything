@@ -1,0 +1,138 @@
+/// Output commands: streaming, recording, settings, info, presets.
+namespace obs_studio
+
+const ENCODING_PRESETS: str = r#"{
+ "ultrafast": {"encoder": "x264", "video_bitrate": 2500, "audio_bitrate": 128, "preset_label": "Ultra Fast"},
+ "fast": {"encoder": "x264", "video_bitrate": 4500, "audio_bitrate": 160, "preset_label": "Fast"},
+ "balanced": {"encoder": "x264", "video_bitrate": 6000, "audio_bitrate": 160, "preset_label": "Balanced"},
+ "quality": {"encoder": "x264", "video_bitrate": 8000, "audio_bitrate": 192, "preset_label": "Quality"},
+ "high_quality": {"encoder": "x264", "video_bitrate": 12000, "audio_bitrate": 320, "preset_label": "High Quality"},
+ "nvenc_fast": {"encoder": "nvenc", "video_bitrate": 6000, "audio_bitrate": 160, "preset_label": "NVENC Fast"},
+ "nvenc_quality": {"encoder": "nvenc", "video_bitrate": 10000, "audio_bitrate": 192, "preset_label": "NVENC Quality"},
+ "recording_high": {"encoder": "x264", "video_bitrate": 20000, "audio_bitrate": 320, "preset_label": "Recording High"}
+}"#
+const PRESET_NAMES_SORTED: str = "balanced, fast, high_quality, nvenc_fast, nvenc_quality, quality, recording_high, ultrafast"
+fn valid_services() -> Vec<str> { let v: Vec<str> = ["twitch", "youtube", "facebook", "custom"]; v }
+fn valid_formats() -> Vec<str> { let v: Vec<str> = ["mkv", "mp4", "mov", "flv", "ts"]; v }
+fn valid_qualities() -> Vec<str> { let v: Vec<str> = ["low", "medium", "high", "lossless"]; v }
+
+fn encoding_presets() -> kit.Value { kit.lit(ENCODING_PRESETS) }
+
+fn set_streaming(mut project: kit.Value, service: Option<str>, server: Option<str>, key: Option<str>) -> kit.Value fails { kit.Fail } {
+    let streaming = setdefault(mut project, "streaming", kit.dict([]))?
+    if service is .Some(s) {
+        if !valid_services().contains(s) {
+            fail kit.value_error("Invalid streaming service: $s. Valid: ${std.text.join(valid_services(), ", ")}")
+        }
+        kit.put(mut streaming, "service", kit.text(s))?
+    }
+    if server is .Some(s) { kit.put(mut streaming, "server", kit.text(s))? }
+    if key is .Some(s) { kit.put(mut streaming, "key", kit.text(s))? }
+    project.set("streaming", streaming.clone())
+    streaming
+}
+
+fn set_recording(mut project: kit.Value, path: Option<str>, fmt: Option<str>, quality: Option<str>) -> kit.Value fails { kit.Fail } {
+    let recording = setdefault(mut project, "recording", kit.dict([]))?
+    if path is .Some(s) { kit.put(mut recording, "path", kit.text(s))? }
+    if fmt is .Some(s) {
+        if !valid_formats().contains(s) {
+            fail kit.value_error("Invalid recording format: $s. Valid: ${std.text.join(valid_formats(), ", ")}")
+        }
+        kit.put(mut recording, "format", kit.text(s))?
+    }
+    if quality is .Some(s) {
+        if !valid_qualities().contains(s) {
+            fail kit.value_error("Invalid recording quality: $s. Valid: ${std.text.join(valid_qualities(), ", ")}")
+        }
+        kit.put(mut recording, "quality", kit.text(s))?
+    }
+    project.set("recording", recording.clone())
+    recording
+}
+
+fn set_output_settings(mut project: kit.Value, width: Option<kit.Value>, height: Option<kit.Value>, fps: Option<kit.Value>, video_bitrate: Option<kit.Value>, audio_bitrate: Option<kit.Value>, encoder: Option<str>, preset: Option<str>) -> kit.Value fails { kit.Fail } {
+    let settings = setdefault(mut project, "settings", kit.dict([]))?
+    if preset is .Some(p) {
+        let presets = encoding_presets()
+        if !presets.has(p) {
+            fail kit.value_error("Unknown encoding preset: $p. Valid: $PRESET_NAMES_SORTED")
+        }
+        let spec = presets.at(p)
+        kit.put(mut settings, "encoder", spec.at("encoder"))?
+        kit.put(mut settings, "video_bitrate", spec.at("video_bitrate"))?
+        kit.put(mut settings, "audio_bitrate", spec.at("audio_bitrate"))?
+    }
+    if width is .Some(w) {
+        if kit.less(w.clone(), kit.int(1))? { fail kit.value_error("Output width must be positive: ${kit.show(w)}") }
+        kit.put(mut settings, "output_width", w.clone())?
+    }
+    if height is .Some(h) {
+        if kit.less(h.clone(), kit.int(1))? { fail kit.value_error("Output height must be positive: ${kit.show(h)}") }
+        kit.put(mut settings, "output_height", h.clone())?
+    }
+    if fps is .Some(f) {
+        if kit.less(f.clone(), kit.int(1))? { fail kit.value_error("FPS must be positive: ${kit.show(f)}") }
+        kit.put(mut settings, "fps", f.clone())?
+    }
+    if video_bitrate is .Some(v) {
+        if kit.less(v.clone(), kit.int(100))? { fail kit.value_error("Video bitrate must be at least 100: ${kit.show(v)}") }
+        kit.put(mut settings, "video_bitrate", v.clone())?
+    }
+    if audio_bitrate is .Some(a) {
+        if kit.less(a.clone(), kit.int(32))? { fail kit.value_error("Audio bitrate must be at least 32: ${kit.show(a)}") }
+        kit.put(mut settings, "audio_bitrate", a.clone())?
+    }
+    if encoder is .Some(e) {
+        if !valid_encoder(e) {
+            fail kit.value_error("Invalid encoder: $e. Valid: ${std.text.join(valid_encoders(), ", ")}")
+        }
+        kit.put(mut settings, "encoder", kit.text(e))?
+    }
+    project.set("settings", settings.clone())
+    settings
+}
+
+fn output_info(project: kit.Value) -> kit.Value fails { kit.Fail } {
+    let settings = kit.get(project.clone(), "settings", kit.dict([]))?
+    let streaming = kit.get(project.clone(), "streaming", kit.dict([]))?
+    let recording = kit.get(project, "recording", kit.dict([]))?
+    kit.dict([
+        ("settings", kit.dict([
+            ("resolution", kit.text("${kit.show(kit.get(settings.clone(), "output_width", kit.int(1920))?)}x${kit.show(kit.get(settings.clone(), "output_height", kit.int(1080))?)}")),
+            ("fps", kit.get(settings.clone(), "fps", kit.int(30))?),
+            ("encoder", kit.get(settings.clone(), "encoder", kit.text("x264"))?),
+            ("video_bitrate", kit.get(settings.clone(), "video_bitrate", kit.int(6000))?),
+            ("audio_bitrate", kit.get(settings, "audio_bitrate", kit.int(160))?),
+        ])),
+        ("streaming", kit.dict([
+            ("service", kit.get(streaming.clone(), "service", kit.text("twitch"))?),
+            ("server", kit.get(streaming.clone(), "server", kit.text("auto"))?),
+            ("has_key", kit.boolean(kit.get(streaming, "key", kit.text(""))?.truthy())),
+        ])),
+        ("recording", kit.dict([
+            ("path", kit.get(recording.clone(), "path", kit.text("./recordings/"))?),
+            ("format", kit.get(recording.clone(), "format", kit.text("mkv"))?),
+            ("quality", kit.get(recording, "quality", kit.text("high"))?),
+        ])),
+    ])
+}
+
+fn list_presets() -> kit.Value {
+    let presets = encoding_presets()
+    let rows: Vec<kit.Value> = []
+    if presets is .Dict(d) {
+        for i in 0..d.len() {
+            let name = d.keys[i].clone()
+            let spec = d.values[i].clone()
+            rows.push(kit.dict([
+                ("name", kit.text(name)),
+                ("label", spec.at("preset_label")),
+                ("encoder", spec.at("encoder")),
+                ("video_bitrate", spec.at("video_bitrate")),
+                ("audio_bitrate", spec.at("audio_bitrate")),
+            ]))
+        }
+    }
+    kit.list(move rows)
+}

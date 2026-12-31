@@ -1,0 +1,456 @@
+/// cli-anything-obs-studio: edits OBS scene collection JSON files from the command line.
+namespace obs_studio
+
+fn show(data: kit.Value, message: str, js: bool) -> str { kit.render(data, message, js) }
+
+fn opt_arg(inv: kit.Invocation, name: str) -> Option<kit.Value> {
+    let v = inv.args.at(name)
+    if v is .Null { .None } else { .Some(v) }
+}
+
+/// Python's `{"x": float(parts[0]), "y": float(parts[1])}` over `position.split(",")`.
+fn parse_position_option(raw: str) -> kit.Value fails { kit.Fail } {
+    let parts = raw.split(",")
+    let first = if parts.is_empty() { "" } else { parts[0].clone() }
+    let x = kit.to_float(kit.text(first))?
+    if parts.len() < 2 { fail kit.index_error("list index out of range") }
+    let y = kit.to_float(kit.text(parts[1].clone()))?
+    kit.dict([("x", kit.float(x)), ("y", kit.float(y))])
+}
+
+/// Python's `{"width": int(parts[0]), "height": int(parts[1])}` over `size.split("x")`.
+fn parse_size_option(raw: str) -> kit.Value fails { kit.Fail } {
+    let parts = raw.split("x")
+    let first = if parts.is_empty() { "" } else { parts[0].clone() }
+    let w = kit.to_int(kit.text(first))?
+    if parts.len() < 2 { fail kit.index_error("list index out of range") }
+    let h = kit.to_int(kit.text(parts[1].clone()))?
+    kit.dict([("width", w), ("height", h)])
+}
+
+/// Python's crop dict over `crop.split(",")`.
+fn parse_crop_option(raw: str) -> kit.Value fails { kit.Fail } {
+    let parts = raw.split(",")
+    let first = if parts.is_empty() { "" } else { parts[0].clone() }
+    let top = kit.to_int(kit.text(first))?
+    if parts.len() < 2 { fail kit.index_error("list index out of range") }
+    let bottom = kit.to_int(kit.text(parts[1].clone()))?
+    if parts.len() < 3 { fail kit.index_error("list index out of range") }
+    let left = kit.to_int(kit.text(parts[2].clone()))?
+    if parts.len() < 4 { fail kit.index_error("list index out of range") }
+    let right = kit.to_int(kit.text(parts[3].clone()))?
+    kit.dict([("top", top), ("bottom", bottom), ("left", left), ("right", right)])
+}
+
+fn parse_pairs(items: Vec<str>, what: str) -> kit.Value fails { kit.Fail } {
+    let out = kit.dict([])
+    for s in items {
+        if !s.contains("=") {
+            fail kit.value_error("Invalid $what format: '$s'. Use key=value.")
+        }
+        let at = s.find("=") catch { std.NotFound { .. } => 0 }
+        let key = s[0..at].clone()
+        let value = s[at + 1..s.len()].clone()
+        out.set(key, option_number(value))
+    }
+    out
+}
+
+struct Reply { out: str, warning: str = "" }
+
+fn run(mut s: Session, inv: kit.Invocation, js: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    let out = match inv.path {
+        "project new" => {
+            let name = inv.text("name")
+            let width = inv.args.at("width")
+            let height = inv.args.at("height")
+            let fps = inv.args.at("fps")
+            let encoder = inv.text("encoder")
+            let proj = create_project(name.clone(), width, height, fps, encoder)?
+            let output = inv.opt_text("output")
+            s.set(proj, output.clone())
+            if output is .Some(path) {
+                if !path.is_empty() {
+                    refuse_existing(path.clone(), .None)?
+                    save_project_new(mut s.project, path.clone())?
+                }
+            }
+            show(project_info(s.project.clone())?, "Created project: $name", js)
+        },
+        "project open" => {
+            let path = inv.text("path")
+            let proj = open_project(path.clone())?
+            s.set(proj, .Some(path.clone()))
+            show(project_info(s.project.clone())?, "Opened: $path", js)
+        },
+        "project save" => {
+            let saved = s.save(inv.opt_text("path"))?
+            show(kit.dict([("saved", kit.text(saved.clone()))]), "Saved to: $saved", js)
+        },
+        "project info" => show(project_info(s.need()?)?, "", js),
+        "project json" => "${kit.dumps(s.need()?, .{ indent: 2 })}\n",
+
+        "scene add" => {
+            let name = inv.text("name")
+            s.touch()
+            let _ = s.need()?
+            let scene = add_scene(mut s.project, name)?
+            let shown = kit.member(scene.clone(), "name")?
+            show(scene, "Added scene: ${kit.show(shown)}", js)
+        },
+        "scene remove" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let removed = remove_scene(mut s.project, index)?
+            let shown = kit.member(removed.clone(), "name")?
+            show(removed, "Removed scene: ${kit.show(shown)}", js)
+        },
+        "scene duplicate" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let dup = duplicate_scene(mut s.project, index)?
+            let shown = kit.member(dup.clone(), "name")?
+            show(dup, "Duplicated scene: ${kit.show(shown)}", js)
+        },
+        "scene set-active" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let result = set_active_scene(mut s.project, index)?
+            let shown = kit.member(result.clone(), "active_scene")?
+            show(result, "Active scene: ${kit.show(shown)}", js)
+        },
+        "scene list" => {
+            let _ = s.need()?
+            show(list_scenes(s.project.clone())?, "Scenes:", js)
+        },
+
+        "source add" => {
+            let source_type = inv.text("source_type")
+            let raw_pos = inv.text("position")
+            let pos: Option<kit.Value> = if raw_pos.is_empty() { .None } else { .Some(parse_position_option(raw_pos)?) }
+            let raw_size = inv.text("size")
+            let sz: Option<kit.Value> = if raw_size.is_empty() { .None } else { .Some(parse_size_option(raw_size)?) }
+            let settings = parse_pairs(inv.texts("setting"), "setting")?
+            let scene_index = inv.args.at("scene_index")
+            let name = inv.opt_text("name")
+            s.touch()
+            let _ = s.need()?
+            let src = add_source(mut s.project, source_type.clone(), scene_index, name, pos, sz, true, .Some(settings))?
+            let shown = kit.member(src.clone(), "name")?
+            show(src, "Added $source_type: ${kit.show(shown)}", js)
+        },
+        "source remove" => {
+            let index = inv.args.at("index")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let removed = remove_source(mut s.project, index, scene_index)?
+            let shown = kit.member(removed.clone(), "name")?
+            show(removed, "Removed source: ${kit.show(shown)}", js)
+        },
+        "source duplicate" => {
+            let index = inv.args.at("index")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let dup = duplicate_source(mut s.project, index, scene_index)?
+            let shown = kit.member(dup.clone(), "name")?
+            show(dup, "Duplicated source: ${kit.show(shown)}", js)
+        },
+        "source set" => {
+            let index = inv.args.at("index")
+            let prop = inv.text("prop")
+            let value = inv.text("value")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_source_property(mut s.project, index.clone(), prop.clone(), kit.text(value.clone()), scene_index)?
+            show(kit.dict([("source", index.clone()), ("property", kit.text(prop.clone())), ("value", kit.text(value.clone()))]),
+                "Set source ${kit.show(index)} $prop = $value", js)
+        },
+        "source transform" => {
+            let index = inv.args.at("index")
+            let raw_pos = inv.text("position")
+            let pos: Option<kit.Value> = if raw_pos.is_empty() { .None } else { .Some(parse_position_option(raw_pos)?) }
+            let raw_size = inv.text("size")
+            let sz: Option<kit.Value> = if raw_size.is_empty() { .None } else { .Some(parse_size_option(raw_size)?) }
+            let raw_crop = inv.text("crop")
+            let cr: Option<kit.Value> = if raw_crop.is_empty() { .None } else { .Some(parse_crop_option(raw_crop)?) }
+            let rotation = inv.opt_float("rotation")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let src = transform_source(mut s.project, index.clone(), scene_index, pos, sz, cr, rotation)?
+            let shown = kit.member(src.clone(), "name")?
+            show(src, "Transformed source ${kit.show(index)}: ${kit.show(shown)}", js)
+        },
+        "source list" => {
+            let scene_index = inv.args.at("scene_index")
+            let _ = s.need()?
+            show(list_sources(s.project.clone(), scene_index)?, "Sources:", js)
+        },
+
+        "filter add" => {
+            let filter_type = inv.text("filter_type")
+            let params = parse_pairs(inv.texts("param"), "param")?
+            let source_index = inv.args.at("source_index")
+            let scene_index = inv.args.at("scene_index")
+            let name = inv.opt_text("name")
+            s.touch()
+            let _ = s.need()?
+            let filt = add_filter(mut s.project, filter_type, source_index, scene_index, name, params)?
+            let shown = kit.member(filt.clone(), "name")?
+            show(filt, "Added filter: ${kit.show(shown)}", js)
+        },
+        "filter remove" => {
+            let filter_index = inv.args.at("filter_index")
+            let source_index = inv.args.at("source_index")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let removed = remove_filter(mut s.project, filter_index, source_index, scene_index)?
+            let shown = kit.member(removed.clone(), "name")?
+            show(removed, "Removed filter: ${kit.show(shown)}", js)
+        },
+        "filter set" => {
+            let filter_index = inv.args.at("filter_index")
+            let param = inv.text("param")
+            let raw_value = inv.text("value")
+            let value = option_number(raw_value)
+            let source_index = inv.args.at("source_index")
+            let scene_index = inv.args.at("scene_index")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_filter_param(mut s.project, filter_index.clone(), param.clone(), value.clone(), source_index, scene_index)?
+            let shown = kit.show(value.clone())
+            show(kit.dict([("filter", filter_index.clone()), ("param", kit.text(param.clone())), ("value", value)]),
+                "Set filter ${kit.show(filter_index)} $param = $shown", js)
+        },
+        "filter list" => {
+            let source_index = inv.args.at("source_index")
+            let scene_index = inv.args.at("scene_index")
+            let _ = s.need()?
+            show(list_filters(s.project.clone(), source_index, scene_index)?, "Filters:", js)
+        },
+        "filter list-available" => {
+            let category = inv.text("category")
+            show(list_available_filters(category), "Available filters:", js)
+        },
+
+        "audio add" => {
+            let name = inv.text("name")
+            let audio_type = inv.text("audio_type")
+            let device = inv.text("device")
+            let volume = inv.args.at("volume")
+            s.touch()
+            let _ = s.need()?
+            let src = add_audio_source(mut s.project, name, audio_type, device, volume)?
+            let shown = kit.member(src.clone(), "name")?
+            show(src, "Added audio source: ${kit.show(shown)}", js)
+        },
+        "audio remove" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let removed = remove_audio_source(mut s.project, index)?
+            let shown = kit.member(removed.clone(), "name")?
+            show(removed, "Removed audio: ${kit.show(shown)}", js)
+        },
+        "audio volume" => {
+            let index = inv.args.at("index")
+            let level = inv.args.at("level")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_volume(mut s.project, index.clone(), level.clone())?
+            let shown = kit.show(level.clone())
+            show(kit.dict([("audio", index.clone()), ("volume", level)]), "Volume set to $shown", js)
+        },
+        "audio mute" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_muted(mut s.project, index.clone(), true)?
+            show(kit.dict([("audio", index.clone()), ("muted", kit.boolean(true))]), "Muted audio ${kit.show(index)}", js)
+        },
+        "audio unmute" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_muted(mut s.project, index.clone(), false)?
+            show(kit.dict([("audio", index.clone()), ("muted", kit.boolean(false))]), "Unmuted audio ${kit.show(index)}", js)
+        },
+        "audio monitor" => {
+            let index = inv.args.at("index")
+            let monitor_type = inv.text("monitor_type")
+            s.touch()
+            let _ = s.need()?
+            let _ = set_monitor(mut s.project, index.clone(), monitor_type.clone())?
+            show(kit.dict([("audio", index.clone()), ("monitor", kit.text(monitor_type.clone()))]), "Monitor set to $monitor_type", js)
+        },
+        "audio list" => {
+            let _ = s.need()?
+            show(list_audio(s.project.clone())?, "Audio sources:", js)
+        },
+
+        "transition add" => {
+            let transition_type = inv.text("transition_type")
+            let name = inv.opt_text("name")
+            let duration = opt_arg(inv, "duration")
+            s.touch()
+            let _ = s.need()?
+            let trans = add_transition(mut s.project, transition_type, name, duration)?
+            let shown = kit.member(trans.clone(), "name")?
+            show(trans, "Added transition: ${kit.show(shown)}", js)
+        },
+        "transition remove" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let removed = remove_transition(mut s.project, index)?
+            let shown = kit.member(removed.clone(), "name")?
+            show(removed, "Removed transition: ${kit.show(shown)}", js)
+        },
+        "transition set-active" => {
+            let index = inv.args.at("index")
+            s.touch()
+            let _ = s.need()?
+            let result = set_active_transition(mut s.project, index)?
+            let shown = kit.member(result.clone(), "active_transition")?
+            show(result, "Active transition: ${kit.show(shown)}", js)
+        },
+        "transition duration" => {
+            let index = inv.args.at("index")
+            let duration = inv.args.at("duration")
+            s.touch()
+            let _ = s.need()?
+            let trans = set_duration(mut s.project, index, duration.clone())?
+            show(trans, "Duration set to ${kit.show(duration)}ms", js)
+        },
+        "transition list" => {
+            let _ = s.need()?
+            show(list_transitions(s.project.clone())?, "Transitions:", js)
+        },
+
+        "output streaming" => {
+            let service = inv.opt_text("service")
+            let server = inv.opt_text("server")
+            let key = inv.opt_text("key")
+            s.touch()
+            let _ = s.need()?
+            let streaming = set_streaming(mut s.project, service, server, key)?
+            show(streaming, "Streaming settings updated", js)
+        },
+        "output recording" => {
+            let path = inv.opt_text("path")
+            let fmt = inv.opt_text("fmt")
+            let quality = inv.opt_text("quality")
+            s.touch()
+            let _ = s.need()?
+            let recording = set_recording(mut s.project, path, fmt, quality)?
+            show(recording, "Recording settings updated", js)
+        },
+        "output settings" => {
+            let width = opt_arg(inv, "width")
+            let height = opt_arg(inv, "height")
+            let fps = opt_arg(inv, "fps")
+            let vb = opt_arg(inv, "video_bitrate")
+            let ab = opt_arg(inv, "audio_bitrate")
+            let encoder = inv.opt_text("encoder")
+            let preset = inv.opt_text("preset")
+            s.touch()
+            let _ = s.need()?
+            let settings = set_output_settings(mut s.project, width, height, fps, vb, ab, encoder, preset)?
+            show(settings, "Output settings updated", js)
+        },
+        "output info" => show(output_info(s.need()?)?, "", js),
+        "output presets" => show(list_presets(), "Encoding presets:", js),
+
+        "session status" => show(s.status()?, "", js),
+        "session undo" => fail kit.runtime_error("Nothing to undo."),
+        "session redo" => fail kit.runtime_error("Nothing to redo."),
+        "session history" => show(kit.list([]), "Undo history:", js),
+
+        _ => fail kit.no_repl(inv.prog),
+    }
+    let warning = ""
+    if s.modified && !inv.root.at("dry_run").truthy() {
+        if s.file() is .Some(_) {
+            let _ = s.save(.None) catch { e => { warning = "Warning: Auto-save failed: ${e.message}\n"; "" } }
+        }
+    }
+    Reply { out, warning }
+}
+
+/// Python's `int()` refuses more than 4300 digits: Click reports it as a usage error before the command runs.
+fn huge_int_error(inv: kit.Invocation) -> Option<kit.Exit> {
+    let found = false
+    let digits = ""
+    if inv.args is .Dict(d) {
+        for i in 0..d.len() {
+            if d.values[i] is .Big { digits: raw } {
+                let body = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+                if body.len() > 4300 { found = true; digits = raw.clone() }
+            }
+        }
+    }
+    if !found { return .None }
+    let spec = kit.lit(SPEC)
+    let prog = spec.at("prog").as_text()
+    for node in spec.at("nodes").items() {
+        if node.at("path").as_text() != inv.path { continue }
+        for param in node.at("params").items() {
+            if param.at("ty").as_text() != "Int" { continue }
+            let name = param.at("name").as_text()
+            let v = inv.args.at(name)
+            if v is .Big { digits: raw } {
+                let body = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+                if body.len() > 4300 {
+                    let hint = param.at("hint").as_text()
+                    let usage = node.at("usage").as_text()
+                    let where_ = if inv.path.is_empty() { prog.clone() } else { "$prog ${inv.path}" }
+                    let msg = "Invalid value for $hint: ${kit.str_repr(raw.clone())} is not a valid integer."
+                    return .Some(kit.Exit { code: 2, err: "$usage\nTry '$where_ --help' for help.\n\nError: $msg\n" })
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", error: "Error", traceback: true, renames: [
+        ("FileNotFoundError", "file_not_found"), ("FileExistsError", "file_exists"),
+    ], keep: ["ValueError", "IndexError", "RuntimeError", "JSONDecodeError", "UnicodeDecodeError"] }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let s = Session {}
+    let path = inv.root.at("project_path").as_text()
+    if !path.is_empty() {
+        let opened = open_project(path.clone()) catch { e => {
+            let (_, err) = kit.crash_lines(e)
+            return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 1, err: err.clone() } })
+        } }
+        s.set(opened, .Some(path))
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if huge_int_error(inv) is .Some(e) { return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        let reply = run(mut s, inv, js)?
+        .Ok(kit.Outcome.Done { out: reply.out, err: reply.warning })
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

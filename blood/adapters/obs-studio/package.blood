@@ -1,0 +1,8 @@
+Package {
+    name: "obs-studio"
+    version: "1.0.0"
+    entry: "obs_studio.main"
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
