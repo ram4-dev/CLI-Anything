@@ -530,6 +530,50 @@ def check_abort_fifo(ignored):
     rc, out, err = res[1]
     return out == b"" and err == ABORTED, f"rc={rc} out={out!r} err={err!r}"
 
+def check_cancelable_pipe_cloexec(ignored):
+    if not os.path.isdir("/proc"):
+        return True, "no /proc"
+    marker = new_path("cloexec.marker")
+    p = subprocess.Popen(argv_for(ignored, "wait"), env=env_for(CTRLC_MARKER=marker), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        if not wait_file(marker, p):
+            finish(p); return False, "never reached marker"
+        bad = []
+        try:
+            fds = os.listdir(f"/proc/{p.pid}/fd")
+        except OSError:
+            fds = []
+        for name in fds:
+            try:
+                fdnum = int(name)
+            except ValueError:
+                continue
+            if fdnum < 3:
+                continue
+            try:
+                info = open(f"/proc/{p.pid}/fdinfo/{name}").read()
+            except OSError:
+                continue
+            flags = 0
+            for line in info.splitlines():
+                if line.startswith("flags:"):
+                    flags = int(line.split()[1], 8)
+                    break
+            if flags & 0o2000000 == 0:
+                bad.append((fdnum, oct(flags)))
+        if bad:
+            return False, f"fds without CLOEXEC: {bad}"
+        return True, "ok"
+    finally:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        try:
+            p.communicate(timeout=2)
+        except Exception:
+            pass
+
 def check_abort_stdout_pipe(ignored):
     marker = new_path("big.marker")
     r, w = os.pipe()
@@ -665,6 +709,7 @@ CHECKS = [
     ("ctrl-c during an operation that finishes aborts after its body", True, check_abort_cancelable_finish),
     ("ctrl-c cuts stdin", True, check_abort_stdin),
     ("ctrl-c cuts a FIFO read", True, check_abort_fifo),
+    ("cancelable pipe is close-on-exec", False, check_cancelable_pipe_cloexec),
     ("ctrl-c on a full stdout pipe", True, check_abort_stdout_pipe),
     ("ctrl-c on an unread terminal", True, check_abort_unread_pty),
     ("ctrl-c with stdout and stderr on an unread pty", True, check_abort_pty_same),

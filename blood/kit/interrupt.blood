@@ -253,7 +253,11 @@ pub fn cancelable_fd<T>(ctrl_fd: i32, f: (std.tasks.CancelToken) -> Result<T, Fa
     if interrupted_fd(ctrl_fd) { return .Err(aborted()) }
     let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
     let has_pipe = try {
-        let _ = std.sys.ProcSys.pipe(mut pair)?
+        if std.os.linux() {
+            let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+        } else {
+            let _ = std.sys.ProcSys.pipe(mut pair)?
+        }
         true
     } catch { _ => false }
     let result: Result<T, Fail> = scope {
