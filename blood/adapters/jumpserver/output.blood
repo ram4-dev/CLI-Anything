@@ -1,0 +1,153 @@
+/// Output formats of cli-anything-jumpserver: table, JSON and PyYAML.
+namespace jumpserver
+
+fn pad_right(s: str, width: u64) -> str {
+    let n = s.char_count()
+    if n >= width { return s.clone() }
+    let out = s.clone()
+    for _ in 0..width - n { out.push(" ") }
+    out
+}
+
+/// `_truncate`: Python's character slices, then `.ljust(width)`.
+fn truncate_pad(value: str, width: u64) -> str {
+    let n = value.char_count()
+    if n > width {
+        let keep: i64 = width.to_i64() - 3i64
+        let stop: u64 = if keep <= 0 {
+            let total = n.to_i64()
+            let left = total + keep
+            if left <= 0 { 0u64 } else { left.to_u64() }
+        } else { keep.to_u64() }
+        return "${kit.first_chars(value, stop)}..."
+    }
+    pad_right(value, width)
+}
+
+fn format_dict_table(data: kit.Value) -> str fails { kit.Fail } {
+    let out = ""
+    if data is .Dict(d) {
+        if d.len() == 0 { return "" }
+        let max_key: u64 = 0
+        for k in d.keys {
+            let n = k.char_count()
+            if n > max_key { max_key = n }
+        }
+        for k in d.keys {
+            let v = data.at(k.clone())
+            let shown = if v is .Dict(_) || v is .List(_) { kit.dumps(v, .{ ascii: false }) } else { kit.show(v) }
+            out.push("  ")
+            out.push(k.clone())
+            for _ in 0..max_key - k.char_count() { out.push(" ") }
+            out.push(" : ")
+            out.push(shown)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn format_list_table(data: kit.Value, columns: Option<Vec<str>>) -> str fails { kit.Fail } {
+    let count = data.len()
+    if count == 0 { return "  (no results)\n" }
+    let cols: Vec<str> = []
+    match columns {
+        .None => {
+            let first = data.item(0)
+            if first is .Dict(d) { for k in d.keys { cols.push(k.clone()) } }
+        },
+        .Some(wanted) => {
+            for c in wanted {
+                let present = false
+                for i in 0..count {
+                    let row = data.item(i)
+                    if kit.contains(row, c.clone())? { present = true; break }
+                }
+                if present { cols.push(c.clone()) }
+            }
+            if cols.is_empty() {
+                let first = data.item(0)
+                if first is .Dict(d) { for k in d.keys { cols.push(k.clone()) } }
+            }
+        },
+    }
+    if cols.is_empty() { return "\n  (${count} result(s))\n" }
+    let widths: Vec<u64> = []
+    for c in cols {
+        let w: u64 = c.char_count()
+        for i in 0..count {
+            let row = data.item(i)
+            let v = kit.get(row, c.clone(), kit.text(""))?
+            let n = kit.show(v).char_count()
+            if n > w { w = n }
+        }
+        if w > 50u64 { w = 50u64 }
+        widths.push(w)
+    }
+    let parts: Vec<str> = []
+    for i in 0..cols.len() {
+        parts.push(pad_right(cols[i].clone(), widths[i]))
+    }
+    let header = "  ${std.text.join(parts, "  ")}"
+    let out = header.clone()
+    out.push("\n  ")
+    let dashes = if header.char_count() > 2 { header.char_count() - 2u64 } else { 0u64 }
+    out.push(std.text.repeat("-", dashes))
+    out.push("\n")
+    for r in 0..count {
+        let row = data.item(r)
+        let cells: Vec<str> = []
+        for i in 0..cols.len() {
+            let v = kit.get(row, cols[i].clone(), kit.text(""))?
+            cells.push(truncate_pad(kit.show(v), widths[i]))
+        }
+        out.push("  ${std.text.join(cells, "  ")}\n")
+    }
+    out.push("\n  (${count} result(s))\n")
+    out
+}
+
+fn _format_table(data: kit.Value, columns: Option<Vec<str>>) -> str fails { kit.Fail } {
+    if data is .Dict(_) { return format_dict_table(data)? }
+    if data is .List(_) {
+        if data.len() == 0 { return "  (no results)\n" }
+        if data.item(0) is .Dict(_) { return format_list_table(data, columns)? }
+        let out = ""
+        for i in 0..data.len() { out.push("  - ${kit.show(data.item(i))}\n") }
+        return out
+    }
+    "${kit.show(data)}\n"
+}
+
+fn format_output(data: kit.Value, fmt: str, columns: Option<Vec<str>>) -> str fails { kit.Fail } {
+    if fmt == "json" { return "${kit.dumps(data, .{ indent: 2, ascii: false })}\n" }
+    if fmt == "yaml" {
+        let dumped = store.yaml.dump(store.yaml.Value.from_kit(data.clone()), store.yaml.Dump { allow_unicode: true }) catch { _ => fail kit.runtime_error("yaml dump failed") }
+        return "${dumped}\n"
+    }
+    if fmt == "table" { return _format_table(data, columns)? }
+    "${kit.show(data)}\n"
+}
+
+/// `print_result`: paginated dicts print their `results` and, outside JSON, a Total line.
+fn print_result(data: kit.Value, fmt: str, columns_arg: Option<str>, js_mode: bool) -> str fails { kit.Fail } {
+    let resolved = if fmt == "table" && js_mode { "json" } else { fmt.clone() }
+    let columns: Option<Vec<str>> = match columns_arg {
+        .Some(text) => if text.is_empty() { .None } else {
+            let cols: Vec<str> = []
+            for part in text.split(",") { cols.push(kit.strip(part.clone())) }
+            .Some(cols)
+        },
+        .None => .None,
+    }
+    if data is .Dict(d) {
+        if d.has("results") {
+            let out = format_output(data.at("results"), resolved.clone(), columns)?
+            if resolved != "json" && d.has("count") {
+                return "${out}\nTotal: ${kit.show(data.at("count"))}\n"
+            }
+            return out
+        }
+    }
+    format_output(data, resolved, columns)?
+}

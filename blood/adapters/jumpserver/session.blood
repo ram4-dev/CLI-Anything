@@ -1,0 +1,409 @@
+/// Session state, HOME files and the JumpServer HTTP client.
+namespace jumpserver
+
+const SESSION_DIR: str = ".jumpserver-cli"
+const SESSION_NAME: str = "session.json"
+
+struct Session {
+    base_url: str,
+    username: str,
+    token: str,
+    token_expiry: kit.Value,
+    refresh_token: str,
+    org_id: str,
+    org_name: str,
+    verify_ssl: bool,
+    timeout: kit.Value,
+}
+
+/// Internal failures the CLI reports in its own envelopes.
+fn cli_fail(message: str, detail: kit.Value) -> kit.Fail {
+    kit.Fail { kind: "__cli", message: kit.dumps(kit.list([kit.text(message), detail.clone()]), .{ tight: true }) }
+}
+
+fn click_fail(message: str) -> kit.Fail { kit.Fail { kind: "__click", message: message.clone() } }
+
+fn abort_fail() -> kit.Fail { kit.Fail { kind: "__abort", message: "" } }
+
+/// `_{message}` with an optional detail line, as CLIError carries them.
+fn cli_error(message: str, detail: Option<str>) -> kit.Fail {
+    match detail {
+        .Some(d) => cli_fail(message, kit.text(d)),
+        .None => cli_fail(message, .Null),
+    }
+}
+
+/// HOME must be absolute, non-empty and valid UTF-8; never the current folder or "/".
+fn home_dir() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let raw: Vec<u8> = match std.sys.Env.var_bytes("HOME") {
+        .Some(b) => b.into_vec(),
+        .None => fail kit.runtime_error("HOME is not set, empty, relative or not valid UTF-8; cannot locate the JumpServer session file"),
+    }
+    if raw.is_empty() { fail kit.runtime_error("HOME is not set, empty, relative or not valid UTF-8; cannot locate the JumpServer session file") }
+    let valid: Option<str> = try std.text.from_utf8_slice(raw)
+    let h = match valid {
+        .Some(v) => v,
+        .None => fail kit.runtime_error("HOME is not set, empty, relative or not valid UTF-8; cannot locate the JumpServer session file"),
+    }
+    if !h.starts_with("/") { fail kit.runtime_error("HOME is not set, empty, relative or not valid UTF-8; cannot locate the JumpServer session file") }
+    let end = h.len()
+    while end > 1 && h.byte(end - 1) == '/' { end -= 1 }
+    h[0..end].clone()
+}
+
+fn session_path() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let h = home_dir()?
+    if h == "/" { "/${SESSION_DIR}/${SESSION_NAME}" } else { "$h/${SESSION_DIR}/${SESSION_NAME}" }
+}
+
+fn empty_session() -> Session {
+    Session {
+        base_url: "", username: "", token: "", token_expiry: kit.float(0.0), refresh_token: "",
+        org_id: "", org_name: "", verify_ssl: true, timeout: kit.int(60),
+    }
+}
+
+fn is_number(v: kit.Value) -> bool { v is .Int(_) || v is .Big(_) || v is .Float(_) }
+
+fn require_str(data: kit.Value, key: str, path: str, fallback: str) -> str fails { kit.Fail } {
+    if !data.has(key) { return fallback.clone() }
+    let v = data.at(key.clone())
+    if v is .Str(_) { return v.as_text() }
+    fail cli_error("Invalid session file $path: field '$key' must be a string", .None)
+}
+
+fn require_number(data: kit.Value, key: str, path: str, fallback: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !data.has(key) { return fallback.clone() }
+    let v = data.at(key.clone())
+    if is_number(v) { return v }
+    fail cli_error("Invalid session file $path: field '$key' must be a number", .None)
+}
+
+/// Loads the session; a missing file is an empty session, a damaged or unreadable one is refused untouched.
+fn load_session() -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()?
+    if !kit.exists(path.clone()) { return empty_session() }
+    let text = kit.read_text(path.clone()) catch { f => fail cli_error("Cannot read session file $path: ${f.message}", .None) }
+    let parsed: Option<kit.Value> = try kit.loads(text)
+    let data = match parsed {
+        .Some(v) => v,
+        .None => fail cli_error("Invalid JSON in session file $path", .None),
+    }
+    if data is .Dict(d) {
+        for k in d.keys {
+            if k == "_current_user" { continue }
+            if !(k == "base_url" || k == "username" || k == "token" || k == "token_expiry" || k == "refresh_token" || k == "org_id" || k == "org_name" || k == "verify_ssl" || k == "timeout") {
+                fail cli_error("Invalid session file $path: unexpected field ${kit.str_repr(k.clone())}", .None)
+            }
+        }
+        let verify_ssl = true
+        if data.has("verify_ssl") {
+            let v = data.at("verify_ssl")
+            if !(v is .Bool(_)) { fail cli_error("Invalid session file $path: field 'verify_ssl' must be true or false", .None) }
+            verify_ssl = v.truthy()
+        }
+        return Session {
+            base_url: require_str(data.clone(), "base_url", path.clone(), "")?,
+            username: require_str(data.clone(), "username", path.clone(), "")?,
+            token: require_str(data.clone(), "token", path.clone(), "")?,
+            token_expiry: require_number(data.clone(), "token_expiry", path.clone(), kit.float(0.0))?,
+            refresh_token: require_str(data.clone(), "refresh_token", path.clone(), "")?,
+            org_id: require_str(data.clone(), "org_id", path.clone(), "")?,
+            org_name: require_str(data.clone(), "org_name", path.clone(), "")?,
+            verify_ssl: verify_ssl,
+            timeout: require_number(data.clone(), "timeout", path.clone(), kit.int(60))?,
+        }
+    }
+    fail cli_error("Invalid session file $path: expected a JSON object", .None)
+}
+
+fn save_session(s: Session) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()?
+    let data = kit.dict([
+        ("base_url", kit.text(s.base_url.clone())), ("username", kit.text(s.username.clone())), ("token", kit.text(s.token.clone())),
+        ("token_expiry", s.token_expiry.clone()), ("refresh_token", kit.text(s.refresh_token.clone())),
+        ("org_id", kit.text(s.org_id.clone())), ("org_name", kit.text(s.org_name.clone())),
+        ("verify_ssl", kit.boolean(s.verify_ssl)), ("timeout", s.timeout.clone()),
+    ])
+    let body = kit.dumps(data, .{ indent: 2 })
+    kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
+}
+
+fn clear_session() needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let path = session_path()?
+    if kit.exists(path.clone()) {
+        std.sys.Fs.remove(path) catch { e => fail kit.os_fail(e) }
+    }
+}
+
+fn now_seconds() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+fn is_authenticated(s: Session) -> bool needs { std.sys.Clock } {
+    if s.token.is_empty() { return false }
+    if s.token_expiry.truthy() && now_seconds() > s.token_expiry.as_f64() { return false }
+    true
+}
+
+fn rstrip_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+fn lstrip_slashes(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == '/' { at += 1 }
+    s[at..s.len()].clone()
+}
+
+fn quote_segment(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(s.clone())
+    for b in bytes.view_of() {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { std.text.push_scalar(mut out, b.to_u32()) } else {
+            out.push("%")
+            std.text.push_scalar(mut out, hex.byte((b >> 4).to_u64()).to_u32())
+            std.text.push_scalar(mut out, hex.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+/// One path segment: `/`, `?`, `#`, `%` and dot-only names never change the endpoint.
+fn path_segment(s: str) -> str {
+    let q = quote_segment(s)
+    if q == "." || q == ".." { return q.replace(".", "%252E") }
+    q
+}
+
+fn quote_plus(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(s.clone())
+    for b in bytes.view_of() {
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { std.text.push_scalar(mut out, b.to_u32()) }
+        else if b == ' ' { out.push("+") }
+        else {
+            out.push("%")
+            std.text.push_scalar(mut out, hex.byte((b >> 4).to_u64()).to_u32())
+            std.text.push_scalar(mut out, hex.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+fn query_of(params: kit.Value) -> str {
+    if params is .Dict(d) {
+        if d.len() == 0 { return "" }
+        let parts: Vec<str> = []
+        for i in 0..d.len() {
+            parts.push("${quote_plus(d.keys[i].clone())}=${quote_plus(kit.show(d.values[i]))}")
+        }
+        return "?${std.text.join(parts, "&")}"
+    }
+    ""
+}
+
+/// The URL as requests builds it, plus its path and query for error messages.
+fn api_url(s: Session, path: str) -> str {
+    let base = rstrip_slashes(s.base_url.clone())
+    "${base}/api/v1/${lstrip_slashes(path.clone())}"
+}
+
+/// Removes userinfo from a URL shown in an error so credentials never leak.
+fn strip_userinfo(url: str) -> str {
+    let at = url.find("://") ?? return url.clone()
+    let rest = url[at + 3..url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let user_at = authority.rfind("@") catch { std.NotFound { .. } => return url.clone() }
+    "${url[0..at + 3]}${authority[user_at + 1..authority.len()]}${rest[slash..rest.len()]}"
+}
+
+struct UrlParts { scheme: str, host: str, port: str, path_query: str }
+
+fn split_url(url: str) -> UrlParts {
+    let safe = strip_userinfo(url.clone())
+    let sep = safe.find("://") ?? return UrlParts { scheme: "", host: "", port: "", path_query: safe }
+    let scheme = kit.lower(safe[0..sep].clone())
+    let rest = safe[sep + 3..safe.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let path_query = if slash >= rest.len() { "/" } else { rest[slash..rest.len()].clone() }
+    let host = authority.clone()
+    let port = if scheme == "https" { "443" } else { "80" }
+    let colon: Option<u64> = try { .Some(authority.rfind(":")?) } catch { std.NotFound { .. } => .None }
+    if colon is .Some(a) {
+        host = authority[0..a].clone()
+        port = authority[a + 1..authority.len()].clone()
+    }
+    UrlParts { scheme: scheme, host: host, port: port, path_query: path_query }
+}
+
+fn connection_message(full_url: str, detail: str) -> str {
+    let p = split_url(full_url.clone())
+    let tls = p.scheme == "https"
+    let pool = if tls { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    let conn = if tls { "HTTPSConnection" } else { "HTTPConnection" }
+    let inner = if detail.contains("refused") || detail.contains("Refused") {
+        "Failed to establish a new connection: [Errno 111] Connection refused"
+    } else if detail.starts_with("cannot resolve") {
+        "Failed to establish a new connection: [Errno -2] Name or service not known"
+    } else {
+        "Failed to establish a new connection: $detail"
+    }
+    let started = "${conn}(host='${p.host}', port=${p.port}): ${inner}"
+    "${pool}(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path_query} (Caused by NewConnectionError(\"${started}\"))"
+}
+
+fn url_failure(full_url: str, detail: str) -> kit.Fail {
+    let safe = strip_userinfo(full_url.clone())
+    let colon: Option<u64> = try { .Some(safe.find(":")?) } catch { std.NotFound { .. } => .None }
+    let slash = safe.find("/") ?? safe.len
+    if colon is .None {
+        return kit.Fail { kind: "requests.exceptions.MissingSchema", message: "Invalid URL ${kit.str_repr(safe.clone())}: No scheme supplied. Perhaps you meant https://${safe}?" }
+    }
+    let c = match colon { .Some(x) => x, .None => 0u64 }
+    if c > slash || c == 0u64 {
+        return kit.Fail { kind: "requests.exceptions.MissingSchema", message: "Invalid URL ${kit.str_repr(safe.clone())}: No scheme supplied. Perhaps you meant https://${safe}?" }
+    }
+    let scheme = kit.lower(safe[0..c].clone())
+    if scheme != "http" && scheme != "https" {
+        return kit.Fail { kind: "requests.exceptions.InvalidSchema", message: "No connection adapters were found for ${kit.str_repr(safe)}" }
+    }
+    // `http:/path`: a known scheme with no host.
+    let rest = safe[c + 1..safe.len()].clone()
+    if !rest.starts_with("//") {
+        return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(safe)}: No host supplied" }
+    }
+    let after = rest[2..rest.len()].clone()
+    let auth_end = after.find("/") ?? after.len()
+    let authority = after[0..auth_end].clone()
+    if authority.is_empty() {
+        return kit.Fail { kind: "InvalidURL", message: "Invalid URL ${kit.str_repr(safe)}: No host supplied" }
+    }
+    kit.Fail { kind: "InvalidURL", message: "Failed to parse: ${kit.str_repr(safe)}" }
+}
+
+fn map_net_error(full_url: str, move e: net.Error) -> kit.Fail {
+    match e {
+        .Connect { detail } => kit.Fail { kind: "requests.exceptions.ConnectionError", message: connection_message(full_url, detail.clone()) },
+        .Timeout => kit.Fail { kind: "requests.exceptions.ReadTimeout", message: connection_message(full_url, "timed out") },
+        .Other { detail } => {
+            if detail.contains("invalid URL") || detail == "invalid URL: only http and https" || detail == "invalid URL: no host" || detail == "invalid URL: bad port" {
+                url_failure(full_url, detail)
+            } else if detail.starts_with("connection closed") || detail.starts_with("malformed response") || detail.starts_with("connection lost") {
+                kit.Fail { kind: "requests.exceptions.ConnectionError", message: detail.clone() }
+            } else {
+                kit.Fail { kind: "requests.exceptions.RequestException", message: detail.clone() }
+            }
+        },
+    }
+}
+
+/// One request built like JumpServerClient.request: JSON headers, Token auth and X-JMS-ORG.
+/// GET retries 429/500/502/503/504 twice like urllib3's Retry(total=2, allowed_methods=[GET,HEAD,OPTIONS]).
+fn api_request(mut http: net.Session, s: Session, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let full_url = api_url(s, path.clone())
+    let shown_url = "${full_url}${query_of(params.clone())}"
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("Content-Type", "application/json")]
+    if !s.token.is_empty() { headers.push(("Authorization", "Token ${s.token}")) }
+    if !s.org_id.is_empty() { headers.push(("X-JMS-ORG", s.org_id.clone())) }
+    let retryable_method = method == "GET" || method == "HEAD" || method == "OPTIONS"
+    let retries: u64 = 0u64
+    while true {
+        let req = net.Request {
+            method: method.clone(), url: full_url.clone(), headers: headers.clone(), params: params.clone(),
+            json: if send_json { body.clone() } else { .Null }, timeout_ms: 0,
+            own_headers: ["authorization", "x-jms-org"],
+        }
+        let sent: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
+        match sent {
+            .Err(err) => fail map_net_error(shown_url.clone(), err),
+            .Ok(reply) => {
+                if retryable_method && (reply.status == 429u16 || reply.status == 500u16 || reply.status == 502u16 || reply.status == 503u16 || reply.status == 504u16) {
+                    if retries < 2u64 { retries += 1; continue }
+                    let p = split_url(shown_url.clone())
+                    let tls = p.scheme == "https"
+                    let pool = if tls { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+                    fail kit.Fail { kind: "requests.exceptions.RetryError", message: "${pool}(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path_query} (Caused by ResponseError('too many ${reply.status} error responses'))" }
+                }
+                return reply
+            },
+        }
+    }
+    fail kit.Fail { kind: "RuntimeError", message: "unreachable" }
+}
+
+fn get(mut http: net.Session, s: Session, path: str, params: kit.Value) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api_request(mut http, s, "GET", path, params, .Null, false)?
+}
+
+fn post(mut http: net.Session, s: Session, path: str, body: kit.Value, send_json: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api_request(mut http, s, "POST", path, .Null, body, send_json)?
+}
+
+fn put(mut http: net.Session, s: Session, path: str, body: kit.Value) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api_request(mut http, s, "PUT", path, .Null, body, true)?
+}
+
+fn delete(mut http: net.Session, s: Session, path: str) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    api_request(mut http, s, "DELETE", path, .Null, .Null, false)?
+}
+
+fn new_http() -> net.Session needs { std.sys.Random } fails { kit.Fail } {
+    net.Session.new() catch { e => fail kit.os_fail(e) }
+}
+
+fn reply_json(reply: net.Reply) -> kit.Value fails { kit.Fail } {
+    kit.loads(reply.text.clone()) catch { kit.BadJson { message } => fail kit.Fail { kind: "requests.exceptions.JSONDecodeError", message: message } }
+}
+
+fn raise_status(reply: net.Reply) fails { kit.Fail } {
+    reply.raise_for_status() catch { kit.Fail { kind, message } => fail kit.Fail { kind: if kind == "HTTPError" { "requests.exceptions.HTTPError" } else { kind }, message: message } }
+}
+
+/// `handle_api_error`: HTTP status 400 and above becomes the harness's CLIError.
+fn handle_api_error(reply: net.Reply, action: str) fails { kit.Fail } {
+    if reply.status < 400u16 { return }
+    let parsed: Option<kit.Value> = try kit.loads(reply.text.clone())
+    let detail = match parsed { .Some(v) => v, .None => kit.text(reply.text.clone()) }
+    let msgv: kit.Value = if detail is .Dict(d) {
+        if d.has("detail") { detail.at("detail") }
+        else if d.has("error") { detail.at("error") }
+        else { kit.text(kit.show(detail.clone())) }
+    } else { kit.text(kit.show(detail.clone())) }
+    let msg = kit.show(msgv)
+    let detail_text = "API $action failed (HTTP ${reply.status}): ${kit.first_chars(msg.clone(), 200)}"
+    fail cli_error(msg, .Some(detail_text))
+}
+
+/// `parse_ids`: None on missing, blank or empty-separated values.
+fn parse_ids(opt: Option<str>) -> kit.Value {
+    match opt {
+        .None => .Null,
+        .Some(value) => {
+            if kit.strip(value.clone()).is_empty() { return .Null }
+            let items: Vec<kit.Value> = []
+            for part in value.split(",") {
+                let trimmed = kit.strip(part.clone())
+                if !trimmed.is_empty() { items.push(kit.text(trimmed)) }
+            }
+            kit.list(items)
+        },
+    }
+}
+
+/// `require_auth`: an authenticated session or the harness's not-authenticated error.
+fn require_auth(s: Session) -> () needs { std.sys.Clock } fails { kit.Fail } {
+    if !is_authenticated(s) {
+        fail cli_error("Not authenticated. Please login first.", .Some("Use: jumpserver login --url <URL> --username <USER>"))
+    }
+}

@@ -1,0 +1,223 @@
+/// cli-anything-jumpserver: the JumpServer REST API from the command line.
+namespace jumpserver
+
+const VERSION_LINE: str = "jumpserver-cli, version 0.1.0\n"
+
+/// `wants_json_output`: best-effort JSON mode for the error envelopes.
+fn raw_json_args(args: Vec<str>) -> bool {
+    for a in args.clone() { if a == "--json" || a == "--json-output" { return true } }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if (a == "--output" || a == "-o") && i + 1 < args.len() && args[i + 1] == "json" { return true }
+        if a == "--output=json" { return true }
+        i += 1
+    }
+    false
+}
+
+fn has_cli_option(args: Vec<str>, opts: Vec<str>) -> bool {
+    for a in args {
+        for o in opts.clone() {
+            if a == o || a.starts_with("${o}=") { return true }
+            if !o.starts_with("--") && o.len() == 2 && a.starts_with(o) && a.len() > 2 { return true }
+        }
+    }
+    false
+}
+
+/// A JUMPSERVER_* value that is not UTF-8 is present, never absent, unless the command line overrides it.
+fn looks_like_login(args: Vec<str>) -> bool {
+    let prev_auth = false
+    for a in args {
+        if prev_auth && a == "login" { return true }
+        prev_auth = a == "auth"
+    }
+    false
+}
+
+fn bad_env_name(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    let checks: Vec<(str, Vec<str>)> = [
+        ("JUMPSERVER_URL", ["--url", "-u"]), ("JUMPSERVER_USERNAME", ["--username", "-n"]),
+        ("JUMPSERVER_PASSWORD", ["--password", "-p"]),
+    ]
+    let login = looks_like_login(args.clone())
+    for check in checks {
+        let name = check.0.clone()
+        if (name == "JUMPSERVER_USERNAME" || name == "JUMPSERVER_PASSWORD") && !login { continue }
+        if std.sys.Env.var_bytes(name.clone()) is .Some(b) {
+            let ok: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            if ok is .None && !has_cli_option(args.clone(), check.1.clone()) { return .Some(name) }
+        }
+    }
+    .None
+}
+
+fn int_hint(name: str) -> str {
+    match name {
+        "limit" => "'--limit'", "offset" => "'--offset'",
+        "platform" => "'--platform' / '-p'", "asset" => "'--asset' / '-a'",
+        _ => "'--$name'",
+    }
+}
+
+/// Click's 4300-digit decimal limit, checked before any request is sent.
+fn int_limit_fail(inv: kit.Invocation) -> Option<kit.Fail> {
+    if inv.args is .Dict(d) {
+        for i in 0..d.len() {
+            if d.values[i] is .Big(big) {
+                let digits = if big.starts_with("-") { big[1..big.len()].clone() } else { big.clone() }
+                if digits.len() > 4300u64 {
+                    let name = d.keys[i].clone()
+                    let msg = "Invalid value for ${int_hint(name)}: ${kit.str_repr(big.clone())} is not a valid integer."
+                    let usage = "Usage: ${inv.prog} ${inv.path} [OPTIONS]\nTry '${inv.prog} ${inv.path} --help' for help.\n\nError: $msg\n"
+                    return .Some(kit.Fail { kind: "__usage", message: kit.dumps(kit.list([kit.int(2), kit.text(msg), kit.text(usage)]), .{ tight: true }) })
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn trimmed_tail(err: str) -> str {
+    let end = err.len()
+    while end > 0 && (err.byte(end - 1) == 10 || err.byte(end - 1) == 13) { end -= 1 }
+    err[0..end].clone()
+}
+
+/// Click's `format_message()` for what kit printed as a usage error.
+fn usage_message(err: str) -> str {
+    let at = err.rfind("Error: ") catch { std.NotFound { .. } => return trimmed_tail(err.clone()) }
+    trimmed_tail(err[at + 7..err.len()].clone())
+}
+
+fn json_usage_exit(e: kit.Exit, raw_json: bool) -> kit.Exit {
+    if raw_json && e.code != 0 && e.out.is_empty() && !e.err.is_empty() {
+        let msg = usage_message(e.err.clone())
+        let payload = kit.dumps(kit.dict([("status", kit.text("error")), ("message", kit.text(msg))]), .{ ascii: false })
+        return kit.Exit { code: e.code, out: "", err: "${payload}\n" }
+    }
+    kit.Exit { code: e.code, out: e.out.clone(), err: e.err.clone() }
+}
+
+fn json_error_line(message: str, detail: Option<str>) -> str {
+    let pairs: Vec<(str, kit.Value)> = [("status", kit.text("error")), ("message", kit.text(message.clone()))]
+    match detail {
+        .Some(d) => if !d.is_empty() { pairs.push(("detail", kit.text(d))) },
+        .None => {},
+    }
+    "${kit.dumps(kit.dict(pairs), .{ ascii: false })}\n"
+}
+
+fn handle_fail(e: kit.Fail, raw_json: bool) -> Result<kit.Outcome, kit.Fail> {
+    if e.kind == "__cli" {
+        let parsed = kit.loads(e.message.clone()) catch { kit.BadJson { .. } => return .Err(e.clone()) }
+        let msgv = parsed.item(0)
+        let detailv = parsed.item(1)
+        let msg = msgv.as_text()
+        let detail: Option<str> = if detailv is .Str(s) { if s.is_empty() { .None } else { .Some(s.clone()) } } else { .None }
+        if raw_json {
+            return .Ok(kit.Outcome.Done { err: json_error_line(msg, detail), code: 1 })
+        }
+        let line = "\x1b[31mError: $msg\x1b[0m\n"
+        match detail {
+            .Some(d) => return .Ok(kit.Outcome.Done { err: "${line}  $d\n", code: 1 }),
+            .None => return .Ok(kit.Outcome.Done { err: line, code: 1 }),
+        }
+    }
+    if e.kind == "__click" {
+        if raw_json { return .Ok(kit.Outcome.Done { err: json_error_line(e.message.clone(), .None), code: 1 }) }
+        return .Ok(kit.Outcome.Done { err: "Error: ${e.message}\n", code: 1 })
+    }
+    if e.kind == "__abort" {
+        if raw_json { return .Ok(kit.Outcome.Done { err: json_error_line("Aborted.", .None), code: 1 }) }
+        return .Ok(kit.Outcome.Done { err: "Aborted!\n", code: 1 })
+    }
+    if e.kind == "__usage" {
+        let parsed = kit.loads(e.message.clone()) catch { kit.BadJson { .. } => return .Err(e.clone()) }
+        let code = parsed.item(0).as_i64()
+        let msg = parsed.item(1).as_text()
+        let usage = parsed.item(2).as_text()
+        let code_u8: u8 = code.to_u8()
+        if raw_json { return .Ok(kit.Outcome.Done { err: json_error_line(msg, .None), code: code_u8 }) }
+        return .Ok(kit.Outcome.Done { err: usage, code: code_u8 })
+    }
+    .Err(e.clone())
+}
+
+fn root_callback(inv: kit.Invocation) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let urlv = inv.root.at("url")
+    if urlv is .Str(u) {
+        if !u.is_empty() {
+            let s = load_session()?
+            s.base_url = rstrip_slashes(u.clone())
+            save_session(s)?
+        }
+    }
+}
+
+fn missing_command(inv: kit.Invocation, raw_json: bool) -> kit.Outcome {
+    if raw_json { return kit.Outcome.Done { err: json_error_line("Missing command.", .None), code: 2 } }
+    let text = "Usage: ${inv.prog} [OPTIONS] COMMAND [ARGS]...\nTry '${inv.prog} --help' for help.\n\nError: Missing command.\n"
+    kit.Outcome.Done { err: text, code: 2 }
+}
+
+fn serve(inv: kit.Invocation, raw_json: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let root_json = inv.root.at("output_json").truthy() || inv.root.at("json_output").truthy()
+    let out_v = inv.args.at("output")
+    let js_mode = root_json || (out_v is .Str(s) && s == "json")
+    if inv.root.at("version").truthy() {
+        return .Ok(kit.Outcome.Done { out: VERSION_LINE })
+    }
+    if inv.path.is_empty() {
+        let ready_err: Option<kit.Exit> = try { inv.ready()?; .None } catch { e => .Some(e) }
+        match ready_err {
+            .None => return .Ok(missing_command(inv, raw_json)),
+            .Some(e) => {
+                let rc: Result<(), kit.Fail> = try { root_callback(inv.clone())?; .Ok(()) } catch { f => .Err(f) }
+                if rc is .Err(f) { return handle_fail(f, raw_json) }
+                let x = json_usage_exit(e, raw_json)
+                return .Ok(kit.Outcome.Leave { exit: x })
+            },
+        }
+    }
+    let rc: Result<(), kit.Fail> = try { root_callback(inv.clone())?; .Ok(()) } catch { f => .Err(f) }
+    if rc is .Err(f) { return handle_fail(f, raw_json) }
+    let ready_err: Option<kit.Exit> = try { inv.ready()?; .None } catch { e => .Some(e) }
+    if ready_err is .Some(e) {
+        let x = json_usage_exit(e.clone(), raw_json)
+        return .Ok(kit.Outcome.Leave { exit: x })
+    }
+    match int_limit_fail(inv.clone()) {
+        .Some(f) => return handle_fail(f, raw_json),
+        .None => {},
+    }
+    let result: Result<str, kit.Fail> = try { .Ok(dispatch(inv, js_mode)?) } catch { e => .Err(e) }
+    match result {
+        .Ok(out) => .Ok(kit.Outcome.Done { out: out }),
+        .Err(e) => handle_fail(e, raw_json),
+    }
+}
+
+fn run_main(raw_json: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if bad_env_name(std.os.args()) is .Some(name) {
+        let text = if raw_json { json_error_line("${name} is not valid UTF-8", .None) } else { "Error: ${name} is not valid UTF-8\n" }
+        try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? } catch { _ => () }
+        return 1
+    }
+    let args = std.os.args()
+    match (try kit.parse(SPEC, args.clone())) {
+        .Ok(_) => kit.start(SPEC, kit.Naming { json_flag: "", traceback: true }, { (inv: kit.Invocation, _js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, raw_json) }),
+        .Err(e) => {
+            let x = json_usage_exit(e, raw_json)
+            kit.leave(x)
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let raw_json = raw_json_args(std.os.args())
+        run_main(raw_json)
+    }
+}

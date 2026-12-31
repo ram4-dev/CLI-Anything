@@ -1,0 +1,1061 @@
+/// The commands of cli-anything-jumpserver.
+namespace jumpserver
+
+fn green(text: str) -> str { "\x1b[32m${text}\x1b[0m" }
+
+fn human(fmt: str, js_mode: bool) -> bool {
+    if fmt == "json" { return false }
+    if fmt == "table" && js_mode { return false }
+    true
+}
+
+fn emit(inv: kit.Invocation, js_mode: bool, data: kit.Value) -> str fails { kit.Fail } {
+    print_result(data, inv.text("output"), inv.opt_text("columns"), js_mode)?
+}
+
+fn emit_plain(inv: kit.Invocation, js_mode: bool, data: kit.Value) -> str fails { kit.Fail } {
+    print_result(data, inv.text("output"), .None, js_mode)?
+}
+
+fn auth_session() -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let s = load_session()?
+    require_auth(s.clone())?
+    s
+}
+
+fn asset_endpoint(t: str) -> str {
+    match t {
+        "device" => "devices", "database" => "databases", "web" => "webs", "cloud" => "clouds",
+        "gpt" => "gpts", "ds" => "directories", "custom" => "customs", _ => "hosts",
+    }
+}
+
+fn sensitive_key(k: str) -> bool {
+    k == "password" || k == "secret" || k == "token" || k == "access_token" || k == "refresh_token" || k == "private_key" || k == "ssh_key"
+}
+
+fn mask_sensitive(v: kit.Value) -> kit.Value {
+    if v is .List(items) {
+        let out: Vec<kit.Value> = []
+        for item in items { out.push(mask_sensitive(item.clone())) }
+        return kit.list(out)
+    }
+    if v is .Dict(d) {
+        let out = kit.Dict.new()
+        for i in 0..d.len() {
+            let k = d.keys[i].clone()
+            let item = d.values[i].clone()
+            let maskable = !(item.is_null() || (item is .Str(_) && item.as_text().is_empty()))
+            let masked = if sensitive_key(kit.lower(k.clone())) && maskable { kit.text("********") } else { mask_sensitive(item.clone()) }
+            out.set(k, masked)
+        }
+        return kit.Value.Dict { dict: move out }
+    }
+    v.clone()
+}
+
+fn prompt_write(s: str) needs { std.sys.Stdio } fails { kit.Fail } {
+    std.sys.Stdio.write_out_no_sigpipe(s) catch { e => fail kit.os_fail(e) }
+}
+
+fn confirm_direct(mut r: std.io.StdinLineReader, text: str) -> () needs { std.sys.Stdio } fails { kit.Fail } {
+    while true {
+        prompt_write("$text [y/N]: ")?
+        let maybe = r.next_line_bytes() catch { _ => fail abort_fail() }
+        let bytes = match maybe { .Some(b) => b, .None => fail abort_fail() }
+        let line = std.text.from_utf8_lossy(bytes.view_of())
+        let low = kit.lower(kit.strip(line))
+        if low == "y" || low == "yes" { return }
+        if low == "n" || low == "no" || low.is_empty() { fail abort_fail() }
+        prompt_write("Error: invalid input\n")?
+    }
+}
+
+fn confirm(text: str) needs { std.sys.Stdio } fails { kit.Fail } {
+    let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1 << 20, buffer_bytes: 1 })
+    confirm_direct(mut r, text)?
+}
+
+fn with_success(out: str, fmt: str, js_mode: bool, message: str) -> str {
+    if human(fmt, js_mode) {
+        return "${out}\n${green(message)}\n"
+    }
+    out.clone()
+}
+
+fn success_line(message: str) -> str { "${green(message)}\n" }
+
+fn node_tree(nodes: kit.Value, indent: u64) -> str fails { kit.Fail } {
+    let out = ""
+    let items = kit.each(nodes.clone())?
+    for node in items {
+        let prefix = "${std.text.repeat("  ", indent)}${if indent > 0 { "├── " } else { "" }}"
+        let fallback_name = kit.text(kit.show(node.clone()))
+        let name = kit.get(node.clone(), "name", kit.get(node.clone(), "value", fallback_name)?)?
+        let node_id = kit.get(node.clone(), "id", kit.text(""))?
+        out.push("$prefix${kit.show(name)} (${kit.show(node_id)})\n")
+        let children = kit.get(node.clone(), "children", kit.list([]))?
+        if children.truthy() { out.push(node_tree(children, indent + 1)?) }
+    }
+    out
+}
+
+fn login_attempt(mut s: Session, username: str, password: str, fmt: str, js_mode: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let http = new_http()?
+    let body = kit.dict([("username", kit.text(username.clone())), ("password", kit.text(password.clone()))])
+    let resp = post(mut http, s.clone(), "authentication/auth/", body, true)?
+    raise_status(resp.clone())?
+    let data = reply_json(resp)?
+    let tok = kit.get(data.clone(), "token", kit.text(""))?
+    s.token = if tok is .Str(_) { tok.as_text() } else { kit.show(tok) }
+    s.username = username.clone()
+    s.token_expiry = kit.float(now_seconds() + 3600.0)
+    save_session(s.clone())?
+    let resp2 = get(mut http, s.clone(), "users/profile/", .Null)?
+    raise_status(resp2.clone())?
+    let user_info = reply_json(resp2)?
+    save_session(s.clone())?
+    let uname = kit.get(user_info.clone(), "username", kit.text(username.clone()))?
+    let name = kit.get(user_info.clone(), "name", kit.text(""))?
+    let role = kit.get(user_info.clone(), "role", kit.text(""))?
+    let org_shown = if !s.org_id.is_empty() { s.org_id.clone() } else { "(default)".clone() }
+    let payload = kit.dict([
+        ("status", kit.text("authenticated")), ("username", uname), ("name", name), ("role", role),
+        ("org_id", kit.text(org_shown)), ("url", kit.text(s.base_url.clone())),
+    ])
+    let out = print_result(payload, fmt.clone(), .None, js_mode)?
+    if human(fmt, js_mode) {
+        out.push("\n")
+        out.push(green("✓ Login successful. Session saved."))
+        out.push("\n")
+    }
+    out
+}
+
+fn status_attempt(s: Session, fmt: str, js_mode: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let http = new_http()?
+    let resp = get(mut http, s.clone(), "users/profile/", .Null)?
+    raise_status(resp.clone())?
+    let user = reply_json(resp)?
+    let expires: kit.Value = if s.token_expiry.truthy() {
+        let diff = s.token_expiry.as_f64() - now_seconds()
+        let n: i64 = if diff < 0.0 { -((-diff).to_i64()) } else { diff.to_i64() }
+        kit.text("${n}s")
+    } else { kit.text("unknown") }
+    let org_shown = if !s.org_id.is_empty() { s.org_id.clone() } else { "default".clone() }
+    let payload = kit.dict([
+        ("status", kit.text("authenticated")),
+        ("username", kit.get(user.clone(), "username", kit.text("unknown"))?),
+        ("name", kit.get(user.clone(), "name", kit.text(""))?),
+        ("role", kit.get(user.clone(), "role", kit.text(""))?),
+        ("email", kit.get(user.clone(), "email", kit.text(""))?),
+        ("org_id", kit.text(org_shown)), ("url", kit.text(s.base_url.clone())),
+        ("token_expires_in", expires),
+    ])
+    print_result(payload, fmt, .None, js_mode)?
+}
+
+fn dispatch(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {
+    match inv.path {
+        "auth login" => {
+            let url = rstrip_slashes(inv.text("url"))
+            let username = inv.text("username")
+            let password = inv.text("password")
+            let org = inv.text("org")
+            let insecure = inv.flag("insecure")
+            let fmt = inv.text("output")
+            let _existing = load_session()?
+            let s = empty_session()
+            s.base_url = url
+            s.verify_ssl = !insecure
+            if !org.is_empty() { s.org_id = org.clone() }
+            let attempt: Result<str, kit.Fail> = try { .Ok(login_attempt(mut s, username, password, fmt, js_mode)?) } catch { e => .Err(e) }
+            match attempt {
+                .Ok(out) => out,
+                .Err(e) => {
+                    clear_session()?
+                    fail click_fail("Login failed: ${e.message}")
+                },
+            }
+        },
+        "auth logout" => {
+            let s = load_session()?
+            if is_authenticated(s.clone()) {
+                clear_session()?
+                success_line("✓ Logged out. Session cleared.")
+            } else { "No active session found.\n" }
+        },
+        "auth status" => {
+            let s = load_session()?
+            let fmt = inv.text("output")
+            if !is_authenticated(s.clone()) {
+                return print_result(kit.dict([("status", kit.text("not authenticated"))]), fmt, .None, js_mode)?
+            }
+            let attempt: Result<str, kit.Fail> = try { .Ok(status_attempt(s.clone(), fmt.clone(), js_mode)?) } catch { e => .Err(e) }
+            match attempt {
+                .Ok(out) => out,
+                .Err(e) => {
+                    let out = ""
+                    if human(fmt.clone(), js_mode) { out.push("Session exists but API check failed: ${e.message}\n") }
+                    let data = kit.dict([("status", kit.text("expired")), ("url", kit.text(s.base_url.clone())), ("username", kit.text(s.username.clone()))])
+                    out.push(print_result(data, fmt, .None, js_mode)?)
+                    out
+                },
+            }
+        },
+        "auth org" => {
+            let s = auth_session()?
+            let fmt = inv.text("output")
+            let org_id = inv.text("org_id")
+            if inv.flag("list_orgs") {
+                let http = new_http()?
+                let resp = get(mut http, s.clone(), "orgs/", .Null)?
+                handle_api_error(resp.clone(), "list organizations")?
+                return print_result(reply_json(resp)?, fmt, .None, js_mode)?
+            }
+            if !org_id.is_empty() {
+                let http = new_http()?
+                let resp = get(mut http, s.clone(), "orgs/${path_segment(org_id.clone())}/", .Null)?
+                handle_api_error(resp.clone(), "get organization")?
+                let org_data = reply_json(resp)?
+                let new_id = kit.get(org_data.clone(), "id", kit.text(org_id.clone()))?
+                s.org_id = if new_id is .Str(_) { new_id.as_text() } else { kit.show(new_id) }
+                let new_name = kit.get(org_data.clone(), "name", kit.text(""))?
+                s.org_name = if new_name is .Str(_) { new_name.as_text() } else { kit.show(new_name) }
+                save_session(s.clone())?
+                let out = print_result(org_data, fmt.clone(), .None, js_mode)?
+                if human(fmt, js_mode) {
+                    return "${out}\n${green("✓ Switched to organization: ${s.org_name}")}\n"
+                }
+                return out
+            }
+            let cur = kit.dict([
+                ("org_id", kit.text(if !s.org_id.is_empty() { s.org_id.clone() } else { "(default)".clone() })),
+                ("org_name", kit.text(if !s.org_name.is_empty() { s.org_name.clone() } else { "(default)".clone() })),
+            ])
+            print_result(cur, fmt, .None, js_mode)?
+        },
+        "asset list" => {
+            let s = auth_session()?
+            let endpoint = asset_endpoint(inv.text("asset_type"))
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let node = inv.text("node")
+            if !node.is_empty() { params.set("node", kit.text(node)) }
+            let platform = inv.text("platform")
+            if !platform.is_empty() { params.set("platform", kit.text(platform)) }
+            let active = inv.args.at("active")
+            if !active.is_null() { params.set("is_active", kit.text(if active.truthy() { "true" } else { "false" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/$endpoint/", params)?
+            handle_api_error(resp.clone(), "list assets")?
+            print_result(reply_json(resp)?, inv.text("output"), inv.opt_text("columns"), js_mode)?
+        },
+        "asset get" => {
+            let s = auth_session()?
+            let endpoint = asset_endpoint(inv.text("asset_type"))
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/$endpoint/${path_segment(inv.text("asset_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get asset")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "asset create" => {
+            let endpoint = asset_endpoint(inv.text("asset_type"))
+            let name = inv.text("name")
+            let address = inv.text("address")
+            let nodes = inv.opt_text("nodes")
+            let comment = inv.opt_text("comment")
+            let domain = inv.opt_text("domain")
+            let active = inv.flag("active")
+            let pairs: Vec<(str, kit.Value)> = [("name", kit.text(name.clone())), ("address", kit.text(address)), ("platform", inv.args.at("platform")), ("is_active", kit.boolean(active))]
+            match nodes { .Some(n) => if !n.is_empty() { pairs.push(("nodes", parse_ids(.Some(n)))) }, .None => {} }
+            match comment { .Some(c) => if !c.is_empty() { pairs.push(("comment", kit.text(c))) }, .None => {} }
+            match domain { .Some(d) => if !d.is_empty() { pairs.push(("domain", kit.text(d))) }, .None => {} }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create")), ("endpoint", kit.text("assets/$endpoint/")), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "assets/$endpoint/", data, true)?
+            handle_api_error(resp.clone(), "create asset")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Asset '$name' created.")
+        },
+        "asset update" => {
+            let s = auth_session()?
+            let endpoint = asset_endpoint(inv.text("asset_type"))
+            let asset_id = inv.text("asset_id")
+            let pairs: Vec<(str, kit.Value)> = []
+            match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
+            match inv.opt_text("address") { .Some(v) => pairs.push(("address", kit.text(v))), .None => {} }
+            match inv.opt_text("comment") { .Some(v) => pairs.push(("comment", kit.text(v))), .None => {} }
+            let active = inv.args.at("active")
+            if !active.is_null() { pairs.push(("is_active", kit.boolean(active.truthy()))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("update")), ("endpoint", kit.text("assets/$endpoint/$asset_id/")), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let http = new_http()?
+            let resp = put(mut http, s, "assets/$endpoint/${path_segment(asset_id.clone())}/", data)?
+            handle_api_error(resp.clone(), "update asset")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Asset '$asset_id' updated.")
+        },
+        "asset delete" => {
+            let asset_type = inv.text("asset_type")
+            let asset_id = inv.text("asset_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would delete $asset_type asset: $asset_id\n" }
+            if !inv.flag("force") { confirm("Delete $asset_type asset '$asset_id'?")? }
+            let s = auth_session()?
+            let endpoint = asset_endpoint(asset_type)
+            let http = new_http()?
+            let resp = delete(mut http, s, "assets/$endpoint/${path_segment(asset_id.clone())}/")?
+            handle_api_error(resp.clone(), "delete asset")?
+            success_line("✓ Asset '$asset_id' deleted.")
+        },
+        "asset node list" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = if inv.flag("tree") {
+                get(mut http, s.clone(), "assets/nodes/children/tree/", .Null)?
+            } else if !inv.text("parent").is_empty() {
+                get(mut http, s.clone(), "assets/nodes/${path_segment(inv.text("parent"))}/children/", .Null)?
+            } else {
+                let params = kit.dict([])
+                let search = inv.text("search")
+                if !search.is_empty() { params.set("search", kit.text(search)) }
+                get(mut http, s.clone(), "assets/nodes/", params)?
+            }
+            handle_api_error(resp.clone(), "list nodes")?
+            let data = reply_json(resp)?
+            let fmt = inv.text("output")
+            let out = print_result(data.clone(), fmt.clone(), .None, js_mode)?
+            if human(fmt, js_mode) && data is .List(_) { out.push(node_tree(data, 0)?) }
+            out
+        },
+        "asset node create" => {
+            let s = auth_session()?
+            let name = inv.text("name")
+            let parent = inv.text("parent")
+            let pairs: Vec<(str, kit.Value)> = [("value", kit.text(name.clone()))]
+            if !parent.is_empty() { pairs.push(("parent", kit.text(parent))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create node")), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let http = new_http()?
+            let resp = post(mut http, s, "assets/nodes/", data, true)?
+            handle_api_error(resp.clone(), "create node")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Node '$name' created.")
+        },
+        "asset node delete" => {
+            let node_id = inv.text("node_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would delete node: $node_id\n" }
+            if !inv.flag("force") { confirm("Delete node '$node_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = delete(mut http, s, "assets/nodes/${path_segment(node_id.clone())}/")?
+            handle_api_error(resp.clone(), "delete node")?
+            success_line("✓ Node '$node_id' deleted.")
+        },
+        "asset node add-assets" => {
+            let node_id = inv.text("node_id")
+            let asset_ids = parse_ids(.Some(inv.text("assets")))
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("add assets to node")), ("node", kit.text(node_id.clone())), ("assets", asset_ids.clone())])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let body = kit.dict([("assets", asset_ids)])
+            let resp = post(mut http, s, "assets/nodes/${path_segment(node_id.clone())}/assets/add/", body, true)?
+            handle_api_error(resp.clone(), "add assets to node")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Assets added to node '$node_id'.")
+        },
+        "asset platform list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let category = inv.text("category")
+            if !category.is_empty() { params.set("category", kit.text(category)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/platforms/", params)?
+            handle_api_error(resp.clone(), "list platforms")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "asset gateway list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/gateways/", params)?
+            handle_api_error(resp.clone(), "list gateways")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "asset gateway test" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/gateways/${path_segment(inv.text("gateway_id"))}/test-connective/", .Null)?
+            handle_api_error(resp.clone(), "test gateway")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "asset zone list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "assets/zones/", params)?
+            handle_api_error(resp.clone(), "list zones")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        _ => dispatch_rest(inv, js_mode)?,
+    }
+}
+
+fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {
+    match inv.path {
+        "user list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let source = inv.text("source")
+            if !source.is_empty() { params.set("source", kit.text(source)) }
+            let active = inv.args.at("active")
+            if !active.is_null() { params.set("is_active", kit.text(if active.truthy() { "true" } else { "false" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "users/users/", params)?
+            handle_api_error(resp.clone(), "list users")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "user get" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "users/users/${path_segment(inv.text("user_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get user")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "user create" => {
+            let name = inv.text("name")
+            let username = inv.text("username")
+            let email = inv.text("email")
+            let password = inv.opt_text("password")
+            let role = inv.text("role")
+            let active = inv.flag("active")
+            let pairs: Vec<(str, kit.Value)> = [("name", kit.text(name)), ("username", kit.text(username.clone())), ("email", kit.text(email)), ("role", kit.text(role)), ("is_active", kit.boolean(active))]
+            match password { .Some(p) => if !p.is_empty() { pairs.push(("password", kit.text(p))) }, .None => {} }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create user")), ("data", mask_sensitive(data))])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "users/users/", data, true)?
+            handle_api_error(resp.clone(), "create user")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ User '$username' created.")
+        },
+        "user update" => {
+            let user_id = inv.text("user_id")
+            let pairs: Vec<(str, kit.Value)> = []
+            match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
+            match inv.opt_text("email") { .Some(v) => pairs.push(("email", kit.text(v))), .None => {} }
+            match inv.opt_text("role") { .Some(v) => pairs.push(("role", kit.text(v))), .None => {} }
+            let active = inv.args.at("active")
+            if !active.is_null() { pairs.push(("is_active", kit.boolean(active.truthy()))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("update user")), ("id", kit.text(user_id.clone())), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = put(mut http, s, "users/users/${path_segment(user_id.clone())}/", data)?
+            handle_api_error(resp.clone(), "update user")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ User '$user_id' updated.")
+        },
+        "user delete" => {
+            let user_id = inv.text("user_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would delete user: $user_id\n" }
+            if !inv.flag("force") { confirm("Delete user '$user_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = delete(mut http, s, "users/users/${path_segment(user_id.clone())}/")?
+            handle_api_error(resp.clone(), "delete user")?
+            success_line("✓ User '$user_id' deleted.")
+        },
+        "user reset-password" => {
+            let user_id = inv.text("user_id")
+            let password = inv.text("password")
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("reset password")), ("user_id", kit.text(user_id.clone())), ("data", mask_sensitive(kit.dict([("password", kit.text(password))])))])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            if !(inv.flag("force") || inv.flag("yes")) { confirm("Reset password for user '$user_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let body = kit.dict([("password", kit.text(password))])
+            let resp = post(mut http, s, "users/users/${path_segment(user_id.clone())}/password/reset/", body, true)?
+            handle_api_error(resp.clone(), "reset password")?
+            if human(fmt.clone(), js_mode) { return success_line("✓ Password reset for user '$user_id'.") }
+            let payload = kit.dict([("status", kit.text("ok")), ("action", kit.text("reset password")), ("user_id", kit.text(user_id))])
+            print_result(payload, fmt, .None, js_mode)?
+        },
+        "user unblock" => {
+            let user_id = inv.text("user_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would unblock user: $user_id\n" }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "users/users/${path_segment(user_id.clone())}/unblock/", .Null, false)?
+            handle_api_error(resp.clone(), "unblock user")?
+            success_line("✓ User '$user_id' unblocked.")
+        },
+        "user group list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "users/groups/", params)?
+            handle_api_error(resp.clone(), "list groups")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "user group create" => {
+            let name = inv.text("name")
+            let comment = inv.opt_text("comment")
+            let pairs: Vec<(str, kit.Value)> = [("name", kit.text(name.clone()))]
+            match comment { .Some(c) => if !c.is_empty() { pairs.push(("comment", kit.text(c))) }, .None => {} }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create group")), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "users/groups/", data, true)?
+            handle_api_error(resp.clone(), "create group")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Group '$name' created.")
+        },
+        "user group members" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "users/groups/${path_segment(inv.text("group_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get group")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "user profile" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "users/profile/", .Null)?
+            handle_api_error(resp.clone(), "get profile")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "user my-assets" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "perms/my/assets/", params)?
+            handle_api_error(resp.clone(), "list my assets")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "perm list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let active = inv.args.at("active")
+            if !active.is_null() { params.set("is_active", kit.text(if active.truthy() { "true" } else { "false" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "perms/asset-permissions/", params)?
+            handle_api_error(resp.clone(), "list permissions")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "perm get" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "perms/asset-permissions/${path_segment(inv.text("perm_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get permission")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "perm create" => {
+            let name = inv.text("name")
+            let active = inv.flag("active")
+            let pairs: Vec<(str, kit.Value)> = [("name", kit.text(name.clone())), ("is_active", kit.boolean(active))]
+            let users = inv.text("users")
+            if !users.is_empty() { pairs.push(("users", parse_ids(.Some(users)))) }
+            let user_groups = inv.text("user_groups")
+            if !user_groups.is_empty() { pairs.push(("user_groups", parse_ids(.Some(user_groups)))) }
+            let assets = inv.text("assets")
+            if !assets.is_empty() { pairs.push(("assets", parse_ids(.Some(assets)))) }
+            let nodes = inv.text("nodes")
+            if !nodes.is_empty() { pairs.push(("nodes", parse_ids(.Some(nodes)))) }
+            let actions = inv.text("actions")
+            if !actions.is_empty() { pairs.push(("actions", parse_ids(.Some(actions)))) }
+            let date_start = inv.text("date_start")
+            if !date_start.is_empty() { pairs.push(("date_start", kit.text(date_start))) }
+            let date_expired = inv.text("date_expired")
+            if !date_expired.is_empty() { pairs.push(("date_expired", kit.text(date_expired))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create permission")), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "perms/asset-permissions/", data, true)?
+            handle_api_error(resp.clone(), "create permission")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Permission '$name' created.")
+        },
+        "perm update" => {
+            let perm_id = inv.text("perm_id")
+            let pairs: Vec<(str, kit.Value)> = []
+            match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
+            match inv.opt_text("users") { .Some(v) => pairs.push(("users", parse_ids(.Some(v)))), .None => {} }
+            match inv.opt_text("user_groups") { .Some(v) => pairs.push(("user_groups", parse_ids(.Some(v)))), .None => {} }
+            match inv.opt_text("assets") { .Some(v) => pairs.push(("assets", parse_ids(.Some(v)))), .None => {} }
+            match inv.opt_text("nodes") { .Some(v) => pairs.push(("nodes", parse_ids(.Some(v)))), .None => {} }
+            match inv.opt_text("actions") { .Some(v) => pairs.push(("actions", parse_ids(.Some(v)))), .None => {} }
+            let active = inv.args.at("active")
+            if !active.is_null() { pairs.push(("is_active", kit.boolean(active.truthy()))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("update permission")), ("id", kit.text(perm_id.clone())), ("data", data)])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = put(mut http, s, "perms/asset-permissions/${path_segment(perm_id.clone())}/", data)?
+            handle_api_error(resp.clone(), "update permission")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Permission '$perm_id' updated.")
+        },
+        "perm delete" => {
+            let perm_id = inv.text("perm_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would delete permission: $perm_id\n" }
+            if !inv.flag("force") { confirm("Delete permission '$perm_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = delete(mut http, s, "perms/asset-permissions/${path_segment(perm_id.clone())}/")?
+            handle_api_error(resp.clone(), "delete permission")?
+            success_line("✓ Permission '$perm_id' deleted.")
+        },
+        "perm users" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "perms/asset-permissions/${path_segment(inv.text("perm_id"))}/users/all/", .Null)?
+            handle_api_error(resp.clone(), "get permission users")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "perm assets" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "perms/asset-permissions/${path_segment(inv.text("perm_id"))}/assets/all/", .Null)?
+            handle_api_error(resp.clone(), "get permission assets")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "account list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let asset = inv.text("asset")
+            if !asset.is_empty() { params.set("asset", kit.text(asset)) }
+            let secret_type = inv.text("secret_type")
+            if !secret_type.is_empty() { params.set("secret_type", kit.text(secret_type)) }
+            let privileged = inv.args.at("privileged")
+            if !privileged.is_null() { params.set("privileged", kit.text(if privileged.truthy() { "true" } else { "false" })) }
+            let active = inv.args.at("active")
+            if !active.is_null() { params.set("is_active", kit.text(if active.truthy() { "true" } else { "false" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "accounts/accounts/", params)?
+            handle_api_error(resp.clone(), "list accounts")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "account get" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "accounts/accounts/${path_segment(inv.text("account_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get account")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "account create" => {
+            let username = inv.text("username")
+            let active = inv.flag("active")
+            let pairs: Vec<(str, kit.Value)> = [("asset", inv.args.at("asset")), ("username", kit.text(username.clone())), ("secret_type", kit.text(inv.text("secret_type"))), ("privileged", kit.boolean(inv.flag("privileged"))), ("is_active", kit.boolean(active))]
+            match inv.opt_text("name") { .Some(v) => if !v.is_empty() { pairs.push(("name", kit.text(v))) }, .None => {} }
+            match inv.opt_text("secret") { .Some(v) => if !v.is_empty() { pairs.push(("secret", kit.text(v))) }, .None => {} }
+            match inv.opt_text("comment") { .Some(v) => if !v.is_empty() { pairs.push(("comment", kit.text(v))) }, .None => {} }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("create account")), ("data", mask_sensitive(data))])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = post(mut http, s, "accounts/accounts/", data, true)?
+            handle_api_error(resp.clone(), "create account")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Account '$username' created.")
+        },
+        "account update" => {
+            let account_id = inv.text("account_id")
+            let pairs: Vec<(str, kit.Value)> = []
+            match inv.opt_text("username") { .Some(v) => pairs.push(("username", kit.text(v))), .None => {} }
+            match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
+            match inv.opt_text("secret_type") { .Some(v) => pairs.push(("secret_type", kit.text(v))), .None => {} }
+            match inv.opt_text("secret") { .Some(v) => pairs.push(("secret", kit.text(v))), .None => {} }
+            let privileged = inv.args.at("privileged")
+            if !privileged.is_null() { pairs.push(("privileged", kit.boolean(privileged.truthy()))) }
+            let active = inv.args.at("active")
+            if !active.is_null() { pairs.push(("is_active", kit.boolean(active.truthy()))) }
+            let data = kit.dict(pairs)
+            let fmt = inv.text("output")
+            if inv.flag("dry_run") {
+                let payload = kit.dict([("action", kit.text("update account")), ("id", kit.text(account_id.clone())), ("data", mask_sensitive(data))])
+                return print_result(payload, fmt, .None, js_mode)?
+            }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = put(mut http, s, "accounts/accounts/${path_segment(account_id.clone())}/", data)?
+            handle_api_error(resp.clone(), "update account")?
+            let out = print_result(reply_json(resp)?, fmt.clone(), .None, js_mode)?
+            with_success(out, fmt, js_mode, "✓ Account '$account_id' updated.")
+        },
+        "account delete" => {
+            let account_id = inv.text("account_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would delete account: $account_id\n" }
+            if !inv.flag("force") { confirm("Delete account '$account_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = delete(mut http, s, "accounts/accounts/${path_segment(account_id.clone())}/")?
+            handle_api_error(resp.clone(), "delete account")?
+            success_line("✓ Account '$account_id' deleted.")
+        },
+        "account secret view" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "accounts/account-secrets/${path_segment(inv.text("account_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "view secret")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "account secret history" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "accounts/account-secrets/${path_segment(inv.text("account_id"))}/histories/", .Null)?
+            handle_api_error(resp.clone(), "get secret history")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "account template list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "accounts/account-templates/", params)?
+            handle_api_error(resp.clone(), "list templates")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "session list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let asset = inv.text("asset")
+            if !asset.is_empty() { params.set("asset", kit.text(asset)) }
+            let protocol = inv.text("protocol")
+            if !protocol.is_empty() { params.set("protocol", kit.text(protocol)) }
+            let active = inv.args.at("active")
+            if !active.is_null() { params.set("is_finished", kit.text(if active.truthy() { "false" } else { "true" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "terminal/sessions/", params)?
+            handle_api_error(resp.clone(), "list sessions")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "session get" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "terminal/sessions/${path_segment(inv.text("session_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get session")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "session replay" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s.clone(), "terminal/sessions/${path_segment(inv.text("session_id"))}/replay/", .Null)?
+            handle_api_error(resp.clone(), "get replay")?
+            let data = reply_json(resp)?
+            let fmt = inv.text("output")
+            let out = print_result(data.clone(), fmt.clone(), .None, js_mode)?
+            if human(fmt, js_mode) && data is .Dict(d) {
+                let replay_url: kit.Value = if d.has("url") { data.at("url") } else if d.has("replay_url") { data.at("replay_url") } else { .Null }
+                if replay_url.truthy() { out.push("\n  Replay URL: ${s.base_url}${kit.show(replay_url)}\n") }
+            }
+            out
+        },
+        "session kill" => {
+            let session_id = inv.text("session_id")
+            if inv.flag("dry_run") { return "[DRY RUN] Would kill session: $session_id\n" }
+            if !inv.flag("force") { confirm("Kill session '$session_id'?")? }
+            let s = auth_session()?
+            let http = new_http()?
+            let body = kit.dict([("session", kit.text(session_id.clone()))])
+            let resp = post(mut http, s, "terminal/tasks/kill-session/", body, true)?
+            handle_api_error(resp.clone(), "kill session")?
+            success_line("✓ Kill signal sent for session '$session_id'.")
+        },
+        "session command list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let session = inv.text("session")
+            if !session.is_empty() { params.set("session", kit.text(session)) }
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let risk = inv.text("risk")
+            if !risk.is_empty() { params.set("risk_level", kit.text(risk)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "terminal/commands/", params)?
+            handle_api_error(resp.clone(), "list commands")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "session terminal list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "terminal/terminals/", params)?
+            handle_api_error(resp.clone(), "list terminals")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "session terminal status" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "terminal/terminals/${path_segment(inv.text("terminal_id"))}/status/", .Null)?
+            handle_api_error(resp.clone(), "get terminal status")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        _ => dispatch_tail(inv, js_mode)?,
+    }
+}
+
+fn dispatch_tail(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { kit.Fail } {
+    match inv.path {
+        "audit login" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let status = inv.text("status")
+            if !status.is_empty() { params.set("status", kit.text(if status == "success" { "1" } else { "0" })) }
+            let http = new_http()?
+            let resp = get(mut http, s, "audits/login-logs/", params)?
+            handle_api_error(resp.clone(), "get login logs")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "audit operate" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let action = inv.text("action")
+            if !action.is_empty() { params.set("action", kit.text(action)) }
+            let resource = inv.text("resource")
+            if !resource.is_empty() { params.set("resource_type", kit.text(resource)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "audits/operate-logs/", params)?
+            handle_api_error(resp.clone(), "get operate logs")?
+            emit(inv, js_mode, reply_json(resp)?)?
+        },
+        "audit ftp" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "audits/ftp-logs/", params)?
+            handle_api_error(resp.clone(), "get FTP logs")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "audit password" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "audits/password-change-logs/", params)?
+            handle_api_error(resp.clone(), "get password change logs")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "audit activity" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let http = new_http()?
+            let resp = get(mut http, s, "audits/activities/", params)?
+            handle_api_error(resp.clone(), "get activity logs")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "ops job-list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "ops/jobs/", params)?
+            handle_api_error(resp.clone(), "list jobs")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "ops job-log" => {
+            let s = auth_session()?
+            let http = new_http()?
+            let resp = get(mut http, s, "ops/job-executions/${path_segment(inv.text("execution_id"))}/", .Null)?
+            handle_api_error(resp.clone(), "get job execution")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "ops adhoc-list" => {
+            let s = auth_session()?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "ops/adhocs/", params)?
+            handle_api_error(resp.clone(), "list adhoc executions")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "ops playbook-list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "ops/playbooks/", params)?
+            handle_api_error(resp.clone(), "list playbooks")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "system settings" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let category = inv.text("category")
+            if !category.is_empty() { params.set("category", kit.text(category)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "settings/settings/", params)?
+            handle_api_error(resp.clone(), "get settings")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "system health" => {
+            let s = auth_session()?
+            let fmt = inv.text("output")
+            let attempt: Result<str, kit.Fail> = try {
+                let http = new_http()?
+                let resp = get(mut http, s.clone(), "health/", .Null)?
+                raise_status(resp.clone())?
+                let data = reply_json(resp)?
+                .Ok(print_result(data, fmt.clone(), .None, js_mode)?)
+            } catch { e => .Err(e) }
+            match attempt {
+                .Ok(out) => out,
+                .Err(e) => {
+                    let payload = kit.dict([("status", kit.text("error")), ("message", kit.text(e.message.clone()))])
+                    print_result(payload, fmt, .None, js_mode)?
+                },
+            }
+        },
+        "system info" => {
+            let s = auth_session()?
+            let fmt = inv.text("output")
+            let attempt: Result<str, kit.Fail> = try {
+                let http = new_http()?
+                let resp = get(mut http, s.clone(), "settings/public/", .Null)?
+                raise_status(resp.clone())?
+                let data = reply_json(resp)?
+                let ver = kit.get(data.clone(), "XPACK_VERSION", kit.get(data.clone(), "VERSION", kit.text("unknown"))?)?
+                let authed = is_authenticated(s.clone())
+                let org = if !s.org_id.is_empty() { s.org_id.clone() } else { "default".clone() }
+                let uname = if authed { s.username.clone() } else { "N/A".clone() }
+                let info = kit.dict([("url", kit.text(s.base_url.clone())), ("org", kit.text(org)), ("version", ver), ("authenticated", kit.boolean(authed)), ("username", kit.text(uname))])
+                .Ok(print_result(info, fmt.clone(), .None, js_mode)?)
+            } catch { e => .Err(e) }
+            match attempt {
+                .Ok(out) => out,
+                .Err(_) => {
+                    let authed = is_authenticated(s.clone())
+                    let org = if !s.org_id.is_empty() { s.org_id.clone() } else { "default".clone() }
+                    let uname = if authed { s.username.clone() } else { "N/A".clone() }
+                    let info = kit.dict([("url", kit.text(s.base_url.clone())), ("org", kit.text(org)), ("authenticated", kit.boolean(authed)), ("username", kit.text(uname))])
+                    print_result(info, fmt, .None, js_mode)?
+                },
+            }
+        },
+        "label list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "labels/labels/", params)?
+            handle_api_error(resp.clone(), "get labels")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "role list" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let search = inv.text("search")
+            if !search.is_empty() { params.set("search", kit.text(search)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "rbac/roles/", params)?
+            handle_api_error(resp.clone(), "get roles")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        "role bindings" => {
+            let s = auth_session()?
+            let params = kit.dict([])
+            let user = inv.text("user")
+            if !user.is_empty() { params.set("user", kit.text(user)) }
+            let role = inv.text("role")
+            if !role.is_empty() { params.set("role", kit.text(role)) }
+            let http = new_http()?
+            let resp = get(mut http, s, "rbac/role-bindings/", params)?
+            handle_api_error(resp.clone(), "get role bindings")?
+            emit_plain(inv, js_mode, reply_json(resp)?)?
+        },
+        _ => fail kit.runtime_error("unhandled command: ${inv.path}"),
+    }
+}
