@@ -448,9 +448,19 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
     run_command(inv, js, table.at(key))?
 }
 
+fn args_valid_utf8() -> bool needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    for a in args {
+        let s: Option<str> = try std.text.from_utf8_slice(a.view_of())
+        if s is .None { return false }
+    }
+    true
+}
+
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-mailchimp, version ${VERSION}\n" }) }
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if !args_valid_utf8() { return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 1, err: "Error: argument is not valid UTF-8\n" } }) }
     try {
         .Ok(run(inv, js)?)
     } catch {

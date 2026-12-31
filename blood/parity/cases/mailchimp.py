@@ -159,6 +159,12 @@ CASES = [
         *both("campaigns", "update-campaigns-id-content", "C1", "--data", "[Infinity]"),
         *both("lists", "create", "--data", '{"ok": true, "deep": [[[{"x": 1e400}]]]}'),
     ]),
+    ("non-UTF-8 arguments", [
+        *both("lists", "get", "a\udcffb"),
+        *both("lists", "delete", "a\udcffb"),
+        *both("lists", "create", "--data", '{"case":"close","x":"a\udcffb"}'),
+        *both("lists", "list", "--fields", "a\udcffb"),
+    ]),
     ("options and encoding", [
         *both("lists", "list", "--fields", "a,b", "--exclude-fields", "", "--count", "0",
               "--offset", "-3", "--include-total-contacts", "false", "--email", "ñ 🚀 +&="),
@@ -382,6 +388,23 @@ def cut_and_malformed(python, blood):
     return True
 
 
+def non_utf8_arguments(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    expected = "Error: argument is not valid UTF-8\n"
+    if pf != bf or len(pl) != len(bl) or len(pl) != 8:
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba:
+            return False
+        if bc != 1 or bo != "" or be != expected:
+            return False
+        if "\ufffd" in be or "a\udcffb" in be:
+            return False
+        if (pc, po, pe) == (bc, bo, be):
+            return False
+    return True
+
+
 def option_errors_bool_wording(python, blood):
     quoted = "Recognized values: '', '0', '1', 'f', 'false', 'n', 'no', 'off', 'on', 't', 'true', 'y', 'yes'"
     plain = "Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes"
@@ -405,6 +428,7 @@ ACCEPTED = {
     "paths": ("Blood sends each path value as one percent-encoded segment", paths_escaped),
     "key suffix": ("The suffix of the key must be letters and digits; Blood refuses any other before any request without showing the key", suffix_letters_and_digits),
     "option errors": ("shared kit quotes the recognized boolean values where Click lists them unquoted", option_errors_bool_wording),
+    "non-UTF-8 arguments": ("Blood refuses arguments that are not valid UTF-8 before any request with a clear error", non_utf8_arguments),
     "key errors": ("Blood reports keys it cannot encode without repeating them", key_errors_no_repeat),
     "cuts and slow": ("Blood reports a malformed or cut response with net's detail", cut_and_malformed),
 }

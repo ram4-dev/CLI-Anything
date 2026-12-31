@@ -5,6 +5,7 @@
 | Command | Python | Blood |
 |---|---|---|
 | path arguments (every command with a path parameter) | — | each value is percent-encoded as a single segment: `/`, `?`, `#`, spaces, `%` and non-ASCII bytes become `%XX` (`%` as `%25`); a value that is exactly `.` or `..` goes as `%252E` or `%252E%252E`, so the segment stays one segment in the URL |
+| an argument that is not valid UTF-8 | — | refused before any request with `Error: argument is not valid UTF-8` and exit 1 |
 | API key data-centre suffix | — | the suffix of the key must be letters and digits; any other is refused before any request with a clear error that never shows the key |
 | API key with characters outside Latin-1 | — | refused before any request with `UnicodeEncodeError`; the message never repeats any part of the key |
 | `MAILCHIMP_BASE_URL` | does not exist: always `https://{dc}.api.mailchimp.com/3.0` | optional API base replacing that prefix; unset uses the default; empty, blank or non-UTF-8 is refused with `requests.exceptions.InvalidURL` before any request and never falls back to the default server |
