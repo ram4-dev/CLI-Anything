@@ -163,5 +163,4 @@ Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
 responses, symlinked destinations and folders above them, non-UTF-8 paths and arguments, U+10FFFD + hex and
 NUL + digits texts, and URL path data compared with the Python harness.
-The code was last changed at commit `8bcc1410d21b3450cabae30ac2cfd01b060f8f1c`; parity then compared 54/54 cases and
-675 commands. Later commits only update these notes and comments.
+@@PLACEHOLDER@@
