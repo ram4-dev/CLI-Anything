@@ -157,21 +157,54 @@ def pty_same_stream_check(ignored, slow):
     marker = new_path("pty-both.marker")
     p = subprocess.Popen(argv_for(ignored, "big"), env=env_for(CTRLC_MARKER=marker, CTRLC_SIZE="20000000"), stdout=slave, stderr=slave)
     os.close(slave)
+    already = b""
     offset = 0
+    before = 0
+    rc = None
+    ok = False
+    collected = bytearray()
+    stop = threading.Event()
+    def reader():
+        while not stop.is_set():
+            try:
+                r, _, _ = select.select([master], [], [], 0.01)
+            except (OSError, ValueError):
+                break
+            if not r:
+                continue
+            try:
+                part = os.read(master, 4096)
+            except OSError:
+                break
+            if not part:
+                break
+            collected.extend(part)
+    t = None
     try:
         if not wait_file(marker, p):
             finish(p); return False, "never reached marker"
         if not wait_pty_blocked(master, p):
             finish(p); return False, "terminal never filled"
         if slow:
-            offset = len(os.read(master, 1024))
+            already = os.read(master, 1024)
+            offset = len(already)
             if not wait_pty_blocked(master, p):
                 finish(p); return False, "terminal never refilled"
         before = bytes_ready(master)
         send_int(p)
-        ok, rc, _, _ = finish(p, 4)
-        data = drain(master)
+        # Someone is reading the terminal while the abort is written, so Aborted! must arrive.
+        t = threading.Thread(target=reader)
+        t.start()
+        ok, rc, _, _ = finish(p, 6)
+        stop.set()
+        t.join(timeout=2)
+        data = bytes(collected) + drain(master)
     finally:
+        try:
+            if t is not None and t.is_alive():
+                stop.set(); t.join(timeout=1)
+        except Exception:
+            pass
         try: os.close(master)
         except OSError: pass
     if not ok:
@@ -182,9 +215,10 @@ def pty_same_stream_check(ignored, slow):
     elif data.endswith(ABORTED):
         body = data[:-len(ABORTED)]
     else:
-        body = data
+        return False, f"missing Aborted!: rc={rc} before={before} after={len(data)} tail={data[-30:]!r}"
     want = PATTERN[offset:offset + len(body)]
-    good = rc == 1 and len(data) <= 100000 and offset + len(body) <= len(PATTERN) and body == want
+    good = (rc == 1 and len(data) <= 100000 and offset + len(body) <= len(PATTERN) and body == want
+            and (not slow or already == PATTERN[:offset]))
     return good, f"rc={rc} before={before} after={len(data)} offset={offset} err_tail={data[-20:]!r}"
 
 def check_abort_pty_same(ignored):
@@ -192,6 +226,27 @@ def check_abort_pty_same(ignored):
 
 def check_abort_pty_same_slow(ignored):
     return pty_same_stream_check(ignored, True)
+
+def check_abort_pty_same_unread(ignored):
+    master, slave = pty.openpty()
+    marker = new_path("pty-unread-both.marker")
+    p = subprocess.Popen(argv_for(ignored, "big"), env=env_for(CTRLC_MARKER=marker, CTRLC_SIZE="20000000"), stdout=slave, stderr=slave)
+    os.close(slave)
+    try:
+        if not wait_file(marker, p):
+            finish(p); return False, "never reached marker"
+        if not wait_pty_blocked(master, p):
+            finish(p); return False, "terminal never filled"
+        t0 = time.monotonic()
+        send_int(p)
+        ok, rc, _, _ = finish(p, 4)
+        dt = time.monotonic() - t0
+    finally:
+        try: os.close(master)
+        except OSError: pass
+    if not ok:
+        return False, "did not abort (timeout)"
+    return rc == 1 and dt < 3.0, f"rc={rc} dt={dt:.2f}"
 
 def check_aborted_once(ignored):
     marker = new_path("repeat.marker"); hit = new_path("repeat.hit")
@@ -544,6 +599,7 @@ CHECKS = [
     ("ctrl-c on an unread terminal", True, check_abort_unread_pty),
     ("ctrl-c with stdout and stderr on an unread pty", True, check_abort_pty_same),
     ("ctrl-c with stdout and stderr on a slow pty", True, check_abort_pty_same_slow),
+    ("ctrl-c with stdout and stderr on an unread pty does not hang", True, check_abort_pty_same_unread),
     ("repeated ctrl-c prints Aborted once", True, check_aborted_once),
     ("ctrl-c while writing --help", True, check_abort_help),
     ("ctrl-c while writing --version", True, check_abort_version),

@@ -189,10 +189,9 @@ fn write_unpolled(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.S
     .Ok
 }
 
-/// Writes `\nAborted!\n` on stderr like Click and returns its exit status. A terminal that nobody reads never
-/// holds the exit: on a tty each byte is written only when poll says it is writable, and any left out is skipped.
-/// A pipe, file or closed descriptor is written whole as before (a pipe our own writer just filled still has room
-/// for the ten bytes).
+/// Writes `\nAborted!\n` on stderr like Click and returns its exit status. On a tty it waits up to one second
+/// in total for the terminal to be writable and writes one byte at a time; a terminal nobody reads never holds
+/// the exit (the bytes left out are skipped). A pipe, file or closed descriptor is written whole as before.
 pub fn write_aborted() -> u8 needs { std.sys.Stdio, std.sys.Poll } {
     let text = "\nAborted!\n"
     let bs: [u8] = text
@@ -215,16 +214,20 @@ pub fn write_aborted() -> u8 needs { std.sys.Stdio, std.sys.Poll } {
     }
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
     let at: u64 = 0u64
-    while at < bs.len {
+    let waited: u64 = 0u64
+    let budget: u64 = 1_000_000_000u64
+    while at < bs.len && waited < budget {
         evs.clear()
-        let n = std.sys.Poll.wait(mut p, mut evs, .Some(0u64)) catch { _ => 0u64 }
-        if n == 0u64 { break }
+        let left = budget - waited
+        let step = if left < 10_000_000u64 { left } else { 10_000_000u64 }
+        let n = std.sys.Poll.wait(mut p, mut evs, .Some(step)) catch { _ => 0u64 }
+        if n == 0u64 { waited += step; continue }
         let writable = false
         for i in 0..evs.len() {
             let ev = evs[i]
             if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
         }
-        if !writable { break }
+        if !writable { waited += step; continue }
         match write_chunk(2, bs[at..at + 1u64]) {
             .Some(_) => break,
             .None => { at += 1u64 },

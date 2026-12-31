@@ -62,7 +62,9 @@ Ctrl-C (also a FIFO with no writer yet). A body that finishes a save after `inv.
 its outcome is replaced by the abort. When SIGINT was already ignored at start (read once with `sigaction`, without
 changing its disposition), it stays ignored; a blocked SIGINT is not ignored and its pending signal is read. Output
 is written in chunks only when poll says the descriptor is writable, so a full pipe or unread terminal never holds
-Ctrl-C, without losing or repeating bytes; the exit codes for `/dev/full` and closed pipes stay 120 and 1 as before.
+Ctrl-C, without losing or repeating bytes; on a full terminal `\nAborted!\n` waits up to one second in total for
+room, so a reader gets it and nobody reading never holds the exit; the exit codes for `/dev/full` and closed pipes
+stay 120 and 1 as before.
 An adapter switches to `kit.start_watched` when every wait is inside `inv.cancelable` (or `read_line`/`read_text`),
 its own watcher is gone, and it launches no programs until #119 (a child inherits the ignored SIGXFSZ, and
 `cancelable` does not cut a child's wait). `tools/ctrlc_test.py` (after building `dist/kitcheck`) checks the contract
