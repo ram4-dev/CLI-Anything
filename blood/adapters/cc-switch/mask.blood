@@ -28,13 +28,15 @@ fn is_sensitive_key(key: str) -> bool {
 fn mask_sensitive(key: str, value: kit.Value) -> str {
     if value is .Str(s) {
         let text = s.clone()
+        let masked = mask_text(text.clone())
+        if masked == "***" { return masked }
         if is_sensitive_key(key) {
             if text.char_count() > 12 {
                 return "${kit.first_chars(text, 8)}...${kit.last_chars(text, 4)}"
             }
             return "***"
         }
-        return mask_text(text)
+        return masked
     }
     if value is .Dict(_) || value is .List(_) {
         return format_masked_value(mask_value(value, key))
@@ -56,8 +58,14 @@ fn mask_value(value: kit.Value, key: str) -> kit.Value {
             return kit.Value.Dict { dict: out }
         },
         .List(items) => {
-            let out: Vec<kit.Value> = []
-            for item in items { out.push(mask_value(item.clone(), key)) }
+            let out: Vec<kit.Value> = []; let mask_next = false
+            for item in items {
+                if mask_next {
+                    out.push(kit.text("***")); mask_next = false; continue
+                }
+                out.push(mask_value(item.clone(), key))
+                if item is .Str(s) { if s.starts_with("-") && is_sensitive_key(s.clone()) { mask_next = true } }
+            }
             return kit.list(move out)
         },
         .Str(s) => return kit.text(mask_text(s)),
@@ -85,6 +93,21 @@ fn format_masked_value(value: kit.Value) -> str {
         return out
     }
     shown(value)
+}
+
+
+/// Masks a stored JSON value field by field, or treats unparseable text as text.
+fn mask_stored_json(value: kit.Value) -> kit.Value {
+    match value {
+        .Str(text) => {
+            let parsed: Result<kit.Value, ()> = try { .Ok(kit.loads(text.clone())?) } catch { kit.BadJson { message: _ } => .Err(()) }
+            match parsed {
+                .Ok(v) => if v is .Dict(_) || v is .List(_) { return mask_value(v, "") } else { return kit.text(mask_text(text)) },
+                .Err(_) => return kit.text(mask_text(text)),
+            }
+        },
+        other => return mask_value(other, ""),
+    }
 }
 
 /// `f"{n:,}"` for the token counters.

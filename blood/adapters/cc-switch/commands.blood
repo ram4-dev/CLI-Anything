@@ -70,6 +70,7 @@ fn cmd_providers_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> 
     let row = rows[0].clone(); let settings = loads_text(field(row, "settings_config")?)?
     if js {
         let data = dict_value(row.clone()); let masked = mask_value(settings, ""); data.set("settings_config", masked)
+        if data.has("meta") { data.set("meta", mask_stored_json(data.at("meta"))) }
         return kit.dumps(data, .{ indent: 2 })
     }
     let out = "Provider: ${col(field(row, "name")?)}\n  ID: ${col(field(row, "id")?)}\n  App: ${col(field(row, "app_type")?)}\n  Category: "
