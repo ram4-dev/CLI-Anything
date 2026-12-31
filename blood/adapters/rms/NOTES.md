@@ -94,8 +94,9 @@ cross-server redirect) in `parity/cases/rms.py`:
 - the request each command sends (method, path, raw query, JSON or multipart body, Authorization scheme and a
   digest of the token, never the token), all success and error shapes: each status and `errors` structure,
   non-object/empty/HTML/latin-1/BOM/UTF-8/huge-integer bodies, 429 with and without `Retry-After`, redirects on
-  the same server and to another server (the Authorization header is dropped there), connection refused, cut
-  replies before and after headers, garbage and reset answers, invalid/empty/ftp bases and bases with userinfo.
+  the same server and to another server (the Authorization header is dropped there), a redirect loop, connection
+  refused, cut replies before and after headers, garbage and reset answers, invalid/empty/ftp bases and bases with
+  userinfo (the API token is sent as Bearer, never the URL credentials).
 - paths: ids with `/`, `?`, `#`, `%`, spaces, emoji, `.` and `..` on four path commands; `files upload` of text,
   binary, `/dev/null`, a symlink, a literal `~`, `sub/../sub/a.txt`, an unreadable file and a directory.
 - auth and credentials: missing token, `--token`/env/config precedence, short/long masks, non-latin-1 and
@@ -103,10 +104,11 @@ cross-server redirect) in `parity/cases/rms.py`:
   error repeats the token, the SMTP/device password or URL userinfo (the stand-in echoes only digests).
 - files: config and session files created, overwritten, read-only, symlinked, dangling-symlinked, broken JSON,
   write-only, directories, wrong JSON types, invalid UTF-8, hard link, symlink write-through; `HOME` empty, unset
-  (with a faked passwd home so Python never touches a real home), non-UTF-8; config file mode 0600.
+  (with a faked passwd home so Python never touches a real home), non-UTF-8; config and session files created 0600
+  from creation (checked with `strace` under umask 0002: the temporary is created 0600 and the final file is 0600).
 - `password stdin` lines with CRLF, no final newline, empty, EOF and invalid UTF-8 (`smtp` and `passwords`).
 - interactive mode and `--describe` only as refusals/own description (the REPL is not ported).
 
 Not tested: a live server, TLS (Blood's TLS is unaudited and speaks only TLS 1.3), the 30 s / 60 s timeout
-against a stalled server, proxies or `.netrc` (ignored by `net`), Ctrl-C (#117). Code and tests were checked at
-commit `ccad2a67c63e3098a8a9a1f78b643bf27b9ad628`; this note is the only change after it.
+against a stalled server, proxies or `.netrc` (ignored by `net`), Ctrl-C (#133). Code and tests were checked at
+commit `8f86cedfcf6d0f767ac94cad7967cb382b3ca7bf`; this note is the only change after it.
