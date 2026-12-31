@@ -13,9 +13,9 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 | `providers set-current`, live config targets | — | writes the file whole with mode 0600 (atomic replace, following a symbolic link to its target); two-file apps prepare both temporaries before replacing either |
 | `providers set-current` over an existing read-only live config | — | refuses with `PermissionError`, leaves the file untouched and rolls the database back |
 | `providers set-current` over merge targets (claude `settings.json` `env`, codex `config.toml`, gemini `.env`, opencode `settingsConfig`) | — | merges keeping the rest; examines only the existing values it will change or remove, and if any does not match that value in some saved provider for the app, copies the whole old file first to the first free `ARCHIVO.bak`, `ARCHIVO.bak.1`, ... beside it with mode 0600, without following links, and prints `Backed up existing live config to: <path>` on stderr; if all match or nothing changes, no copy is made |
-| `providers set-current` switching provider, claude `env` | — | removes keys the departing provider set and the new provider does not define when the live value still equals the departing provider's saved value; hand-changed and hand-added keys stay |
-| `providers set-current` switching provider, gemini `.env` | — | removes keys the departing provider set and the new provider does not define when the live value still equals the departing provider's saved value; hand-changed and hand-added keys stay; `KEY=value` and `KEY: value` lines and quoted or backquoted values are read as assignments, and every line of an overridden key is rewritten as one `KEY=value` line |
-| `providers set-current` switching provider, codex `auth.json` | — | deletes `auth.json` when it is exactly the departing provider's saved `auth` and the new provider defines no `auth`; a hand-modified file stays |
+| `providers set-current` switching provider, claude `env` | — | removes keys the departing provider set and the new provider does not define when the live value is strictly equal to the departing provider's saved value (same JSON type, `1` is not `true`, and no repeated object keys); hand-changed and hand-added keys stay |
+| `providers set-current` switching provider, gemini `.env` | — | removes keys the departing provider set and the new provider does not define when the live value is strictly equal to the departing provider's saved value; hand-changed and hand-added keys stay; `KEY=value` and `KEY: value` lines and quoted or backquoted values are read as assignments, and every line of an overridden key is rewritten as one `KEY=value` line |
+| `providers set-current` switching provider, codex `auth.json` | — | deletes `auth.json` only when it is a common readable and writable file, its folder allows removing entries, and its content is strictly equal to the departing provider's saved `auth` (same JSON types, no repeated object keys) while the new provider defines no `auth`; otherwise the file stays (a symlink and its target too) and one line `Kept existing live config: <path>` goes to stderr while the switch continues |
 | `providers set-current` replacing hand-written content (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text, and a non-object JSON or `env`/`provider` replaced) | — | copies the old bytes first to the first free `.bak` beside it with mode 0600, created exclusively without following links, and prints `Backed up existing live config to: <path>` on stderr; stdout and `--json` are unchanged |
 | `providers set-current` over a non-UTF-8 whole live file (openclaw, hermes, gemini `settings.json`, codex `auth.json`, opencode `config` text) | — | replaces it and keeps the old raw bytes in the 0600 `.bak` copy instead of refusing with a decode error |
 | `providers set-current` when that copy cannot be made | — | fails with `PermissionError` naming the `.bak` path, touching neither the live file nor the database |
@@ -36,6 +36,7 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 
 - JSON flag: `json_mode` (`--json` before the command; after a command it is an unknown option, as in Python).
 - A backup made by `providers set-current` prints one stderr line after stdout: `Backed up existing live config to: <path>`. It never includes file contents, tokens or keys, and `--json` output is unchanged.
+- A codex `auth.json` that is left in place during a provider switch prints one stderr line: `Kept existing live config: <path>`, without contents, tokens or keys; stdout, `--json` and the database switch are unchanged.
 - In JSON: there is no error envelope. Commands print their JSON arrays/objects (no trailing newline, like
   `json.dump`); failures are uncaught exceptions printed as Python tracebacks on stderr, exit 1. The harness's
   own `click` errors print `Error: ...` on stderr with exit 2 (`Invalid value: Invalid app: ...`, usage lines) or
@@ -133,7 +134,9 @@ entries, and comments above replaced or deleted tables), a deliberately broken m
 verification net fires, live config files, damaged JSON/TOML/UTF-8, non-UTF-8 whole live files replaced with
 raw-byte `.bak` copies, read-only files/folders including protected folders whose merge needs a copy, links, empty
 HOME, `set-current` A -> B -> A for all six apps, switching provider removing departing Claude/Gemini env keys and
-Codex `auth.json` while keeping hand changes, `.env` key overrides replacing every line of the key (with `export`,
+Codex `auth.json` while keeping hand changes, a Claude `env` or Codex `auth.json` whose value has a different JSON
+type or a repeated object key staying, an unreadable, symlinked, read-only or folder-unremovable `auth.json`
+staying with a stderr line while the switch continues, `.env` key overrides replacing every line of the key (with `export`,
 quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments) and deciding the copy from all old
 values, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
 `settingsConfig` providers without extra copies, one backup-rule case per app with and without hand edits

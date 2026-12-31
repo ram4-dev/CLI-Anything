@@ -35,7 +35,12 @@ fn json_config_body(config: kit.Value) -> str {
 /// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
 fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
     if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
-    let existing: kit.Value = match read_file_opt(path)? {
+    let raw_existing = read_file_opt(path)?
+    let existing_dup = match raw_existing.clone() {
+        .Some(t) => !t.is_empty() && json_has_dup_keys(t),
+        .None => false,
+    }
+    let existing: kit.Value = match raw_existing {
         .Some(text) if !text.is_empty() => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
         _ => kit.dict([]),
     }
@@ -53,7 +58,7 @@ fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) 
                     let k = od.keys[j].clone()
                     if !incoming.has(k.clone()) {
                         match existing_env.index(k.clone()) {
-                            .Some(idx) => if kit.equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
+                            .Some(idx) => if !existing_dup && strict_equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
                             .None => (),
                         }
                     }
@@ -218,7 +223,7 @@ fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> 
                 }
                 if old_env.has(key.clone()) {
                     let oldv = match old_env.index(key.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
-                    if kit.equal(kit.text(pair.1.clone()), oldv) { continue }
+                    if strict_equal(kit.text(pair.1.clone()), oldv) { continue }
                 }
                 seen.set(key, kit.boolean(true)); lines.push(raw_line.clone())
             },

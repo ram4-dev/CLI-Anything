@@ -2001,6 +2001,174 @@ def switch_codex_ok(python, blood):
 ACCEPTED["switch clears codex auth"] = ("set-current deletes codex auth.json when it is exactly the departing provider's auth and the new provider has none, and keeps a hand-modified auth.json", switch_codex_ok)
 
 
+STRICT_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+def prov(i, app, name, cfg):
+    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, None, 0, 60, json.dumps(cfg)))
+prov("stc_a", "claude", "Strict Claude A", {"env": {"FLAG": 1}})
+prov("stc_b", "claude", "Strict Claude B", {"env": {"ANOTHER": "new"}})
+prov("stx_a", "codex", "Strict Codex A", {"config": "model = \"gpt-5\"\n", "auth": {"use_key": 1}})
+prov("stx_b", "codex", "Strict Codex B", {"config": "model = \"gpt-5\"\n"})
+prov("stx_dup_a", "codex", "Strict Dup A", {"config": "model = \"gpt-5\"\n", "auth": {"K": "guardada"}})
+prov("stx_dup_b", "codex", "Strict Dup B", {"config": "model = \"gpt-5\"\n"})
+prov("stx7_a", "codex", "Strict Readonly Folder A", {"config": "model = \"gpt-5\"\n", "auth": {"use_key": 1}})
+prov("stx7_b", "codex", "Strict Readonly Folder B", {"config": "model = \"gpt-5-mini\"\n"})
+db.commit(); db.close()
+'''
+STRICT_BASE = [("write", "seed.py", SEED), ("write", "strict_seed.py", STRICT_SEED_PY),
+               sh_in(SEED_IN + ' && python3 strict_seed.py "$HOME/.cc-switch/cc-switch.db"')]
+
+CASES.append(("switch keeps claude env with another type", STRICT_BASE + [
+    ["providers", "set-current", "stc_a", "-a", "claude"],
+    sh_in('python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],\'.claude\',\'settings.json\'); d=json.load(open(p)); d[\'env\'][\'FLAG\']=True; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))"'),
+    ["providers", "set-current", "stc_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" claude_final.json'),
+]))
+
+CASES.append(("switch keeps codex auth with another type", STRICT_BASE + [
+    ["providers", "set-current", "stx_a", "-a", "codex"],
+    sh_in('python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],\'.codex\',\'auth.json\'); d=json.load(open(p)); d[\'use_key\']=True; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))"'),
+    ["providers", "set-current", "stx_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/auth.json" auth_final.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+def keep_auth_ok(warn_target, before_files=None):
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        if len(pl) != len(bl) or pf != bf: return False
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+            if pa != ba or pc != bc or po != bo or pe != "": return False
+            if ba[:2] == ["providers", "set-current"] and pa[2] in ("stx_b", "stx_dup_b"):
+                if bc != 0 or be != "Kept existing live config: " + warn_target + "\n": return False
+            elif be != "": return False
+        return True
+    return check
+
+ACCEPTED["switch keeps codex auth with another type"] = (
+    "Blood keeps a departing codex auth.json whose value has another JSON type and warns once on stderr",
+    keep_auth_ok("<BOX>/home/.codex/auth.json"))
+
+CASES.append(("switch keeps codex auth with repeated keys", STRICT_BASE + [
+    ["providers", "set-current", "stx_dup_a", "-a", "codex"],
+    *put_in("dup_auth.json", '{"K": "mía", "K": "guardada"}\n', ".codex/auth.json"),
+    ["providers", "set-current", "stx_dup_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/auth.json" auth_dup_final.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+ACCEPTED["switch keeps codex auth with repeated keys"] = (
+    "Blood keeps a departing codex auth.json with a repeated object key and warns once on stderr",
+    keep_auth_ok("<BOX>/home/.codex/auth.json"))
+
+CASES.append(("switch unreadable codex auth continues", STRICT_BASE + [
+    ["providers", "set-current", "stx_a", "-a", "codex"],
+    sh_in('chmod 000 "$HOME/.codex/auth.json"'),
+    ["providers", "set-current", "stx_b", "-a", "codex"],
+    sh_in('chmod 644 "$HOME/.codex/auth.json" && cp "$HOME/.codex/auth.json" auth_unreadable_final.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+def unreadable_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
+            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+        elif pe != be: return False
+    return True
+
+ACCEPTED["switch unreadable codex auth continues"] = (
+    "An unreadable auth.json is kept with a warning and the provider switch completes",
+    unreadable_auth_ok)
+
+CASES.append(("switch keeps symlinked codex auth", STRICT_BASE + [
+    ["providers", "set-current", "stx_a", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/auth.json" "$HOME/real_auth.json" && rm "$HOME/.codex/auth.json" && ln -s ../real_auth.json "$HOME/.codex/auth.json"'),
+    ["providers", "set-current", "stx_b", "-a", "codex"],
+    ["providers", "list", "-a", "codex"],
+]))
+
+def symlink_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    if bf.get("<BOX>/home/.codex/auth.json") != "-> ../real_auth.json": return False
+    if bf.get("<BOX>/home/real_auth.json") != pf.get("<BOX>/home/real_auth.json"): return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
+            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+        elif pe != be: return False
+    return True
+
+ACCEPTED["switch keeps symlinked codex auth"] = (
+    "A symlinked auth.json is kept, its target is not removed and the switch warns once on stderr",
+    symlink_auth_ok)
+
+CASES.append(("switch keeps read-only codex auth", STRICT_BASE + [
+    ("write", "modes.py", MODE_PY),
+    ["providers", "set-current", "stx_a", "-a", "codex"],
+    sh_in('chmod 444 "$HOME/.codex/auth.json" && python3 modes.py .codex/auth.json > auth_mode_before.txt'),
+    ["providers", "set-current", "stx_b", "-a", "codex"],
+    sh_in('python3 modes.py .codex/auth.json > auth_mode_after.txt'),
+    sh_in('chmod 644 "$HOME/.codex/auth.json" && cp "$HOME/.codex/auth.json" auth_ro_final.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+def readonly_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    if bf.get("<WORK>/auth_mode_before.txt") != "0o444\n" or bf.get("<WORK>/auth_mode_after.txt") != "0o444\n": return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
+            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+        elif pe != be: return False
+    return True
+
+ACCEPTED["switch keeps read-only codex auth"] = (
+    "A read-only auth.json is left in place with a warning instead of being deleted",
+    readonly_auth_ok)
+
+CASES.append(("switch with codex folder not writable leaves auth", STRICT_BASE + [
+    ["providers", "set-current", "stx7_a", "-a", "codex"],
+    sh_in('chmod 555 "$HOME/.codex"'),
+    ["providers", "set-current", "stx7_b", "-a", "codex"],
+    sh_in('chmod 755 "$HOME/.codex" && cp "$HOME/.codex/config.toml" config_final.toml && cp "$HOME/.codex/auth.json" auth_dir_final.json'),
+    ["providers", "list", "-a", "codex"],
+]))
+
+def dir_readonly_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 3 or len(bl) != 3: return False
+    if pl[0] != bl[0]: return False
+    pa, pc, po, pe = pl[1]; ba, bc, bo, be = bl[1]
+    if pa != ba or pc != 1 or po != "": return False
+    if not _re.match(r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.codex/\.config\.toml\.[a-z0-9_]+'\n$", pe): return False
+    if bc != 0: return False
+    if bo != "  Written live config to: <BOX>/home/.codex/config.toml\nSwitched codex to provider: Strict Readonly Folder B\n": return False
+    if be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+    if bf.get("<BOX>/home/.codex/config.toml") != 'model = "gpt-5-mini"\n': return False
+    if pf.get("<BOX>/home/.codex/config.toml") != 'model = "gpt-5"\n': return False
+    if bf.get("<BOX>/home/.codex/auth.json") != pf.get("<BOX>/home/.codex/auth.json"): return False
+    if 'use_key' not in (bf.get("<BOX>/home/.codex/auth.json") or ""): return False
+    if bf.get("<WORK>/config_final.toml") != bf.get("<BOX>/home/.codex/config.toml"): return False
+    if pf.get("<WORK>/config_final.toml") != pf.get("<BOX>/home/.codex/config.toml"): return False
+    pa, pc, po, pe = pl[2]; ba, bc, bo, be = bl[2]
+    if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
+    if not any("stx7_a" in l and "*" in l for l in po.splitlines()): return False
+    if not any("stx7_b" in l and "*" in l for l in bo.splitlines()): return False
+    allowed = {"<BOX>/home/.codex/config.toml", "<WORK>/config_final.toml"}
+    for k in set(pf) | set(bf):
+        if k in allowed: continue
+        if pf.get(k) != bf.get(k): return False
+    return True
+
+ACCEPTED["switch with codex folder not writable leaves auth"] = (
+    "When the codex folder cannot remove auth.json, the config.toml write still succeeds and auth.json stays with a warning",
+    dir_readonly_auth_ok)
+
 # ── minors: .env ':' lines and backticks, hermes final newline, checks refuse PYTHONPATH ────────
 
 MINOR_ENV_SEED = r'''import json, sqlite3, sys

@@ -1,0 +1,117 @@
+/// Strict equality for deciding what a provider switch may remove, and duplicate JSON key detection.
+namespace cc_switch
+fn j_skip_ws(text: str, start: u64) -> u64 {
+    let i = start; let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+fn j_str_end(text: str, start: u64) -> u64 {
+    let n = text.len(); let i = start + 1
+    while i < n {
+        let b = text.byte(i)
+        if b == 92 { i += 2; continue }
+        if b == 34 { return i + 1 }
+        i += 1
+    }
+    n
+}
+fn j_scan(text: str, start: u64) -> Option<(u64, bool)> {
+    let n = text.len(); let i = j_skip_ws(text.clone(), start)
+    if i >= n { return .None }
+    let b = text.byte(i)
+    if b == 34 { return .Some((j_str_end(text, i), false)) }
+    if b == 91 {
+        let j = j_skip_ws(text.clone(), i + 1)
+        if j < n && text.byte(j) == 93 { return .Some((j + 1, false)) }
+        while true {
+            match j_scan(text.clone(), j) {
+                .Some(pair) => {
+                    let (e, dup) = pair
+                    if dup { return .Some((e, true)) }
+                    j = j_skip_ws(text.clone(), e)
+                },
+                .None => return .None,
+            }
+            if j >= n { return .None }
+            let c = text.byte(j)
+            if c == 44 { j = j_skip_ws(text.clone(), j + 1); continue }
+            if c == 93 { return .Some((j + 1, false)) }
+            return .None
+        }
+    }
+    if b == 123 {
+        let seen = kit.Dict.new(); let j = j_skip_ws(text.clone(), i + 1)
+        if j < n && text.byte(j) == 125 { return .Some((j + 1, false)) }
+        let at = j
+        while true {
+            if at >= n || text.byte(at) != 34 { return .None }
+            let ke = j_str_end(text.clone(), at); let raw = text[at..ke].clone()
+            let parsed = kit.loads(raw) catch { _ => return .None }
+            let key = if parsed is .Str(s) { s.clone() } else { return .None }
+            if seen.has(key.clone()) { return .Some((ke, true)) }
+            seen.set(key, kit.boolean(true))
+            let colon = j_skip_ws(text.clone(), ke)
+            if colon >= n || text.byte(colon) != 58 { return .None }
+            match j_scan(text.clone(), colon + 1) {
+                .Some(pair) => {
+                    let (e, dup) = pair
+                    if dup { return .Some((e, true)) }
+                    at = j_skip_ws(text.clone(), e)
+                },
+                .None => return .None,
+            }
+            if at >= n { return .None }
+            let c = text.byte(at)
+            if c == 44 { at = j_skip_ws(text.clone(), at + 1); continue }
+            if c == 125 { return .Some((at + 1, false)) }
+            return .None
+        }
+    }
+    let j = i
+    while j < n {
+        let c = text.byte(j)
+        if c == 44 || c == 93 || c == 125 || c == 32 || c == 9 || c == 10 || c == 13 { break }
+        j += 1
+    }
+    .Some((j, false))
+}
+fn json_has_dup_keys(text: str) -> bool {
+    match j_scan(text, 0) {
+        .Some(pair) => { let (_e, dup) = pair; dup },
+        .None => false,
+    }
+}
+fn strict_equal(a: kit.Value, b: kit.Value) -> bool {
+    match a {
+        .Null => return b is .Null,
+        .Bool(x) => return match b { .Bool(y) => x == y, _ => false },
+        .Int(x) => return match b { .Int(y) => x == y, _ => false },
+        .Big(x) => return match b { .Big(y) => x == y, _ => false },
+        .Float(x) => return match b { .Float(y) => x == y, _ => false },
+        .Str(x) => return match b { .Str(y) => x == y, _ => false },
+        .List(xs) => {
+            if !(b is .List(_)) { return false }
+            let ys = if b is .List(items) { items } else { Vec<kit.Value>.new() }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !strict_equal(xs[i].clone(), ys[i].clone()) { return false } }
+            return true
+        },
+        .Dict(x) => {
+            if !(b is .Dict(_)) { return false }
+            let y = if b is .Dict(d) { d } else { kit.Dict.new() }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                let key = x.keys[i].clone()
+                match y.index(key.clone()) {
+                    .Some(j) => if !strict_equal(x.values[i].clone(), y.values[j].clone()) { return false },
+                    .None => return false,
+                }
+            }
+            return true
+        },
+    }
+    false
+}

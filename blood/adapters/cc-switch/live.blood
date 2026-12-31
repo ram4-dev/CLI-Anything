@@ -233,6 +233,30 @@ fn codex_auth_old_safe(old_text: str, configs: Vec<(str, kit.Value)>) -> bool {
     }
     false
 }
+fn codex_auth_present(target: str) -> bool needs { std.sys.Fs } {
+    let ok = try { let _st = std.sys.Fs.lstat(target.clone())?; true } catch { _ => false }
+    ok
+}
+/// `auth.json` is removed only when it is a regular readable and writable file, its folder allows
+/// removing entries, and its parsed content is strictly equal (no duplicate names) to the saved auth.
+fn codex_auth_delete_safe(target: str, expected: kit.Value) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(target.clone()) catch { _ => return false }
+    if !(st.kind is .File) { return false }
+    let raw = std.sys.Fs.read(target.clone()) catch { _ => return false }
+    let decoded: Option<str> = try { .Some(kit.decode_text(raw)?) } catch { _ => .None }
+    let text = match decoded { .Some(t) => t, .None => return false }
+    let parsed = match parse_config_opt(text.clone()) { .Some(v) => v, .None => return false }
+    if json_has_dup_keys(text) { return false }
+    if !strict_equal(parsed, expected) { return false }
+    let fd = std.sys.Fs.open(target.clone(), .WriteOnly) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    let dir = kit.parent(target)
+    let dst = std.sys.Fs.stat(dir) catch { _ => return false }
+    if !(dst.kind is .Dir) { return false }
+    let mode = dst.mode.to_u32()
+    if (mode & 0o222) == 0 || (mode & 0o111) == 0 { return false }
+    true
+}
 fn saved_codex_docs(configs: Vec<(str, kit.Value)>) -> Vec<kit.Value> {
     let out: Vec<kit.Value> = []
     for pair in configs {
@@ -347,7 +371,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
             let backups = run_ops([live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)])?; err = backup_warnings(backups); out.push("  Written live config to: $target\n")
         },
         "codex" => {
-            let ops: Vec<LivePlan> = []; let wrote = false; let configs = provider_configs(mut db, "codex".clone())?
+            let ops: Vec<LivePlan> = []; let wrote = false; let delete_warn = ""; let configs = provider_configs(mut db, "codex".clone())?
             if config is .Dict(d) {
                 if d.has("config".clone()) {
                     let provider_text = shown(config.at("config".clone())); let body = codex_toml_body(target.clone(), provider_text.clone())?
@@ -372,13 +396,12 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
                         if od.has("auth") {
                             let oa = match od.index("auth") { .Some(j) => od.values[j].clone(), .None => kit.Value.Null }
                             if oa is .Dict(_) {
-                                let auth_target = join_path(home.clone(), ".codex/auth.json"); let (_, old_text) = read_old_for_safe(auth_target.clone())?;
-                                if old_text is .Some(t) {
-                                    match parse_config_opt(t) {
-                                        .Some(v) => if kit.equal(v, oa) {
-                                            ops.push(live_delete(auth_target)); wrote = true
-                                        },
-                                        .None => (),
+                                let auth_target = join_path(home.clone(), ".codex/auth.json")
+                                if codex_auth_present(auth_target.clone()) {
+                                    if codex_auth_delete_safe(auth_target.clone(), oa) {
+                                        ops.push(live_delete(auth_target)); wrote = true
+                                    } else {
+                                        delete_warn.push("Kept existing live config: $auth_target\n")
                                     }
                                 }
                             }
@@ -400,6 +423,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
             } else {
                 out.push("  (Note: no supported $app live config payload found)\n")
             }
+            err.push(delete_warn)
         },
         "gemini" => {
             let ops: Vec<LivePlan> = []; let written: Vec<str> = []; let configs = provider_configs(mut db, "gemini".clone())?; let env = gemini_env_config(config.clone())?
