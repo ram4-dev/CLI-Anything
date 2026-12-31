@@ -7,6 +7,10 @@ damaged bodies, and /shape/<kind> sends odd response shapes. Reset through GET /
 import http.server, json, sys, urllib.parse
 
 STATE = {"collections": [], "next": 1}
+ID_SHAPES = {"idint": 5, "idnull": None, "idbool": True, "idfloat": 1.5, "idlist": [1, 2],
+             "idbig": 123456789012345678901234567890}
+ID_STR = {"idint": "5", "idnull": "None", "idbool": "True", "idfloat": "1.5",
+          "idlist": "[1, 2]", "idbig": "123456789012345678901234567890"}
 
 def fresh():
     STATE["collections"] = []
@@ -98,6 +102,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     collections_pos = i + 4
             if collections_pos is not None and len(segs0) >= collections_pos + 2 and segs0[collections_pos] == "collections":
                 tail = segs0[collections_pos + 1:]
+                if kind in ID_SHAPES:
+                    if self.command == "GET" and len(tail) == 1:
+                        return self.out(200, {"id": ID_SHAPES[kind], "name": tail[0], "metadata": None})
+                    if self.command == "POST" and len(tail) == 2:
+                        if tail[0] != ID_STR[kind]:
+                            return self.out(404, {"detail": "wrong id"})
+                        return self.action({"id": ID_SHAPES[kind], "name": "idshape", "docs": []}, tail[1], req_json)
+                    return self.out(404, {"detail": "no such route"})
                 if self.command == "GET" and len(tail) == 1 and kind not in info_kinds + server_kinds:
                     return self.out(200, {"id": "cid-shape", "name": tail[0], "metadata": None})
                 if self.command == "GET" and len(tail) == 1:

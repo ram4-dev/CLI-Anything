@@ -14,10 +14,11 @@ fn preview_value(doc: kit.Value, hard: u64) -> str fails { kit.Fail } {
     if doc is .Str(s) { s.clone() } else { kit.show(doc) }
 }
 
+/// The collection id as Python's f-string would write it: any JSON value, not only text.
 fn resolve_collection_id(mut b: Backend, name: str) -> str needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let info = get_json(mut b, "$TENANT_DB/collections/${encode_segment(name)?}")?
     let id = kit.member(info, "id")?
-    id.as_text()
+    kit.show(id)
 }
 
 fn outcome_of(out: str, err: str, code: u8) -> kit.Outcome { kit.Outcome.Done { raw: out.clone(), err: err.clone(), code } }

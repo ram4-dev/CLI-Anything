@@ -203,6 +203,18 @@ def odd_ids_case():
     return ("collection id in path", steps)
 CASES.append(odd_ids_case())
 
+def collection_id_types_case():
+    steps = [RESET]
+    for kind in ("idint", "idnull", "idbool", "idfloat", "idlist", "idbig"):
+        steps += at(BASE + "/shape/" + kind, "document", "count", "--collection", "x")
+    for args in (("document", "add", "--collection", "x", "--id", "a", "--document", "d"),
+            ("document", "get", "--collection", "x"),
+            ("document", "delete", "--collection", "x", "--id", "a"),
+            ("query", "search", "--collection", "x", "--text", "t")):
+        steps += at(BASE + "/shape/idint", *args)
+    return ("collection id types", steps)
+CASES.append(collection_id_types_case())
+
 def action_errors_case():
     steps = []
     for prefix in ("actbad", "act500", "actempty", "act404"):
