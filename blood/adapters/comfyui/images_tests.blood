@@ -1,0 +1,65 @@
+namespace comfyui
+
+test "a destination component is one safe name" {
+    assert safe_component(bytes_of_str("ok.png").view_of())
+    assert !safe_component(bytes_of_str("").view_of())
+    assert !safe_component(bytes_of_str(".").view_of())
+    assert !safe_component(bytes_of_str("..").view_of())
+    assert !safe_component(bytes_of_str("a/b").view_of())
+    assert !safe_component(bytes_of_str("a\x00b").view_of())
+}
+
+test "walk keeps every component under the pinned folder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("comfyui-walk-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = std.test.TempDir.path(dir)
+        let root_raw = bytes_of_str("$base/out")
+        let root_dir = py_path(root_raw.view_of())
+        path_make_dirs(root_dir) catch { _ => () }
+        let root_fd = open_at_raw(std.os.AT_FDCWD, root_raw.view_of(), o_search_flag() | std.os.o_directory(), 0u32) catch { _ => -1 }
+        assert root_fd >= 0
+        defer close_raw(root_fd)
+        let outside = std.test.TempDir.path(dir).clone()
+        let outside_raw = bytes_of_str("$outside/escaped")
+        let dest_raw = bytes_of_str("$base/out/../escaped/ok.png")
+        let parent: Vec<Vec<u8>> = [bytes_of_str(".."), bytes_of_str("escaped")]
+        let bad = try {
+            let w_opt = walk_dir(root_fd, parent, true, .None, dest_raw.view_of(), "x".clone())?
+            match w_opt {
+                .Some(w) => { close_walk(move w); false },
+                .None => false,
+            }
+        } catch { _ => true }
+        assert bad
+        let escaped = py_path(outside_raw.view_of())
+        assert !path_exists(escaped)
+        let good_parts: Vec<Vec<u8>> = [bytes_of_str("a"), bytes_of_str("b")]
+        let good = try {
+            let w_opt = walk_dir(root_fd, good_parts, true, .None, dest_raw.view_of(), "x".clone())?
+            match w_opt {
+                .Some(w) => { close_walk(move w); true },
+                .None => false,
+            }
+        } catch { _ => false }
+        assert good
+        assert path_exists(py_path(bytes_of_str("$base/out/a/b").view_of()))
+    }
+}
+
+test "invalid UTF-8 runs use Python's plural and range" {
+    let one: Vec<u8> = [97u8, 98u8, 0xe9u8]
+    let one_msg = match unicode_encode_error(one.view_of()) {
+        .Some(f) => f.message,
+        .None => "".clone(),
+    }
+    assert one_msg == "'utf-8' codec can't encode character '\\udce9' in position 2: surrogates not allowed"
+    let two: Vec<u8> = [97u8, 98u8, 99u8, 0xe9u8, 0xe9u8]
+    let two_msg = match unicode_encode_error(two.view_of()) {
+        .Some(f) => f.message,
+        .None => "".clone(),
+    }
+    assert two_msg == "'utf-8' codec can't encode characters in position 3-4: surrogates not allowed"
+    let clean: Vec<u8> = [97u8, 98u8]
+    assert unicode_encode_error(clean.view_of()) is .None
+}

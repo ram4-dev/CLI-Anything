@@ -1,0 +1,155 @@
+/// The prompt queue: submitting workflows, status, clearing, history and interrupt.
+namespace comfyui
+
+fn new_client_id() -> str needs { std.sys.Random } fails { kit.Fail } {
+    let hex = try { kit.uuid_hex()? } catch { _ => fail kit.runtime_error("No random numbers available") }
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+fn first_nonfinite(v: kit.Value) -> Option<str> {
+    match v {
+        .Float(x) => if std.f64.is_nan(x) { .Some("nan".clone()) } else if std.f64.is_infinite(x) { .Some(if x > 0.0 { "inf".clone() } else { "-inf".clone() }) } else { .None },
+        .List(items) => {
+            for item in items { if first_nonfinite(item.clone()) is .Some(s) { return .Some(s) } }
+            .None
+        },
+        .Dict(d) => {
+            for i in 0..d.len() { if first_nonfinite(d.values[i].clone()) is .Some(s) { return .Some(s) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn queue_prompt(base: Text, workflow: kit.Value, client_id: Option<Text>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Random, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    if !workflow.truthy() { fail kit.runtime_error("Cannot queue an empty workflow.") }
+    if first_nonfinite(workflow.clone()) is .Some(which) {
+        fail kit.Fail { kind: "InvalidJSONError", message: "Out of range float values are not JSON compliant: $which" }
+    }
+    let cid: str = match client_id {
+        .Some(raw) => match text_some_str(raw.clone()) {
+            .Some(s) => s,
+            .None => fail encode_error_bytes(raw.bytes.view_of()),
+        },
+        .None => new_client_id()?,
+    }
+    let body = kit.dict([("prompt", workflow.clone()), ("client_id", kit.text(cid.clone()))])
+    let result = api_post(base, "/prompt", body)?
+    if kit.contains(result, "error")? {
+        let detail = dict_get(result, "error", kit.dict([]))?
+        let msg = if detail is .Dict(_) {
+            if kit.contains(detail, "message")? { kit.show(detail.at("message")) } else { kit.show(detail) }
+        } else {
+            kit.show(detail)
+        }
+        fail kit.runtime_error("ComfyUI rejected the workflow: $msg")
+    }
+    kit.dict([
+        ("prompt_id", dict_get(result, "prompt_id", kit.text(""))?),
+        ("number", dict_get(result, "number", kit.int(0))?),
+        ("node_errors", dict_get(result, "node_errors", kit.dict([]))?),
+        ("client_id", kit.text(cid)),
+    ])
+}
+
+fn get_queue_status(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let result = api_get(base, "/queue")?
+    let running = dict_get(result, "queue_running", kit.list([]))?
+    let pending = dict_get(result, "queue_pending", kit.list([]))?
+    let rc = kit.size(running)?.to_i64()
+    let pc = kit.size(pending)?.to_i64()
+    kit.dict([
+        ("queue_running", running),
+        ("queue_pending", pending),
+        ("running_count", kit.int(rc)),
+        ("pending_count", kit.int(pc)),
+    ])
+}
+
+fn clear_queue(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail } {
+    let _ = api_delete(base, "/queue", kit.dict([("clear", kit.boolean(true))]))?
+    kit.dict([("status", kit.text("cleared"))])
+}
+
+fn format_outputs(outputs: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(outputs is .Dict(_)) { fail kit.no_attribute(outputs, "items") }
+    let images: Vec<kit.Value> = []
+    if outputs is .Dict(d) {
+        for i in 0..d.len() {
+            let node_id = d.keys[i].clone()
+            let node_output = d.values[i].clone()
+            let imgs = dict_get(node_output, "images", kit.list([]))?
+            for img in kit.each(imgs)? {
+                let filename = dict_get(img, "filename", kit.text(""))?
+                let subfolder = dict_get(img, "subfolder", kit.text(""))?
+                let image_type = dict_get(img, "type", kit.text("output"))?
+                images.push(kit.dict([
+                    ("node_id", kit.text(node_id)),
+                    ("filename", filename),
+                    ("subfolder", subfolder),
+                    ("type", image_type),
+                ]))
+            }
+        }
+    }
+    kit.list(move images)
+}
+
+fn get_history(base: Text, max_items: Option<kit.Value>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let params: kit.Value = match max_items {
+        .Some(n) => kit.dict([("max_items", n.clone())]),
+        .None => .Null,
+    }
+    let result = api_get_query(base, "/history", params)?
+    if !(result is .Dict(_)) { fail kit.no_attribute(result, "items") }
+    let formatted = kit.Dict.new()
+    if result is .Dict(d) {
+        for i in 0..d.len() {
+            let prompt_id = d.keys[i].clone()
+            let entry = d.values[i].clone()
+            let outputs = dict_get(entry, "outputs", kit.dict([]))?
+            let status = dict_get(entry, "status", kit.dict([]))?
+            let status_str = dict_get(status, "status_str", kit.text("unknown"))?
+            let completed = dict_get(status, "completed", kit.boolean(false))?
+            formatted.set(prompt_id.clone(), kit.dict([
+                ("prompt_id", kit.text(prompt_id)),
+                ("status", status_str),
+                ("completed", completed),
+                ("outputs", format_outputs(outputs)?),
+            ]))
+        }
+    }
+    let total = formatted.len().to_i64()
+    kit.dict([("history", kit.Value.Dict { dict: formatted }), ("total", kit.int(total))])
+}
+
+fn get_prompt_history(base: Text, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let prompt = text_of(prompt_raw)
+    let shown = text_wrap("/history/", prompt.clone(), "")
+    let result = api_get_shown(base, "/history/${path_segment(prompt.clone())}", shown)?
+    if !result.truthy() { fail raw_runtime(text_wrap("Prompt ID not found in history: ", prompt.clone(), "")) }
+    let key_opt = text_some_str(prompt.clone())
+    let entry = match key_opt {
+        .Some(key) => dict_get(result, key, result.clone())?,
+        .None => result.clone(),
+    }
+    let outputs = dict_get(entry, "outputs", kit.dict([]))?
+    let status = dict_get(entry, "status", kit.dict([]))?
+    let status_str = dict_get(status, "status_str", kit.text("unknown"))?
+    let completed = dict_get(status, "completed", kit.boolean(false))?
+    let prompt_str: str = match key_opt {
+        .Some(key) => key,
+        .None => "".clone(),
+    }
+    kit.dict([
+        ("prompt_id", kit.text(prompt_str)),
+        ("status", status_str),
+        ("completed", completed),
+        ("outputs", format_outputs(outputs)?),
+    ])
+}
+
+fn interrupt(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail } {
+    let _ = api_post(base, "/interrupt", .Null)?
+    kit.dict([("status", kit.text("interrupted"))])
+}

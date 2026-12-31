@@ -1,0 +1,130 @@
+/// Workflow files: load, validate and list JSON node graphs.
+namespace comfyui
+
+struct WfEntry {
+    filename: Vec<u8>,
+    path: Vec<u8>,
+    node_count: i64,
+    valid: bool,
+}
+
+fn suffix_raw(raw: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '/' { start = i + 1u64 }
+        i += 1
+    }
+    let name = raw[start..raw.len]
+    let dot: u64 = name.len
+    let j: u64 = 0
+    while j < name.len {
+        if name[j] == '.' { dot = j }
+        j += 1
+    }
+    if dot > 0u64 && dot < name.len - 1u64 { return name[dot..name.len].to_vec() }
+    Vec.new()
+}
+
+fn lower_ascii(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..raw.len {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' { out.push(b - 'A' + 'a') } else { out.push(b) }
+    }
+    out
+}
+
+fn load_workflow(path: Text) -> kit.Value needs { std.sys.Fs } fails { kit.Fail, RawFail } {
+    let raw = path.bytes.view_of()
+    let p = py_path(raw)
+    if !path_exists(p) { fail raw_runtime(text_wrap("Workflow file not found: ", path.clone(), "")) }
+    if !raw_eq_lit(lower_ascii(suffix_raw(raw)).view_of(), ".json") {
+        fail raw_runtime(text_wrap("Workflow file must be a .json file, got: ", path.clone(), ""))
+    }
+    let text = path_read_text(p)?
+    let data = kit.loads(text) catch {
+        kit.BadJson { message } => fail raw_runtime(text_wrap2("Invalid JSON in workflow file ", path.clone(), ": ", text_of_str(message.clone()), "")),
+    }
+    if !(data is .Dict(_)) {
+        fail kit.runtime_error("Workflow file must contain a JSON object (node graph), got: ${kit.type_name(data)}")
+    }
+    data
+}
+
+fn list_workflows(directory: Text) -> Vec<WfEntry> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { kit.Fail, RawFail } {
+    let dir = py_path(directory.bytes.view_of())
+    if !path_exists(dir) { fail raw_runtime(text_wrap("Workflow directory not found: ", directory.clone(), "")) }
+    if !path_is_dir(dir) { fail raw_runtime(text_wrap("Not a directory: ", directory.clone(), "")) }
+    let entries = path_list(dir)?
+    let names: Vec<Vec<u8>> = []
+    for entry in entries {
+        if raw_ends_lit(entry.view_of(), ".json") { names.push(entry.clone()) }
+    }
+    let names = sorted_names(names)
+    let results: Vec<WfEntry> = []
+    for name in names {
+        let path = py_join(dir, name.view_of())
+        let valid = false
+        let node_count: i64 = 0
+        let text: Option<str> = try { .Some(path_read_text(path)?) } catch { _ => .None }
+        if text is .Some(body) {
+            let data: Option<kit.Value> = try { .Some(kit.loads(body)?) } catch { kit.BadJson { .. } => .None }
+            if data is .Some(v) {
+                if v is .Dict(_) {
+                    valid = true
+                    node_count = v.len().to_i64()
+                }
+            }
+        }
+        let real = real_path(path)
+        results.push(WfEntry {
+            filename: name.clone(),
+            path: real.view_of().to_vec(),
+            node_count: node_count,
+            valid: valid,
+        })
+    }
+    results
+}
+
+fn validate_workflow(workflow: kit.Value) -> kit.Value fails { kit.Fail } {
+    let errors: Vec<kit.Value> = []
+    let warnings: Vec<kit.Value> = []
+    if !(workflow is .Dict(_)) {
+        errors.push(kit.text("Workflow must be a dict, got: ${kit.type_name(workflow)}"))
+        return kit.dict([
+            ("valid", kit.boolean(false)),
+            ("node_count", kit.int(0)),
+            ("errors", kit.list(move errors)),
+            ("warnings", kit.list(move warnings)),
+        ])
+    }
+    let count = kit.size(workflow)?.to_i64()
+    if count == 0i64 { warnings.push(kit.text("Workflow is empty (no nodes)")) }
+    if workflow is .Dict(d) {
+        for i in 0..d.len() {
+            let node_id = d.keys[i].clone()
+            let node = d.values[i].clone()
+            if !(node is .Dict(_)) {
+                errors.push(kit.text("Node '$node_id': must be a dict, got ${kit.type_name(node)}"))
+                continue
+            }
+            if !kit.contains(node, "class_type")? { errors.push(kit.text("Node '$node_id': missing 'class_type' field")) }
+            if !kit.contains(node, "inputs")? {
+                warnings.push(kit.text("Node '$node_id': missing 'inputs' field"))
+            } else {
+                let inputs = node.at("inputs")
+                if !(inputs is .Dict(_)) {
+                    errors.push(kit.text("Node '$node_id': 'inputs' must be a dict, got ${kit.type_name(inputs)}"))
+                }
+            }
+        }
+    }
+    kit.dict([
+        ("valid", kit.boolean(errors.len() == 0u64)),
+        ("node_count", kit.int(count)),
+        ("errors", kit.list(move errors)),
+        ("warnings", kit.list(move warnings)),
+    ])
+}

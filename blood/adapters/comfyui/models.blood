@@ -1,0 +1,80 @@
+/// Model discovery through /object_info.
+namespace comfyui
+
+fn sorted_models(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    let items = kit.each(v)?
+    kit.list(kit.sorted_by(items.clone(), items.clone())?)
+}
+
+fn parse_model_list(result: kit.Value, node: str, field: str, label: str) -> kit.Value fails { kit.Fail } {
+    let got: Result<kit.Value, kit.Fail> = try {
+        let a = kit.member(result, node)?
+        let b = kit.member(a, "input")?
+        let c = kit.member(b, "required")?
+        let d = kit.member(c, field)?
+        let first = kit.nth(d, 0)?
+        if !(first is .List(_)) { fail kit.value_error("Expected list of $label names") }
+        first
+    }
+    match got {
+        .Ok(list) => sorted_models(list)?,
+        .Err(e) => {
+            if e.kind == "KeyError" || e.kind == "IndexError" || e.kind == "TypeError" {
+                fail kit.runtime_error("Could not parse $label list from ComfyUI response: ${e.message}")
+            }
+            fail e
+        },
+    }
+}
+
+fn list_checkpoints(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/CheckpointLoaderSimple")?, "CheckpointLoaderSimple", "ckpt_name", "checkpoint")?
+}
+
+fn list_loras(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/LoraLoader")?, "LoraLoader", "lora_name", "LoRA")?
+}
+
+fn list_vaes(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/VAELoader")?, "VAELoader", "vae_name", "VAE")?
+}
+
+fn list_controlnets(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    parse_model_list(api_get(base, "/object_info/ControlNetLoader")?, "ControlNetLoader", "control_net_name", "ControlNet")?
+}
+
+fn get_node_info(base: Text, node_class: Text) -> PV needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let shown = text_wrap("/object_info/", node_class.clone(), "")
+    let result = api_get_shown(base, "/object_info/${path_segment(node_class.clone())}", shown)?
+    let key_opt = text_some_str(node_class.clone())
+    let key: str = match key_opt {
+        .Some(s) => s,
+        .None => {
+            fail raw_runtime(text_wrap("Node class '", node_class.clone(), "' not found. Check spelling or use 'models list-nodes' to see all classes."))
+        },
+    }
+    if !kit.contains(result, key.clone())? {
+        fail raw_runtime(text_wrap("Node class '", node_class.clone(), "' not found. Check spelling or use 'models list-nodes' to see all classes."))
+    }
+    let node = kit.member(result, key.clone())?
+    pv_dict([
+        ("class_type", pv_raw(node_class.bytes.view_of())),
+        ("display_name", pv_from_kit(dict_get(node.clone(), "display_name", kit.text(key.clone()))?)),
+        ("description", pv_from_kit(dict_get(node.clone(), "description", kit.text(""))?)),
+        ("category", pv_from_kit(dict_get(node.clone(), "category", kit.text(""))?)),
+        ("input", pv_from_kit(dict_get(node.clone(), "input", kit.dict([]))?)),
+        ("output", pv_from_kit(dict_get(node.clone(), "output", kit.list([]))?)),
+        ("output_name", pv_from_kit(dict_get(node, "output_name", kit.list([]))?)),
+    ])
+}
+
+fn list_all_node_classes(base: Text) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { RawFail, kit.Fail } {
+    let result = api_get(base, "/object_info")?
+    if !(result is .Dict(_)) { fail kit.no_attribute(result, "keys") }
+    let names: Vec<str> = []
+    if result is .Dict(d) { for k in d.keys { names.push(k.clone()) } }
+    names.sort()
+    let out: Vec<kit.Value> = []
+    for name in names { out.push(kit.text(name)) }
+    kit.list(move out)
+}

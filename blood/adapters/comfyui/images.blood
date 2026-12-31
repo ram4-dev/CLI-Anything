@@ -1,0 +1,507 @@
+/// Output images: listing from history and downloading through /view.
+namespace comfyui
+
+fn write_bytes_file(path: std.path.OsPath, data: Vec<u8>, overwrite: bool) needs { std.sys.Fs } fails { kit.Fail } {
+    let raw = path.view_of().to_vec()
+    let link = path_is_link(path)
+    let how: std.sys.OpenHow = if link { .Truncate } else if !overwrite { .CreateNew } else { .Truncate }
+    let fd = std.sys.Fs.open_mode_os(path, how, 0o666) catch { e => fail os_fail_raw(e.kind, raw.clone()) }
+    std.sys.Fs.write_all(fd, data) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
+    } }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn list_output_images(base: Text, prompt_raw: Vec<u8>) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, RawFail } {
+    let history = get_prompt_history(base, prompt_raw.clone())?
+    let outputs = dict_get(history, "outputs", kit.list([]))?
+    if !outputs.truthy() {
+        let status = dict_get(history, "status", kit.text("unknown"))?
+        let completed = dict_get(history, "completed", kit.boolean(false))?
+        if !completed.truthy() {
+            let m = text_wrap("Prompt ", text_of(prompt_raw.clone()), " has not completed yet (status: ")
+            text_push_lit(mut m, kit.show(status))
+            text_push_lit(mut m, "). Wait for generation to finish before listing images.")
+            fail raw_runtime(m)
+        }
+        return kit.list([])
+    }
+    outputs
+}
+
+fn download_image(base: Text, filename_raw: Text, output_raw: Text, subfolder_raw: Text, image_type: kit.Value, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail, RawFail } {
+    let dest = py_path(output_raw.bytes.view_of())
+    if path_exists(dest) && !overwrite {
+        fail raw_runtime(text_wrap("Output file already exists: ", output_raw.clone(), ". Use overwrite=True to replace it."))
+    }
+    let filename = match text_some_str(filename_raw.clone()) {
+        .Some(s) => s,
+        .None => fail encode_error_bytes(filename_raw.bytes.view_of()),
+    }
+    let subfolder_text = match text_some_str(subfolder_raw.clone()) {
+        .Some(s) => s,
+        .None => fail encode_error_bytes(subfolder_raw.bytes.view_of()),
+    }
+    let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
+    if !subfolder_text.is_empty() { params.set("subfolder", kit.text(subfolder_text)) }
+    let image_bytes = api_get_raw(base, "/view", params)?
+    let parent = py_parent(dest)
+    path_make_dirs(parent)?
+    write_bytes_file(dest, image_bytes.clone(), overwrite)?
+    let real = real_path(dest)
+    pv_dict([
+        ("status", pv_str("downloaded")),
+        ("path", pv_raw(real.view_of())),
+        ("filename", pv_str(filename)),
+        ("size_bytes", pv_int(image_bytes.len().to_i64())),
+    ])
+}
+
+/// Whether a server-supplied image name stays inside the output directory: no absolute path and no ".." part.
+fn safe_image_name(filename: str) -> bool {
+    if filename.starts_with("/") { return false }
+    for part in filename.split("/") { if part == ".." { return false } }
+    true
+}
+
+fn raw_prefix(path: [u8], prefix: [u8]) -> bool {
+    if path.len < prefix.len { return false }
+    for i in 0..prefix.len { if path[i] != prefix[i] { return false } }
+    true
+}
+
+fn raw_same(a: [u8], b: [u8]) -> bool {
+    a.len == b.len && raw_prefix(a, b)
+}
+
+fn refusal_link(filename: str) -> kit.Fail {
+    kit.runtime_error("Refusing to write image through a link: $filename")
+}
+
+fn refusal_outside(filename: str) -> kit.Fail {
+    kit.runtime_error("Refusing image filename outside the output directory: $filename")
+}
+
+fn safe_component(part: [u8]) -> bool {
+    if part.len() == 0 { return false }
+    for i in 0..part.len() { if part[i] == '/' || part[i] == 0u8 { return false } }
+    if raw_eq_lit(part, ".") || raw_eq_lit(part, "..") { return false }
+    true
+}
+
+/// Opens a directory without needing read permission: O_PATH on Linux keeps search-only folders (0300) usable,
+/// as Python's open() does.
+fn o_search_flag() -> i32 { if std.os.linux() { 2097152i32 } else { 0i32 } }
+
+fn close_raw(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+fn open_at_raw(parent: i32, part: [u8], flags: i32, mode: u32) -> Result<i32, std.os.Errno> needs { std.os.Libc } {
+    let s_opt = str_of_bytes(part)
+    if s_opt is .Some(s) {
+        let dfd = std.os.from_raw(parent)
+        let got = std.os.openat(dfd, s.clone(), flags, mode) catch { e => {
+            let _ = std.os.into_raw(dfd)
+            return .Err(e)
+        } }
+        let _ = std.os.into_raw(dfd)
+        return .Ok(std.os.into_raw(got))
+    }
+    let d = std.os.DirFd.from_raw(parent)
+    let b = d.borrow_dir()
+    let got = b.open_at_bytes(part, flags, mode) catch { e => {
+        let _ = std.os.DirFd.into_raw(d)
+        return .Err(e)
+    } }
+    let _ = std.os.DirFd.into_raw(d)
+    .Ok(std.os.into_raw(got))
+}
+
+fn mkdir_at_raw(parent: i32, part: [u8], mode: u32) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let r = std.os.DirFd.mkdir_at_bytes(d, part, mode) catch { e => {
+        let _ = std.os.DirFd.into_raw(d)
+        return .Err(e)
+    } }
+    let _ = std.os.DirFd.into_raw(d)
+    .Ok(())
+}
+
+fn fstat_at_raw(parent: i32, part: [u8], flags: i32) -> Result<std.sys.CStat, std.os.Errno> needs { std.os.Libc } {
+    let d = std.os.DirFd.from_raw(parent)
+    let b = d.borrow_dir()
+    let got = b.fstatat_bytes(part, flags) catch { e => {
+        let _ = std.os.DirFd.into_raw(d)
+        return .Err(e)
+    } }
+    let _ = std.os.DirFd.into_raw(d)
+    .Ok(got)
+}
+
+fn is_link_mode(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o120000u16
+}
+
+fn read_link_at_raw(parent: i32, part: [u8]) -> Result<Vec<u8>, std.os.Errno> needs { std.os.Libc } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let s_opt = str_of_bytes(part)
+    let n: u64 = if s_opt is .Some(s) {
+        let d = std.os.DirFd.from_raw(parent)
+        let r = std.os.readlinkat(d, s.clone(), mut buf) catch { e => {
+            let _ = std.os.DirFd.into_raw(d)
+            return .Err(e)
+        } }
+        let _ = std.os.DirFd.into_raw(d)
+        r
+    } else {
+        let link = match open_at_raw(parent, part, o_search_flag() | std.os.o_nofollow(), 0u32) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+        let d = std.os.DirFd.from_raw(link)
+        let r = std.os.readlinkat(d, "".clone(), mut buf) catch { e => {
+            std.os.DirFd.close_quiet(move d)
+            return .Err(e)
+        } }
+        std.os.DirFd.close_quiet(move d)
+        r
+    }
+    if n == 0u64 || n >= 4096u64 { return .Err(std.os.Errno { code: std.os.ENAMETOOLONG }) }
+    .Ok(buf[0..n].to_vec())
+}
+
+fn fd_path_bytes(fd: i32) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !std.os.linux() { return .None }
+    let proc = std.os.DirFd.open_dir("/proc/self/fd") catch { _ => return .None }
+    let name = "$fd"
+    let buf: [u8; 4096] = [0u8; 4096]
+    let r = std.os.readlinkat(proc, name, mut buf) catch { e => {
+        std.os.DirFd.close_quiet(move proc)
+        return .None
+    } }
+    std.os.DirFd.close_quiet(move proc)
+    if r == 0u64 || r >= 4096u64 { return .None }
+    .Some(buf[0..r].to_vec())
+}
+
+fn split_rel(raw: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at <= raw.len {
+        let start = at
+        while at < raw.len && raw[at] != '/' { at += 1 }
+        let part = raw[start..at]
+        if part.len > 0 && !(part.len == 1 && part[0] == '.') { out.push(part.to_vec()) }
+        if at >= raw.len { break }
+        at += 1
+    }
+    out
+}
+
+struct WalkDir {
+    fd: i32,
+    owned: bool,
+    parts: Vec<Vec<u8>>,
+}
+
+fn close_walk(move w: WalkDir) needs { std.os.Libc } {
+    if w.owned { close_raw(w.fd) }
+}
+
+fn close_owned_stack(stack: Vec<i32>) needs { std.os.Libc } {
+    if stack.len() > 1u64 {
+        for i in 1..stack.len() { close_raw(stack[i]) }
+    }
+}
+
+/// Walks a relative path under the pinned output directory without following links through the kernel: each
+/// component is opened with openat and no-follow, and a link target is walked component by component from the
+/// directory that holds it, refusing any ".." that leaves the pinned folder. Missing folders are created when
+/// `create` is true; a dry walk returns None at the first missing folder.
+fn walk_dir(root: i32, dir_parts: Vec<Vec<u8>>, create: bool, root_real: Option<Vec<u8>>, dest_raw: [u8], filename: str) -> Option<WalkDir> needs { std.os.Libc } fails { kit.Fail } {
+    let stack: Vec<i32> = [root]
+    let resolved: Vec<Vec<u8>> = []
+    let queue: Vec<Vec<u8>> = dir_parts.clone()
+    let at: u64 = 0
+    let hops: u64 = 0
+    while at < queue.len() {
+        let part = queue[at].clone()
+        at += 1
+        if raw_eq_lit(part.view_of(), ".") { continue }
+        if raw_eq_lit(part.view_of(), "..") {
+            if stack.len() <= 1u64 {
+                close_owned_stack(stack)
+                fail refusal_outside(filename)
+            }
+            let fd = stack.pop() ?? 0
+            close_raw(fd)
+            let _ = resolved.pop() ?? Vec.new()
+            continue
+        }
+        if !safe_component(part.view_of()) {
+            close_owned_stack(stack)
+            fail refusal_outside(filename)
+        }
+        let cur = stack[stack.len() - 1u64]
+        let flags = o_search_flag() | std.os.o_directory() | std.os.o_nofollow()
+        match open_at_raw(cur, part.view_of(), flags, 0u32) {
+            .Ok(child) => {
+                stack.push(child)
+                resolved.push(part.clone())
+                continue
+            },
+            .Err(e) => {
+                if e.code == std.os.ENOENT {
+                    if !create {
+                        close_owned_stack(stack)
+                        return Option.None
+                    }
+                    match mkdir_at_raw(cur, part.view_of(), 0o777) {
+                        .Ok(_) => (),
+                        .Err(e2) => {
+                            if e2.code != std.os.EEXIST {
+                                close_owned_stack(stack)
+                                fail os_fail_code(e2.code, dest_raw)
+                            }
+                        },
+                    }
+                    match open_at_raw(cur, part.view_of(), flags, 0u32) {
+                        .Ok(child) => {
+                            stack.push(child)
+                            resolved.push(part.clone())
+                            continue
+                        },
+                        .Err(e3) => {
+                            close_owned_stack(stack)
+                            fail os_fail_code(e3.code, dest_raw)
+                        },
+                    }
+                }
+                match fstat_at_raw(cur, part.view_of(), std.os.AT_SYMLINK_NOFOLLOW) {
+                    .Ok(st) => {
+                        if is_link_mode(st) {
+                            let target = match read_link_at_raw(cur, part.view_of()) {
+                                .Ok(t) => t,
+                                .Err(el) => {
+                                    close_owned_stack(stack)
+                                    fail os_fail_code(el.code, dest_raw)
+                                },
+                            }
+                            if hops >= 40u64 {
+                                close_owned_stack(stack)
+                                fail os_fail_code(std.os.ELOOP, dest_raw)
+                            }
+                            hops = hops + 1u64
+                            let newq: Vec<Vec<u8>> = []
+                            if target.len() > 0 && target[0] == '/' {
+                                let root_opt = root_real.clone()
+                                let rootb = match root_opt {
+                                    .Some(r) => r,
+                                    .None => {
+                                        close_owned_stack(stack)
+                                        fail refusal_outside(filename)
+                                    },
+                                }
+                                let same = raw_same(target.view_of(), rootb.view_of())
+                                let under = target.len() > rootb.len() && raw_prefix(target.view_of(), rootb.view_of()) && target[rootb.len()] == '/'
+                                if !same && !under {
+                                    close_owned_stack(stack)
+                                    fail refusal_outside(filename)
+                                }
+                                close_owned_stack(stack)
+                                stack.truncate(1u64)
+                                resolved.clear()
+                                let rest: Vec<u8> = if target.len() > rootb.len() { target[rootb.len()..target.len()].to_vec() } else { Vec.new() }
+                                for p in split_rel(rest.view_of()) { newq.push(p.clone()) }
+                            } else {
+                                for p in split_rel(target.view_of()) { newq.push(p.clone()) }
+                            }
+                            for i in at..queue.len() { newq.push(queue[i].clone()) }
+                            queue.clear()
+                            for p in newq { queue.push(p.clone()) }
+                            at = 0u64
+                            continue
+                        }
+                        close_owned_stack(stack)
+                        fail os_fail_code(e.code, dest_raw)
+                    },
+                    .Err(el) => {
+                        if el.code == std.os.ENOENT {
+                            if !create {
+                                close_owned_stack(stack)
+                                return Option.None
+                            }
+                        }
+                        close_owned_stack(stack)
+                        fail os_fail_code(e.code, dest_raw)
+                    },
+                }
+            },
+        }
+    }
+    if stack.len() == 1u64 {
+        return Option.Some(WalkDir { fd: stack[0], owned: false, parts: resolved })
+    }
+    let final_fd = stack.pop() ?? 0
+    close_owned_stack(stack)
+    Option.Some(WalkDir { fd: final_fd, owned: true, parts: resolved })
+}
+
+fn root_real_path(out_dir: std.path.OsPath, root_raw: i32) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.linux() {
+        let from_fd = fd_path_bytes(root_raw)
+        if from_fd is .Some(p) { return .Some(p) }
+    }
+    let s_opt = str_of_bytes(out_dir.view_of())
+    if s_opt is .Some(s) {
+        let found: Option<str> = try std.sys.Fs.resolve(s.clone())
+        if found is .Some(real) { return .Some(bytes_of_str(real)) }
+    }
+    Option.None
+}
+
+fn resolved_output_path(root_real: Option<Vec<u8>>, parts: Vec<Vec<u8>>, leaf: [u8], dest: std.path.OsPath) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    match root_real {
+        .Some(root) => {
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(root.view_of())
+            for p in parts {
+                if !raw_ends_lit(out.view_of(), "/") { out.push_byte('/') }
+                out.push_bytes(p.view_of())
+            }
+            if !raw_ends_lit(out.view_of(), "/") { out.push_byte('/') }
+            out.push_bytes(leaf)
+            out.into_vec()
+        },
+        .None => {
+            let real = real_path(dest)
+            real.view_of().to_vec()
+        },
+    }
+}
+
+fn leaf_is_link(fd: i32, leaf: [u8]) -> bool needs { std.os.Libc } {
+    match fstat_at_raw(fd, leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(st) => is_link_mode(st),
+        .Err(_) => false,
+    }
+}
+
+fn leaf_exists(fd: i32, leaf: [u8]) -> bool needs { std.os.Libc } {
+    let st = fstat_at_raw(fd, leaf, 0)
+    st is .Ok(_)
+}
+
+fn download_prompt_images(base: Text, prompt_raw: Vec<u8>, output_dir: Text, overwrite: bool) -> PV needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, RawFail } {
+    let images = list_output_images(base, prompt_raw.clone())?
+    if !images.truthy() {
+        fail raw_runtime(text_wrap("No output images found for prompt: ", text_of(prompt_raw.clone()), ""))
+    }
+    for img in kit.each(images.clone())? {
+        let name_val = kit.member(img, "filename")?
+        let .Str(name) = name_val else { continue }
+        if name.contains("\x00") { fail kit.value_error("embedded null byte") }
+        if !safe_image_name(name) {
+            fail kit.runtime_error("Refusing image filename outside the output directory: $name")
+        }
+    }
+    let out_dir = py_path(output_dir.bytes.view_of())
+    path_make_dirs(out_dir)?
+    let root_fd = match open_at_raw(std.os.AT_FDCWD, out_dir.view_of(), o_search_flag() | std.os.o_directory(), 0u32) {
+        .Ok(v) => v,
+        .Err(e) => fail os_fail_code(e.code, output_dir.bytes.view_of()),
+    }
+    defer close_raw(root_fd)
+    let root_real = root_real_path(out_dir, root_fd)
+    // Check every destination before downloading the first image: its parent must stay under the output folder
+    // and its last part must not be a link.
+    for img in kit.each(images.clone())? {
+        let name_val = kit.member(img, "filename")?
+        let .Str(filename) = name_val else { continue }
+        let name_bytes = bytes_of_str(filename.clone())
+        let dest = py_join(out_dir, name_bytes.view_of())
+        let rel = norm_raw(name_bytes.view_of())
+        if raw_eq_lit(rel.view_of(), ".") { continue }
+        let parts = split_rel(rel.view_of())
+        if parts.len() == 0u64 { continue }
+        let leaf = parts[parts.len() - 1u64].clone()
+        let parent_parts = parts[0..parts.len() - 1u64].to_vec()
+        let found = walk_dir(root_fd, parent_parts, false, root_real.clone(), dest.view_of(), filename)?
+        if found is .Some(w) {
+            let linked = leaf_is_link(w.fd, leaf.view_of())
+            close_walk(w)
+            if linked { fail refusal_link(filename) }
+        }
+    }
+    let results: Vec<PV> = []
+    for img in kit.each(images)? {
+        let name_val = kit.member(img, "filename")?
+        let .Str(filename) = name_val else {
+            fail kit.type_error("unsupported operand type(s) for /: 'PosixPath' and '${kit.type_name(name_val)}'")
+        }
+        let subfolder = dict_get(img, "subfolder", kit.text(""))?
+        let image_type = dict_get(img, "type", kit.text("output"))?
+        let name_bytes = bytes_of_str(filename.clone())
+        let dest = py_join(out_dir, name_bytes.view_of())
+        let dest_raw = dest.view_of().to_vec()
+        let rel = norm_raw(name_bytes.view_of())
+        let is_dot = raw_eq_lit(rel.view_of(), ".")
+        let parts = if is_dot { Vec.new() } else { split_rel(rel.view_of()) }
+        let leaf: Vec<u8> = if is_dot { Vec.new() } else { parts[parts.len() - 1u64].clone() }
+        let parent_parts: Vec<Vec<u8>> = if is_dot { Vec.new() } else { parts[0..parts.len() - 1u64].to_vec() }
+        if parts.is_empty() && !is_dot { fail refusal_outside(filename) }
+        if !is_dot && !safe_component(leaf.view_of()) { fail refusal_outside(filename) }
+        if is_dot {
+            if !overwrite {
+                fail raw_runtime(text_wrap("Output file already exists: ", text_of(dest_raw.view_of()), ". Use overwrite=True to replace it."))
+            }
+        } else {
+            let found = walk_dir(root_fd, parent_parts.clone(), false, root_real.clone(), dest_raw.view_of(), filename)?
+            if found is .Some(w) {
+                let present = leaf_exists(w.fd, leaf.view_of())
+                close_walk(w)
+                if present && !overwrite {
+                    fail raw_runtime(text_wrap("Output file already exists: ", text_of(dest_raw.view_of()), ". Use overwrite=True to replace it."))
+                }
+            }
+        }
+        let params = kit.dict([("filename", kit.text(filename.clone())), ("type", image_type.clone())])
+        if subfolder.truthy() { params.set("subfolder", subfolder.clone()) }
+        let image_bytes = api_get_raw(base, "/view", params)?
+        if is_dot {
+            fail os_fail_raw(.IsDir, dest_raw.view_of())
+        }
+        let w_opt = walk_dir(root_fd, parent_parts, true, root_real.clone(), dest_raw.view_of(), filename)?
+        let w = match w_opt {
+            .Some(v) => v,
+            .None => fail refusal_outside(filename),
+        }
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.o_nofollow() | (if overwrite { std.os.O_TRUNC } else { std.os.O_EXCL })
+        let fd_raw = match open_at_raw(w.fd, leaf.view_of(), flags, 0o666) {
+            .Ok(v) => v,
+            .Err(e) => {
+                close_walk(move w)
+                if e.code == std.os.ELOOP { fail refusal_link(filename) }
+                fail os_fail_code(e.code, dest_raw.view_of())
+            },
+        }
+        let fd = std.os.from_raw(fd_raw)
+        std.sys.Fs.write_all(fd, image_bytes.clone()) catch { e => {
+            std.sys.Fs.close_quiet(move fd)
+            close_walk(move w)
+            fail kit.Fail { kind: "OSError", message: io_text(e.kind) }
+        } }
+        std.sys.Fs.close_quiet(move fd)
+        let real_bytes = resolved_output_path(root_real.clone(), w.parts.clone(), leaf.view_of(), dest)
+        close_walk(move w)
+        results.push(pv_dict([
+            ("status", pv_str("downloaded")),
+            ("path", pv_raw(real_bytes.view_of())),
+            ("filename", pv_str(filename)),
+            ("size_bytes", pv_int(image_bytes.len().to_i64())),
+        ]))
+    }
+    pv_list(move results)
+}

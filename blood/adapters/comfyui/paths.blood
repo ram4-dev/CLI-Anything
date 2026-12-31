@@ -1,0 +1,694 @@
+/// Paths as Python's pathlib sees them, raw argument bytes and small helpers shared by the commands.
+namespace comfyui
+
+fn bytes_of_str(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    bs.to_vec()
+}
+
+fn str_of_bytes(bs: [u8]) -> Option<str> {
+    let s: Option<str> = try std.text.from_utf8_slice(bs)
+    s
+}
+
+fn valid_str(bs: [u8]) -> str {
+    let s: Option<str> = try std.text.from_utf8_slice(bs)
+    match s {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+// ── Text as bytes (Python str under surrogateescape) ─────────────────────────
+// Argument and path text may not be UTF-8; these helpers keep its bytes and never put a marker inside a string.
+// Valid UTF-8 (a server reply, a workflow or a valid argument) stays as its bytes and is never scanned.
+struct Text { bytes: Vec<u8> }
+
+fn text_of(raw: [u8]) -> Text { Text { bytes: raw.to_vec() } }
+fn text_of_str(s: str) -> Text { Text { bytes: bytes_of_str(s) } }
+
+fn text_push_lit(mut t: Text, s: str) {
+    t.bytes.push_bytes(bytes_of_str(s).view_of())
+}
+
+fn text_push(mut t: Text, o: Text) {
+    t.bytes.push_bytes(o.bytes.view_of())
+}
+
+fn text_wrap(a: str, t: Text, b: str) -> Text {
+    let o = text_of_str(a)
+    o.bytes.push_bytes(t.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(b).view_of())
+    o
+}
+
+fn text_wrap2(a: str, t: Text, b: str, u: Text, c: str) -> Text {
+    let o = text_of_str(a)
+    o.bytes.push_bytes(t.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(b).view_of())
+    o.bytes.push_bytes(u.bytes.view_of())
+    o.bytes.push_bytes(bytes_of_str(c).view_of())
+    o
+}
+
+fn text_some_str(t: Text) -> Option<str> { str_of_bytes(t.bytes.view_of()) }
+
+/// A failure whose message carries raw argument or path bytes.
+struct RawFail { kind: str, message: Text }
+
+fn raw_fail(kind: str, message: Text) -> RawFail { RawFail { kind: kind.clone(), message: message.clone() } }
+fn raw_runtime(message: Text) -> RawFail { RawFail { kind: "RuntimeError".clone(), message: message.clone() } }
+
+fn raw_eq_lit(raw: [u8], s: str) -> bool {
+    let lit = bytes_of_str(s)
+    if raw.len != lit.len() { return false }
+    for i in 0..raw.len { if raw[i] != lit[i] { return false } }
+    true
+}
+
+fn raw_ends_lit(raw: [u8], s: str) -> bool {
+    let lit = bytes_of_str(s)
+    if raw.len < lit.len() { return false }
+    let start = raw.len - lit.len()
+    for i in 0..lit.len() { if raw[start + i] != lit[i] { return false } }
+    true
+}
+
+// ── Paths as bytes in OsPath ────────────────────────────────────────────────
+// A path that isn't UTF-8 stays raw bytes from the argument to the file-system call: OsPath is its own type and
+// never carries a Python surrogate or an encoded marker.
+
+fn norm_raw(raw: [u8]) -> Vec<u8> {
+    if raw.len == 0 { return bytes_of_str(".") }
+    let absolute = raw[0] == '/'
+    let exactly_two = raw.len >= 2 && raw[0] == '/' && raw[1] == '/' && !(raw.len >= 3 && raw[2] == '/')
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at <= raw.len {
+        let start = at
+        while at < raw.len && raw[at] != '/' { at += 1 }
+        let part = raw[start..at]
+        if part.len > 0 && !(part.len == 1 && part[0] == '.') { parts.push(part.to_vec()) }
+        if at >= raw.len { break }
+        at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    if absolute {
+        out.push_byte('/')
+        if exactly_two { out.push_byte('/') }
+        for i in 0..parts.len() {
+            if i > 0 { out.push_byte('/') }
+            out.push_bytes(parts[i].view_of())
+        }
+        if parts.len() == 0 { return if exactly_two { bytes_of_str("//") } else { bytes_of_str("/") } }
+        return out.into_vec()
+    }
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_bytes(parts[i].view_of())
+    }
+    if parts.len() == 0 { bytes_of_str(".") } else { out.into_vec() }
+}
+
+fn parent_raw(path: [u8]) -> Vec<u8> {
+    if raw_eq_lit(path, "/") || raw_eq_lit(path, ".") || raw_eq_lit(path, "//") { return path.to_vec() }
+    let at: u64 = path.len
+    let mut_i: u64 = path.len
+    let mut_found = false
+    while mut_i > 0 {
+        mut_i -= 1
+        if path[mut_i] == '/' { at = mut_i; mut_found = true; break }
+    }
+    if !mut_found { return bytes_of_str(".") }
+    if at == 0 { return bytes_of_str("/") }
+    let before = path[0..at]
+    if before.len == 0 { bytes_of_str(".") } else { before.to_vec() }
+}
+
+fn join_raw(base: [u8], name: [u8]) -> Vec<u8> {
+    let b = norm_raw(base)
+    if name.len > 0 && name[0] == '/' { return norm_raw(name) }
+    if raw_eq_lit(b.view_of(), ".") { return norm_raw(name) }
+    let out = std.bytes.Bytes.new()
+    if raw_eq_lit(b.view_of(), "/") {
+        out.push_byte('/')
+    } else {
+        out.push_bytes(b.view_of())
+        out.push_byte('/')
+    }
+    out.push_bytes(name)
+    norm_raw(out.view_of())
+}
+
+fn py_path(raw: [u8]) -> std.path.OsPath {
+    let full = norm_raw(raw)
+    std.path.OsPath.from_bytes(full.view_of())
+}
+
+fn py_parent(p: std.path.OsPath) -> std.path.OsPath {
+    let raw = p.view_of().to_vec()
+    let par = parent_raw(raw.view_of())
+    std.path.OsPath.from_bytes(par.view_of())
+}
+
+fn py_join(base: std.path.OsPath, name: [u8]) -> std.path.OsPath {
+    let raw = join_raw(base.view_of(), name)
+    std.path.OsPath.from_bytes(raw.view_of())
+}
+
+fn norm_path(p: std.path.OsPath) -> std.path.OsPath {
+    let raw = norm_raw(p.view_of())
+    std.path.OsPath.from_bytes(raw.view_of())
+}
+
+fn raw_abspath(raw: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    let whole = if raw.len > 0 && raw[0] == '/' { raw.to_vec() } else {
+        let cwd_opt: Option<str> = try std.sys.Fs.resolve(".")
+        let cwd = match cwd_opt { .Some(v) => v.clone(), .None => "".clone() }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(bytes_of_str(cwd).view_of())
+        out.push_byte('/')
+        out.push_bytes(raw)
+        out.into_vec()
+    }
+    // collapse "." and ".." the way kit.abspath does
+    let at: u64 = 0
+    let stack: Vec<Vec<u8>> = []
+    while at <= whole.len() {
+        let start = at
+        while at < whole.len() && whole[at] != '/' { at += 1 }
+        let part = whole[start..at]
+        if part.len > 0 && !(part.len == 1 && part[0] == '.') {
+            if part.len == 2 && part[0] == '.' && part[1] == '.' {
+                let _ = try stack.pop()
+            } else { stack.push(part.to_vec()) }
+        }
+        if at >= whole.len() { break }
+        at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let two = whole.len() >= 2 && whole[0] == '/' && whole[1] == '/' && !(whole.len() >= 3 && whole[2] == '/')
+    if two { out.push_byte('/'); out.push_byte('/') } else { out.push_byte('/') }
+    for i in 0..stack.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_bytes(stack[i].view_of())
+    }
+    out.into_vec()
+}
+
+/// `Path(path).resolve()`: links followed when the bytes are UTF-8; raw bytes otherwise keep abspath.
+fn real_path(p: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs, std.sys.Env } {
+    let normalized = norm_path(p)
+    let raw = normalized.view_of().to_vec()
+    let s_opt = str_of_bytes(raw.view_of())
+    if s_opt is .Some(s) {
+        let found: Option<str> = try std.sys.Fs.resolve(s.clone())
+        if found is .Some(real) { return std.path.OsPath.from_bytes(bytes_of_str(real).view_of()) }
+    }
+    let abs = raw_abspath(raw.view_of())
+    std.path.OsPath.from_bytes(abs.view_of())
+}
+
+fn stat_follow_os(p: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(p)
+    st
+}
+
+fn lstat_os(p: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_os(p)
+    st
+}
+
+fn path_exists(p: std.path.OsPath) -> bool needs { std.sys.Fs } { stat_follow_os(p).is_some() }
+
+fn path_is_dir(p: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let st = stat_follow_os(p)
+    if st is .Some(s) { s.kind is .Dir } else { false }
+}
+
+fn path_is_link(p: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let st = lstat_os(p)
+    if st is .Some(s) { s.kind is .Symlink } else { false }
+}
+
+fn path_read_text(p: std.path.OsPath) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let raw = p.view_of().to_vec()
+    let bytes = std.sys.Fs.read_os(p) catch { std.sys.IoError { kind, .. } => fail os_fail_raw(kind, raw) }
+    kit.decode_text(bytes)?
+}
+
+fn path_list(p: std.path.OsPath) -> Vec<Vec<u8>> needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    let raw = p.view_of().to_vec()
+    let s_opt = str_of_bytes(raw.view_of())
+    if s_opt is .Some(s) {
+        let listing = std.sys.Fs.list_lossless(s) catch { std.sys.IoError { kind, .. } => fail os_fail_raw(kind, raw.clone()) }
+        let names: Vec<Vec<u8>> = []
+        for entry in listing.entries { names.push(bytes_of_str(entry.name.clone())) }
+        for bad in listing.invalid { names.push(bad.clone()) }
+        return names
+    }
+    let d = std.os.DirFd.open_dir_bytes(raw.view_of()) catch { e => fail os_fail_raw(std.sys.io_of(e.code, "".clone()).kind, raw.clone()) }
+    let b = d.borrow_dir()
+    let entries = std.os.BorrowedDirFd.list_dir(b) catch { e => {
+        std.os.DirFd.close_quiet(move d)
+        fail os_fail_raw(std.sys.io_of(e.code, "".clone()).kind, raw.clone())
+    } }
+    std.os.DirFd.close_quiet(move d)
+    let names: Vec<Vec<u8>> = []
+    for entry in entries { names.push(bytes_of_str(entry.name.clone())) }
+    names
+}
+
+fn path_make_dirs(dir: std.path.OsPath) needs { std.sys.Fs } fails { kit.Fail } {
+    let raw = dir.view_of().to_vec()
+    let top = stat_follow_os(dir)
+    if top is .Some(s) { if s.kind is .Dir { return } }
+    let at: u64 = 1
+    while at <= raw.len() {
+        if at < raw.len() && raw[at] != '/' { at += 1; continue }
+        let step_raw = raw[0..at].to_vec()
+        let step = if step_raw.len() == 0 { std.path.OsPath.from_bytes(bytes_of_str("/").view_of()) } else { std.path.OsPath.from_bytes(step_raw.view_of()) }
+        at += 1
+        let st = stat_follow_os(step)
+        if st is .Some(_) {
+            if step_raw.len() == raw.len() {
+                fail os_fail_raw(.Exists, raw.clone())
+            }
+            continue
+        }
+        std.sys.Fs.create_dir_mode_os(step, 0o777) catch { e => fail os_fail_raw(e.kind, step_raw.clone()) }
+    }
+}
+
+/// Path parameters with an existence check whose raw value is non-UTF-8 and exists as a file or folder: only those
+/// checks are turned off for kit's lossy view of argv.
+fn raw_existing_targets(rawmap: Vec<(str, Vec<u8>)>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let cmd_bytes = match get_raw(rawmap.clone(), "__command") { .Some(v) => v, .None => return out }
+    let cmd_opt: Option<str> = try std.text.from_utf8_slice(cmd_bytes.view_of())
+    let cmd = match cmd_opt { .Some(c) => c, .None => return out }
+    let param = if cmd == "queue prompt" { "workflow" } else if cmd == "workflow load" || cmd == "workflow validate" { "path" } else { return out }
+    match get_raw(rawmap, param.clone()) {
+        .Some(raw) => {
+            let valid: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+            if valid is .None {
+                let os = std.path.OsPath.from_bytes(raw.view_of())
+                let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(os)
+                if st is .Some(_) { out.push((cmd, param)); }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn json_object_end(src: str, start: u64) -> u64 {
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let i = start
+    while i < src.len {
+        let c = src.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else {
+            if c == '"' { in_str = true }
+            else if c == '{' { depth += 1u64 }
+            else if c == '}' {
+                depth -= 1u64
+                if depth == 0u64 { return i + 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    src.len
+}
+
+/// Turns off the existence check of one path parameter in one command node of the generated spec.
+fn disable_existing_check(spec: str, cmd: str, param: str) -> str {
+    let marker = "{\"path\":\"$cmd\",\"group\":"
+    let start = spec.find(marker) catch { std.NotFound { .. } => return spec.clone() }
+    let end = json_object_end(spec, start)
+    let node = spec[start..end].clone()
+    let pmark = "\"name\":\"$param\""
+    let pat = node.find(pmark) catch { std.NotFound { .. } => return spec.clone() }
+    let tail = node[pat..node.len].clone()
+    let rel = tail.find("\"exists\":true") catch { std.NotFound { .. } => return spec.clone() }
+    let ex = pat + rel
+    let needle = "\"exists\":true"
+    let patched = "${node[0..ex].clone()}\"exists\":false${node[ex + needle.len..node.len].clone()}"
+    "${spec[0..start].clone()}$patched${spec[end..spec.len].clone()}"
+}
+
+fn split_eq_raw(tok: [u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let at: u64 = tok.len
+    for i in 0..tok.len { if tok[i] == '=' { at = i; break } }
+    if at < tok.len { return (tok[0..at].to_vec(), .Some(tok[at + 1u64..tok.len].to_vec())) }
+    (tok.to_vec(), .None)
+}
+
+fn set_raw(mut out: Vec<(str, Vec<u8>)>, name: str, value: Vec<u8>) {
+    for i in 0..out.len() {
+        if out[i].0 == name { out[i].1 = value.clone(); return }
+    }
+    out.push((name.clone(), value.clone()))
+}
+
+fn get_raw(args: Vec<(str, Vec<u8>)>, name: str) -> Option<Vec<u8>> {
+    for i in 0..args.len() {
+        if args[i].0 == name { return .Some(args[i].1.clone()) }
+    }
+    .None
+}
+
+/// Reads every option and positional argument at its own place in argv, not by how a value reads after lossy
+/// decoding. Parameters the command does not have are ignored; the command line was already validated by kit.
+fn scan_raw_args() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    let out: Vec<(str, Vec<u8>)> = []
+    let i: u64 = 0
+    // root level: --url takes a value; --json and --help are flags
+    while i < args.len() {
+        let view = args[i].view_of()
+        if view.len() < 2 || view[0] != '-' { break }
+        if raw_eq_lit(view, "--") { i += 1u64; break }
+        if view[1] == '-' {
+            let (name, inline) = split_eq_raw(view)
+            if raw_eq_lit(name.view_of(), "--url") {
+                if inline is .Some(v) { set_raw(mut out, "url", v) }
+                else if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, "url", args[i].clone().into_vec()) }
+            }
+        }
+        i += 1u64
+    }
+    if i >= args.len() { return out }
+    let group = args[i].clone().into_vec()
+    i += 1u64
+    // group level: only --help, no values
+    while i < args.len() {
+        let view = args[i].view_of()
+        if view.len() < 2 || view[0] != '-' { break }
+        if raw_eq_lit(view, "--") { i += 1u64; break }
+        i += 1u64
+    }
+    if i >= args.len() { return out }
+    let sub = args[i].clone().into_vec()
+    i += 1u64
+    let cmd = "${valid_str(group.view_of())} ${valid_str(sub.view_of())}"
+    let loose: Vec<Vec<u8>> = []
+    let stop_opts = false
+    while i < args.len() {
+        let tok = args[i].clone()
+        let view = tok.view_of()
+        if !stop_opts && raw_eq_lit(view, "--") { stop_opts = true; i += 1u64; continue }
+        if !stop_opts && view.len() >= 2 && view[0] == '-' {
+            if view[1] == '-' {
+                let (name, inline) = split_eq_raw(view)
+                let param = ""
+                if cmd == "queue prompt" {
+                    if raw_eq_lit(name.view_of(), "--workflow") { param = "workflow" }
+                    else if raw_eq_lit(name.view_of(), "--client-id") { param = "client_id" }
+                } else if cmd == "queue history" {
+                    if raw_eq_lit(name.view_of(), "--max-items") { param = "max_items" }
+                } else if cmd == "images list" {
+                    if raw_eq_lit(name.view_of(), "--prompt-id") { param = "prompt_id" }
+                } else if cmd == "images download" {
+                    if raw_eq_lit(name.view_of(), "--filename") { param = "filename" }
+                    else if raw_eq_lit(name.view_of(), "--output") { param = "output_path" }
+                    else if raw_eq_lit(name.view_of(), "--subfolder") { param = "subfolder" }
+                    else if raw_eq_lit(name.view_of(), "--type") { param = "image_type" }
+                } else if cmd == "images download-all" {
+                    if raw_eq_lit(name.view_of(), "--prompt-id") { param = "prompt_id" }
+                    else if raw_eq_lit(name.view_of(), "--output-dir") { param = "output_dir" }
+                }
+                if !param.is_empty() {
+                    if inline is .Some(v) { set_raw(mut out, param.clone(), v) }
+                    else if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, param.clone(), args[i].clone().into_vec()) }
+                }
+            } else if cmd == "queue prompt" && view[1] == 'w' {
+                if view.len() == 2u64 {
+                    if i + 1u64 < args.len() { i += 1u64; set_raw(mut out, "workflow", args[i].clone().into_vec()) }
+                } else { set_raw(mut out, "workflow", view[2..view.len()].to_vec()) }
+            }
+        } else { loose.push(args[i].clone().into_vec()) }
+        i += 1u64
+    }
+    if cmd == "workflow list" {
+        if loose.len() > 0 { set_raw(mut out, "directory", loose[0].clone()) }
+    } else if cmd == "workflow load" || cmd == "workflow validate" {
+        if loose.len() > 0 { set_raw(mut out, "path", loose[0].clone()) }
+    } else if cmd == "models node-info" {
+        if loose.len() > 0 { set_raw(mut out, "node_class", loose[0].clone()) }
+    }
+    set_raw(mut out, "__command", bytes_of_str(cmd))
+    out
+}
+
+fn raw_or(args: Vec<(str, Vec<u8>)>, name: str, lossy: str) -> Vec<u8> fails { kit.Fail } {
+    match get_raw(args, name.clone()) {
+        .Some(raw) => {
+            let reads = std.text.from_utf8_lossy(raw.view_of())
+            if reads != lossy { fail kit.runtime_error("Cannot tell which argument is $name: two values read the same.") }
+            raw
+        },
+        .None => {
+            if lossy.contains("\u{FFFD}") { fail kit.runtime_error("Cannot tell which argument is $name: two values read the same.") }
+            bytes_of_str(lossy)
+        },
+    }
+}
+
+// ── Raw text rendering, for URLs and errors ────────────────────────────────
+
+fn hex_low(n: u8) -> u8 { if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) } }
+
+fn utf8_len_at(raw: [u8], at: u64) -> u64 {
+    if at >= raw.len { return 0 }
+    let b = raw[at]
+    if b < 0x80 { return 1 }
+    let need: u64 = if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { return 0 }
+    if at + need >= raw.len { return 0 }
+    let lo: u8 = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+    let hi: u8 = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+    for k in 1..need + 1 {
+        let c = raw[at + k]
+        if c < (if k == 1 { lo } else { 0x80 }) || c > (if k == 1 { hi } else { 0xbf }) { return 0 }
+    }
+    need + 1
+}
+
+fn decode_utf8_at(raw: [u8], at: u64, n: u64) -> u32 {
+    if n == 1u64 { return raw[at].to_u32() }
+    if n == 2u64 { return ((raw[at] & 31u8).to_u32() << 6u32) | (raw[at + 1u64] & 63u8).to_u32() }
+    if n == 3u64 { return ((raw[at] & 15u8).to_u32() << 12u32) | ((raw[at + 1u64] & 63u8).to_u32() << 6u32) | (raw[at + 2u64] & 63u8).to_u32() }
+    ((raw[at] & 7u8).to_u32() << 18u32) | ((raw[at + 1u64] & 63u8).to_u32() << 12u32) | ((raw[at + 2u64] & 63u8).to_u32() << 6u32) | (raw[at + 3u64] & 63u8).to_u32()
+}
+
+/// The first invalid UTF-8 byte (or run of them) as Python's UnicodeEncodeError reports it: character position,
+/// with the plural and a range when invalid bytes follow each other.
+fn unicode_encode_error(raw: [u8]) -> Option<kit.Fail> {
+    let at: u64 = 0
+    let pos: u64 = 0
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n == 0 {
+            let bad = raw[at]
+            let start = pos
+            at += 1
+            pos += 1
+            let end = start
+            while at < raw.len && utf8_len_at(raw, at) == 0 {
+                at += 1
+                pos += 1
+                end = pos - 1u64
+            }
+            if end > start {
+                return .Some(kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode characters in position $start-$end: surrogates not allowed" })
+            }
+            let ch = "\\udc"
+            ch.push_byte(hex_low(bad >> 4u8))
+            ch.push_byte(hex_low(bad & 15u8))
+            return .Some(kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $start: surrogates not allowed" })
+        }
+        at += n
+        pos += 1
+    }
+    Option.None
+}
+
+/// Error text on stderr: invalid bytes become Python's backslash escape \udcXX; valid UTF-8 passes through.
+fn plain_err_bytes(raw: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n == 0 {
+            out.push("\\udc")
+            out.push_byte(hex_low(raw[at] >> 4u8))
+            out.push_byte(hex_low(raw[at] & 15u8))
+            at += 1
+            continue
+        }
+        let piece = str_of_bytes(raw[at..at + n])
+        if piece is .Some(t) { out.push(t) }
+        at += n
+    }
+    out
+}
+
+/// Raw argument text as Python's UnicodeEncodeError when it is not UTF-8.
+fn encode_error_bytes(raw: [u8]) -> kit.Fail {
+    match unicode_encode_error(raw) {
+        .Some(f) => f,
+        .None => kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode raw text: surrogates not allowed" },
+    }
+}
+
+fn pct_byte(mut out: str, b: u8) {
+    out.push_byte('%')
+    out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+}
+
+/// A URL as requests sends it: valid UTF-8 stays text, an invalid byte goes out as its WTF-8 bytes, percent-encoded.
+fn url_text(t: Text) -> str {
+    let bs = t.bytes.view_of()
+    let out = ""
+    let at: u64 = 0
+    while at < bs.len {
+        let n = utf8_len_at(bs, at)
+        if n == 0 {
+            let b = bs[at]
+            let code = 0xDC00u32 + b.to_u32()
+            pct_byte(mut out, (0xE0u32 | (code >> 12u32)).to_u8())
+            pct_byte(mut out, (0x80u32 | ((code >> 6u32) & 0x3Fu32)).to_u8())
+            pct_byte(mut out, (0x80u32 | (code & 0x3Fu32)).to_u8())
+            at += 1
+            continue
+        }
+        let piece = str_of_bytes(bs[at..at + n])
+        if piece is .Some(x) { out.push(x) }
+        at += n
+    }
+    out
+}
+
+fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other(code) => "[Errno $code] ${std.sys.IoKind.message(kind)}",
+        .BrokenPipe => "[Errno 32] Broken pipe".clone(),
+        .Denied => "[Errno 13] Permission denied".clone(),
+        .NotFound => "[Errno 2] No such file or directory".clone(),
+        .Exists => "[Errno 17] File exists".clone(),
+        .IsDir => "[Errno 21] Is a directory".clone(),
+        .NotDir => "[Errno 20] Not a directory".clone(),
+        .NotPermitted => "[Errno 1] Operation not permitted".clone(),
+        .Invalid => "[Errno 22] Invalid argument".clone(),
+        k => std.sys.IoKind.message(k),
+    }
+}
+
+fn io_class(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Other(_) => "OSError".clone(),
+        .BrokenPipe => "BrokenPipeError".clone(),
+        .Denied | .NotPermitted => "PermissionError".clone(),
+        .NotFound => "FileNotFoundError".clone(),
+        .Exists => "FileExistsError".clone(),
+        .NotDir => "NotADirectoryError".clone(),
+        .IsDir => "IsADirectoryError".clone(),
+        _ => "OSError".clone(),
+    }
+}
+
+/// Python's `repr()` of a string given its surrogateescape bytes.
+fn py_repr_raw(raw: [u8]) -> str {
+    let quote: u8 = if raw_contains(raw, 39u8) && !raw_contains(raw, 34u8) { 34u8 } else { 39u8 }
+    let out = ""
+    out.push_byte(quote)
+    let at: u64 = 0
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n == 0 {
+            out.push("\\udc")
+            out.push_byte(hex_low(raw[at] >> 4u8))
+            out.push_byte(hex_low(raw[at] & 15u8))
+            at += 1
+            continue
+        }
+        let c = decode_utf8_at(raw, at, n)
+        at += n
+        if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c == quote.to_u32() { out.push("\\"); std.text.push_scalar(mut out, c) }
+        else if c < 32u32 || c == 127u32 {
+            out.push("\\x")
+            out.push_byte(hex_low(nibble_hi(c)))
+            out.push_byte(hex_low(c.to_u8() & 15u8))
+        } else { std.text.push_scalar(mut out, c) }
+    }
+    out.push_byte(quote)
+    out
+}
+
+fn nibble_hi(c: u32) -> u8 { ((c >> 4u32) & 15u32).to_u8() }
+
+fn raw_contains(raw: [u8], b: u8) -> bool {
+    for i in 0..raw.len { if raw[i] == b { return true } }
+    false
+}
+
+fn os_fail_raw(kind: std.sys.IoKind, raw: [u8]) -> kit.Fail {
+    let path = py_repr_raw(raw)
+    kit.Fail { kind: io_class(kind.clone()), message: "${io_text(kind)}: $path" }
+}
+
+fn os_fail_code(code: i32, raw: [u8]) -> kit.Fail {
+    let kind = std.sys.io_of(code, "".clone()).kind
+    os_fail_raw(kind, raw)
+}
+
+// ── Python string ordering of raw names ─────────────────────────────────────
+
+fn raw_codepoint(bs: [u8], at: u64) -> (u32, u64) {
+    let n = utf8_len_at(bs, at)
+    if n == 0 { return (0xDC00u32 + bs[at].to_u32(), 1u64) }
+    (decode_utf8_at(bs, at, n), n)
+}
+
+fn raw_less(a: [u8], b: [u8]) -> bool {
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while ai < a.len && bi < b.len {
+        let (ca, na) = raw_codepoint(a, ai)
+        let (cb, nb) = raw_codepoint(b, bi)
+        if ca != cb { return ca < cb }
+        ai += na
+        bi += nb
+    }
+    ai >= a.len && bi < b.len
+}
+
+fn sorted_names(names: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out = names.clone()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && raw_less(cur.view_of(), out[j - 1u64].view_of()) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+/// Python's `v.get(key, default)`: fails like Python when v is not a dict.
+fn dict_get(v: kit.Value, key: str, default: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(v is .Dict(_)) { fail kit.no_attribute(v, "get") }
+    if kit.contains(v, key)? { v.at(key) } else { default }
+}

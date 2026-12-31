@@ -1,0 +1,476 @@
+/// cli-anything-comfyui: workflows, queue, models and images over ComfyUI's REST API.
+namespace comfyui
+
+enum Confirm { Yes, No, Aborted, WriteFailed { kind: std.sys.IoKind }, Bad { fail: kit.Fail } }
+enum LineWait { Line { s: str }, Bad { fail: kit.Fail }, Eof, Aborted }
+
+const PROMPT_HEAD: str = "Clear the queue? [y/N]:"
+
+fn prompt_write(s: str, err: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
+    try {
+        if err { std.sys.Stdio.write_err_bytes_no_sigpipe(s)? } else { std.sys.Stdio.write_out_no_sigpipe(s)? }
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}
+
+/// Click writes the prompt except its last character to the chosen stream and that last character to stdout.
+fn write_question(js: bool) -> Option<std.sys.IoKind> needs { std.sys.Stdio } {
+    match prompt_write(PROMPT_HEAD, js) {
+        .Some(k) => return .Some(k),
+        .None => (),
+    }
+    prompt_write(" ", false)
+}
+
+fn decode_confirmation(bytes: Vec<u8>) -> Result<str, kit.Fail> {
+    let res: Result<str, kit.Fail> = try { .Ok(kit.decode_text(bytes)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
+    res
+}
+
+fn confirm_line(value: str) -> Option<Confirm> {
+    let v = kit.lower(kit.strip(value))
+    if v == "y" || v == "yes" { return .Some(.Yes) }
+    if v == "n" || v == "no" || v == "" { return .Some(.No) }
+    .None
+}
+
+fn confirm_direct(mut r: std.io.StdinLineReader, js: bool) -> Confirm needs { std.sys.Stdio } {
+    while true {
+        match write_question(js) {
+            .Some(k) => return .WriteFailed { kind: k },
+            .None => (),
+        }
+        let bytes = (r.next_line_bytes() catch { _ => return .Aborted }) ?? return .Aborted
+        let line = match decode_confirmation(bytes) {
+            .Ok(s) => s,
+            .Err(e) => return .Bad { fail: e },
+        }
+        match confirm_line(line) {
+            .Some(c) => return c,
+            .None => match prompt_write("Error: invalid input\n", js) {
+                .Some(k) => return .WriteFailed { kind: k },
+                .None => (),
+            },
+        }
+    }
+    .Aborted
+}
+
+fn wait_confirmation_line(mut p: std.sys.Poller, w: std.sys.SignalWatcher, mut pending: std.bytes.Bytes) -> LineWait needs { std.sys.Fs, std.sys.Poll, std.sys.Signals } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while true {
+        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+        let nl = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
+        if nl < pending.len() {
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            let raw_b = std.bytes.Bytes.with_capacity(nl)
+            raw_b.push_bytes(pending.view_range(0, nl))
+            pending.consume(nl + 1)
+            match decode_confirmation(raw_b.into_vec()) {
+                .Ok(s) => return .Line { s: s },
+                .Err(e) => return .Bad { fail: e },
+            }
+        }
+        let ready = false
+        let _ = (std.sys.Poll.wait(mut p, mut events, .Some(10_000_000)) catch { _ => 0 })
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1u64 && (ev.readable || ev.hangup || ev.error) { ready = true }
+        }
+        if ready {
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let fd = std.os.from_raw(0)
+            let n: u64 = std.sys.Fs.read_some(fd, mut chunk) catch { _ => { std.os.into_raw(fd); return .Eof } }
+            std.os.into_raw(fd)
+            if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+            if n == 0 {
+                if pending.is_empty() { return .Eof }
+                let raw_b = std.bytes.Bytes.with_capacity(pending.len())
+                raw_b.push_bytes(pending.view_of())
+                pending.clear()
+                match decode_confirmation(raw_b.into_vec()) {
+                    .Ok(s) => return .Line { s: s },
+                    .Err(e) => return .Bad { fail: e },
+                }
+            }
+            pending.push_bytes(chunk.view_range(0, n))
+        }
+    }
+    .Eof
+}
+
+fn confirm_watched(mut p: std.sys.Poller, w: std.sys.SignalWatcher, js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    let pending = std.bytes.Bytes.new()
+    while true {
+        match write_question(js) {
+            .Some(k) => return .WriteFailed { kind: k },
+            .None => (),
+        }
+        match wait_confirmation_line(mut p, w, mut pending) {
+            .Aborted => return .Aborted,
+            .Eof => return .Aborted,
+            .Bad { fail } => return .Bad { fail: fail },
+            .Line { s } => match confirm_line(s) {
+                .Some(c) => return c,
+                .None => match prompt_write("Error: invalid input\n", js) {
+                    .Some(k) => return .WriteFailed { kind: k },
+                    .None => (),
+                },
+            },
+        }
+    }
+    .Aborted
+}
+
+fn confirm_clear(js: bool) -> Confirm needs { std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let r = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 1u64 << 30, buffer_bytes: 1 })
+    if sigint_ignored() { return confirm_direct(mut r, js) }
+    let w = std.sys.Signals.open([.Int]) catch { _ => return confirm_direct(mut r, js) }
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
+    let p = match p_opt {
+        .None => {
+            let _ = try std.sys.Signals.close(move w)
+            return confirm_direct(mut r, js)
+        },
+        .Some(v) => v,
+    }
+    let reg = try {
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        let _ = try std.sys.Poll.close(mut p)
+        let _ = try std.sys.Signals.close(move w)
+        return confirm_direct(mut r, js)
+    }
+    let result = confirm_watched(mut p, w, js)
+    let pending = (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+    let final = if pending { Confirm.Aborted } else { result }
+    let _ = try std.sys.Poll.close(mut p)
+    let _ = try std.sys.Signals.close(move w)
+    final
+}
+
+fn msg3(a: str, raw: [u8], b: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes_of_str(a).view_of())
+    out.push_bytes(raw)
+    out.push_bytes(bytes_of_str(b).view_of())
+    out
+}
+
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } fails { kit.Fail, kit.Exit, RawFail } {
+    inv.ready() catch { e => fail e }
+    let rawmap = scan_raw_args()
+    let base_raw = raw_or(rawmap.clone(), "url", inv.root.at("url").as_text())?
+    let base = text_of(base_raw.view_of())
+    match inv.path {
+        "" => fail kit.no_repl(inv.prog),
+        "workflow list" => {
+            let directory_raw = raw_or(rawmap.clone(), "directory", inv.text("directory"))?
+            let entries = list_workflows(text_of(directory_raw.view_of()))?
+            let items: Vec<PV> = []
+            for e in entries {
+                items.push(pv_dict([
+                    ("filename", pv_raw(e.filename.view_of())),
+                    ("path", pv_raw(e.path.view_of())),
+                    ("node_count", pv_int(e.node_count)),
+                    ("valid", pv_bool(e.valid)),
+                ]))
+            }
+            done_render_pv(pv_list(move items), msg3("Workflows in ", directory_raw.view_of(), ":"), js)
+        },
+        "workflow load" => {
+            let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
+            let wf = load_workflow(text_of(path_raw.view_of()))?
+            done_render_pv(pv_from_kit(wf), msg3("Workflow: ", path_raw.view_of(), ""), js)
+        },
+        "workflow validate" => {
+            let path_raw = raw_or(rawmap.clone(), "path", inv.text("path"))?
+            let wf = load_workflow(text_of(path_raw.view_of()))?
+            let result = validate_workflow(wf)?
+            let out_extra = ""
+            let err_extra = ""
+            if result.at("valid").truthy() { out_extra = "  Workflow is valid.\n" } else {
+                let count = kit.size(result.at("errors"))?.to_i64()
+                err_extra = "  $count error(s) found.\n"
+            }
+            done_render_pv_err(pv_from_kit(result), msg3("Validation: ", path_raw.view_of(), ""), js, out_extra, err_extra)
+        },
+        "queue prompt" => {
+            let workflow_raw = raw_or(rawmap.clone(), "workflow", inv.text("workflow"))?
+            let wf = load_workflow(text_of(workflow_raw.view_of()))?
+            let client_raw: Option<Text> = match inv.opt_text("client_id") {
+                .Some(v) => .Some(text_of(raw_or(rawmap.clone(), "client_id", v)?.view_of())),
+                .None => .None,
+            }
+            let result = queue_prompt(base, wf, client_raw)?
+            let prompt_id = result.at("prompt_id")
+            let shown = kit.show(prompt_id)
+            done_render_pv(pv_from_kit(result), msg3("Queued prompt: ", bytes_of_str(shown).view_of(), ""), js)
+        },
+        "queue status" => done_render(get_queue_status(base)?, "Queue status:", js),
+        "queue clear" => {
+            if !inv.flag("confirm") {
+                match confirm_clear(js) {
+                    .Yes => (),
+                    .No => fail kit.Fail { kind: "Abort", message: "" },
+                    .Aborted => fail kit.Fail { kind: "Abort", message: "" },
+                    .Bad { fail } => fail fail,
+                    .WriteFailed { kind } => {
+                        if js {
+                            let out = json_error_line(bytes_of_str(io_text(kind.clone())).view_of(), bytes_of_str(io_class(kind.clone())).view_of())
+                            return kit.Outcome.Done { out: out, code: 120 }
+                        }
+                        return kit.Outcome.Done { err: "Error: ${io_text(kind)}\n", code: 120 }
+                    },
+                }
+            }
+            done_render(clear_queue(base)?, "Queue cleared.", js)
+        },
+        "queue history" => {
+            let raw_max = inv.args.at("max_items")
+            let max_items: Option<kit.Value> = if raw_max.is_null() { .None } else { .Some(raw_max.clone()) }
+            let result = get_history(base, max_items)?
+            let total = result.at("total")
+            done_render(result, "History (${kit.show(total)} entries):", js)
+        },
+        "queue interrupt" => done_render(interrupt(base)?, "Generation interrupted.", js),
+        "models checkpoints" => {
+            let result = list_checkpoints(base)?
+            let count = kit.size(result)?.to_i64()
+            done_render(result, "Checkpoints ($count):", js)
+        },
+        "models loras" => {
+            let result = list_loras(base)?
+            let count = kit.size(result)?.to_i64()
+            done_render(result, "LoRAs ($count):", js)
+        },
+        "models vaes" => {
+            let result = list_vaes(base)?
+            let count = kit.size(result)?.to_i64()
+            done_render(result, "VAEs ($count):", js)
+        },
+        "models controlnets" => {
+            let result = list_controlnets(base)?
+            let count = kit.size(result)?.to_i64()
+            done_render(result, "ControlNets ($count):", js)
+        },
+        "models node-info" => {
+            let node_raw = raw_or(rawmap.clone(), "node_class", inv.text("node_class"))?
+            let result = get_node_info(base, text_of(node_raw.view_of()))?
+            let empty: Vec<u8> = []
+            done_render_pv(result, empty, js)
+        },
+        "models list-nodes" => {
+            let result = list_all_node_classes(base)?
+            let count = kit.size(result)?.to_i64()
+            done_render(result, "Node classes ($count):", js)
+        },
+        "images list" => {
+            let prompt_raw = raw_or(rawmap.clone(), "prompt_id", inv.text("prompt_id"))?
+            let outputs = list_output_images(base, prompt_raw.clone())?
+            done_render_pv(pv_from_kit(outputs), msg3("Output images for ", prompt_raw.view_of(), ":"), js)
+        },
+        "images download" => {
+            let output_raw = raw_or(rawmap.clone(), "output_path", inv.text("output_path"))?
+            let filename_raw = raw_or(rawmap.clone(), "filename", inv.text("filename"))?
+            let subfolder_raw = raw_or(rawmap.clone(), "subfolder", inv.text("subfolder"))?
+            let result = download_image(base, text_of(filename_raw.view_of()), text_of(output_raw.view_of()), text_of(subfolder_raw.view_of()), kit.text(inv.text("image_type")), inv.flag("overwrite"))?
+            done_render_pv(result, msg3("Downloaded: ", output_raw.view_of(), ""), js)
+        },
+        "images download-all" => {
+            let output_dir_raw = raw_or(rawmap.clone(), "output_dir", inv.text("output_dir"))?
+            let prompt_raw = raw_or(rawmap.clone(), "prompt_id", inv.text("prompt_id"))?
+            let result = download_prompt_images(base, prompt_raw, text_of(output_dir_raw.view_of()), inv.flag("overwrite"))?
+            let count = pv_list_len(result.clone())
+            let prefix = "Downloaded $count image(s) to "
+            done_render_pv(result, msg3(prefix, output_dir_raw.view_of(), ""), js)
+        },
+        "system stats" => done_render(api_get(base, "/system_stats")?, "System stats:", js),
+        "system info" => done_render(api_get(base, "/")?, "Server info:", js),
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+enum Emit { Ok, Aborted, Failed { code: u8 } }
+
+fn write_aborted() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe("\nAborted!\n")?
+    } catch { _ => () }
+    1
+}
+
+fn emit_direct(fd: i32, text: str) -> Emit needs { std.sys.Stdio } {
+    if text.is_empty() { return .Ok }
+    try {
+        if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(text)? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+        .Ok
+    } catch { std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind, fd != 1) } }
+}
+
+fn emit_direct_all(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    match emit_direct(1, out) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(1, raw) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    match emit_direct(2, err) {
+        .Ok => (),
+        .Aborted => return 1,
+        .Failed { code } => return code,
+    }
+    code
+}
+
+/// Writes one stream in chunks when poll says it is writable, watching Ctrl-C so a full pipe still aborts.
+fn emit_watched(fd: i32, text: str, w: std.sys.SignalWatcher) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    if text.is_empty() { return .Ok }
+    if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { return .Aborted }
+    let p_opt: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch { _ => Option.None }
+    let p = match p_opt {
+        .None => return emit_direct(fd, text),
+        .Some(v) => v,
+    }
+    let reg = try {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        let _ = try std.sys.Poll.close(mut p)
+        return emit_direct(fd, text)
+    }
+    let bs: [u8] = text
+    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
+    let at: u64 = 0u64
+    let outcome: Emit = .Ok
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while at < bs.len {
+        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) { outcome = .Aborted; break }
+        let writable = false
+        let _ = (std.sys.Poll.wait(mut p, mut events, .Some(5_000_000)) catch { _ => 0 })
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
+        }
+        if writable {
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            let wr: Option<std.sys.IoError> = try {
+                if fd == 1 { std.sys.Stdio.write_out_no_sigpipe(bs[at..end])? } else { std.sys.Stdio.write_err_bytes_no_sigpipe(bs[at..end])? }
+                Option.None
+            } catch { e => Option.Some(e) }
+            match wr {
+                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind, fd != 1) }; break },
+                .None => { at = end },
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut p)
+    outcome
+}
+
+fn emit_with_watch(out: str, raw: str, err: str, code: u8, w: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    match emit_watched(1, out, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(1, raw, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    match emit_watched(2, err, w) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code } => return code,
+    }
+    code
+}
+
+/// Prints an Outcome the way kit.write_done does, but watching Ctrl-C while writing.
+fn emit_outcome(out: str, raw: str, err: str, code: u8) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    let out_text = if std.sys.Stdio.is_tty(1) { out.clone() } else { kit.strip_ansi(out) }
+    let err_text = if std.sys.Stdio.is_tty(2) { err.clone() } else { kit.strip_ansi(err) }
+    if sigint_ignored() { return emit_direct_all(out_text, raw, err_text, code) }
+    let w = std.sys.Signals.open([.Int]) catch { _ => return emit_direct_all(out_text, raw, err_text, code) }
+    let result = emit_with_watch(out_text, raw, err_text, code, w)
+    let _ = try std.sys.Signals.close(move w)
+    result
+}
+
+fn render_outcome(o: kit.Outcome) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+    match o {
+        .Done { out, raw, err, code } => kit.Outcome.Done { code: emit_outcome(out, raw, err, code) },
+        .Leave { exit } => kit.Outcome.Done { code: emit_outcome(exit.out, "", exit.err, exit.code) },
+    }
+}
+
+/// The error envelope of handle_error: plain Error: on stderr (a closed pipe exits 1, a full disk 120),
+/// and with --json the two-key object on stdout.
+fn report_fail_bytes(kind: str, message: [u8], js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    if js {
+        let line = json_error_line(message, bytes_of_str(kind.clone()).view_of())
+        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, false) } }
+        return kit.Outcome.Done { code: 1 }
+    }
+    let line = "Error: ${plain_err_bytes(message)}\n"
+    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: if kind is .BrokenPipe { 1u8 } else { 120u8 } } }
+    kit.Outcome.Done { code: 1 }
+}
+
+fn report_fail(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    report_fail_bytes(e.kind.clone(), bytes_of_str(e.message.clone()).view_of(), js)
+}
+
+fn report_raw_fail(e: RawFail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
+    report_fail_bytes(e.kind.clone(), e.message.bytes.view_of(), js)
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.sys.Poll, std.tasks.Tasks, std.os.Libc } {
+    inv.ready() catch { e => return .Ok(render_outcome(kit.Outcome.Leave { exit: e })) }
+    let result: Result<kit.Outcome, kit.Fail> = try {
+        .Ok(run(inv, js)?)
+    } catch {
+        kit.Fail { kind, message } => {
+            if kind == "Aborted" {
+                .Ok(kit.Outcome.Done { err: "\nAborted!\n".clone(), code: 1 })
+            } else {
+                .Ok(report_fail(kit.Fail { kind, message }, js))
+            }
+        },
+        RawFail { kind, message } => {
+            if kind == "Aborted" {
+                .Ok(kit.Outcome.Done { err: "\nAborted!\n".clone(), code: 1 })
+            } else {
+                .Ok(report_raw_fail(RawFail { kind, message }, js))
+            }
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+    match result {
+        .Ok(o) => .Ok(render_outcome(o)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            let spec = SPEC.clone()
+            for target in raw_existing_targets(scan_raw_args()) {
+                let (cmd, param) = target
+                spec = disable_existing_check(spec.clone(), cmd, param)
+            }
+            kit.start(spec, kit.Naming { json_flag: "use_json", keep_all: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        }
+    }
+}
