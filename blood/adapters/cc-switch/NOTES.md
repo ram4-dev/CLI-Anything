@@ -22,7 +22,7 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 | `providers set-current` when a two-file app (gemini, codex) fails | — | both files are prepared first; a failure before replacing leaves both files and the database as they were, and a partial replace names the file already changed |
 | `providers set-current` over a self-referential link | — | fails with `OSError: [Errno 40] Too many levels of symbolic links` before touching it |
 | `providers set-current` over a dangling link | — | keeps the link and creates its target |
-| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; reads `export`, quotes, backticks, spaces around `=` and trailing comments; replaces every line of an override key with one line and appends new keys sorted; removes every line of a departing key whose value equals the departing provider's saved value |
+| `providers set-current` with an existing `.env` (gemini) | — | keeps comments, blank lines, unknown lines and key order; reads `export`, quotes, backticks, spaces around `=` and trailing comments; replaces every line of an override key with one line and appends new keys sorted; removes every line of a departing key whose value equals the departing provider's saved value; a line that is overridden or removed and has a trailing comment counts as hand-edited and copies the old `.env` to `.bak` first |
 | `providers set-current` over an existing JSON file whose content is not an object, or an `env`/`provider` that is not an object | — | drops the value and writes the merged result, with a `.bak` copy of what was dropped |
 | `providers set-current` in a folder that accepts no new files | — | writes an existing writable file in place when no copy is needed; when its old values need a copy, fails with `PermissionError` naming the `.bak` path; a new file fails with `PermissionError` naming the target path |
 | `HOME` empty | — | refuses with a clear `RuntimeError` instead of using `/` or the current folder; a non-UTF-8 `HOME` or `CCSWITCH_HOME` is refused |
@@ -137,8 +137,8 @@ HOME, `set-current` A -> B -> A for all six apps, switching provider removing de
 Codex `auth.json` while keeping hand changes, a Claude `env` or Codex `auth.json` whose value has a different JSON
 type or a repeated object key staying, an unreadable, symlinked, read-only or folder-unremovable `auth.json`
 staying with a stderr line while the switch continues, `.env` key overrides replacing every line of the key (with `export`,
-quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments) and deciding the copy from all old
-values, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
+quotes, backticks, `KEY: value` lines, spaces around `=` and trailing comments, which make an overridden or removed
+line count as hand-edited for the `.bak` copy) and deciding the copy from all old values, a Hermes file missing its final newline needing no copy, opencode alternating saved `config` text and
 `settingsConfig` providers without extra copies, one backup-rule case per app with and without hand edits
 (including untouched values), hand-written replacements keeping `.bak` copies (first free name, 0600, no
 overwrite or following of links, stderr warning, unchanged `--json`, no secrets in stderr), backup failure leaving

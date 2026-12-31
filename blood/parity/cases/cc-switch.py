@@ -1245,11 +1245,13 @@ def env_reader_ok(python, blood):
     for i in range(2):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
         if pa != ba or pc != bc or po != bo: return False
-    if bl[0][3] != "": return False
-    bak = "<BOX>/home/.gemini/.env.bak"
-    if bl[1][3] != "Backed up existing live config to: " + bak + "\n": return False
-    if pf.get("<WORK>/step0.bak") != "none\n" or bf.get("<WORK>/step0.bak") != "none\n": return False
-    if bf.get(bak) != ENV2 or bak in pf: return False
+    bak1 = "<BOX>/home/.gemini/.env.bak"
+    bak2 = "<BOX>/home/.gemini/.env.bak.1"
+    if bl[0][3] != "Backed up existing live config to: " + bak1 + "\n": return False
+    if bl[1][3] != "Backed up existing live config to: " + bak2 + "\n": return False
+    if pf.get("<WORK>/step0.bak") != "none\n" or bf.get("<WORK>/step0.bak") != "bak\n": return False
+    if bf.get(bak1) != ENV1 or bak1 in pf: return False
+    if bf.get(bak2) != ENV2 or bak2 in pf: return False
     if pf.get("<WORK>/env1.out") != "GEMINI_API_KEY=sk-beta-1234567890\nOTHER= \"yes\"\n": return False
     import sys as _sys, pathlib as _pathlib
     hp = str(_pathlib.Path(__file__).resolve().parents[3] / "cc-switch" / "agent-harness")
@@ -1272,6 +1274,43 @@ def env_reader_ok(python, blood):
 
 ACCEPTED["env replaces every line of a key"] = ("heterogeneous .env lines are parsed by dotenv rules, every line of an overridden key is replaced, the copy is decided from all old values while comments and other lines stay", env_reader_ok)
 
+
+
+ENV_REMOVE_SEED = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='gemini'")
+for i, (pid, name, cur, env) in enumerate([
+    ("tr_a", "Env Comment A", 1, {"OLD_KEY": "old-value", "KEEP": "same"}),
+    ("tr_b", "Env Comment B", 0, {"KEEP": "same"}),
+]):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (pid, "gemini", name, None, cur, 20 + i, json.dumps({"env": env})))
+db.commit(); db.close()
+'''
+ENV_REMOVE_ORIG = '# keep\nexport OLD_KEY="old-value"  # old comment\nKEEP=same\n'
+
+CASES.append(("env removed line with comment needs backup", [
+    ("write", "seed.py", SEED), ("write", "env_remove_seed.py", ENV_REMOVE_SEED),
+    sh_in(SEED_IN + ' && python3 env_remove_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+    *put_in("remove.env", ENV_REMOVE_ORIG, ".gemini/.env"),
+    ["providers", "set-current", "tr_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" env_removed.out'),
+]))
+
+def env_removed_comment_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
+    bak = "<BOX>/home/.gemini/.env.bak"
+    if be != "Backed up existing live config to: " + bak + "\n": return False
+    if bak in pf or bf.get(bak) != ENV_REMOVE_ORIG: return False
+    if bf.get("<BOX>/home/.gemini/.env") != "# keep\nKEEP=same\n": return False
+    if pf.get("<BOX>/home/.gemini/.env") != "KEEP=same\n": return False
+    return True
+
+ACCEPTED["env removed line with comment needs backup"] = (
+    "A removed .env line with a trailing comment makes Blood copy the old file to .bak first",
+    env_removed_comment_ok)
 
 
 # ── masking keys inside TOML, YAML, JSON and .env text stored in a string value ────────────────

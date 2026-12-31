@@ -101,8 +101,32 @@ fn claude_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>
     }
     true
 }
-fn gemini_env_old_safe(old_text: str, env: kit.Value, configs: Vec<(str, kit.Value)>) -> bool {
+fn gemini_env_old_safe(old_text: str, env: kit.Value, old_config: Option<kit.Value>, configs: Vec<(str, kit.Value)>) -> bool {
     if old_text.is_empty() { return true }
+    let old_env = kit.Dict.new()
+    if old_config is .Some(oc) {
+        match gemini_effective_env(oc) {
+            .Some(oe) => if oe is .Dict(od) {
+                for j in 0..od.len() { old_env.set(od.keys[j].clone(), kit.text(env_value(od.values[j].clone()))) }
+            },
+            .None => (),
+        }
+    }
+    for raw_line in old_text.lines() {
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => {
+                let k = pair.0
+                let incoming = if env is .Dict(inc) { inc.has(k.clone()) } else { false }
+                let remove = false
+                if !incoming && old_env.has(k.clone()) {
+                    let oldv = match old_env.index(k.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
+                    if strict_equal(kit.text(pair.1.clone()), oldv) { remove = true }
+                }
+                if (incoming || remove) && env_line_has_comment(raw_line.clone()) { return false }
+            },
+            .None => (),
+        }
+    }
     if env is .Dict(inc) {
         for i in 0..inc.len() {
             let k = inc.keys[i].clone()
@@ -437,7 +461,7 @@ fn write_live_config(app: str, mut db: store.sqlite.Db, old_config: Option<kit.V
             if env.truthy() || old_has_env {
                 let body = env_config_body(target.clone(), env.clone(), old_config.clone())?; let (reg, old_text) = read_old_for_safe(target.clone())?;
                 let old_ok = match old_text {
-                    .Some(t) => gemini_env_old_safe(t, env, configs.clone()),
+                    .Some(t) => gemini_env_old_safe(t, env, old_config.clone(), configs.clone()),
                     .None => !reg,
                 }
                 ops.push(live_plan(target.clone(), body, true, Vec<str>.new(), old_ok)); written.push(target.clone())
