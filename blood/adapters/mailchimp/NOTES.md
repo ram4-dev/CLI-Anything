@@ -37,6 +37,7 @@
 - `--json` must appear before the subcommand; `--version` prints `cli-anything-mailchimp, version 0.1.0` and wins over the rest of the command line; `ping` with no subcommand runs `ping list`; every other group with no subcommand prints its help and exits 2.
 - Successful redirects are followed as requests does (30 hops, POST to GET on 301/302/303, `Authorization` dropped on a host/scheme/port change); 30 redirects give `requests.exceptions.TooManyRedirects: Exceeded 30 redirects.`
 - Timeouts are 30 s for the request, as `_DEFAULT_TIMEOUT`; no retries.
+- The shared `kit` boolean error lists the recognized values quoted (`'', '0', ...`); Python Click 8.3 lists them unquoted.
 
 ## Tried on the real thing
 

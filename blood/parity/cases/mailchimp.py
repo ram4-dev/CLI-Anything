@@ -142,7 +142,7 @@ CASES = [
         *both("lists", "update", "L1", "--data", '{"case":"204"}'),
         *both("campaigns", "update-campaigns-id-content", "C1", "--data", '{"plain_text":"x"}'),
         *both("campaigns", "update-campaigns-id-content", "C1", "--data", '{"case":"204"}'),
-        *both("lists", "create-members", "L1", "--skip_merge_validation", "true", "--data", '{"members":[]}'),
+        *both("lists", "create-members", "L1", "--skip-merge-validation", "true", "--data", '{"members":[]}'),
         *both("lists", "create-lists-id", "L1", "--data", '{"members":[]}'),
         *both("lists", "delete", "L1"),
         *both("lists", "delete", "200"),
@@ -161,8 +161,8 @@ CASES = [
     ]),
     ("options and encoding", [
         *both("lists", "list", "--fields", "a,b", "--exclude-fields", "", "--count", "0",
-              "--offset", "-3", "--include_total_contacts", "false", "--email", "ñ 🚀 +&="),
-        *both("lists", "list", "--include_total_contacts", "on", "--count", "123456789012345678901234567890"),
+              "--offset", "-3", "--include-total-contacts", "false", "--email", "ñ 🚀 +&="),
+        *both("lists", "list", "--include-total-contacts", "on", "--count", "123456789012345678901234567890"),
         *both("lists", "list", "--extra-params", '{"count": 9, "zz": "ñ", "arr": [1, "x", null], "skip": null, "flag": true, "big": 123456789012345678901234567890, "obj": {"a": 1, "b": 2}}'),
         *both("lists", "list", "--count", "3", "--extra-params", '{"count": 9, "new": "v"}'),
         *both("lists", "list", "--extra-params", ""),
@@ -178,7 +178,7 @@ CASES = [
         ["lists", "list", "--count", " 5 "], ["lists", "list", "--count", "+5"], ["lists", "list", "--count", "1_0"],
         ["lists", "list", "--count", "1" * 4301],
         ["lists", "list", "--count=" + "0" * 4300 + "1"],
-        ["lists", "list", "--include_total_contacts", "maybe"],
+        ["lists", "list", "--include-total-contacts", "maybe"],
         ["lists", "create", "--data", "{"], ["lists", "create", "--data", "x"],
         ["lists", "list", "--extra-params", "["], ["lists", "list", "--extra-params", "[]"],
         ["lists", "list", "--extra-params", "1"], ["lists", "list", "--extra-params", '"x"'],
@@ -226,7 +226,7 @@ CASES = [
     ("connection and base", [
         ("env", {"MAILCHIMP_BASE_URL": "http://127.0.0.1:1"}),
         *both("lists", "list"),
-        *both("lists", "list", "--count", "1", "--email", "a@b.c", "--include_total_contacts", "false"),
+        *both("lists", "list", "--count", "1", "--email", "a@b.c", "--include-total-contacts", "false"),
         ("env", {"MAILCHIMP_BASE_URL": "http://nonexistent.invalid:1"}),
         *both("lists", "list"),
         ("env", {"MAILCHIMP_BASE_URL": ""}),
@@ -324,63 +324,77 @@ def suffix_letters_and_digits(python, blood):
     return True
 
 
+MISSING_KEY_ERROR = "Error: MAILCHIMP_API_KEY is not set. Export it before use: export MAILCHIMP_API_KEY=<key>-<dc>\n"
+LATIN1_BLOOD = "CRASH UnicodeEncodeError: 'latin-1' codec can't encode the characters of MAILCHIMP_API_KEY: ordinal not in range(256)\n"
+KEY_ERROR_EXPECTED = [
+    (MISSING_KEY_ERROR, MISSING_KEY_ERROR),
+    (MISSING_KEY_ERROR, MISSING_KEY_ERROR),
+    (BAD_SUFFIX, BAD_SUFFIX),
+    (BAD_SUFFIX, BAD_SUFFIX),
+    ("CRASH UnicodeEncodeError: 'latin-1' codec can't encode character '\\U0001f600' in position 0: ordinal not in range(256)\n", LATIN1_BLOOD),
+    ("CRASH UnicodeEncodeError: 'latin-1' codec can't encode character '\\U0001f600' in position 0: ordinal not in range(256)\n", LATIN1_BLOOD),
+    ("CRASH UnicodeEncodeError: 'latin-1' codec can't encode character '\\udcff' in position 0: ordinal not in range(256)\n", LATIN1_BLOOD),
+    ("CRASH UnicodeEncodeError: 'latin-1' codec can't encode character '\\udcff' in position 0: ordinal not in range(256)\n", LATIN1_BLOOD),
+]
+
+
 def key_errors_no_repeat(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != len(bl) or len(pl) != len(KEY_ERROR_EXPECTED):
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be), (want_p, want_b) in zip(pl, bl, KEY_ERROR_EXPECTED):
+        if pa != ba:
+            return False
+        if pc != 1 or po != "" or pe != want_p:
+            return False
+        if bc != 1 or bo != "" or be != want_b:
+            return False
+        for secret in ("😀", "\\udcff", "testkey", "key-us1"):
+            if secret in be:
+                return False
+    return True
+
+
+CLOSE_ERROR = "CRASH requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))\n"
+CUT_EXPECTED = [
+    (1, "", CLOSE_ERROR, 1, "", CLOSE_ERROR),
+    (1, "", CLOSE_ERROR, 1, "", CLOSE_ERROR),
+    (1, "", "CRASH requests.exceptions.ConnectionError: ('Connection aborted.', BadStatusLine('garbage\\r\\n'))\n", 1, "", "CRASH requests.exceptions.ConnectionError: malformed response: bad reply at byte 0\n"),
+    (1, "", "CRASH requests.exceptions.ConnectionError: ('Connection aborted.', BadStatusLine('garbage\\r\\n'))\n", 1, "", "CRASH requests.exceptions.ConnectionError: malformed response: bad reply at byte 0\n"),
+    (1, "", "CRASH requests.exceptions.ChunkedEncodingError: ('Connection broken: IncompleteRead(5 bytes read, 95 more expected)', IncompleteRead(5 bytes read, 95 more expected))\n", 1, "", CLOSE_ERROR),
+    (1, "", "CRASH requests.exceptions.ChunkedEncodingError: ('Connection broken: IncompleteRead(5 bytes read, 95 more expected)', IncompleteRead(5 bytes read, 95 more expected))\n", 1, "", CLOSE_ERROR),
+    (0, "  \x1b[38;5;245mslow:\x1b[0m \x1b[97mTrue\x1b[0m\n", "", 0, "  \x1b[38;5;245mslow:\x1b[0m \x1b[97mTrue\x1b[0m\n", ""),
+    (0, '{\n  "slow": true\n}\n', "", 0, '{\n  "slow": true\n}\n', ""),
+]
+
+
+def cut_and_malformed(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != len(bl) or len(pl) != len(CUT_EXPECTED):
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be), (wpc, wpo, wpe, wbc, wbo, wbe) in zip(pl, bl, CUT_EXPECTED):
+        if pa != ba:
+            return False
+        if (pc, po, pe) != (wpc, wpo, wpe):
+            return False
+        if (bc, bo, be) != (wbc, wbo, wbe):
+            return False
+    return True
+
+
+def option_errors_bool_wording(python, blood):
+    quoted = "Recognized values: '', '0', '1', 'f', 'false', 'n', 'no', 'off', 'on', 't', 'true', 'y', 'yes'"
+    plain = "Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes"
     (pl, pf), (bl, bf) = python, blood
     if pf != bf or len(pl) != len(bl):
         return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
         if pa != ba or pc != bc or po != bo:
             return False
-        if pe == be:
-            continue
-        if not (pc == 1 and bc == 1 and po == "" and bo == ""):
-            return False
-        if pe.startswith("CRASH UnicodeEncodeError:"):
-            if not be.startswith("CRASH UnicodeEncodeError:"):
+        if pa == ["lists", "list", "--include-total-contacts", "maybe"]:
+            if quoted not in be or be.replace(quoted, plain) != pe:
                 return False
-        elif pe.startswith("CRASH requests.exceptions.InvalidURL:"):
-            if not be.startswith("CRASH requests.exceptions.InvalidURL:"):
-                return False
-        else:
-            return False
-        for secret in ("😀", "\udcff", "abc-", "key-us1"):
-            if secret in be:
-                return False
-    return True
-
-
-def cut_and_malformed(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if pf != bf or len(pl) != len(bl) or len(pl) != 8:
-        return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba:
-            return False
-        mode = pa[-1]
-        if mode in ("close", "slow"):
-            if (pc, po, pe) != (bc, bo, be):
-                return False
-            continue
-        if pc != 1 or bc != 1 or po != "" or bo != "":
-            return False
-        if pe == be:
-            return False
-        if not be.startswith("CRASH requests.exceptions.ConnectionError:"):
-            return False
-        for phrase in ("Failed to establish", "Max retries", "Connection refused", "cannot resolve"):
-            if phrase in be:
-                return False
-        if mode == "garbage":
-            if not pe.startswith("CRASH requests.exceptions.ConnectionError:"):
-                return False
-            if "malformed response" not in be:
-                return False
-        elif mode == "cutbody":
-            if not pe.startswith("CRASH requests.exceptions.ChunkedEncodingError:"):
-                return False
-            if "Connection aborted" not in be:
-                return False
-        else:
+        elif pe != be:
             return False
     return True
 
@@ -390,6 +404,7 @@ ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-mailchimp")),
     "paths": ("Blood sends each path value as one percent-encoded segment", paths_escaped),
     "key suffix": ("The suffix of the key must be letters and digits; Blood refuses any other before any request without showing the key", suffix_letters_and_digits),
+    "option errors": ("shared kit quotes the recognized boolean values where Click lists them unquoted", option_errors_bool_wording),
     "key errors": ("Blood reports keys it cannot encode without repeating them", key_errors_no_repeat),
     "cuts and slow": ("Blood reports a malformed or cut response with net's detail", cut_and_malformed),
 }

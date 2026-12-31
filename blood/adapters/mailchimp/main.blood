@@ -277,8 +277,9 @@ fn target_of(url: str, params: kit.Value) -> str {
     if q.is_empty() { p.path } else { "${p.path}?${q}" }
 }
 
-fn connect_message(url: str, detail: str) -> str {
-    let p = url_parts(url)
+fn connect_message(url: str, params: kit.Value, detail: str) -> str {
+    let p = url_parts(url.clone())
+    let target = target_of(url, params)
     let kind = if p.scheme == "https" { "HTTPS" } else { "HTTP" }
     let cause = if detail.contains("refused") || detail.contains("Refused") {
         let errno = if std.os.macos() { "61" } else { "111" }
@@ -289,7 +290,7 @@ fn connect_message(url: str, detail: str) -> str {
     } else {
         "NewConnectionError(\"${kind}Connection(host='${p.host}', port=${p.port}): Failed to establish a new connection: ${detail}\")"
     }
-    "${kind}ConnectionPool(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path} (Caused by ${cause})"
+    "${kind}ConnectionPool(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${target} (Caused by ${cause})"
 }
 
 fn timeout_message(url: str) -> str {
@@ -325,7 +326,7 @@ fn send_request(c: Api, method: str, path: str, params: kit.Value, body: kit.Val
     }
     match (try net.send(request)) {
         .Ok(reply) => .Ok(reply),
-        .Err(net.Error.Connect { detail }) => .Err(kit.Fail { kind: "requests.exceptions.ConnectionError", message: connect_message(url.clone(), detail) }),
+        .Err(net.Error.Connect { detail }) => .Err(kit.Fail { kind: "requests.exceptions.ConnectionError", message: connect_message(url.clone(), params.clone(), detail) }),
         .Err(net.Error.Timeout) => .Err(kit.Fail { kind: "requests.exceptions.ReadTimeout", message: timeout_message(url.clone()) }),
         .Err(net.Error.Other { detail }) => .Err(other_error(detail)),
     }
