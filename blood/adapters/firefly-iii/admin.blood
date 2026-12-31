@@ -1,0 +1,224 @@
+/// currencies, recurrences, rules, rule-groups, summary and webhooks.
+namespace firefly_iii
+
+fn admin_cmd(inv: kit.Invocation, s: Server, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "currencies list" => {
+            let p = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            kit.Outcome.Done { out: output(get(s, "/currencies", p)?, js)? }
+        },
+        "currencies get" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(get(s, "/currencies/$id", .Null)?, js)? }
+        },
+        "currencies create" => {
+            let b = kit.dict([("code", kit.text(inv.text("code"))), ("name", kit.text(inv.text("name"))),
+                ("symbol", kit.text(inv.text("symbol"))), ("decimal_places", inv.args.at("decimal_places")),
+                ("enabled", inv.args.at("enabled"))])
+            kit.Outcome.Done { out: output(post_body(s, "/currencies", b)?, js)? }
+        },
+        "currencies update" => {
+            let b = params_new()
+            put_if(mut b, "name", inv.text("name"))
+            put_if(mut b, "symbol", inv.text("symbol"))
+            put_if_present(mut b, "decimal_places", inv.args.at("decimal_places"))
+            put_if_present(mut b, "enabled", inv.args.at("enabled"))
+            if b is .Dict(d) && d.is_empty() { return done_err("Error: At least one update field is required\n") }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(put_body(s, "/currencies/$id", b)?, js)? }
+        },
+        "currencies delete" => {
+            if !allowed(inv, "Are you sure you want to delete this currency?") { return aborted() }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(del(s, "/currencies/$id")?, js)? }
+        },
+        "currencies exchange-rates" => {
+            let p = params_new()
+            put_if(mut p, "from", inv.text("from_code"))
+            put_if(mut p, "to", inv.text("to_code"))
+            kit.Outcome.Done { out: output(get(s, "/currency_exchange_rates", p)?, js)? }
+        },
+        "recurrences list" => {
+            let p = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            kit.Outcome.Done { out: output(get(s, "/recurrences", p)?, js)? }
+        },
+        "recurrences get" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(get(s, "/recurrences/$id", .Null)?, js)? }
+        },
+        "recurrences create" => {
+            let b = kit.dict([("title", kit.text(inv.text("title"))), ("type", kit.text(inv.text("type"))),
+                ("amount", kit.text(inv.text("amount"))), ("currency_code", kit.text(inv.text("currency_code"))),
+                ("source_id", kit.text(inv.text("source_account"))), ("frequency", kit.text(inv.text("frequency")))])
+            put_if(mut b, "destination_id", inv.text("destination_account"))
+            put_if(mut b, "start_date", inv.text("start_date"))
+            put_if(mut b, "end_date", inv.text("end_date"))
+            put_if(mut b, "description", inv.text("description"))
+            put_if(mut b, "notes", inv.text("notes"))
+            let tags = inv.text("tags")
+            if !tags.is_empty() { b.set("tags", split_tags(tags)) }
+            kit.Outcome.Done { out: output(post_body(s, "/recurrences", b)?, js)? }
+        },
+        "recurrences update" => {
+            let b = params_new()
+            put_if(mut b, "title", inv.text("title"))
+            put_if(mut b, "type", inv.text("type"))
+            put_if(mut b, "amount", inv.text("amount"))
+            put_if(mut b, "currency_code", inv.text("currency_code"))
+            put_if(mut b, "source_id", inv.text("source_account"))
+            put_if(mut b, "destination_id", inv.text("destination_account"))
+            put_if(mut b, "frequency", inv.text("frequency"))
+            put_if(mut b, "start_date", inv.text("start_date"))
+            put_if(mut b, "end_date", inv.text("end_date"))
+            put_if(mut b, "description", inv.text("description"))
+            put_if(mut b, "notes", inv.text("notes"))
+            let tags = inv.text("tags")
+            if !tags.is_empty() { b.set("tags", split_tags(tags)) }
+            if b is .Dict(d) && d.is_empty() { return done_err("Error: At least one update field is required\n") }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(put_body(s, "/recurrences/$id", b)?, js)? }
+        },
+        "recurrences delete" => {
+            if !allowed(inv, "Are you sure you want to delete this recurring transaction?") { return aborted() }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(del(s, "/recurrences/$id")?, js)? }
+        },
+        "rules list" => {
+            let p = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            kit.Outcome.Done { out: output(get(s, "/rules", p)?, js)? }
+        },
+        "rules get" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(get(s, "/rules/$id", .Null)?, js)? }
+        },
+        "rules create" => {
+            let b = kit.dict([("title", kit.text(inv.text("title"))),
+                ("triggers", kit.list([kit.dict([("type", kit.text(inv.text("trigger"))), ("value", kit.text(inv.text("value")))])])),
+                ("actions", kit.list([kit.dict([("type", kit.text(inv.text("action"))), ("value", kit.text(inv.text("action_value")))])])),
+                ("priority", inv.args.at("priority"))])
+            put_if_truthy(mut b, "rule_group_id", inv.args.at("rule_group_id"))
+            put_if(mut b, "notes", inv.text("notes"))
+            kit.Outcome.Done { out: output(post_body(s, "/rules", b)?, js)? }
+        },
+        "rules update" => {
+            let b = params_new()
+            put_if(mut b, "title", inv.text("title"))
+            let trigger = inv.text("trigger")
+            let value = inv.text("value")
+            if !trigger.is_empty() && !value.is_empty() {
+                b.set("triggers", kit.list([kit.dict([("type", kit.text(trigger)), ("value", kit.text(value))])]))
+            }
+            let action = inv.text("action")
+            if !action.is_empty() {
+                b.set("actions", kit.list([kit.dict([("type", kit.text(action)), ("value", kit.text(inv.text("action_value")))])]))
+            }
+            put_if_truthy(mut b, "rule_group_id", inv.args.at("rule_group_id"))
+            put_if_present(mut b, "priority", inv.args.at("priority"))
+            put_if(mut b, "notes", inv.text("notes"))
+            put_if_present(mut b, "active", inv.args.at("active"))
+            if b is .Dict(d) && d.is_empty() { return done_err("Error: At least one update field is required\n") }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(put_body(s, "/rules/$id", b)?, js)? }
+        },
+        "rules delete" => {
+            if !allowed(inv, "Are you sure you want to delete this rule?") { return aborted() }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(del(s, "/rules/$id")?, js)? }
+        },
+        "rules test" => {
+            let data = inv.text("data")
+            let body = if !data.is_empty() { kit.text(data) } else { kit.dict([]) }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(post_body(s, "/rules/$id/test", body)?, js)? }
+        },
+        "rules execute" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(post_empty(s, "/rules/$id/trigger")?, js)? }
+        },
+        "rule-groups list" => {
+            let p = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            kit.Outcome.Done { out: output(get(s, "/rule-groups", p)?, js)? }
+        },
+        "rule-groups get" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(get(s, "/rule-groups/$id", .Null)?, js)? }
+        },
+        "rule-groups create" => {
+            let b = kit.dict([("title", kit.text(inv.text("title"))), ("priority", inv.args.at("priority"))])
+            put_if(mut b, "description", inv.text("description"))
+            kit.Outcome.Done { out: output(post_body(s, "/rule-groups", b)?, js)? }
+        },
+        "rule-groups update" => {
+            let b = params_new()
+            put_if(mut b, "title", inv.text("title"))
+            put_if(mut b, "description", inv.text("description"))
+            put_if_present(mut b, "priority", inv.args.at("priority"))
+            put_if_present(mut b, "active", inv.args.at("active"))
+            if b is .Dict(d) && d.is_empty() { return done_err("Error: At least one update field is required\n") }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(put_body(s, "/rule-groups/$id", b)?, js)? }
+        },
+        "rule-groups delete" => {
+            if !allowed(inv, "Are you sure you want to delete this rule group?") { return aborted() }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(del(s, "/rule-groups/$id")?, js)? }
+        },
+        "rule-groups execute" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(post_empty(s, "/rule-groups/$id/trigger")?, js)? }
+        },
+        "summary default-set" => summary_cmd(inv, s, js, "default-set")?,
+        "summary account-summary" => summary_cmd(inv, s, js, "account-summary")?,
+        "summary available-budget" => summary_cmd(inv, s, js, "available-budget")?,
+        "summary bill-summary" => summary_cmd(inv, s, js, "bill-summary")?,
+        "summary budget-summary" => summary_cmd(inv, s, js, "budget-summary")?,
+        "summary category-summary" => summary_cmd(inv, s, js, "category-summary")?,
+        "summary tag-summary" => summary_cmd(inv, s, js, "tag-summary")?,
+        "summary transfer-summary" => summary_cmd(inv, s, js, "transfer-summary")?,
+        "webhooks list" => {
+            let p = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            kit.Outcome.Done { out: output(get(s, "/webhooks", p)?, js)? }
+        },
+        "webhooks get" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(get(s, "/webhooks/$id", .Null)?, js)? }
+        },
+        "webhooks create" => {
+            let b = kit.dict([("title", kit.text(inv.text("title"))), ("trigger", kit.text(inv.text("trigger"))),
+                ("url", kit.text(inv.text("url"))), ("active", inv.args.at("active"))])
+            put_if(mut b, "secret", inv.text("secret"))
+            let ev = inv.texts("events")
+            if !ev.is_empty() { b.set("events", kit.texts(ev)) }
+            kit.Outcome.Done { out: output(post_body(s, "/webhooks", b)?, js)? }
+        },
+        "webhooks update" => {
+            let b = params_new()
+            put_if(mut b, "title", inv.text("title"))
+            put_if(mut b, "trigger", inv.text("trigger"))
+            put_if(mut b, "url", inv.text("url"))
+            put_if(mut b, "secret", inv.text("secret"))
+            put_if_present(mut b, "active", inv.args.at("active"))
+            let ev = inv.texts("events")
+            if !ev.is_empty() { b.set("events", kit.texts(ev)) }
+            if b is .Dict(d) && d.is_empty() { return done_err("Error: At least one update field is required\n") }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(put_body(s, "/webhooks/$id", b)?, js)? }
+        },
+        "webhooks delete" => {
+            if !allowed(inv, "Are you sure you want to delete this webhook?") { return aborted() }
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(del(s, "/webhooks/$id")?, js)? }
+        },
+        "webhooks trigger" => {
+            let id = path_segment(id_text(inv.args.at("id")))
+            kit.Outcome.Done { out: output(post_empty(s, "/webhooks/$id/trigger")?, js)? }
+        },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn summary_cmd(inv: kit.Invocation, s: Server, js: bool, kind: str) -> kit.Outcome needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let p = kit.dict([("start", kit.text(inv.text("start"))), ("end", kit.text(inv.text("end")))])
+    if kind == "account-summary" { put_if(mut p, "accounts", inv.text("accounts")) }
+    kit.Outcome.Done { out: output(get(s, "/summary/$kind", p)?, js)? }
+}
