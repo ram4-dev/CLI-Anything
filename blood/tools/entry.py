@@ -2,10 +2,11 @@
   entry.py NAME          prints "module function" of the command
   entry.py --prog NAME   prints the command name
   from entry import entry, program
-The console script is read from the AST of setup.py (never run) or [project.scripts] in pyproject.toml.
-A harness that declares no console script is an error naming its folder; so is one whose console script
-isn't written out literally (a variable, or setup.cfg). tomllib is imported only when a pyproject.toml is read
-and needs Python 3.11+. The harnesses in NOT_PYTHON aren't Python packages and have no console script to read."""
+The console script is read from the AST of setup.py (never run) or [project.scripts] in pyproject.toml
+(tomllib, imported only when a pyproject.toml is read and needing Python 3.11+). A harness that declares no
+console script is an error naming its folder; so is one whose declaration a tool can't read without guessing
+(a variable, setup.cfg, ** unpacking, more than one setup(), setup.py and pyproject.toml that disagree).
+The harnesses in NOT_PYTHON aren't Python packages and have no console script to read."""
 import ast, pathlib, sys
 
 # Harnesses in this repo that aren't Python packages: pip installs no command for them.
@@ -26,40 +27,66 @@ def _split_entry(name, s, where):
         _fail(name, f"cannot read console script {s!r} in {where} (expected name=module:function)")
     return cmd, mod, fn
 
+def _setup_calls(tree):
+    """Every call to setup() in setup.py, with the name it was called by (setup or an `as` alias)."""
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name == "setup" and a.asname:
+                    aliases.add(a.asname)
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call): continue
+        f = node.func
+        if isinstance(f, ast.Name) and (f.id == "setup" or f.id in aliases):
+            calls.append((node, f.id))
+        elif isinstance(f, ast.Attribute) and f.attr == "setup":
+            calls.append((node, "setup"))
+    return calls
+
 def _setup_py_scripts(name, p):
     """The first console script declared literally in setup.py, or None if there is none."""
     try:
         tree = ast.parse(p.read_text(), filename=str(p))
     except (OSError, SyntaxError) as e:
         _fail(name, f"cannot read {p}: {e}")
-    found = None; uncertain = None
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call): continue
-        f = node.func
-        if not ((isinstance(f, ast.Name) and f.id == "setup") or (isinstance(f, ast.Attribute) and f.attr == "setup")):
-            continue
+    calls = _setup_calls(tree)
+    if len(calls) > 1:
+        _fail(name, f"cannot read console script in {p}: more than one setup() call")
+    found = None; seen = False
+    if calls:
+        node, how = calls[0]
+        if how != "setup":
+            _fail(name, f"cannot read console script in {p}: setup() is imported as {how}")
         for kw in node.keywords:
+            if kw.arg is None:
+                _fail(name, f"cannot read console script in {p}: setup() unpacks keyword arguments (**)")
             if kw.arg != "entry_points": continue
             val = kw.value
             if not isinstance(val, ast.Dict):
-                _fail(name, f"entry_points in {p} is not written out as a literal dictionary")
+                _fail(name, f"cannot read console script in {p}: entry_points is not a literal dictionary")
             for k, v in zip(val.keys, val.values):
-                if k is None or not isinstance(k, ast.Constant) or not isinstance(k.value, str):
-                    uncertain = f"entry_points in {p} has a key that isn't a literal string"; continue
+                if k is None:
+                    _fail(name, f"cannot read console script in {p}: entry_points unpacks a dictionary (**)")
+                if not isinstance(k, ast.Constant) or not isinstance(k.value, str):
+                    _fail(name, f"cannot read console script in {p}: entry_points has a key that isn't a literal string")
                 if k.value != "console_scripts": continue
+                if seen:
+                    _fail(name, f"cannot read console script in {p}: console_scripts is declared more than once")
+                seen = True
                 if not isinstance(v, (ast.List, ast.Tuple)):
-                    _fail(name, f"console_scripts in {p} is not written out as a literal list")
+                    _fail(name, f"cannot read console script in {p}: console_scripts is not written out as a literal list")
                 items = []
                 for el in v.elts:
                     if not (isinstance(el, ast.Constant) and isinstance(el.value, str)):
-                        _fail(name, f"console_scripts in {p} is not written out as string literals")
+                        _fail(name, f"cannot read console script in {p}: console_scripts is not written out as string literals")
                     items.append(el.value)
                 if items and found is None:
                     found = _split_entry(name, items[0], str(p))
-    if found is None and uncertain: _fail(name, uncertain)
     return found
 
-def _pyproject_scripts(name, p):
+def _pyproject_scripts(name, p, may_skip=False):
     """The first console script in [project.scripts] of pyproject.toml, or None if there is none."""
     try:
         text = p.read_text()
@@ -68,6 +95,8 @@ def _pyproject_scripts(name, p):
     try:
         import tomllib
     except ImportError:
+        if may_skip and not ("project" in text and "scripts" in text):
+            return None
         _fail(name, f"cannot read {p}: tomllib is missing (needs Python 3.11 or newer; this is {sys.version.split()[0]})")
     try:
         data = tomllib.loads(text)
@@ -75,10 +104,10 @@ def _pyproject_scripts(name, p):
         _fail(name, f"cannot read {p}: {e}")
     project = data.get("project")
     if project is None: return None
-    if not isinstance(project, dict): _fail(name, f"[project] in {p} is not a table")
+    if not isinstance(project, dict): _fail(name, f"cannot read [project] in {p}: not a table")
     scripts = project.get("scripts")
     if scripts is None: return None
-    if not isinstance(scripts, dict): _fail(name, f"[project.scripts] in {p} is not a table")
+    if not isinstance(scripts, dict): _fail(name, f"cannot read [project.scripts] in {p}: not a table")
     for cmd, target in scripts.items():
         if not isinstance(target, str) or ":" not in target:
             _fail(name, f"cannot read console script {cmd!r} in [project.scripts] of {p} (expected module:function)")
@@ -94,13 +123,13 @@ def _declared(name):
         _fail(name, f"not a Python harness ({NOT_PYTHON[name]}); there is no console script to read")
     h = pathlib.Path(__file__).resolve().parents[2] / name / "agent-harness"
     setup = h / "setup.py"
-    if setup.exists():
-        got = _setup_py_scripts(name, setup)
-        if got: return got
     pyproject = h / "pyproject.toml"
-    if pyproject.exists():
-        got = _pyproject_scripts(name, pyproject)
-        if got: return got
+    from_setup = _setup_py_scripts(name, setup) if setup.exists() else None
+    from_pyproject = _pyproject_scripts(name, pyproject, may_skip=from_setup is not None) if pyproject.exists() else None
+    if from_setup and from_pyproject and from_setup != from_pyproject:
+        _fail(name, f"cannot read console script: {setup} declares {from_setup!r} and {pyproject} declares {from_pyproject!r}; they don't match")
+    got = from_setup or from_pyproject
+    if got: return got
     if (h / "setup.cfg").exists():
         _fail(name, f"declares no literal console script in setup.py or [project.scripts] in pyproject.toml; setup.cfg is not read")
     _fail(name, f"declares no console script in setup.py or pyproject.toml")

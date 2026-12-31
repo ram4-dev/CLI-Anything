@@ -3,9 +3,10 @@
 # never repeating cli-anything-<folder>, while the adapter folder keeps its own name:
 #   - entry.py --prog reads the console script of the four harnesses whose command is not cli-anything-<folder>, of a
 #     pyproject.toml-only harness, and from setup.py (AST) or pyproject.toml (tomllib): a harness with no literal
-#     console script, or with it in setup.cfg, fails naming its folder; sketch is listed as not a Python harness;
-#     tomllib is imported only when a pyproject.toml is read, so entry.py works on Python 3.9; build.sh and spec.sh
-#     say in one line when python3 is missing;
+#     console script, with it in setup.cfg, or whose declaration can't be read without guessing (** unpacking, two
+#     setup() calls, an alias, or setup.py and pyproject.toml that disagree) fails saying so; sketch is listed as
+#     not a Python harness; tomllib is imported only when a pyproject.toml is read, so entry.py works on Python 3.9;
+#     build.sh and spec.sh say in one line when python3 is missing;
 #   - every adapter already in blood/ keeps its cli-anything-<folder> name, and every harness command starts with
 #     cli-anything- so the distribution archive's glob finds every binary;
 #   - build.sh, spec.sh, check_specs.py, parity.py and io_test.py use the command name from setup.py;
@@ -46,6 +47,14 @@ expect_fail() { # ENTRY NAME
   elif printf '%s' "$out" | grep -qF "$2"; then
     ok "entry.py --prog $2 fails, naming the folder"
   else bad "entry.py --prog $2 failed without naming $2: $out"; fi
+}
+expect_fail_saying() { # ENTRY NAME TEXT
+  local out
+  if out="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$1" --prog "$2" 2>&1)"; then
+    bad "entry.py --prog $2 succeeded with '$out'"
+  elif printf '%s' "$out" | grep -qF "$2" && printf '%s' "$out" | grep -qiF "$3"; then
+    ok "entry.py --prog $2 fails: $3"
+  else bad "entry.py --prog $2 failed without '$3': $out"; fi
 }
 expect_custom() { # ENTRY NAME WANT
   local got
@@ -113,6 +122,57 @@ from setuptools import setup
 setup(name="x", entry_points={"console_scripts": ["othertool=cli_anything.other.other_cli:main"]})
 PY
 expect_custom "$eb" noprefix othertool
+# Ambiguous or conflicting declarations fail saying they can't be read, never guess another name.
+mkdir -p "$box/repo/unpack/agent-harness" "$box/repo/branches/agent-harness" "$box/repo/alias/agent-harness" \
+  "$box/repo/kwargs/agent-harness" "$box/repo/mismatch/agent-harness" "$box/repo/matching/agent-harness"
+cat > "$box/repo/unpack/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+BASE = {}
+setup(name="x", entry_points={"console_scripts": ["cli-anything-unpack=cli_anything.u.u_cli:main"], **BASE})
+PY
+expect_fail_saying "$eb" unpack "cannot read"
+cat > "$box/repo/branches/agent-harness/setup.py" <<'PY'
+import sys
+from setuptools import setup
+if sys.platform == "win32":
+    setup(name="x", entry_points={"console_scripts": ["cli-anything-win=cli_anything.w.w_cli:main"]})
+else:
+    setup(name="x", entry_points={"console_scripts": ["cli-anything-posix=cli_anything.p.p_cli:main"]})
+PY
+expect_fail_saying "$eb" branches "cannot read"
+cat > "$box/repo/alias/agent-harness/setup.py" <<'PY'
+from setuptools import setup as s
+s(name="x", entry_points={"console_scripts": ["cli-anything-alias=cli_anything.a.a_cli:main"]})
+PY
+expect_fail_saying "$eb" alias "cannot read"
+cat > "$box/repo/kwargs/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+kw = {"name": "x"}
+setup(**kw)
+PY
+expect_fail_saying "$eb" kwargs "cannot read"
+cat > "$box/repo/mismatch/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+setup(name="x", entry_points={"console_scripts": ["cli-anything-one=cli_anything.one.one_cli:main"]})
+PY
+cat > "$box/repo/mismatch/agent-harness/pyproject.toml" <<'TOML'
+[project]
+name = "x"
+[project.scripts]
+cli-anything-two = "cli_anything.two.two_cli:main"
+TOML
+expect_fail_saying "$eb" mismatch "cannot read"
+cat > "$box/repo/matching/agent-harness/setup.py" <<'PY'
+from setuptools import setup
+setup(name="x", entry_points={"console_scripts": ["cli-anything-same=cli_anything.same.same_cli:main"]})
+PY
+cat > "$box/repo/matching/agent-harness/pyproject.toml" <<'TOML'
+[project]
+name = "x"
+[project.scripts]
+cli-anything-same = "cli_anything.same.same_cli:main"
+TOML
+expect_custom "$eb" matching cli-anything-same
 
 # tomllib is imported only when a pyproject.toml is read: setup.py works without it (Python 3.9/3.10), and a
 # pyproject.toml that needs it says in one line what is missing.
@@ -216,7 +276,6 @@ if (cd "$srepo/blood" && env BLOOD="$box/fakeblood" BLOOD_DB_DIR="$box/db" ./bui
     ok "build.sh builds dist/cli-anything-brand, not dist/cli-anything-folder-x"
   else bad "build.sh built $(ls "$srepo/blood/dist")"; fi
 else bad "build.sh failed: $(tail -n 3 "$box/build.log")"; fi
-
 # Without python3 in PATH, build.sh and spec.sh say in one line what is missing.
 nopy="$box/nopy"; mkdir -p "$nopy"
 for script in build.sh tools/spec.sh; do
