@@ -1,0 +1,349 @@
+/// Paths, model files, backups and the file parsers of the Live2D harness.
+namespace live2d
+
+/// `str(Path(s))` for a POSIX path: doubled slashes and `.` parts go, `..` stays.
+fn posix_path(s: str) -> str {
+    if s.is_empty() { return "." }
+    let absolute = s.starts_with("/")
+    let doubled = s.starts_with("//") && !s.starts_with("///")
+    let parts: Vec<str> = []
+    for p in s.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+fn path_name(p: str) -> str {
+    let n = p.len()
+    let at = p.rfind("/") catch { std.NotFound { .. } => return p.clone() }
+    p[at + 1..n].clone()
+}
+
+fn path_parent(p: str) -> str {
+    let absolute = p.starts_with("/")
+    let doubled = p.starts_with("//") && !p.starts_with("///")
+    let parts: Vec<str> = []
+    for part in p.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    if parts.is_empty() {
+        if doubled { return "//" }
+        if absolute { return "/" }
+        return "."
+    }
+    let _ = try parts.pop()
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+/// `Path(p).suffix`: the last `.name` of the last part, when the dot isn't first or last.
+fn path_suffix(p: str) -> str {
+    let name = path_name(p)
+    let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
+    if at == 0 || at + 1 == name.len() { return "" }
+    name[at..name.len()].clone()
+}
+
+fn path_stem(p: str) -> str {
+    let name = path_name(p)
+    let suffix = path_suffix(p)
+    if suffix.is_empty() { return name }
+    name[0..name.len() - suffix.len()].clone()
+}
+
+/// `Path(p).with_suffix(suffix)` for a path with a name.
+fn path_with_suffix(p: str, suffix: str) -> str fails { kit.Fail } {
+    let name = path_name(p)
+    if name.is_empty() { fail kit.value_error("PosixPath('$p') has an empty name") }
+    let stem = path_stem(p)
+    let parent = path_parent(p)
+    if parent == "." { "${stem}$suffix" } else if parent == "/" { "/${stem}$suffix" } else { "$parent/${stem}$suffix" }
+}
+
+/// `dir / rel` as pathlib joins paths.
+fn join_path(dir: str, rel: str) -> str {
+    if rel.starts_with("/") { return posix_path(rel) }
+    if dir == "/" { return posix_path("/$rel") }
+    posix_path("$dir/$rel")
+}
+
+/// `Path(p).relative_to(base)` as text, or the POSIX path it would be.
+fn relative_to(p: str, base: str) -> str {
+    if base == "." { return p.clone() }
+    if p == base { return ".".clone() }
+    if p.starts_with(base) && p.byte(base.len()) == '/' { return p[base.len() + 1..p.len()].clone() }
+    p.clone()
+}
+
+fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail { kit.os_fail(std.sys.io(kind, path)) }
+
+/// The bytes of a file, with Python's OSError when it can't be read.
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { kit.Fail } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path) }
+}
+
+/// Writes a file the person named, refusing to replace one that exists: a file, a link or a folder.
+fn write_new_output(path: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
+    kit.write_new(path, body, 0o666) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+}
+
+/// A model as Python's `ModelInfo` keeps it: fields of the JSON untouched until saved again.
+struct ExprRef { name: kit.Value, file: kit.Value }
+
+struct MotionRef {
+    file: kit.Value = kit.text(""),
+    fade_in: kit.Value = kit.int(0),
+    fade_out: kit.Value = kit.int(0),
+    extra: Vec<(str, kit.Value)> = [],
+}
+
+struct ModelInfo {
+    path: str,
+    version: kit.Value = kit.text(""),
+    moc3: kit.Value = kit.text(""),
+    textures: kit.Value = kit.list([]),
+    physics: kit.Value = kit.text(""),
+    pose: kit.Value = kit.text(""),
+    userdata: kit.Value = kit.text(""),
+    display_info: kit.Value = kit.text(""),
+    expressions: Vec<ExprRef> = [],
+    motions: Vec<(str, Vec<MotionRef>)> = [],
+    groups: kit.Value = kit.list([]),
+}
+
+fn load_model(path: str) -> ModelInfo needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Model file not found: $path") }
+    if path_suffix(path) != ".json" { fail kit.value_error("Expected .model3.json, got: ${path_suffix(path)}") }
+    let data = kit.read_json(path)?
+    let refs = kit.get(data, "FileReferences", kit.dict([]))?
+    let info = ModelInfo {
+        path: path.clone(),
+        version: kit.get(data, "Version", kit.text(""))?,
+        moc3: kit.get(refs, "Moc", kit.text(""))?,
+        textures: kit.get(refs, "Textures", kit.list([]))?,
+        physics: kit.get(refs, "Physics", kit.text(""))?,
+        pose: kit.get(refs, "Pose", kit.text(""))?,
+        userdata: kit.get(refs, "UserData", kit.text(""))?,
+        display_info: kit.get(refs, "DisplayInfo", kit.text(""))?,
+        groups: kit.get(data, "Groups", kit.list([]))?,
+    }
+    let exprs = kit.get(refs, "Expressions", kit.list([]))?
+    for item in kit.each(exprs)? {
+        info.expressions.push(ExprRef { name: kit.get(item, "Name", kit.text(""))?, file: kit.get(item, "File", kit.text(""))? })
+    }
+    let motions = kit.get(refs, "Motions", kit.dict([]))?
+    let .Dict(mdict) = motions else { fail kit.no_attribute(motions, "items") }
+    for gi in 0..mdict.len() {
+        let group_name = mdict.keys[gi].clone()
+        let list: Vec<MotionRef> = []
+        for m in kit.each(mdict.values[gi])? {
+            let .Dict(md) = m else { fail kit.no_attribute(m, "items") }
+            let extra: Vec<(str, kit.Value)> = []
+            for i in 0..md.len() {
+                let k = md.keys[i].clone()
+                if k != "File" && k != "FadeInTime" && k != "FadeOutTime" { extra.push((k.clone(), md.values[i].clone())) }
+            }
+            list.push(MotionRef {
+                file: kit.get(m, "File", kit.text(""))?,
+                fade_in: kit.get(m, "FadeInTime", kit.int(0))?,
+                fade_out: kit.get(m, "FadeOutTime", kit.int(0))?,
+                extra: move extra,
+            })
+        }
+        info.motions.push((group_name, move list))
+    }
+    info
+}
+
+/// `len(v)` of a model list field, failing as Python does when it isn't sized.
+fn vlen(v: kit.Value) -> u64 fails { kit.Fail } { kit.size(v)? }
+fn vbool(v: kit.Value) -> bool { v.truthy() }
+fn vshow(v: kit.Value) -> str { kit.show(v) }
+fn json_pretty(v: kit.Value) -> str { kit.dumps(v, .{ indent: 2, ascii: false }) }
+fn json_out(v: kit.Value) -> str { "${json_pretty(v)}\n" }
+
+fn model_motion_count(info: ModelInfo) -> i64 {
+    let n: i64 = 0
+    for g in info.motions { n += g.1.len().to_i64() }
+    n
+}
+
+fn motions_dict(info: ModelInfo) -> kit.Value {
+    let d = kit.Dict.new()
+    for g in info.motions {
+        let items: Vec<kit.Value> = []
+        for m in g.1 {
+            items.push(kit.dict([("file", m.file.clone()), ("fade_in", m.fade_in.clone()), ("fade_out", m.fade_out.clone())]))
+        }
+        d.set(g.0.clone(), kit.list(move items))
+    }
+    kit.Value.Dict { dict: move d }
+}
+
+fn model_to_dict(info: ModelInfo) -> kit.Value fails { kit.Fail } {
+    let exprs: Vec<kit.Value> = []
+    for e in info.expressions { exprs.push(kit.dict([("name", e.name.clone()), ("file", e.file.clone())])) }
+    kit.dict([
+        ("model_file", kit.text(info.path.clone())), ("version", info.version.clone()), ("moc3", info.moc3.clone()),
+        ("textures", info.textures.clone()), ("texture_count", kit.uint(vlen(info.textures.clone())?)),
+        ("motions", motions_dict(info)), ("motion_count", kit.int(model_motion_count(info))),
+        ("motion_groups", kit.uint(info.motions.len())), ("expressions", kit.list(exprs)),
+        ("expression_count", kit.uint(info.expressions.len())), ("physics", info.physics.clone()), ("pose", info.pose.clone()),
+        ("userdata", info.userdata.clone()), ("groups", info.groups.clone()),
+    ])
+}
+
+/// `save_model`: rewrites the file from its current JSON, keeping the rest of its content.
+fn save_model(info: ModelInfo) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let target = info.path.clone()
+    if !kit.exists(target) { fail kit.not_found("Model file not found: $target") }
+    let data = kit.read_json(target.clone())?
+    if !(data is .Dict(_)) { fail kit.no_attribute(data, "setdefault") }
+    if !data.has("FileReferences") { data.set("FileReferences", kit.dict([])) }
+    let refs = kit.member(data, "FileReferences")?
+    if !(refs is .Dict(_)) { fail kit.Fail { kind: "TypeError", message: "'${kit.type_name(refs)}' object does not support item assignment" } }
+    refs.set("Moc", info.moc3.clone())
+    refs.set("Textures", info.textures.clone())
+    refs.set("Physics", info.physics.clone())
+    refs.set("Pose", info.pose.clone())
+    refs.set("UserData", info.userdata.clone())
+    refs.set("DisplayInfo", info.display_info.clone())
+    let exprs: Vec<kit.Value> = []
+    for e in info.expressions { exprs.push(kit.dict([("Name", e.name.clone()), ("File", e.file.clone())])) }
+    refs.set("Expressions", kit.list(exprs))
+    let motions = kit.dict([])
+    for g in info.motions {
+        let entries: Vec<kit.Value> = []
+        for m in g.1 {
+            let entry = kit.dict([("File", m.file.clone()), ("FadeInTime", m.fade_in.clone()), ("FadeOutTime", m.fade_out.clone())])
+            for kv in m.extra { entry.set(kv.0.clone(), kv.1.clone()) }
+            entries.push(move entry)
+        }
+        motions.set(g.0.clone(), kit.list(move entries))
+    }
+    refs.set("Motions", move motions)
+    data.set("FileReferences", move refs)
+    if vbool(info.groups) { data.set("Groups", info.groups.clone()) }
+    let body = "${json_pretty(data)}\n"
+    kit.save_project(target.clone(), body) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+    target
+}
+
+// ── Backups ─────────────────────────────────────────────────────────────────
+
+const BACKUP_DIR: str = ".live2d-backups"
+
+fn backup_dir_for(model_path: str) -> str { join_path(join_path(path_parent(model_path), BACKUP_DIR), path_stem(model_path)) }
+
+fn list_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries { out.push(e.name.clone()) }
+    out
+}
+
+/// `sorted(dir.glob("*.model3.json"), reverse=True)`.
+fn backups_in(bdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for n in list_dir_names(bdir) {
+        if n.ends_with(".model3.json") {
+            let full = "$bdir/$n"
+            let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))
+            if st is .Some(s) { if !(s.kind is .Dir) { names.push(n.clone()) } }
+        }
+    }
+    names.sort_by({ (a: str, b: str) -> Ordering => if a > b { .Greater } else if a < b { .Less } else { .Equal } })
+    names
+}
+
+/// `datetime.now().strftime("%Y%m%d_%H%M%S_%f")`.
+fn backup_stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let local = t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000
+    let s = kit.iso(local)
+    let digits = ""
+    for c in s.chars() {
+        if c >= '0' && c <= '9' { std.text.push_scalar(mut digits, c) }
+    }
+    let date = digits[0..8].clone()
+    let time = digits[8..14].clone()
+    let frac = digits[14..].clone()
+    let micros = "${frac}${std.text.repeat("0", 6 - std.num.min(frac.len(), 6))}"
+    "${date}_${time}_${micros[0..6].clone()}"
+}
+
+fn copy_file(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let bytes = read_bytes(src)?
+    std.sys.Fs.write(dest, bytes) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, dest) }
+}
+
+fn snapshot_backup(model_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    if !kit.exists(model_path) { fail kit.not_found("Model not found: $model_path") }
+    let bdir = backup_dir_for(model_path)
+    kit.make_dirs(bdir) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, bdir) }
+    let ts = backup_stamp()
+    let dest = "$bdir/${ts}.model3.json"
+    copy_file(model_path, dest)?
+    dest
+}
+
+fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if !kit.exists(a) || !kit.exists(b) { return false }
+    let ab = try { read_bytes(a) } catch { _ => return false }
+    let bb = try { read_bytes(b) } catch { _ => return false }
+    ab == bb
+}
+
+fn auto_backup(model_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let bdir = backup_dir_for(model_path)
+    if kit.is_dir(bdir) {
+        let backups = backups_in(bdir)
+        if !backups.is_empty() {
+            let last = "$bdir/${backups[0]}"
+            if same_bytes(model_path, last) { return .None }
+        }
+    }
+    .Some(snapshot_backup(model_path)?)
+}
+
+fn list_backups_info(model_path: str) -> Vec<kit.Value> needs { std.sys.Fs } {
+    let bdir = backup_dir_for(model_path)
+    let out: Vec<kit.Value> = []
+    if !kit.is_dir(bdir) { return out }
+    for name in backups_in(bdir) {
+        let full = "$bdir/$name"
+        out.push(kit.dict([
+            ("file", kit.text(name.clone())), ("path", kit.text(full.clone())), ("time", kit.text(path_stem(name))),
+            ("size", kit.int(kit.file_size(full))),
+        ]))
+    }
+    out
+}
+
+fn restore_backup(model_path: str, backup_name: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let bdir = backup_dir_for(model_path)
+    let pname = path_name(model_path)
+    if !kit.is_dir(bdir) { fail kit.not_found("No backups found for $pname") }
+    let src = match backup_name {
+        .Some(name) => "$bdir/$name",
+        .None => {
+            let backups = backups_in(bdir)
+            if backups.is_empty() { fail kit.not_found("No backups found for $pname") }
+            "$bdir/${backups[0]}"
+        },
+    }
+    if backup_name is .Some(name) && name.starts_with("/") { src = posix_path(name) }
+    if !kit.exists(src) { fail kit.not_found("Backup not found: $src") }
+    copy_restore(src, model_path)?
+    src
+}
+
+fn copy_restore(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let bytes = read_bytes(src)?
+    // The model is text; write it with the file rules of kit.
+    let text: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+    if text is .Some(t) {
+        kit.save_project(dest, t.clone()) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+        return
+    }
+    fail kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte" }
+}
