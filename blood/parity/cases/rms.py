@@ -68,7 +68,7 @@ def ids_in_paths(python, blood):
             try: req = json.loads(bo)["meta"]["request"]
             except Exception: return False
             if req["path"] != ep or req["query"] != eq: return False
-    # The Python side is raw interpolation: at least one path is not one segment.
+    # At least one path differs between the two sides; the checks below say what the port sends.
     differs = False
     idx = 0
     for ident in IDS_FOR_PATHS:
