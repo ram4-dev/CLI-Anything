@@ -163,4 +163,9 @@ Only against `parity/fake_comfyui.py`, a closed local port (`127.0.0.1:1`) and a
 option with and without `--json`, files, confirmation prompts in a pty and through stdin, signals, malformed
 responses, symlinked destinations and folders above them, non-UTF-8 paths and arguments, U+10FFFD + hex and
 NUL + digits texts, and URL path data compared with the Python harness.
-@@PLACEHOLDER@@
+The code was last changed at commit `ba2ab95dc22d4bfc1f77b77d76decff38810c8bf`; parity then compared 55/55 cases and
+693 commands. Later commits only update these notes.
+
+Plain `stdout` always refuses invalid bytes, whatever the locale. Python does so when its `stdout` is strict UTF-8, as
+in parity (`PYTHONIOENCODING=utf-8`); with `LANG` empty, `C` or `C.UTF-8` it prints the bytes and exits 0. The position
+in that error differs from Python's when the text also has terminal codes or a line break before the invalid bytes.
