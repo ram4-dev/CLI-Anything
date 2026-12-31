@@ -280,18 +280,66 @@ fn path_make_dirs(dir: std.path.OsPath) needs { std.sys.Fs } fails { kit.Fail } 
     }
 }
 
-fn existing_raw_arg() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let args = std.os.args_bytes()
-    for i in 0..args.len() {
-        let a = args[i].clone()
-        let valid: Option<str> = try std.text.from_utf8_slice(a.view_of())
-        if valid is .None {
-            let os = std.path.OsPath.from_bytes(a.view_of())
-            let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(os)
-            if st is .Some(_) { return true }
-        }
+/// Path parameters with an existence check whose raw value is non-UTF-8 and exists as a file or folder: only those
+/// checks are turned off for kit's lossy view of argv.
+fn raw_existing_targets(rawmap: Vec<(str, Vec<u8>)>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let cmd_bytes = match get_raw(rawmap.clone(), "__command") { .Some(v) => v, .None => return out }
+    let cmd_opt: Option<str> = try std.text.from_utf8_slice(cmd_bytes.view_of())
+    let cmd = match cmd_opt { .Some(c) => c, .None => return out }
+    let param = if cmd == "queue prompt" { "workflow" } else if cmd == "workflow load" || cmd == "workflow validate" { "path" } else { return out }
+    match get_raw(rawmap, param.clone()) {
+        .Some(raw) => {
+            let valid: Option<str> = try std.text.from_utf8_slice(raw.view_of())
+            if valid is .None {
+                let os = std.path.OsPath.from_bytes(raw.view_of())
+                let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(os)
+                if st is .Some(_) { out.push((cmd, param)); }
+            }
+        },
+        .None => (),
     }
-    false
+    out
+}
+
+fn json_object_end(src: str, start: u64) -> u64 {
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let i = start
+    while i < src.len {
+        let c = src.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else {
+            if c == '"' { in_str = true }
+            else if c == '{' { depth += 1u64 }
+            else if c == '}' {
+                depth -= 1u64
+                if depth == 0u64 { return i + 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    src.len
+}
+
+/// Turns off the existence check of one path parameter in one command node of the generated spec.
+fn disable_existing_check(spec: str, cmd: str, param: str) -> str {
+    let marker = "{\"path\":\"$cmd\",\"group\":"
+    let start = spec.find(marker) catch { std.NotFound { .. } => return spec.clone() }
+    let end = json_object_end(spec, start)
+    let node = spec[start..end].clone()
+    let pmark = "\"name\":\"$param\""
+    let pat = node.find(pmark) catch { std.NotFound { .. } => return spec.clone() }
+    let tail = node[pat..node.len].clone()
+    let rel = tail.find("\"exists\":true") catch { std.NotFound { .. } => return spec.clone() }
+    let ex = pat + rel
+    let needle = "\"exists\":true"
+    let patched = "${node[0..ex].clone()}\"exists\":false${node[ex + needle.len..node.len].clone()}"
+    "${spec[0..start].clone()}$patched${spec[end..spec.len].clone()}"
 }
 
 fn split_eq_raw(tok: [u8]) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -394,6 +442,7 @@ fn scan_raw_args() -> Vec<(str, Vec<u8>)> needs { std.sys.Env } {
     } else if cmd == "models node-info" {
         if loose.len() > 0 { set_raw(mut out, "node_class", loose[0].clone()) }
     }
+    set_raw(mut out, "__command", bytes_of_str(cmd))
     out
 }
 

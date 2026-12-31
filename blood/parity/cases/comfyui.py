@@ -1006,9 +1006,13 @@ CASES = [
     ]),
     ("non-UTF-8 paths and arguments", [
         ("write", "wf-\udcff.json", WF), ("write", "a.json", WF), ("write", "\udcff.json", WF),
+        ("write", "=\udcff.json", WF), ("write", "\udcff", "x"),
         *both("workflow", "load", "wf-\udcff.json"),
         *both("workflow", "validate", "wf-\udcff.json"),
         *both("queue", "prompt", "-w", "wf-\udcff.json", "--client-id", "x"),
+        *both("queue", "prompt", "-w\udcff.json", "--client-id", "x"),
+        *both("queue", "prompt", "-w=\udcff.json", "--client-id", "x"),
+        *both("queue", "prompt", "-w", "missing.json", "--client-id", "\udcff"),
         *both("workflow", "list", "."),
         *both("images", "download", "--filename", "ok.png", "--output", "out-\udcfe.png"),
         *both("images", "download-all", "--prompt-id", "done", "--output-dir", "dir-\udcfe"),
