@@ -223,9 +223,8 @@ def only_extra_start(python, blood):
     return removed > 0
 
 EXTRA_START = ("Blood records the poller's process start (process_start, process_start_pid); Python doesn't", only_extra_start)
-if sys.platform == "darwin":
-    CASES.append(("save with a trailing slash", [NEW, ("write", "x.json", "x"), ("write", "dir/x", "x"),
-        both("scene", "save", "missing/"), both("scene", "save", "x.json/"), both("scene", "save", "dir/")]))
+CASES.append(("save with a trailing slash", [NEW, ("write", "x.json", "x"), ("write", "dir/x", "x"),
+    *both("scene", "save", "missing/"), *both("scene", "save", "x.json/"), *both("scene", "save", "dir/")]))
 
 ACCEPTED = {
     "speed is saved": ("Python answers that the speed changed but never saves it", speed_saved),
@@ -234,6 +233,24 @@ ACCEPTED = {
     "live session with programs installed": EXTRA_START,
     "live poller": EXTRA_START,
 }
+
+def trailing_slash_linux(python, blood):
+    """On Linux, only `scene save x.json/` over an existing file differs: Python raises NotADirectoryError and
+    Blood IsADirectoryError. Everything else in the case, including the files left, matches."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or pf != bf: return False
+    seen = 0
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or pc != bc or po != bo: return False
+        if pa[-2:] == ["save", "x.json/"]:
+            if pe != "CRASH NotADirectoryError: [Errno 20] Not a directory: 'x.json/'\n": return False
+            if be != "CRASH IsADirectoryError: [Errno 21] Is a directory: 'x.json/'\n": return False
+            seen += 1
+        elif pe != be: return False
+    return seen == 2
+
+if sys.platform != "darwin":
+    ACCEPTED["save with a trailing slash"] = ("On Linux, saving to an existing `x.json/` gives Python NotADirectoryError and Blood IsADirectoryError; the other saves and files match", trailing_slash_linux)
 
 IO = {"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}
 
