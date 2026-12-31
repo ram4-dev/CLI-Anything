@@ -274,7 +274,8 @@ fn backup_stamp() -> str needs { std.sys.Clock } {
 }
 
 fn copy_file(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let _ = std.sys.Fs.copy_file_with(src, dest, std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
+    let real = std.sys.Fs.resolve(src.clone()) ?? src.clone()
+    let _ = std.sys.Fs.copy_file_with(real, dest, std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
         std.sys.IoError { kind, .. } => fail io_fail(kind, dest),
     }
     ()
@@ -356,7 +357,8 @@ fn copy_restore(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fai
         let fd = std.sys.Fs.open(dest.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, dest.clone()) }
         std.sys.Fs.close_quiet(move fd)
     }
-    let _ = std.sys.Fs.copy_file_with(src, dest.clone(), std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
+    let real = std.sys.Fs.resolve(src.clone()) ?? src.clone()
+    let _ = std.sys.Fs.copy_file_with(real, dest.clone(), std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
         std.sys.IoError { kind, .. } => fail io_fail(kind, dest.clone()),
     }
     ()
