@@ -490,7 +490,17 @@ PTY_ARGS = [
 CASES = CASES + [("confirmations on a pty", [login(), ("write", "pty_pty.py", PTY_SCRIPT)] +
     [("sh", f'"{sys.executable}" pty_pty.py {str(RUN)!r} pty_out.txt {mode} ' + " ".join(repr(a) for a in args)) for mode, args in PTY_ARGS])]
 
+EMPTY_IDS = [
+    ["asset", "update", "", "--name", "N"], ["asset", "delete", "", "--force"],
+    ["user", "update", "", "--name", "N"], ["user", "delete", "", "--force"],
+    ["user", "reset-password", "", "-p", "x", "--force"], ["user", "unblock", ""],
+    ["perm", "update", "", "--name", "N"], ["perm", "delete", "", "--force"],
+    ["account", "update", ""], ["account", "delete", "", "--force"],
+    ["asset", "node", "delete", "", "--force"], ["asset", "node", "add-assets", "", "-a", "a1"],
+    ["session", "kill", "", "--force"],
+]
 CASES = CASES + [
+    ("empty ids are refused before any request", [seed(), *[s for c in EMPTY_IDS for s in both(*c)]]),
     ("retry waits between GET retries", [seed(base_url=BASE + "/slowretry"), ["asset", "list"]]),
     ("Retry-After header controls the wait", [seed(base_url=BASE + "/retryafter"), ["--json", "asset", "list"]]),
     ("same-origin body redirect follows", [
@@ -508,6 +518,15 @@ CASES = CASES + [
     ]),
 ]
 
+def empty_id_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for (args, code, out, err) in bl:
+        if code != 1 or "cannot be empty" not in err: return False
+        if "echo" in out or "echo" in err: return False
+    if all(p[1:] == b[1:] for p, b in zip(pl, bl)): return False
+    return True
+
 def cross_redirect_check(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl): return False
@@ -520,6 +539,7 @@ def cross_redirect_check(python, blood):
     return True
 
 ACCEPTED = {
+    "empty ids are refused before any request": ("Blood rejects an empty id with a clear error before any request in commands that delete or change resources", empty_id_check),
     "cross-origin body redirect is refused": ("Blood refuses a 307/308 redirect that would resend a request body to another origin and names the target without credentials", cross_redirect_check),
     "--describe": ("Blood answers --describe; Python has no such option", describe_ok),
     "damaged session json": ("Blood refuses a damaged session file untouched and reports it; Python ignores or replaces it", damaged_check("{")),

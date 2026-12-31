@@ -286,9 +286,9 @@ fn dispatch(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.
             with_success(out, fmt, js_mode, "✓ Asset '$name' created.")
         },
         "asset update" => {
+            let asset_id = require_id(inv.text("asset_id"), "asset id")?
             let s = auth_session()?
             let endpoint = asset_endpoint(inv.text("asset_type"))
-            let asset_id = inv.text("asset_id")
             let pairs: Vec<(str, kit.Value)> = []
             match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
             match inv.opt_text("address") { .Some(v) => pairs.push(("address", kit.text(v))), .None => {} }
@@ -309,7 +309,7 @@ fn dispatch(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.
         },
         "asset delete" => {
             let asset_type = inv.text("asset_type")
-            let asset_id = inv.text("asset_id")
+            let asset_id = require_id(inv.text("asset_id"), "asset id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would delete $asset_type asset: $asset_id\n" }
             if !inv.flag("force") { confirm("Delete $asset_type asset '$asset_id'?")? }
             let s = auth_session()?
@@ -358,7 +358,7 @@ fn dispatch(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.
             with_success(out, fmt, js_mode, "✓ Node '$name' created.")
         },
         "asset node delete" => {
-            let node_id = inv.text("node_id")
+            let node_id = require_id(inv.text("node_id"), "node id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would delete node: $node_id\n" }
             if !inv.flag("force") { confirm("Delete node '$node_id'?")? }
             let s = auth_session()?
@@ -368,7 +368,7 @@ fn dispatch(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client, std.
             success_line("✓ Node '$node_id' deleted.")
         },
         "asset node add-assets" => {
-            let node_id = inv.text("node_id")
+            let node_id = require_id(inv.text("node_id"), "node id")?
             let asset_ids = parse_ids(.Some(inv.text("assets")))
             let fmt = inv.text("output")
             if inv.flag("dry_run") {
@@ -472,7 +472,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ User '$username' created.")
         },
         "user update" => {
-            let user_id = inv.text("user_id")
+            let user_id = require_id(inv.text("user_id"), "user id")?
             let pairs: Vec<(str, kit.Value)> = []
             match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
             match inv.opt_text("email") { .Some(v) => pairs.push(("email", kit.text(v))), .None => {} }
@@ -493,7 +493,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ User '$user_id' updated.")
         },
         "user delete" => {
-            let user_id = inv.text("user_id")
+            let user_id = require_id(inv.text("user_id"), "user id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would delete user: $user_id\n" }
             if !inv.flag("force") { confirm("Delete user '$user_id'?")? }
             let s = auth_session()?
@@ -503,7 +503,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             success_line("✓ User '$user_id' deleted.")
         },
         "user reset-password" => {
-            let user_id = inv.text("user_id")
+            let user_id = require_id(inv.text("user_id"), "user id")?
             let password = inv.text("password")
             let fmt = inv.text("output")
             if inv.flag("dry_run") {
@@ -521,7 +521,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             print_result(payload, fmt, .None, js_mode)?
         },
         "user unblock" => {
-            let user_id = inv.text("user_id")
+            let user_id = require_id(inv.text("user_id"), "user id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would unblock user: $user_id\n" }
             let s = auth_session()?
             let http = new_http()?
@@ -634,7 +634,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ Permission '$name' created.")
         },
         "perm update" => {
-            let perm_id = inv.text("perm_id")
+            let perm_id = require_id(inv.text("perm_id"), "permission id")?
             let pairs: Vec<(str, kit.Value)> = []
             match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
             match inv.opt_text("users") { .Some(v) => pairs.push(("users", parse_ids(.Some(v)))), .None => {} }
@@ -658,7 +658,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ Permission '$perm_id' updated.")
         },
         "perm delete" => {
-            let perm_id = inv.text("perm_id")
+            let perm_id = require_id(inv.text("perm_id"), "permission id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would delete permission: $perm_id\n" }
             if !inv.flag("force") { confirm("Delete permission '$perm_id'?")? }
             let s = auth_session()?
@@ -727,7 +727,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ Account '$username' created.")
         },
         "account update" => {
-            let account_id = inv.text("account_id")
+            let account_id = require_id(inv.text("account_id"), "account id")?
             let pairs: Vec<(str, kit.Value)> = []
             match inv.opt_text("username") { .Some(v) => pairs.push(("username", kit.text(v))), .None => {} }
             match inv.opt_text("name") { .Some(v) => pairs.push(("name", kit.text(v))), .None => {} }
@@ -751,7 +751,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             with_success(out, fmt, js_mode, "✓ Account '$account_id' updated.")
         },
         "account delete" => {
-            let account_id = inv.text("account_id")
+            let account_id = require_id(inv.text("account_id"), "account id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would delete account: $account_id\n" }
             if !inv.flag("force") { confirm("Delete account '$account_id'?")? }
             let s = auth_session()?
@@ -824,7 +824,7 @@ fn dispatch_rest(inv: kit.Invocation, js_mode: bool) -> str needs { http.Client,
             out
         },
         "session kill" => {
-            let session_id = inv.text("session_id")
+            let session_id = require_id(inv.text("session_id"), "session id")?
             if inv.flag("dry_run") { return "[DRY RUN] Would kill session: $session_id\n" }
             if !inv.flag("force") { confirm("Kill session '$session_id'?")? }
             let s = auth_session()?

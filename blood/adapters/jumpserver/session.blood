@@ -648,6 +648,12 @@ fn parse_ids(opt: Option<str>) -> kit.Value {
     }
 }
 
+/// An empty id never reaches a request in a command that deletes or changes a resource.
+fn require_id(id: str, label: str) -> str fails { kit.Fail } {
+    if id.is_empty() { fail cli_error("${label} cannot be empty", .None) }
+    id.clone()
+}
+
 /// `require_auth`: an authenticated session or the harness's not-authenticated error.
 fn require_auth(s: Session) -> () needs { std.sys.Clock } fails { kit.Fail } {
     if !is_authenticated(s) {

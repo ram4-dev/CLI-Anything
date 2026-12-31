@@ -16,6 +16,7 @@ plus pipe and pty confirmation cases).
 | a value placed in an API path (`asset_id`, `user_id`, `org_id`, `parent`, `execution_id`, ...) | — | escaped as one path segment: `/`, `?`, `#`, `%` and spaces are percent-encoded and `.`/`..` are double-encoded so they never change the endpoint |
 | connection and URL errors | — | userinfo is removed from URLs shown in errors and the username, password and token never appear in them; `Authorization` and `X-JMS-ORG` are dropped on a redirect to another scheme, host or port |
 | a 307/308 redirect of a request with a body to another origin | — | refused with an error naming the target without credentials; a same-origin redirect is still followed |
+| an empty id in commands that delete or change a resource (asset, user, perm, account, asset node, session kill) | — | rejected before any request with `<name> cannot be empty` (also before dry-run, confirmation or authentication) |
 | saving `session.json` | — | written whole with mode 0600 inside a 0700 folder, following a final link; a read-only file is refused untouched, an existing wider mode becomes 0600 and hard links keep the old content |
 | GET on 429, 500, 502, 503 or 504 | retries twice with urllib3's backoff, then raises `RetryError` | retries twice with the same waits (0 s then 1 s), honors `Retry-After` seconds or an IMF-fixdate, then reports the same `RetryError` wording and class |
 | `--describe` | no such option: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |

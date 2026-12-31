@@ -111,3 +111,10 @@ test "retry waits match urllib3 backoff and Retry-After" {
     assert retry_wait_seconds(2u64, .Some("Sun, 06 Nov 1994 08:49:37 GMT".clone()), now) == 1.0
     assert retry_wait_seconds(1u64, .Some("not a date".clone()), now) == 0.0
 }
+
+test "an empty id is refused with a clear message" {
+    let refused = try { let _ = require_id("".clone(), "asset id")?; false } catch { _ => true }
+    let message = try { let _ = require_id("".clone(), "asset id")?; "".clone() } catch { kit.Fail { message, .. } => message }
+    assert refused && message.contains("asset id cannot be empty")
+    assert require_id("a1".clone(), "asset id")? == "a1"
+}
