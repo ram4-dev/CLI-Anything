@@ -307,6 +307,24 @@ CASES += [
         P + ["source", "set", "0", "name", "x"], P + ["source", "set", "1", "visible", "1"],
         P + ["source", "set", "2", "opacity", "0.5"], P + ["source", "set", "0", "name", "x"],
     ]),
+    ("broken message details", [
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": []}, {"id": 1, "name": "B", "sources": []}], active_scene="x")),
+        P + ["scene", "remove", "0"], ["--json", *P, "scene", "remove", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": []}, {"id": 1, "name": "B", "sources": []}], active_scene=None)),
+        P + ["scene", "remove", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": 5, "sources": []}])),
+        P + ["scene", "duplicate", "0"], ["--json", *P, "scene", "duplicate", "0"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [1]}]}])),
+        P + ["source", "transform", "0", "--crop", "1,2,3,4"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [[1], [2]]}]}])),
+        P + ["source", "transform", "0", "--crop", "1,2,3,4"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [["top", "5"], ["bottom", 2]]}]}])),
+        P + ["source", "transform", "0", "--crop", "1,2,3,4"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [None]}]}])),
+        P + ["source", "transform", "0", "--crop", "1,2,3,4"],
+        ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [{"a": 1}]}]}])),
+        P + ["source", "transform", "0", "--crop", "1,2,3,4"],
+    ]),
 ]
 
 ACCEPTED = {

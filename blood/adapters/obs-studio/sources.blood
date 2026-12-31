@@ -142,9 +142,15 @@ fn merged_crop(source: kit.Value, crop: kit.Value) -> kit.Value fails { kit.Fail
     let base = kit.dict([])
     if raw.truthy() {
         if raw is .Dict(_) { base = raw } else if raw is .List(_) {
+            let idx: u64 = 0
             for item in kit.each(raw)? {
-                if item.len() != 2 { fail kit.value_error("dictionary update sequence element has length ${item.len()}; 2 is required") }
-                base.set(kit.show(item.item(0)), item.item(1))
+                if !(item is .List(_) || item is .Str(_) || item is .Dict(_)) {
+                    fail kit.type_error("cannot convert dictionary update sequence element #$idx to a sequence")
+                }
+                let elements = kit.each(item)?
+                if elements.len() != 2 { fail kit.value_error("dictionary update sequence element #$idx has length ${elements.len()}; 2 is required") }
+                base.set(kit.show(elements[0].clone()), elements[1].clone())
+                idx += 1
             }
         } else if raw is .Str(_) {
             fail kit.value_error("dictionary update sequence element #0 has length 1; 2 is required")

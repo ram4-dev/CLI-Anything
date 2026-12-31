@@ -165,7 +165,8 @@ fn option_number(s: str) -> kit.Value {
 /// Python concatenation of a name with a suffix: refuses what Python refuses.
 fn name_with_suffix(base: kit.Value, suffix: str) -> str fails { kit.Fail } {
     if base is .Str(s) { return "$s$suffix" }
-    fail kit.type_error("can only concatenate str (not \"${kit.type_name(base)}\") to str")
+    if base is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
+    fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(base)}' and 'str'")
 }
 
 fn list_append(mut v: kit.Value, item: kit.Value) fails { kit.Fail } {
@@ -180,7 +181,11 @@ fn list_pop(mut v: kit.Value, at: u64) -> kit.Value fails { kit.Fail } {
 
 /// Python's `a >= b`, false for NaN.
 fn py_ge(a: kit.Value, b: kit.Value) -> bool fails { kit.Fail } {
-    if kit.more(a.clone(), b.clone())? { return true }
+    let more = try { kit.more(a.clone(), b.clone())? } catch { kit.Fail { kind, message } => {
+        if kind == "TypeError" { fail kit.type_error("'>=' not supported between instances of '${kit.type_name(a)}' and '${kit.type_name(b)}'") }
+        fail kit.Fail { kind, message }
+    } }
+    if more { return true }
     kit.equal(a, b)
 }
 
