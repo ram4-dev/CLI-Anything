@@ -52,18 +52,22 @@ New files that Harnesses create whole (`session.json`, trajectories, manifests, 
 leave a hidden `.<name>.blood-tmp-*` sibling behind; the target stays complete and nothing cleans the temp automatically.
 
 ### Ctrl-C and output
-`kit.start` opens the run's one SIGINT watcher before parsing and keeps it until the last byte is written, including
-`--help`, `--version` and usage errors. Ctrl-C prints `\nAborted!\n` on stderr and leaves 1, like Click. In the body,
+`kit.start_watched` (used today only by `exa` and `adguardhome`) opens the run's one SIGINT watcher before parsing and
+keeps it until the last byte is written, including `--help`, `--version` and usage errors. `kit.start` stays as in
+`origin/blood`: it touches no signal and no SIGXFSZ, so an adapter that still runs its own watcher or launches
+programs keeps working as before. Ctrl-C prints `\nAborted!\n` on stderr and leaves 1, like Click. In the body,
 `inv.interrupted()` asks before each request; `inv.cancelable({ tok => ... })` runs an operation whose task-scope
 token is cancelled on Ctrl-C; `inv.read_line()` reads stdin and `inv.read_text(path)` reads a file, both stopping on
 Ctrl-C (also a FIFO with no writer yet). A body that finishes a save after `inv.interrupted()` is allowed to finish;
-its outcome is replaced by the abort. When SIGINT was already ignored at start (read once without changing its
-disposition: `/proc/self/status` on Linux, `ps` on macOS), it stays ignored; a blocked SIGINT is not ignored and its
-pending signal is read. Output is written in chunks only when poll says the descriptor is writable, so a full pipe
-or unread terminal never holds Ctrl-C, without losing or repeating bytes; the exit codes for `/dev/full` and closed
-pipes stay 120 and 1 as before. `tools/ctrlc_test.py` (after building `dist/kitcheck`) checks the contract with
-`KITCHECK_CTRLC_PROBE=1`, and runs the same checks against `tools/ctrlc_ignored.sh` (the same program with SIGINT
-ignored), where every aborting check fails.
+its outcome is replaced by the abort. When SIGINT was already ignored at start (read once with `sigaction`, without
+changing its disposition), it stays ignored; a blocked SIGINT is not ignored and its pending signal is read. Output
+is written in chunks only when poll says the descriptor is writable, so a full pipe or unread terminal never holds
+Ctrl-C, without losing or repeating bytes; the exit codes for `/dev/full` and closed pipes stay 120 and 1 as before.
+An adapter switches to `kit.start_watched` when every wait is inside `inv.cancelable` (or `read_line`/`read_text`),
+its own watcher is gone, and it launches no programs until #119 (a child inherits the ignored SIGXFSZ, and
+`cancelable` does not cut a child's wait). `tools/ctrlc_test.py` (after building `dist/kitcheck`) checks the contract
+with `KITCHECK_CTRLC_PROBE=1`, and runs the same checks against `tools/ctrlc_ignored.sh` (the same program with
+SIGINT ignored), where every aborting check fails.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 

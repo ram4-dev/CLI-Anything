@@ -89,6 +89,7 @@ pub fn python_class(kind: str) -> str {
 
 /// The two lines for a failure: `(stdout, stderr)`, one of them empty.
 pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
+    if e.kind == "Aborted" { return ("", "\nAborted!\n") }
     let (kind, known) = Naming.label(n, e.kind)
     if !known && n.traceback { return crash_lines(e) }
     if js {
@@ -192,11 +193,25 @@ fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { 
     1
 }
 
-/// Runs a harness: opens the run's one SIGINT watcher, parses the arguments, `--describe`, a bad command line, the
-/// JSON flag, then the adapter's function, and writes the output while the same watcher stays open. A failure the
-/// body returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`. Ctrl-C
-/// prints `\nAborted!\n` and leaves 1, before any request or output it already saw, until the last byte is written.
-pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Poll, std.sys.ProcSys } {
+/// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
+/// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
+/// A failed write to stdout or stderr never leaves with 0: see `write_code`. It touches no signal: an adapter that
+/// wants the shared Ctrl-C watcher uses `start_watched`.
+pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
+    let js = inv.root.at(naming.json_flag).truthy()
+    match body(inv, js) {
+        .Ok(o) => write_done(o),
+        .Err(e) => report(naming, e, js),
+    }
+}
+
+/// Like `start`, with the run's one SIGINT watcher open from before parsing until the last byte is written, and
+/// SIGXFSZ ignored like Python. A failure the body returns is reported like the harness does; one the adapter
+/// catches itself goes in its `Outcome`. Ctrl-C prints `\nAborted!\n` and leaves 1, before any request or output
+/// it already saw, until the last byte is written. An adapter switched to it must keep every wait inside
+/// `inv.cancelable` (or `read_line`/`read_text`), and must not launch programs until #119.
+pub fn start_watched(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Poll, std.sys.ProcSys } {
     ignore_xfsz()
     let ignored = sigint_ignored()
     let watch: Option<std.sys.SignalWatcher> = if ignored { .None } else {
