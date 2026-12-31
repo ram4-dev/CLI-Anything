@@ -109,7 +109,7 @@ pub fn crash_lines(e: Fail) -> (str, str) { ("", "Traceback (most recent call la
 pub fn report(n: Naming, e: Fail, js: bool) -> u8 needs { std.sys.Stdio } {
     let (out, err) = error_lines(n, e, js)
     try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
-    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return if kind is .BrokenPipe { n.stderr_broken_pipe } else { write_code(kind, true) } }
     1
 }
 
