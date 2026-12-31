@@ -77,6 +77,9 @@ file and a `0300` subfolder work as in Python.
 - Unreadable file or folder arguments surface as `PermissionError` with exit 1 instead of a path usage error (shared
   path check).
 - `kit`'s own argv parser is lossy for non-UTF-8 options other than the fields this adapter reads as raw bytes.
+- A lone surrogate (`\udXXX`) in a response or workflow becomes U+FFFD (shared `kit.loads`): `images list --json`,
+  `system stats`, `queue history`, `models node-info`, the text `queue prompt` sends and `download-all` (which
+  requests and writes `�.png` for a server name `\udcff.png`) carry U+FFFD.
 
 ### Error names
 

@@ -1493,7 +1493,7 @@ ACCEPTED = {
     "download-all safe names and refused escapes": ("download-all refuses server image names that leave the output directory", escaping_filenames_refused),
     "download-all refuses links escaping": ("download-all refuses destination folders outside the output directory and links in the last part", links_escaping_refused),
     "queue prompt non-UTF-8 client id is refused before sending": ("Blood refuses a non-UTF-8 client id before any request; Python sends it and plain output stops at the client id", raw_client_id_refused),
-    "download-all hostile names stay contained": ("Blood refuses or contains every odd server image name", hostile_names_contained),
+    "download-all hostile names stay contained": ("Blood refuses or contains every odd server image name; a lone surrogate in a server name becomes U+FFFD (shared kit.loads limit, see NOTES.md)", hostile_names_contained),
     "download-all refuses links changed during /view": ("Blood refuses a link swapped while /view answers", links_changed_refused),
     "download-all ancestor swapped during /view": ("Blood opens the output folder once and keeps writing there", ancestor_swap_pinned),
     "download-all refuses a file that appears during /view": ("Blood opens with O_EXCL and keeps a file that appeared during /view", appearing_file_kept),
