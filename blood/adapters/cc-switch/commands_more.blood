@@ -1,0 +1,122 @@
+/// Proxy, settings and sessions commands.
+namespace cc_switch
+
+fn cmd_proxy_status(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let app = match resolve_app(.Some(inv.text("app")), inv)? { .Some(a) => a, .None => "" }
+    let rows = rows_of(mut db, "SELECT * FROM proxy_config WHERE app_type=?", [kit.text(app.clone())])?
+    if rows.is_empty() { return "No proxy config for $app\n" }
+    let row = rows[0].clone()
+    if js { return kit.dumps(dict_value(row), .{ indent: 2 }) }
+    let out = "Proxy Status ($app):\n"
+    out.push("  Enabled: ${if field(row, "enabled")?.truthy() { "True" } else { "False" }}\n")
+    out.push("  Listen: ${col(field(row, "listen_address")?)}:${col(field(row, "listen_port")?)}\n")
+    out.push("  Proxy Enabled: ${if field(row, "proxy_enabled")?.truthy() { "True" } else { "False" }}\n")
+    out.push("  Auto Failover: ${if field(row, "auto_failover_enabled")?.truthy() { "True" } else { "False" }}\n")
+    out.push("  Max Retries: ${col(field(row, "max_retries")?)}\n")
+    let live = field_or(row, "live_takeover_active", kit.int(0))
+    out.push("  Circuit Breaker: ${if live.truthy() { "True" } else { "False" }}\n")
+    out
+}
+
+fn cmd_proxy_config(mut db: store.sqlite.Db, inv: kit.Invocation) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let app = match resolve_app(inv.opt_text("app"), inv)? { .Some(a) => a, .None => "claude".clone() }
+    let port = inv.args.at("set_port")
+    if !(port is .Null) {
+        let _ = exec_of(mut db, "UPDATE proxy_config SET listen_port=? WHERE app_type=?", [port.clone(), kit.text(app.clone())])?
+    }
+    let enable = inv.args.at("enable")
+    if enable is .Bool(b) {
+        if b { let _ = exec_of(mut db, "UPDATE proxy_config SET proxy_enabled=1 WHERE app_type=?", [kit.text(app.clone())])? }
+        else { let _ = exec_of(mut db, "UPDATE proxy_config SET proxy_enabled=0 WHERE app_type=?", [kit.text(app.clone())])? }
+    }
+    let failover = inv.args.at("failover")
+    if failover is .Bool(b) {
+        if b { let _ = exec_of(mut db, "UPDATE proxy_config SET auto_failover_enabled=1 WHERE app_type=?", [kit.text(app.clone())])? }
+        else { let _ = exec_of(mut db, "UPDATE proxy_config SET auto_failover_enabled=0 WHERE app_type=?", [kit.text(app.clone())])? }
+    }
+    commit_db(mut db)?
+    let rows = rows_of(mut db, "SELECT * FROM proxy_config WHERE app_type=?", [kit.text(app.clone())])?
+    if rows.is_empty() { return "".clone() }
+    let row = rows[0].clone()
+    let data = kit.dict([
+        ("app", kit.text(app.clone())),
+        ("listen", kit.text("${col(field(row, "listen_address")?)}:${col(field(row, "listen_port")?)}")),
+        ("enabled", kit.boolean(field(row, "enabled")?.truthy())),
+        ("proxy_enabled", kit.boolean(field(row, "proxy_enabled")?.truthy())),
+        ("auto_failover", kit.boolean(field(row, "auto_failover_enabled")?.truthy())),
+        ("max_retries", field(row, "max_retries")?),
+    ])
+    "${kit.dumps(data, .{ indent: 2 })}\n"
+}
+
+fn cmd_settings_list(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let rows = rows_of(mut db, "SELECT key, value FROM settings ORDER BY key", [])?
+    if js {
+        let keys: Vec<str> = []
+        let values: Vec<kit.Value> = []
+        for r in rows {
+            let k = col(field(r, "key")?)
+            let v = field(r, "value")?
+            let mv = mask_value(v, k.clone())
+            if !keys.is_empty() && keys[keys.len() - 1] == k {
+                values[values.len() - 1] = mv
+            } else {
+                keys.push(k)
+                values.push(mv)
+            }
+        }
+        return kit.dumps(kit.Value.Dict { dict: kit.Dict { keys: keys, values: values } }, .{ indent: 2 })
+    }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let k = col(field(r, "key")?)
+        let v = field(r, "value")?
+        out.push([k.clone(), kit.first_chars(mask_sensitive(k, v), 80)])
+    }
+    "${table(["Key", "Value"], out)}\n"
+}
+
+fn cmd_settings_get(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let key = inv.text("key")
+    let rows = rows_of(mut db, "SELECT value FROM settings WHERE key=?", [kit.text(key.clone())])?
+    if rows.is_empty() { fail kit.Exit { code: 1, err: "Setting '$key' not found\n" } }
+    let value = field(rows[0].clone(), "value")?
+    if js {
+        let d = kit.Dict.new()
+        d.set(key.clone(), mask_value(value, key.clone()))
+        return kit.dumps(kit.Value.Dict { dict: d }, .{ indent: 2 })
+    }
+    "${mask_sensitive(key, value)}\n"
+}
+
+fn cmd_settings_set(mut db: store.sqlite.Db, inv: kit.Invocation) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let key = inv.text("key")
+    let value = inv.text("value")
+    let _ = exec_of(mut db, "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", [kit.text(key.clone()), kit.text(value.clone())])?
+    commit_db(mut db)?
+    "Set '$key' = '${mask_sensitive(key, kit.text(value))}'\n"
+}
+
+fn cmd_sessions_list(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let app = resolve_app(inv.opt_text("app"), inv)?
+    let limit = inv.args.at("limit")
+    let rows = match app {
+        .Some(a) => rows_of(mut db, "SELECT file_path, last_modified, last_synced_at FROM session_log_sync WHERE file_path LIKE ? ORDER BY last_modified DESC LIMIT ?", [kit.text("%$a%"), limit.clone()])?,
+        .None => rows_of(mut db, "SELECT file_path, last_modified, last_synced_at FROM session_log_sync ORDER BY last_modified DESC LIMIT ?", [limit.clone()])?,
+    }
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in rows { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    if rows.is_empty() { return "No session logs found. Enable usage tracking in CC Switch first.\n" }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        out.push([
+            head(field(r, "file_path")?, 60)?,
+            col(field(r.clone(), "last_modified")?),
+            col(field(r, "last_synced_at")?),
+        ])
+    }
+    "${table(["Path", "Last Modified", "Last Synced"], out)}\n"
+}

@@ -1,0 +1,310 @@
+/// Config bodies for the live files `providers set-current` writes under the user's HOME.
+namespace cc_switch
+fn io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
+    kit.os_fail(std.sys.io(kind, path))
+}
+/// A link that leads back to itself fails like Python's `open`: OSError ELOOP, before anything is touched.
+fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+        e => {
+            if std.sys.IoKind.message(e.kind) == "Too many levels of symbolic links" {
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) })
+            }
+            return
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    try { kit.read_text(path)? } catch { kit.Fail { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() } }
+}
+fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { return .None }
+    .Some(read_file(path)?)
+}
+fn read_file_opt_result(path: str) -> Result<Option<str>, kit.Fail> needs { std.sys.Fs } {
+    if !kit.exists(path) { return .Ok(.None) }
+    let result: Result<str, kit.Fail> = try read_file(path)
+    match result {
+        .Ok(text) => .Ok(.Some(text)),
+        .Err(e) => .Err(e),
+    }
+}
+/// `_write_text_config`'s newline rule: non-empty text ends with one newline.
+fn text_config_body(content: str) -> str {
+    let body = content.clone()
+    if !body.is_empty() && !body.ends_with("\n") { body.push("\n") }
+    body
+}
+fn json_config_body(config: kit.Value) -> str {
+    "${kit.dumps(config, .{ indent: 2, ascii: false })}\n"
+}
+/// `_write_json_env_config`: merges `env` into the `env` object of the existing JSON, keeping every other key.
+/// Answers the body and whether existing content is replaced rather than merged (a non-object document or env).
+fn claude_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
+    if !(env is .Dict(_)) { fail kit.no_attribute(env, "update") }
+    let raw_existing = read_file_opt(path)?
+    let existing: kit.Value = match raw_existing {
+        .Some(text) if !text.is_empty() => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
+        _ => kit.dict([]),
+    }
+    let root_reset = !(existing is .Dict(_))
+    let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    let had_env = base.has("env")
+    let current = match base.index("env") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+    let env_reset = had_env && !(current is .Dict(_))
+    let existing_env: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    if old_config is .Some(oc) {
+        match claude_effective_env(oc) {
+            .Some(oe) => if oe is .Dict(od) {
+                let incoming: kit.Dict = if env is .Dict(x) { x } else { kit.Dict.new() }
+                for j in 0..od.len() {
+                    let k = od.keys[j].clone()
+                    if !incoming.has(k.clone()) {
+                        match existing_env.index(k.clone()) {
+                            .Some(idx) => if kit.equal(existing_env.values[idx].clone(), od.values[j].clone()) { let _ = existing_env.remove(k) },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let merged = kit.Value.Dict { dict: existing_env }
+    let env_d = match env { .Dict(x) => x.clone(), _ => kit.Dict.new() }
+    for i in 0..env_d.len() {
+        merged.set(env_d.keys[i].clone(), env_d.values[i].clone())
+    }
+    let out = kit.Value.Dict { dict: base }
+    out.set("env", merged.clone())
+    (json_config_body(out), root_reset || env_reset)
+}
+/// `_env_config(config)`
+fn env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
+    let env = kit.get(config, "env", .Null)?
+    if env is .Dict(_) { return env }
+    config.clone()
+}
+/// `_gemini_env_config(config)`
+fn gemini_env_config(config: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(config is .Dict(_)) { fail kit.no_attribute(config, "get") }
+    let env = kit.get(config, "env", .Null)?
+    if env is .Dict(_) { return env }
+    if config.has("config") || config.has("auth") || config.has("settingsConfig") { return kit.dict([]) }
+    config.clone()
+}
+fn is_valid_env_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for b in std.bytes.of_str(key.clone()) {
+        if !(b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+fn env_value(v: kit.Value) -> str {
+    let text = if v is .Null { "" } else { shown(v) }
+    text.replace("\r", "\\r").replace("\n", "\\n")
+}
+fn parse_env_file(content: str) -> kit.Dict {
+    let parsed = kit.Dict.new()
+    for raw_line in content.lines() {
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => parsed.set(pair.0, kit.text(pair.1)),
+            .None => (),
+        }
+    }
+    parsed
+}
+/// The value of a dotenv line: trims spaces, strips matching quotes, and drops a trailing `# comment`.
+fn env_parse_value(raw: str) -> str {
+    let n = raw.len(); let start: u64 = 0
+    while start < n && (raw.byte(start) == ' ' || raw.byte(start) == '\t' || raw.byte(start) == '\r') { start += 1 }
+    let end: u64 = n
+    while end > start && (raw.byte(end - 1) == '\r' || raw.byte(end - 1) == ' ' || raw.byte(end - 1) == '\t') { end -= 1 }
+    if start >= end { return "".clone() }
+    let first = raw.byte(start)
+    if first == '"' || first == '\'' || first == 96 {
+        let quote = first; let out = ""; let seg = start + 1; let i = start + 1
+        while i < end {
+            let b = raw.byte(i)
+            if b == '\\' && (quote == '"' || quote == 96) && i + 1 < end {
+                out.push(raw[seg..i].clone()); let next = raw.byte(i + 1)
+                if next == 'n' { out.push("\n") }
+                else if next == 'r' { out.push("\r") }
+                else if next == 't' { out.push("\t") }
+                else { out.push(raw[i + 1..i + 2].clone()) }
+                i += 2
+                seg = i
+                continue
+            }
+            if b == quote {
+                out.push(raw[seg..i].clone())
+                return out
+            }
+            i += 1
+        }
+        out.push(raw[seg..end].clone())
+        return out
+    }
+    let v_end = end; let i = start
+    while i < end {
+        if raw.byte(i) == '#' && (i == start || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
+            v_end = i
+            break
+        }
+        i += 1
+    }
+    while v_end > start && (raw.byte(v_end - 1) == ' ' || raw.byte(v_end - 1) == '\t') { v_end -= 1 }
+    raw[start..v_end].clone()
+}
+/// Key and parsed value of a `.env` assignment, accepting `export`, spaces around `=` and trailing comments.
+fn env_line_parts(raw_line: str) -> Option<(str, str)> {
+    let line = kit.strip(raw_line.clone())
+    if line.is_empty() || line.starts_with("#") { return .None }
+    let rest = line.clone()
+    if rest.starts_with("export") && rest.len() > 6 && (rest.byte(6) == ' ' || rest.byte(6) == '\t') {
+        rest = kit.strip(rest[6..rest.len()].clone())
+    }
+    let delim: i64 = -1; let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '=' { delim = i.to_i64(); break }
+        if b == ':' {
+            let nxt = if i + 1 < rest.len() { rest.byte(i + 1) } else { 32 }
+            if i + 1 >= rest.len() || nxt == ' ' || nxt == '\t' { delim = i.to_i64(); break }
+        }
+        i += 1
+    }
+    if delim < 0 { return .None }
+    let d = delim.to_u64(); let key = kit.strip(rest[0..d].clone())
+    if !is_valid_env_key(key.clone()) { return .None }
+    .Some((key, env_parse_value(rest[d + 1..rest.len()].clone())))
+}
+/// Whether a `.env` assignment line has a trailing `# comment` after its value.
+fn env_line_has_comment(raw_line: str) -> bool {
+    let line = kit.strip(raw_line.clone())
+    if line.is_empty() || line.starts_with("#") { return false }
+    let rest = line.clone()
+    if rest.starts_with("export") && rest.len() > 6 && (rest.byte(6) == ' ' || rest.byte(6) == '\t') {
+        rest = kit.strip(rest[6..rest.len()].clone())
+    }
+    let delim: i64 = -1; let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '=' { delim = i.to_i64(); break }
+        if b == ':' {
+            let nxt = if i + 1 < rest.len() { rest.byte(i + 1) } else { 32 }
+            if i + 1 >= rest.len() || nxt == ' ' || nxt == '\t' { delim = i.to_i64(); break }
+        }
+        i += 1
+    }
+    if delim < 0 { return false }
+    let d = delim.to_u64()
+    if !is_valid_env_key(kit.strip(rest[0..d].clone())) { return false }
+    let n = rest.len(); let vs = d + 1; let at = vs
+    while at < n && (rest.byte(at) == ' ' || rest.byte(at) == '\t') { at += 1 }
+    if at >= n { return false }
+    let first = rest.byte(at)
+    if first == '"' || first == '\'' || first == 96 {
+        let quote = first; let j = at + 1
+        while j < n {
+            let b = rest.byte(j)
+            if quote != 39 && b == 92 && j + 1 < n { j += 2; continue }
+            if b == quote {
+                let after = j + 1
+                while after < n && (rest.byte(after) == ' ' || rest.byte(after) == '\t') { after += 1 }
+                return after < n && rest.byte(after) == '#'
+            }
+            j += 1
+        }
+        return false
+    }
+    let j = at
+    while j < n {
+        if rest.byte(j) == '#' && (j == at || rest.byte(j - 1) == ' ' || rest.byte(j - 1) == '\t') { return true }
+        j += 1
+    }
+    false
+}
+/// Every old value a `.env` file gives to `key`, in line order.
+fn env_file_values(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in text.lines() {
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => if pair.0 == key { out.push(pair.1) },
+            .None => (),
+        }
+    }
+    out
+}
+/// `_write_env_config`: merges keys into the existing `.env`; unknown lines, comments and key order stay as
+/// they are, overridden keys take the new value and new keys are appended sorted.
+fn env_config_body(path: str, env: kit.Value, old_config: Option<kit.Value>) -> str  needs { std.sys.Fs } fails { kit.Fail } {
+    if !(env is .Dict(_)) { fail kit.no_attribute(env, "items") }
+    let incoming = kit.Dict.new()
+    let d = if env is .Dict(x) { x } else { kit.Dict.new() }
+    for i in 0..d.len() {
+        let k = d.keys[i].clone()
+        if !is_valid_env_key(k.clone()) { continue }
+        incoming.set(k, kit.text(env_value(d.values[i].clone())))
+    }
+    let old_env = kit.Dict.new()
+    if old_config is .Some(oc) {
+        match gemini_effective_env(oc) {
+            .Some(oe) => if oe is .Dict(od) {
+                for j in 0..od.len() { old_env.set(od.keys[j].clone(), kit.text(env_value(od.values[j].clone()))) }
+            },
+            .None => (),
+        }
+    }
+    let existing_text = match read_file_opt(path)? { .Some(t) => t.clone(), .None => "".clone() }
+    let seen = kit.Dict.new(); let lines: Vec<str> = []
+    for raw_line in existing_text.lines() {
+        match env_line_parts(raw_line.clone()) {
+            .Some(pair) => {
+                let key = pair.0
+                if incoming.has(key.clone()) {
+                    if !seen.has(key.clone()) {
+                        let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
+                        lines.push("$key=${shown(v)}"); seen.set(key, kit.boolean(true))
+                    }
+                    continue
+                }
+                if old_env.has(key.clone()) {
+                    let oldv = match old_env.index(key.clone()) { .Some(i) => old_env.values[i].clone(), .None => kit.Value.Null }
+                    if kit.equal(kit.text(pair.1.clone()), oldv) { continue }
+                }
+                seen.set(key, kit.boolean(true)); lines.push(raw_line.clone())
+            },
+            .None => lines.push(raw_line.clone()),
+        }
+    }
+    let fresh: Vec<str> = []
+    for key in incoming.keys.clone() {
+        if !seen.has(key.clone()) { fresh.push(key.clone()) }
+    }
+    fresh.sort()
+    for key in fresh {
+        let v = match incoming.index(key.clone()) { .Some(i) => incoming.values[i].clone(), .None => kit.Value.Null }
+        lines.push("$key=${shown(v)}")
+    }
+    text_config_body(std.text.join(lines, "\n"))
+}
+/// `_write_opencode_provider_config`: merges a provider into `provider` of the existing JSON.
+/// Answers the body and whether existing content is replaced rather than merged (a non-object document or provider).
+fn opencode_config_body(path: str, provider_id: str, provider_config: kit.Value) -> (str, bool)  needs { std.sys.Fs } fails { kit.Fail } {
+    let existing_text = read_file_opt(path)?; let existed = existing_text is .Some(_)
+    let existing: kit.Value = match existing_text {
+        .Some(text) => kit.loads(text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
+        .None => kit.dict([("$$schema", kit.text("https://opencode.ai/config.json"))]),
+    }
+    let root_reset = existed && !(existing is .Dict(_))
+    let base: kit.Dict = if existing is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    let had_provider = base.has("provider")
+    let current = match base.index("provider") { .Some(i) => base.values[i].clone(), .None => kit.Value.Null }
+    let provider_reset = had_provider && !(current is .Dict(_))
+    let providers: kit.Dict = if current is .Dict(d) { d.clone() } else { kit.Dict.new() }
+    providers.set(provider_id, provider_config.clone()); base.set("provider", kit.Value.Dict { dict: providers })
+    (json_config_body(kit.Value.Dict { dict: base }), root_reset || provider_reset)
+}

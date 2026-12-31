@@ -1,0 +1,27 @@
+namespace cc_switch
+fn toml_header_parts(line: str) -> Option<Vec<str>> {
+    let t = kit.strip(line.clone())
+    if !t.starts_with("[") { return .None }
+    let aot = t.starts_with("[[")
+    let start: u64 = if aot { 2 } else { 1 }
+    let quote = 0u8; let i = start
+    while i < t.len() {
+        let b = t.byte(i)
+        if quote != 0 {
+            if b == '\\' && quote == '"' { i += 2; continue }
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == ']' {
+            if aot {
+                if i + 1 < t.len() && t.byte(i + 1) == ']' {
+                    return .Some(split_key_path(t[start..i].clone()))
+                }
+                return .None
+            }
+            return .Some(split_key_path(t[start..i].clone()))
+        }
+        i += 1
+    }
+    .None
+}

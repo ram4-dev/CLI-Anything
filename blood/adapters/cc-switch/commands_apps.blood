@@ -1,0 +1,195 @@
+/// MCP, skills and usage commands.
+namespace cc_switch
+
+fn cmd_mcp_list(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let cols = enabled_columns(mut db, "mcp_servers")?
+    let rows = rows_of(mut db, "SELECT id, name, description, $cols FROM mcp_servers ORDER BY name", [])?
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in rows { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let desc = field_or(r, "description", kit.Value.Null)
+        let desc_text = if desc.truthy() { head(desc, 50)? } else { "".clone() }
+        let r2 = r.clone()
+        out.push([head(field(r, "id")?, 30)?, col(field(r2, "name")?), enabled_apps_str(r2.clone())?, desc_text])
+    }
+    "${table(["ID", "Name", "Apps", "Description"], out)}\n"
+}
+
+fn cmd_mcp_enable(mut db: store.sqlite.Db, inv: kit.Invocation) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let server_id = inv.text("server_id")
+    let app = match resolve_app(.Some(inv.text("app")), inv)? { .Some(a) => a, .None => "" }
+    let on = inv.flag("on")
+    let sql = "UPDATE mcp_servers SET enabled_$app=? WHERE id=?"
+    let exec = exec_of(mut db, sql, [kit.int(if on { 1 } else { 0 }), kit.text(server_id.clone())])?
+    if exec.changes == 0 {
+        fail kit.Exit { code: 1, err: "MCP server '$server_id' not found\n" }
+    }
+    commit_db(mut db)?
+    "MCP '$server_id' ${if on { "enabled" } else { "disabled" }} for $app\n"
+}
+
+fn cmd_skills_list(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let cols = enabled_columns(mut db, "skills")?
+    let rows = rows_of(mut db, "SELECT id, name, description, repo_owner, repo_name, $cols FROM skills ORDER BY name", [])?
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in rows { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let r2 = r.clone()
+        let owner = field(r, "repo_owner")?
+        let source = if owner.truthy() { "${col(owner)}/${col(field(r2, "repo_name")?)}" } else { "local".clone() }
+        let desc = field_or(r2.clone(), "description", kit.Value.Null)
+        let desc_text = if desc.truthy() { head(desc, 50)? } else { "".clone() }
+        out.push([col(field(r2.clone(), "name")?), source, enabled_apps_str(r2.clone())?, desc_text])
+    }
+    "${table(["Name", "Source", "Apps", "Description"], out)}\n"
+}
+
+fn cmd_skills_repos(mut db: store.sqlite.Db, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    let rows = rows_of(mut db, "SELECT owner, name, branch, enabled FROM skill_repos ORDER BY owner, name", [])?
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in rows { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        out.push([
+            col(field(r, "owner")?),
+            col(field(r, "name")?),
+            col(field(r, "branch")?),
+            if field(r, "enabled")?.truthy() { "yes".clone() } else { "no".clone() },
+        ])
+    }
+    "${table(["Owner", "Name", "Branch", "Enabled"], out)}\n"
+}
+
+fn cmd_usage_stats(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let days = inv.args.at("days")
+    let app = resolve_app(inv.opt_text("app"), inv)?
+    let modifier = "-${shown(days)}"
+    let rows = match app {
+        .Some(a) => rows_of(mut db,
+            "SELECT model, COUNT(*) as requests, SUM(input_tokens) as input_tok, SUM(output_tokens) as output_tok, SUM(CAST(total_cost_usd AS REAL)) as cost FROM proxy_request_logs WHERE app_type=? AND created_at > unixepoch('now', ? || ' days') GROUP BY model ORDER BY cost DESC",
+            [kit.text(a.clone()), kit.text(modifier.clone())])?,
+        .None => rows_of(mut db,
+            "SELECT app_type, model, COUNT(*) as requests, SUM(input_tokens) as input_tok, SUM(output_tokens) as output_tok, SUM(CAST(total_cost_usd AS REAL)) as cost FROM proxy_request_logs WHERE created_at > unixepoch('now', ? || ' days') GROUP BY app_type, model ORDER BY cost DESC",
+            [kit.text(modifier.clone())])?,
+    }
+    let clean: Vec<kit.Dict> = []
+    for r in rows {
+        let d = r.clone()
+        let it = field(r, "input_tok")?
+        let ot = field(r, "output_tok")?
+        let co = field(r, "cost")?
+        d.set("input_tok", if it.truthy() { it } else { kit.int(0) })
+        d.set("output_tok", if ot.truthy() { ot } else { kit.int(0) })
+        d.set("cost", if co.truthy() { co } else { kit.int(0) })
+        clean.push(d)
+    }
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in clean { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    let total_cost: f64 = 0.0
+    let req_big = std.bigint.BigInt.zero()
+    let in_big = std.bigint.BigInt.zero()
+    let out_big = std.bigint.BigInt.zero()
+    let req_float: f64 = 0.0
+    let in_float: f64 = 0.0
+    let out_float: f64 = 0.0
+    let req_any_float = false
+    let in_any_float = false
+    let out_any_float = false
+    let out_rows: Vec<Vec<str>> = []
+    for r in clean {
+        let requests = field(r, "requests")?
+        let input_tok = field(r, "input_tok")?
+        let output_tok = field(r, "output_tok")?
+        let cost = field(r, "cost")?
+        total_cost += cost.as_f64()
+        match requests {
+            .Float(x) => { req_any_float = true; req_float += x },
+            .Big(d) => { req_big = std.bigint.BigInt.add(req_big, std.bigint.BigInt.parse(d) catch { _ => std.bigint.BigInt.zero() }) },
+            _ => { req_big = std.bigint.BigInt.add(req_big, std.bigint.BigInt.from_i64(requests.as_i64())) },
+        }
+        match input_tok {
+            .Float(x) => { in_any_float = true; in_float += x },
+            .Big(d) => { in_big = std.bigint.BigInt.add(in_big, std.bigint.BigInt.parse(d) catch { _ => std.bigint.BigInt.zero() }) },
+            _ => { in_big = std.bigint.BigInt.add(in_big, std.bigint.BigInt.from_i64(input_tok.as_i64())) },
+        }
+        match output_tok {
+            .Float(x) => { out_any_float = true; out_float += x },
+            .Big(d) => { out_big = std.bigint.BigInt.add(out_big, std.bigint.BigInt.parse(d) catch { _ => std.bigint.BigInt.zero() }) },
+            _ => { out_big = std.bigint.BigInt.add(out_big, std.bigint.BigInt.from_i64(output_tok.as_i64())) },
+        }
+        let cells: Vec<str> = []
+        match app {
+            .None => cells.push(col(field(r, "app_type")?)),
+            .Some(_) => (),
+        }
+        cells.push(col(field(r, "model")?))
+        cells.push(col(requests))
+        cells.push(comma(input_tok))
+        cells.push(comma(output_tok))
+        cells.push("$$${fixed4(cost.as_f64())}")
+        out_rows.push(cells)
+    }
+    let headers: Vec<str> = []
+    if app is .Some(_) {
+        headers.push("Model".clone()); headers.push("Requests".clone()); headers.push("Input Tokens".clone()); headers.push("Output Tokens".clone()); headers.push("Cost (USD)".clone())
+    } else {
+        headers.push("App".clone()); headers.push("Model".clone()); headers.push("Requests".clone()); headers.push("Input Tokens".clone()); headers.push("Output Tokens".clone()); headers.push("Cost (USD)".clone())
+    }
+    let req_text = if req_any_float { comma_float_int(req_float) } else { comma_digits(std.bigint.BigInt.to_str(req_big)) }
+    let tok_text = if in_any_float || out_any_float { comma_float_int(in_float + out_float) } else { comma_digits(std.bigint.BigInt.to_str(std.bigint.BigInt.add(in_big, out_big))) }
+    let out = "${table(headers, out_rows)}\n\n  Total (${shown(days)} days): $req_text requests | $tok_text tokens | $$${fixed4(total_cost)}\n"
+    out
+}
+
+fn comma_float_int(x: f64) -> str { comma(kit.float(x)) }
+
+fn cmd_usage_logs(mut db: store.sqlite.Db, inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail, kit.Exit } {
+    let limit = inv.args.at("limit")
+    let app = resolve_app(inv.opt_text("app"), inv)?
+    let sql = if app is .Some(_) {
+        "SELECT app_type, model, status_code, input_tokens, output_tokens, total_cost_usd, latency_ms, datetime(created_at, 'unixepoch') as ts FROM proxy_request_logs WHERE app_type=? ORDER BY created_at DESC LIMIT ?"
+    } else {
+        "SELECT app_type, model, status_code, input_tokens, output_tokens, total_cost_usd, latency_ms, datetime(created_at, 'unixepoch') as ts FROM proxy_request_logs ORDER BY created_at DESC LIMIT ?"
+    }
+    let rows = match app {
+        .Some(a) => rows_of(mut db, sql, [kit.text(a.clone()), limit.clone()])?,
+        .None => rows_of(mut db, sql, [limit.clone()])?,
+    }
+    if js {
+        let items: Vec<kit.Value> = []
+        for r in rows { items.push(dict_value(r.clone())) }
+        return kit.dumps(kit.list(move items), .{ indent: 2 })
+    }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        let r2 = r.clone()
+        let model = head(field(r, "model")?, 25)?
+        let cost_raw = field(r2.clone(), "total_cost_usd")?
+        let cost_v = if cost_raw.truthy() { cost_raw } else { kit.int(0) }
+        let cost = kit.to_float(cost_v)?
+        out.push([
+            col(field(r2.clone(), "app_type")?),
+            model,
+            col(field(r2.clone(), "status_code")?),
+            "${col(field(r2.clone(), "input_tokens")?)}/${col(field(r2.clone(), "output_tokens")?)}",
+            "$$${fixed4(cost)}",
+            "${col(field(r2.clone(), "latency_ms")?)}ms",
+            col(field(r2, "ts")?),
+        ])
+    }
+    "${table(["App", "Model", "Status", "Tokens (in/out)", "Cost", "Latency", "Time"], out)}\n"
+}

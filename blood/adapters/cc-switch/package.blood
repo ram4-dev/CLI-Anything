@@ -1,0 +1,10 @@
+Package {
+    name: "cc-switch"
+    version: "1.0.0"
+    entry: "cc_switch.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "store", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

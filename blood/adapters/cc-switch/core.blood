@@ -1,0 +1,132 @@
+/// Shared helpers: environment and paths, SQLite access, Python's strings and masking, and the plain table.
+namespace cc_switch
+
+const VALID_APPS: str = "claude,codex,gemini,opencode,openclaw,hermes"
+
+fn managed_apps() -> Vec<str> { std.text.split(VALID_APPS, ",") }
+
+/// An environment variable as bytes; a value that is not UTF-8 is an error, never an absent one.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } fails { kit.Fail } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(bytes) => {
+            let s = bytes.to_str() catch { _ => fail kit.runtime_error("$name is not valid UTF-8") }
+            .Some(s)
+        },
+        .None => .None,
+    }
+}
+
+fn join_path(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() }
+    else if base == "/" { "/$name" }
+    else if base.ends_with("/") { "$base$name" }
+    else { "$base/$name" }
+}
+
+/// `get_cc_switch_dir()`: CCSWITCH_HOME, else `os.path.expanduser("~")`, then `.cc-switch`.
+fn cc_dir() -> str needs { std.sys.Env } fails { kit.Fail } {
+    let home = match env_text("CCSWITCH_HOME")? {
+        .Some(h) => h,
+        .None => match env_text("HOME")? {
+            .Some(h) => if h.is_empty() {
+                fail kit.runtime_error("HOME is empty; refusing to use the current folder or / for the CC Switch files")
+            } else { trim_trailing_slash(h) },
+            .None => match std.sys.home_dir() {
+                .Some(h) => h,
+                .None => fail kit.runtime_error("HOME is not set and the account folder is unknown"),
+            },
+        },
+    }
+    join_path(home, ".cc-switch")
+}
+
+fn trim_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 1 && path.byte(0) == '/' { "/".clone() } else { path[0..end].clone() }
+}
+
+/// The folder `_write_live_config` calls `Path(os.path.expanduser("~"))`.
+fn user_home() -> str needs { std.sys.Env } fails { kit.Fail } {
+    match env_text("HOME")? {
+        .Some(h) => if h.is_empty() {
+            fail kit.runtime_error("HOME is empty; refusing to use the current folder or / for the live config files")
+        } else { trim_trailing_slash(h) },
+        .None => match std.sys.home_dir() {
+            .Some(h) => h,
+            .None => fail kit.runtime_error("HOME is not set and the account folder is unknown"),
+        },
+    }
+}
+
+fn db_path(inv: kit.Invocation) -> str needs { std.sys.Env } fails { kit.Fail } {
+    if inv.root.at("db_path") is .Str(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    join_path(cc_dir()?, "cc-switch.db")
+}
+
+/// Python's exception class as its traceback prints it. sqlite3 classes carry their module.
+fn sqlite_kind(kind: str) -> str {
+    match kind {
+        "Warning" | "Error" | "InterfaceError" | "DatabaseError" | "DataError" | "OperationalError" | "IntegrityError" | "InternalError" | "ProgrammingError" | "NotSupportedError" => "sqlite3.$kind",
+        _ => kind.clone(),
+    }
+}
+
+fn dbfail(e: store.sqlite.Error) -> kit.Fail { kit.Fail { kind: sqlite_kind(e.kind), message: e.message.clone() } }
+
+/// `sqlite3.connect(path)` then the two PRAGMAs of `connect_db`.
+fn open_db(inv: kit.Invocation) -> store.sqlite.Db needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { kit.Fail } {
+    let path = db_path(inv)?
+    // Python's sqlite3 opens a character device like /dev/null and fails on the first PRAGMA with a readonly error.
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))) is .Ok(st) {
+        if st.kind is .Other { fail kit.Fail { kind: "sqlite3.OperationalError", message: "attempt to write a readonly database" } }
+    }
+    let db = match (try store.sqlite.open_rw(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail dbfail(e),
+    }
+    let none: Vec<kit.Value> = []
+    match (try db.execute("PRAGMA journal_mode=WAL", none)) {
+        .Ok(_) => (),
+        .Err(e) => { store.sqlite.Db.close(move db); fail dbfail(e) },
+    }
+    let none2: Vec<kit.Value> = []
+    match (try db.execute("PRAGMA foreign_keys=ON", none2)) {
+        .Ok(_) => (),
+        .Err(e) => { store.sqlite.Db.close(move db); fail dbfail(e) },
+    }
+    db
+}
+
+fn rows_of(mut db: store.sqlite.Db, sql: str, params: Vec<kit.Value>) -> Vec<kit.Dict> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    match (try db.query(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn exec_of(mut db: store.sqlite.Db, sql: str, params: Vec<kit.Value>) -> store.sqlite.Exec needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kit.Fail } {
+    match (try db.execute(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn commit_db(mut db: store.sqlite.Db) needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    match (try db.commit()) {
+        .Ok(_) => (),
+        .Err(e) => fail dbfail(e),
+    }
+}
+
+fn dict_value(move row: kit.Dict) -> kit.Value { kit.Value.Dict { dict: row } }
+
+/// `json.loads` of whatever a column held: a non-str is Python's TypeError.
+fn loads_text(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Str(s) => kit.loads(s) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } },
+        _ => fail kit.type_error("the JSON object must be str, bytes or bytearray, not ${kit.type_name(v)}"),
+    }
+}
