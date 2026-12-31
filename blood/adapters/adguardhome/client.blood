@@ -1,0 +1,302 @@
+/// The HTTP client and output helpers of cli-anything-adguardhome.
+namespace adguardhome
+
+/// One HTTP client: the base URL of `AdGuardHomeClient` and its session.
+struct Client { base_url: str, shown_base_url: str, host: str, port: str, session: net.Session, ctrl: view CtrlC }
+
+/// A host without URL credentials: everything through the last `@` is left out of output and errors.
+fn public_host(host: str) -> str {
+    let at = host.rfind("@") catch { std.NotFound { .. } => return host.clone() }
+    host[at + 1..host.len].clone()
+}
+
+fn shown_host_value(v: kit.Value) -> kit.Value {
+    match v { .Str(s) => kit.text(public_host(s)), _ => v.clone() }
+}
+
+fn is_port(port: kit.Value, n: i64) -> bool { kit.equal(port, kit.int(n)) }
+
+fn make_client(s: Settings, ctrl: CtrlC) -> Client needs { std.sys.Random } fails { kit.Fail } {
+    let url_host = py_str(s.host)
+    let host = public_host(url_host)
+    let port = py_str(s.port)
+    let scheme = if s.use_https.truthy() || is_port(s.port, 443) { "https" } else { "http" }
+    let standard = is_port(s.port, 80) || is_port(s.port, 443)
+    let base_url = if standard { "$scheme://$url_host/control" } else { "$scheme://$url_host:$port/control" }
+    let shown_base_url = if standard { "$scheme://$host/control" } else { "$scheme://$host:$port/control" }
+    let session = net.Session.new() catch { e => fail kit.Fail { kind: "OSError", message: kit.os_error(e) } }
+    session.set_header("Content-Type", "application/json")
+    if s.username.truthy() || s.password.truthy() {
+        session.set_auth(.Basic { username: py_str(s.username), password: py_str(s.password) })
+    }
+    Client { base_url, shown_base_url, host, port, session, ctrl }
+}
+
+fn connection_error(c: Client, detail: str) -> kit.Fail {
+    kit.runtime_error("Cannot connect to AdGuardHome at ${c.shown_base_url}.\nEnsure AdGuardHome is running and accessible.\nInstall: curl -s -S -L https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh | sh -s -- -v\nOr Docker: docker run --name adguardhome -p ${c.port}:3000 adguard/adguardhome\n(the container serves its web interface on port 3000 - keep that port in the setup wizard)\nError: $detail")
+}
+
+fn trim_slash(path: str) -> str {
+    let at: u64 = 0
+    while at < path.len() && path.byte(at) == '/' { at += 1 }
+    if at == 0 { path.clone() } else { path[at..path.len()].clone() }
+}
+
+/// The outcome of a request that Ctrl-C can abort (Click turns KeyboardInterrupt into "Aborted!" and exit 1).
+enum HttpResult { Reply { reply: net.Reply }, Failed { error: net.Error }, Aborted }
+
+fn abort_fail() -> kit.Fail { kit.Fail { kind: "__aborted", message: "" } }
+
+/// net details that requests wraps in ConnectionError (the harness shows its "Cannot connect" message).
+fn is_connection_detail(detail: str) -> bool {
+    detail.starts_with("connection closed before the response ended") || detail.starts_with("malformed response: ") || detail.starts_with("connection lost: ")
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+fn first_bad_host_char(host: str) -> str {
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b <= 32 || b == 127 || b == 47 || b == 63 || b == 35 || b == 92 || b == 64 || b == 124 {
+            return kit.str_repr(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    ""
+}
+
+/// Python's requests/urllib3 wording for an invalid URL, where net reports its own detail.
+fn python_url_error(c: Client, full_url: str, detail: str) -> Option<str> {
+    if detail == "invalid URL: no host" { return .Some("Invalid URL ${kit.str_repr(full_url)}: No host supplied") }
+    if detail == "invalid URL: invalid character in host" {
+        let bad = first_bad_host_char(c.host)
+        return .Some("Failed to parse: Host ${kit.str_repr(c.host)} contains invalid character ${bad}")
+    }
+    if detail == "invalid URL: bad port" {
+        let port = c.port.clone()
+        let big = false
+        if all_digits(port) {
+            let n: u64 = 0u64
+            for i in 0..port.len { n = n * 10u64 + (port.byte(i) - 48).to_u64() }
+            if n > 65535u64 { big = true }
+        }
+        if big { return .Some("Failed to parse: ${full_url}") }
+        return .Some("Failed to parse: ${kit.str_repr("${c.host}:${port}")} is not a valid host or port")
+    }
+    .None
+}
+
+fn timeout_detail(c: Client) -> str {
+    let pool = if c.base_url.starts_with("https://") { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    "${pool}(host='${c.host}', port=${c.port}): Read timed out. (read timeout=10)"
+}
+
+/// Runs one request in a task scope; the run's single Ctrl-C watcher cancels it at once.
+/// When SIGINT was already ignored at start it is not watched, so the request runs to its answer.
+fn send_interruptible(mut c: Client, req: net.Request) -> HttpResult needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } {
+    if ctrl_interrupted(c.ctrl) { return .Aborted }
+    let out: HttpResult = .Aborted
+    let watcher_fd = ctrl_fd(c.ctrl)
+    if c.ctrl.ignored || watcher_fd is .None {
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(c.session.send(req)?)
+        } catch { e => { failure = .Some(e); .None } }
+        if reply is .Some(r) { out = .Reply { reply: r.clone() } } else if failure is .Some(e) { out = .Failed { error: e.clone() } }
+        return out
+    }
+    let fd: i32 = if watcher_fd is .Some(x) { x } else { -1 }
+    scope {
+        let tok = std.tasks.scope_token()
+        let canceler = fork {
+            let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+            match opened {
+                .Some(q) => {
+                    let reg = try { std.sys.Poll.register(mut q, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+                    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+                    loop {
+                        if tok.is_cancelled() || !reg { break }
+                        let n = std.sys.Poll.wait(mut q, mut ready, .Some(2_000_000u64)) catch { _ => 0u64 }
+                        if n > 0u64 { tok.cancel(); break }
+                    }
+                    std.sys.Poll.close(mut q) ?? ()
+                },
+                .None => {},
+            }
+        }
+        let failure: Option<net.Error> = .None
+        let reply: Option<net.Reply> = try {
+            .Some(c.session.send(req)?)
+        } catch { e => { failure = .Some(e); .None } }
+        if tok.is_cancelled() || ctrl_interrupted(c.ctrl) { out = .Aborted } else if reply is .Some(r) { out = .Reply { reply: r.clone() } } else if failure is .Some(e) { out = .Failed { error: e.clone() } }
+        tok.cancel()
+        let _ = std.tasks.Task.join_ok<()>(move canceler)
+    }
+    if ctrl_interrupted(c.ctrl) { out = .Aborted }
+    out
+}
+
+/// `AdGuardHomeClient.get` / `.post` with the response handling of `_handle_response`.
+fn api(mut c: Client, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    let req = net.Request {
+        method: method.clone(), url: "${c.base_url}/${trim_slash(path)}", params: params.clone(),
+        json: if send_json { body.clone() } else { .Null }, timeout_ms: 10_000,
+    }
+    let full_url = "${c.shown_base_url}/${trim_slash(path)}"
+    let reply = match send_interruptible(mut c, req) {
+        .Reply { reply } => reply,
+        .Aborted => fail abort_fail(),
+        .Failed { error } => match error {
+            net.Error.Connect { detail } => fail connection_error(c, detail),
+            net.Error.Timeout => if c.base_url.starts_with("https://") { fail kit.runtime_error(timeout_detail(c)) } else { fail connection_error(c, timeout_detail(c)) },
+            net.Error.Other { detail } => match python_url_error(c, full_url.clone(), detail.clone()) {
+                .Some(message) => fail kit.runtime_error(message),
+                .None => if is_connection_detail(detail) { fail connection_error(c, detail) } else { fail kit.runtime_error(detail) },
+            },
+        },
+    }
+    if ctrl_interrupted(c.ctrl) { fail abort_fail() }
+    if !reply.ok() {
+        // requests' raise_for_status: HTTPError, caught by main like RuntimeError.
+        reply.raise_for_status() catch { kit.Fail { kind, message } => fail kit.Fail { kind, message } }
+    }
+    if reply.body.is_empty() { return kit.dict([]) }
+    let parsed: Option<kit.Value> = try kit.loads(reply.text)
+    match parsed { .Some(v) => v, .None => kit.text(reply.text.clone()) }
+}
+
+fn get(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    api(mut c, "GET", path, .Null, .Null, false)?
+}
+fn get_with(mut c: Client, path: str, params: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    api(mut c, "GET", path, params, .Null, false)?
+}
+fn post(mut c: Client, path: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    api(mut c, "POST", path, .Null, body, true)?
+}
+fn post_empty(mut c: Client, path: str) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail } {
+    api(mut c, "POST", path, .Null, .Null, false)?
+}
+
+/// The harness's `output(data, as_json)`.
+fn output(data: kit.Value, as_json: bool) -> str {
+    if as_json { return "${kit.dumps(data, .{ indent: 2 })}\n" }
+    match data {
+        .Dict(d) => {
+            let out = ""
+            for k in d.keys { out.push("$k: ${py_str(data.at(k.clone()))}\n") }
+            out
+        },
+        .List(_) => {
+            let out = ""
+            for i in 0..data.len() {
+                let item = data.item(i)
+                if item is .Dict(_) { out.push(kit.dumps(item)) } else { out.push(py_str(item)) }
+                out.push("\n")
+            }
+            out
+        },
+        _ => "${py_str(data)}\n",
+    }
+}
+
+/// `data or fallback`: Python's `or` returns the fallback for any falsy value.
+fn or_fallback(data: kit.Value, fallback: kit.Value) -> kit.Value { if data.truthy() { data.clone() } else { fallback.clone() } }
+
+fn bool_val(b: bool) -> kit.Value { kit.boolean(b) }
+
+/// A field of a dict with `.get(key, default)`, failing like Python on non-dicts.
+fn dget(v: kit.Value, key: str, fallback: kit.Value) -> kit.Value fails { kit.Fail } { kit.get(v, key, fallback)? }
+
+/// `len(v)` as an integer Value.
+fn length(v: kit.Value) -> i64 fails { kit.Fail } { kit.size(v)?.to_i64() }
+
+/// `{base..., **data}` for the result of `config test`.
+fn spread(base: kit.Value, data: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(data is .Dict(_)) {
+        fail kit.Fail { kind: "TypeError", message: "'${kit.type_name(data)}' object is not a mapping" }
+    }
+    let out = base.clone()
+    if data is .Dict(d) { for k in d.keys { out.set(k.clone(), data.at(k.clone())) } }
+    out
+}
+
+enum Emit { Ok, Aborted, Failed { code: u8 } }
+
+fn direct_write(text: str) -> Emit needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind) },
+    }
+}
+
+/// Writes stdout in chunks only when poll says it is writable, through the run's Ctrl-C watcher so a full pipe still aborts.
+fn emit_stdout(ctrl: CtrlC, s: str) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    let text = if std.sys.Stdio.is_tty(1) { s.clone() } else { kit.strip_ansi(s) }
+    if text.is_empty() { return .Ok }
+    if ctrl.ignored { return direct_write(text) }
+    if ctrl_interrupted(ctrl) { return .Aborted }
+    let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let q = match poll {
+        .None => return direct_write(text),
+        .Some(p) => p,
+    }
+    let reg: bool = try {
+        std.sys.Poll.register(mut q, 1, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch { _ => false }
+    if !reg {
+        std.sys.Poll.close(mut q) ?? ()
+        return direct_write(text)
+    }
+    let bs: [u8] = text
+    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
+    let at: u64 = 0u64
+    let outcome: Emit = .Ok
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while at < bs.len {
+        if ctrl_interrupted(ctrl) {
+            outcome = .Aborted
+            break
+        }
+        let writable = false
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut q, mut ready, .Some(5_000_000))?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
+            }
+            .None
+        } catch { e => .Some(e) }
+        if writable {
+            let end = if at + step < bs.len { at + step } else { bs.len }
+            let wr: Option<std.sys.IoError> = try {
+                std.sys.Stdio.write_out_no_sigpipe(bs[at..end])?
+                .None
+            } catch { e => .Some(e) }
+            match wr {
+                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind) }; break },
+                .None => { at = end },
+            }
+        }
+    }
+    if outcome is .Ok && ctrl_interrupted(ctrl) { outcome = .Aborted }
+    std.sys.Poll.close(mut q) ?? ()
+    outcome
+}
+
+fn finish_stdout(ctrl: CtrlC, text: str) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } {
+    match emit_stdout(ctrl, text) {
+        .Ok => kit.Outcome.Done {},
+        .Aborted => kit.Outcome.Done { err: "\nAborted!\n", code: 1 },
+        .Failed { code } => kit.Outcome.Done { code },
+    }
+}

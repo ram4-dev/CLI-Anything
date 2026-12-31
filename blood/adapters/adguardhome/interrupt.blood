@@ -1,0 +1,78 @@
+/// One SIGINT watcher for a whole run. It decides once, at start, whether SIGINT was already ignored,
+/// without changing the disposition to ask, and then watches every request and the output through the
+/// same watcher so a signal is never lost in the gaps.
+namespace adguardhome
+
+const SIGINT: i32 = 2
+
+/// Whether `sig` was ignored when this process started, read from the current disposition with
+/// `sigaction` and not by setting SIG_IGN (which would drop a signal already pending).
+fn sig_was_ignored(sig: i32) -> bool needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        std.sys.ProcSys.linux_sigaction(sig, Option.None, mut old) catch { _ => return false }
+        return old.handler == std.sys.SIG_IGN
+    }
+    if std.os.macos() {
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        std.sys.ProcSys.darwin_sigaction(sig, Option.None, mut old) catch { _ => return false }
+        return old.handler == std.sys.SIG_IGN
+    }
+    false
+}
+
+fn sigint_was_ignored() -> bool needs { std.sys.ProcSys } { sig_was_ignored(SIGINT) }
+
+/// The run's SIGINT watcher. `ignored` means SIGINT was already ignored at start and is not watched;
+/// `seen` latches a signal that was read (or noticed by any check).
+struct CtrlC { ignored: bool, watch: Option<std.sys.SignalWatcher>, seen: std.sync.Atomic<bool> }
+
+fn ctrl_start() -> CtrlC needs { std.sys.Signals, std.sys.ProcSys } {
+    let ignored = sigint_was_ignored()
+    let watch: Option<std.sys.SignalWatcher> = if ignored { Option.None } else {
+        try { Option.Some(std.sys.Signals.open([.Int])?) } catch { _ => Option.None }
+    }
+    CtrlC { ignored, watch, seen: std.sync.Atomic.new(false) }
+}
+
+fn ctrl_close(move c: CtrlC) needs { std.sys.Signals } {
+    let CtrlC { ignored: _, watch, seen: _ } = move c
+    match watch { .Some(w) => { let _ = try std.sys.Signals.close(w) }, .None => {} }
+}
+
+/// The watcher's fd as a plain number, so a task can poll it without opening another watcher.
+fn ctrl_fd(c: CtrlC) -> Option<i32> needs { std.sys.Signals } {
+    if c.watch is .Some(w) {
+        match std.sys.Signals.poll_fd(w) {
+            .Some(fd) => .Some(std.os.BorrowedFd.raw_fd(fd)),
+            .None => .None,
+        }
+    } else { .None }
+}
+
+/// True once SIGINT arrived; it stays true after the signal was read.
+fn ctrl_interrupted(c: CtrlC) -> bool needs { std.sys.Signals } {
+    if c.ignored { return false }
+    if c.seen.load(.Acquire) { return true }
+    if c.watch is .Some(w) {
+        if (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_) {
+            c.seen.store(true, .Release)
+            return true
+        }
+    }
+    false
+}
+
+/// Waits up to `ns` for SIGINT; true when it arrived (or had arrived before).
+fn ctrl_wait(c: CtrlC, ns: u64) -> bool needs { std.sys.Signals } {
+    if c.ignored { return false }
+    if c.seen.load(.Acquire) { return true }
+    if c.watch is .Some(w) {
+        let got = std.sys.Signals.wait(w, .Some(ns)) catch { _ => .None }
+        if got is .Some(_) {
+            c.seen.store(true, .Release)
+            return true
+        }
+    }
+    false
+}
