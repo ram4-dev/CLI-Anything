@@ -37,6 +37,7 @@ The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version
 - A response cut mid-body reports the shared network layer's wording `('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))` where Python says `('Connection broken: IncompleteRead(3 bytes read, 97 more expected)', ...)`; it is still a connection error and never says it could not connect.
 - Terminal codes that come from server data are kept in plain stdout (written raw like Python's `print`) but dropped from stderr when stderr is not a terminal, because stderr goes through `kit.echo_err`; Python's `print(..., file=sys.stderr)` keeps them.
 - A lone surrogate escape in a response string becomes U+FFFD in Blood's shared `kit.loads`; Python keeps it in JSON output and may fail encoding UTF-8 in plain output.
+- The shared JSON parser (`kit.loads`, #121) has no digit or nesting limits: an integer over 4300 digits in a response is printed where Python fails with `Exceeds the limit`, 1000 nested levels print where Python fails with `maximum recursion depth`, and 100000 levels crash the process.
 - Blood's TLS speaks only TLS 1.3 and is unaudited; `https://` was not tried against a real server.
 - There is no request timeout in either harness: a server that accepts and never answers waits forever.
 
