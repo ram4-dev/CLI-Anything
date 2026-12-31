@@ -109,9 +109,22 @@ CASES = [
         *both("document", "get", "--collection", "echo-c", "--id", ""),
     ]),
 
-]
+    ("non-finite metadata", [RESET,
+        *both("collection", "create", "--name", "finite", "--metadata", '{"k": 1.5}'),
+        *both("collection", "create", "--name", "nan", "--metadata", '{"k": NaN}'),
+        *both("collection", "create", "--name", "posinf", "--metadata", '{"k": Infinity}'),
+        *both("collection", "create", "--name", "neginf", "--metadata", '{"k": -Infinity}'),
+        *both("collection", "create", "--name", "bigexp", "--metadata", '{"k": 1e999}'),
+        *both("collection", "create", "--name", "nested", "--metadata", '{"a": [{"b": -1e999}]}'),
+        *both("document", "add", "--collection", "finite", "--id", "d1", "--document", "x", "--metadata", '{"k": NaN}'),
+        *both("document", "add", "--collection", "finite", "--id", "d1", "--document", "x", "--metadata", '{"k": Infinity}'),
+        *both("document", "add", "--collection", "finite", "--id", "d1", "--document", "x", "--metadata", '{"k": 1e999}'),
+        *both("document", "add", "--collection", "finite", "--id", "d1", "--document", "x", "--metadata", '{"ok": 1}', "--metadata", '{"k": NaN}'),
+        *both("document", "count", "--collection", "finite"),
+        *both("collection", "list"),
+    ]),
 
-# Damaged JSON shapes, one case per family so a failure says which.
+]
 SHAPES = [
     ("shape heartbeat", [RESET] + [s for k in ("badheartbeat", "strheartbeat", "nullheartbeat", "intheartbeat")
         for s in at(BASE + "/shape/" + k, "server", "heartbeat")]),

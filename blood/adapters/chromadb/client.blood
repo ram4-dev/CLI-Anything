@@ -248,7 +248,25 @@ fn send_error(e: net.Error, base: str, endpoint: str) -> kit.Fail {
     }
 }
 
+/// Python's requests dumps JSON with allow_nan=False; Blood's shared dumper prints NaN and Infinity.
+fn check_json_finite(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Float(x) => if !std.f64.is_finite(x) {
+            fail kit.Fail { kind: "ValueError", message: "Out of range float values are not JSON compliant: ${kit.float_repr(x)}" }
+        },
+        .List(items) => for item in items { check_json_finite(item.clone())? },
+        .Dict(d) => for i in 0..d.keys.len() { check_json_finite(d.values[i].clone())? },
+        _ => (),
+    }
+}
+
 fn request(mut b: Backend, method: str, path: str, body: Option<kit.Value>, json_body: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    if json_body {
+        match body.clone() {
+            .Some(v) => check_json_finite(v)?,
+            .None => {},
+        }
+    }
     let req = net.Request {
         method: method.clone(),
         url: "${b.base_url}$path",
