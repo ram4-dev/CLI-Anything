@@ -4,9 +4,9 @@
   from entry import entry, program
 The console script is read from the AST of setup.py (never run) or [project.scripts] in pyproject.toml.
 A harness that declares no console script is an error naming its folder; so is one whose console script
-isn't written out literally (a variable, or setup.cfg). The harnesses in NOT_PYTHON aren't Python packages
-and have no console script to read."""
-import ast, pathlib, sys, tomllib
+isn't written out literally (a variable, or setup.cfg). tomllib is imported only when a pyproject.toml is read
+and needs Python 3.11+. The harnesses in NOT_PYTHON aren't Python packages and have no console script to read."""
+import ast, pathlib, sys
 
 # Harnesses in this repo that aren't Python packages: pip installs no command for them.
 NOT_PYTHON = {
@@ -62,8 +62,16 @@ def _setup_py_scripts(name, p):
 def _pyproject_scripts(name, p):
     """The first console script in [project.scripts] of pyproject.toml, or None if there is none."""
     try:
-        data = tomllib.loads(p.read_text())
-    except (OSError, tomllib.TOMLDecodeError) as e:
+        text = p.read_text()
+    except OSError as e:
+        _fail(name, f"cannot read {p}: {e}")
+    try:
+        import tomllib
+    except ImportError:
+        _fail(name, f"cannot read {p}: tomllib is missing (needs Python 3.11 or newer; this is {sys.version.split()[0]})")
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
         _fail(name, f"cannot read {p}: {e}")
     project = data.get("project")
     if project is None: return None

@@ -100,7 +100,7 @@ that is a link is left alone. Without `ps` and `/proc` (a very small container) 
 stderr. The limits compare wall-clock times, so a clock that jumps forward by more than the limit makes fresh stores
 look old. `tools/db_gc_test.sh` proves all this in bash and zsh; `verify.sh` runs it.
 
-Needs `uv` and Clang 16+. Agents: read [AGENTS.md](AGENTS.md).
+Needs `uv`, Clang 16+ and `python3` 3.9+ (`build.sh`, `verify.sh` and `spec.sh` run `tools/entry.py` and `tools/tmpdir.py` with the system's `python3`; reading a harness's `pyproject.toml` needs Python 3.11+ for `tomllib`, and `entry.py` says in one line what is missing). Agents: read [AGENTS.md](AGENTS.md).
 
 The Python that compares against Blood is always `tools/py.sh python ...`: an isolated `uv run` with Python 3.12 and only the packages pinned by `tools/requirements.txt`, plus any requirements file passed with `--with FILE`. Neither the system's packages (Debian's `dist-packages`), nor a virtual environment active in the shell, nor a `.venv` in the folder reach the harness, even when uv falls back to the system's Python. The scripts that compare (`parity.py`, `net_parity.py`, `fuzz_kit.py`, `check_sort.py`, `check_errors.py`, `io_test.py`, `fuzz_urls.py`, `gen_spec.py`, `check_specs.py`, `blender_real.py`) call `tools/py_iso.py` first and re-run themselves through `tools/py.sh` if the Python that started them was not isolated. `tools/py_test.sh` proves it; `verify.sh` runs it.
 

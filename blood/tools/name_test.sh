@@ -4,6 +4,8 @@
 #   - entry.py --prog reads the console script of the four harnesses whose command is not cli-anything-<folder>, of a
 #     pyproject.toml-only harness, and from setup.py (AST) or pyproject.toml (tomllib): a harness with no literal
 #     console script, or with it in setup.cfg, fails naming its folder; sketch is listed as not a Python harness;
+#     tomllib is imported only when a pyproject.toml is read, so entry.py works on Python 3.9; build.sh and spec.sh
+#     say in one line when python3 is missing;
 #   - every adapter already in blood/ keeps its cli-anything-<folder> name, and every harness command starts with
 #     cli-anything- so the distribution archive's glob finds every binary;
 #   - build.sh, spec.sh, check_specs.py, parity.py and io_test.py use the command name from setup.py;
@@ -112,6 +114,30 @@ setup(name="x", entry_points={"console_scripts": ["othertool=cli_anything.other.
 PY
 expect_custom "$eb" noprefix othertool
 
+# tomllib is imported only when a pyproject.toml is read: setup.py works without it (Python 3.9/3.10), and a
+# pyproject.toml that needs it says in one line what is missing.
+cat > "$box/no_tomllib.py" <<'PY'
+import runpy, sys
+sys.modules["tomllib"] = None
+script = sys.argv[1]
+sys.argv = [script] + sys.argv[2:]
+runpy.run_path(script, run_name="__main__")
+PY
+if got="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$box/no_tomllib.py" "$here/tools/entry.py" --prog slay_the_spire_ii 2>&1)" \
+   && [ "$got" = cli-anything-sts2 ]; then
+  ok "entry.py reads setup.py without tomllib"
+else bad "entry.py needed tomllib for setup.py: $got"; fi
+if got="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$box/no_tomllib.py" "$here/tools/entry.py" --prog mubu 2>&1)" \
+   && [ "$got" = cli-anything-mubu ]; then
+  ok "entry.py reads setup.py without tomllib when pyproject.toml declares no scripts"
+else bad "entry.py needed tomllib for setup.py with a pyproject.toml without scripts: $got"; fi
+out="$(env HOME="$box/home" PYTHONDONTWRITEBYTECODE=1 python3 "$box/no_tomllib.py" "$here/tools/entry.py" --prog unimol_tools 2>&1)" && out_rc=0 || out_rc=$?
+if [ "$out_rc" != 0 ] && printf '%s' "$out" | grep -qF unimol_tools \
+   && printf '%s' "$out" | grep -qiF tomllib && printf '%s' "$out" | grep -qF "3.11" \
+   && [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 1 ]; then
+  ok "entry.py says in one line that tomllib (Python 3.11+) is missing for pyproject.toml"
+else bad "entry.py without tomllib on pyproject.toml: rc=$out_rc out='$out'"; fi
+
 # 2. gen_spec: -h and --help keep the order the command declares, under any PYTHONHASHSEED.
 fake="$box/repo/fakeh/agent-harness"
 mkdir -p "$fake/cli_anything/fakeh"
@@ -190,6 +216,17 @@ if (cd "$srepo/blood" && env BLOOD="$box/fakeblood" BLOOD_DB_DIR="$box/db" ./bui
     ok "build.sh builds dist/cli-anything-brand, not dist/cli-anything-folder-x"
   else bad "build.sh built $(ls "$srepo/blood/dist")"; fi
 else bad "build.sh failed: $(tail -n 3 "$box/build.log")"; fi
+
+# Without python3 in PATH, build.sh and spec.sh say in one line what is missing.
+nopy="$box/nopy"; mkdir -p "$nopy"
+for script in build.sh tools/spec.sh; do
+  out="$(cd "$srepo/blood" && env PATH="$nopy" HOME="$box/home" BLOOD="$box/fakeblood" BLOOD_DB_DIR="$box/db" \
+    "$BASH" "./$script" folder-x 2>&1)" && rc=0 || rc=$?
+  if [ "$rc" != 0 ] && printf '%s' "$out" | grep -qF python3 && printf '%s' "$out" | grep -qF "3.9" \
+     && [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 1 ]; then
+    ok "$script says in one line that python3 (3.9+) is missing"
+  else bad "$script without python3: rc=$rc out='$out'"; fi
+done
 
 # 4. parity.py names the Python console script and finds the Blood binary by the command name from setup.py.
 prepo="$box/parity-repo"
