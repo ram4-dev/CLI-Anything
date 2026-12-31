@@ -22,6 +22,8 @@ F_GETPIPE_SZ = getattr(fcntl, "F_GETPIPE_SZ", 1032)
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 FIONREAD = getattr(termios, "FIONREAD", 0x541B)
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="ctrlc-test-", dir=os.environ.get("TMPDIR") or None))
+OLD_SIGINT = signal.getsignal(signal.SIGINT)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 seq = 0
 
 def new_path(name):
@@ -770,4 +772,5 @@ try:
 finally:
     import shutil
     shutil.rmtree(TMP, ignore_errors=True)
+    signal.signal(signal.SIGINT, OLD_SIGINT)
 sys.exit(rc)
