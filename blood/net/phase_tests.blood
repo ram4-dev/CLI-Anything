@@ -21,6 +21,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/tls" }, http.RequestError.Tls { kind: .Handshake, detail: "alert".clone() })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-connect" }, http.RequestError.Timeout { phase: .Connect })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/timeout-header" }, http.RequestError.Timeout { phase: .Header })
+        http.ClientStubCtrl.on_error(http.Method.Post, http.StubMatch.Exact { path: "/timeout-post" }, http.RequestError.Timeout { phase: .Header })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/reset-small" }, http.RequestError.Transport { detail: "Connection reset by peer".clone() })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/handshake-cut" }, http.RequestError.Transport { detail: "socket error during TLS handshake".clone() })
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/cancel" }, http.RequestError.Cancelled)
@@ -71,6 +72,16 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => {
                 assert f.phase is .Response && f.timed_out
                 assert f.detail == "timed out waiting for the response"
+                assert f.maybe_sent && f.hop == 0u32
+            },
+            .Ok(_) => assert false,
+        }
+        // The common case: a POST the server received, waiting for its answer.
+        match try_send(Request { method: "POST".clone(), url: "http://example.test/timeout-post".clone() }) {
+            .Err(f) => {
+                assert f.phase is .Response && f.timed_out
+                assert f.detail == "timed out waiting for the response"
+                assert f.maybe_sent && f.hop == 0u32
             },
             .Ok(_) => assert false,
         }
@@ -98,6 +109,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
         match try_send(Request { method: "GET".clone(), url: "http://example.test/reset-small".clone() }) {
             .Err(f) => {
                 assert f.phase is .Response
+                assert f.maybe_sent && f.hop == 0u32
                 assert f.detail == "connection lost: Connection reset by peer"
                 match f.as_error() {
                     .Other { detail } => assert detail == "connection lost: Connection reset by peer",
@@ -123,7 +135,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => assert f.phase is .Send,
             .Ok(_) => assert false,
         }
-        assert http.ClientStubCtrl.request_count() == 11u64
+        assert http.ClientStubCtrl.request_count() == 12u64
     }
 }
 
@@ -188,6 +200,11 @@ test "phase: a weird status line, cut headers and a cut body arrive with detail"
                     assert f.phase is .Response
                     assert f.detail.contains("bad status line")
                     assert f.url == "$base/weird"
+                    assert f.maybe_sent && f.hop == 0u32
+                    match f.as_error() {
+                        .Other { detail } => assert detail == "malformed response: bad reply at byte 0",
+                        _ => assert false,
+                    }
                 },
                 .Ok(_) => assert false,
             }
@@ -202,6 +219,7 @@ test "phase: a weird status line, cut headers and a cut body arrive with detail"
                 .Err(f) => {
                     assert f.phase is .Response
                     assert f.detail.contains("response head")
+                    assert f.maybe_sent && f.hop == 0u32
                 },
                 .Ok(_) => assert false,
             }
