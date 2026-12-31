@@ -264,6 +264,7 @@ CASES += [
         ["project", "new", "-o", "~/tilde.json"], ["--json", "project", "new", "-o", "~/tilde2.json"],
         ["project", "new", "-o", "sub/../dos.json"], ["project", "new", "-o", ""], ["--json", "project", "new", "-o", ""],
         ["project", "new", "-o", "/dev/null"], ["--json", "project", "new", "-o", "/dev/null"],
+        ["project", "new", "-o", "/dev/full"], ["--json", "project", "new", "-o", "/dev/full"],
         ["--project", "p.json", "project", "save", "/dev/null"], ["--json", "--project", "p.json", "project", "save", "/dev/null"],
         ["--dry-run", "--project", "p.json", "project", "save", "/dev/full"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "/dev/full"],
         ["--project", "p.json", "project", "save", "/dev/stdout"], ["--json", "--project", "p.json", "project", "save", "/dev/stdout"],
