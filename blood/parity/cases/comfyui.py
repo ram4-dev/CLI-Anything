@@ -1019,6 +1019,16 @@ CASES = [
         *[["--url", "http://127.0.0.1:1/\udcff", "system", "stats"],
           ["--url", "http://127.0.0.1:1/\udcff", "--json", "system", "stats"]],
     ]),
+    ("consecutive invalid bytes in arguments and plain output", [
+        ("write", "wf-\udcff\udcfe.json", WF),
+        ("write", "dir-\udcff\udcfe/a.json", WF),
+        *both("workflow", "load", "wf-\udcff\udcfe.json"),
+        *both("workflow", "list", "dir-\udcff\udcfe"),
+        *both("images", "download", "--filename", "a\udcff\udcfe.png", "--output", "o.png"),
+        *both("images", "download", "--filename", "ok.png", "--output", "o.png", "--subfolder", "s\udcff\udcfe"),
+        *both("images", "download", "--filename", "ok.png", "--output", "out-\udcff\udcfe.png"),
+        *both("images", "download-all", "--prompt-id", "done", "--output-dir", "dest-\udcff\udcfe"),
+    ]),
     ("queue prompt non-UTF-8 client id is refused before sending", [
         ("write", "wf.json", WF), ("write", "rawclient.py", RAWCLIENT),
         ("sh", f'"{sys.executable}" rawclient.py "{RUN}" r-plain.json plain'),

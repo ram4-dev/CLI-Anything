@@ -437,17 +437,36 @@ fn decode_utf8_at(raw: [u8], at: u64, n: u64) -> u32 {
     ((raw[at] & 7u8).to_u32() << 18u32) | ((raw[at + 1u64] & 63u8).to_u32() << 12u32) | ((raw[at + 2u64] & 63u8).to_u32() << 6u32) | (raw[at + 3u64] & 63u8).to_u32()
 }
 
-/// The first invalid byte of raw bytes and its character position, as Python's UnicodeEncodeError reports it.
-fn first_bad_byte(line: [u8]) -> Option<(u8, u64)> {
+/// The first invalid UTF-8 byte (or run of them) as Python's UnicodeEncodeError reports it: character position,
+/// with the plural and a range when invalid bytes follow each other.
+fn unicode_encode_error(raw: [u8]) -> Option<kit.Fail> {
     let at: u64 = 0
     let pos: u64 = 0
-    while at < line.len {
-        let n = utf8_len_at(line, at)
-        if n == 0 { return .Some((line[at], pos)) }
+    while at < raw.len {
+        let n = utf8_len_at(raw, at)
+        if n == 0 {
+            let bad = raw[at]
+            let start = pos
+            at += 1
+            pos += 1
+            let end = start
+            while at < raw.len && utf8_len_at(raw, at) == 0 {
+                at += 1
+                pos += 1
+                end = pos - 1u64
+            }
+            if end > start {
+                return .Some(kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode characters in position $start-$end: surrogates not allowed" })
+            }
+            let ch = "\\udc"
+            ch.push_byte(hex_low(bad >> 4u8))
+            ch.push_byte(hex_low(bad & 15u8))
+            return .Some(kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $start: surrogates not allowed" })
+        }
         at += n
         pos += 1
     }
-    .None
+    Option.None
 }
 
 /// Error text on stderr: invalid bytes become Python's backslash escape \udcXX; valid UTF-8 passes through.
@@ -472,22 +491,10 @@ fn plain_err_bytes(raw: [u8]) -> str {
 
 /// Raw argument text as Python's UnicodeEncodeError when it is not UTF-8.
 fn encode_error_bytes(raw: [u8]) -> kit.Fail {
-    let bad: u8 = 0
-    let pos: u64 = 0
-    let found = first_bad_byte(raw)
-    if found is .Some(pair) {
-        let (b, p) = pair
-        bad = b
-        pos = p
+    match unicode_encode_error(raw) {
+        .Some(f) => f,
+        .None => kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode raw text: surrogates not allowed" },
     }
-    encode_error_at(bad, pos)
-}
-
-fn encode_error_at(bad: u8, pos: u64) -> kit.Fail {
-    let ch = "\\udc"
-    ch.push_byte(hex_low(bad >> 4u8))
-    ch.push_byte(hex_low(bad & 15u8))
-    kit.Fail { kind: "UnicodeEncodeError", message: "'utf-8' codec can't encode character '$ch' in position $pos: surrogates not allowed" }
 }
 
 fn pct_byte(mut out: str, b: u8) {

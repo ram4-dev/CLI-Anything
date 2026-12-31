@@ -251,10 +251,8 @@ fn plain_bytes_outcome(raw: std.bytes.Bytes, extra_err: str) -> kit.Outcome {
     while at <= bs.len {
         if at == bs.len || bs[at] == '\n' {
             let line = bs[line_start..at]
-            if first_bad_byte(line) is .Some(pair) {
-                let (bad, pos) = pair
+            if unicode_encode_error(line) is .Some(fail) {
                 let prefix = valid_str(bs[0..line_start])
-                let fail = encode_error_at(bad, pos)
                 return kit.Outcome.Done { out: prefix, err: "Error: ${fail.message}\n", code: 1 }
             }
             if at == bs.len { break }
