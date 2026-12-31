@@ -858,6 +858,18 @@ CASES += [
     ]),
 ]
 
+def base_auth_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or len(bl) != 2 or pf != bf: return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba or bc != 0 or be != "": return False
+        if "Bearer" not in bo or "Basic" in bo or "hunter2" in bo + be: return False
+    return pl != bl
+
+CASES += [
+    ("base URL credentials auth", [at(base=f"http://user:hunter2@127.0.0.1:{PORT}"), *both("devices", "list")]),
+]
+
 ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-rms")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-rms")),
@@ -875,6 +887,7 @@ ACCEPTED = {
     "config hard link is replaced whole": ("kit.save_project replaces the file whole, breaking a hard link; Python writes through the shared inode", config_hardlink_check),
     "non-UTF-8 argument bytes": ("kit decodes arguments lossily, so a non-UTF-8 byte in an id is sent as U+FFFD percent-encoded", non_utf8_arg_check),
     "empty resource ids": ("Blood refuses an empty resource id before any request", empty_id_check),
+    "base URL credentials auth": ("Blood sends the API token as Bearer and never the URL credentials", base_auth_check),
     "private state files are created 0600": ("Blood creates new config and session files 0600 from creation", private_save_check),
 }
 

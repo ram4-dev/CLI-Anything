@@ -13,6 +13,7 @@ harness's `install_requires`, pinned in `requirements.txt`).
 | an empty resource id (`devices delete ""`, any get, update or delete, `location history`, ...) | — | refused before any request with `Resource id must not be empty`; it never reaches the collection URL |
 | a token with CR, LF or another control character (in `--token`, config or `RMS_API_TOKEN`) | — | refused before any request with `Invalid header value`; the value is not repeated |
 | `RMS_API_BASE` parse errors (`MissingSchema`, `InvalidSchema`, `InvalidURL`) | — | the URL is reported without its userinfo; connection and timeout errors also omit it |
+| `RMS_API_BASE` with credentials in the URL | — | sends the API token as `Bearer`; the credentials in the URL are not used |
 | a config file that cannot be read or parsed right before saving (`config set`) | — | refused with `Error: Config file ... refusing to overwrite it`, file untouched; a directory or invalid UTF-8 fails as Python's own traceback; chmod-000 file is refused the same clear way |
 | a damaged or unreadable session file before saving (`devices get`, `session clear`) | — | refused with a clear error before the request or write, file untouched |
 | `HOME` unset, empty or not UTF-8 when a home file is needed | — | refused with `HOME is not set and no home directory is available` / `HOME is not valid UTF-8`; never the current folder, `/` or the account folder; commands needing no home (for example with `RMS_API_TOKEN`) still work |
