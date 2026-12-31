@@ -73,7 +73,11 @@ with `KITCHECK_CTRLC_PROBE=1` (sending SIGINT only after a fact says the probe i
 with SIGINT ignored), where every aborting check fails; `verify.sh` runs it and it takes under a minute.
 `tools/ctrlc_mutations.sh` builds four broken versions of the piece (no cancellation while an operation runs,
 `read_line` not watching Ctrl-C, `cancelable` without its check before or after the operation) and shows each
-one fails.
+one fails. With stdout inherited non-blocking, the watched writer writes every byte (the origin branch exited 120).
+The cancelable pipe is created `O_CLOEXEC` on Linux; macOS has no `pipe2`, so there it uses `pipe` and a child
+started during the operation can inherit the descriptors. A SIGINT that arrives after the last byte is written and
+before the process exits can still end it with -2 (the default action once the watcher closes); it is rare (about
+1% with one signal timed at the end) and does not change the output already printed.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 
