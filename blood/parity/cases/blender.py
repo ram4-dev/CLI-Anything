@@ -1,4 +1,4 @@
-import json, pathlib, random, re, time
+import json, pathlib, random, re, sys, time
 HERE = pathlib.Path(__file__).resolve().parent.parent
 BASE = "/usr/bin:/bin"; FAKE = f"{HERE}/fake_blender:{BASE}"; ALL = f"{HERE}/fake_programs:{FAKE}"
 PATH = BASE
@@ -223,6 +223,10 @@ def only_extra_start(python, blood):
     return removed > 0
 
 EXTRA_START = ("Blood records the poller's process start (process_start, process_start_pid); Python doesn't", only_extra_start)
+if sys.platform == "darwin":
+    CASES.append(("save with a trailing slash", [NEW, ("write", "x.json", "x"), ("write", "dir/x", "x"),
+        both("scene", "save", "missing/"), both("scene", "save", "x.json/"), both("scene", "save", "dir/")]))
+
 ACCEPTED = {
     "speed is saved": ("Python answers that the speed changed but never saves it", speed_saved),
     "quotes in names": ("Python pastes names raw: a quote breaks the script or runs code", as_python(raw_names)),
