@@ -534,19 +534,22 @@ RAW = chr(0xdcff)
 raw_cfg = "c" + RAW + ".json"
 raw_new = "n" + RAW + ".json"
 raw_home = "h" + RAW
-CASES.append(("non-UTF-8 --config names the same file", [RESET, PLAIN,
-    ("write", raw_cfg, json.dumps({"host": "rawhost", "port": PORT, "username": "u", "password": "p"})),
-    *both("--config", raw_cfg, "config", "show"),
-    *both("--config", raw_cfg, "config", "save"),
-    *both("--config=" + raw_cfg, "config", "show"),
-    *both("--config", raw_new, "config", "save"),
-]))
-CASES.append(("non-UTF-8 HOME names the same folder", [RESET, PLAIN,
-    ("env", {"HOME": raw_home}),
-    ("write", raw_home + "/.config/cli-anything-adguardhome.json", json.dumps({"host": "fromrawhome", "port": PORT, "username": "u", "password": "p"})),
-    *both("config", "show"),
-    *both("config", "save"),
-]))
+if sys.platform == "darwin":
+    print("NOT RUN: non-UTF-8 --config names the same file, non-UTF-8 HOME names the same folder — macOS refuses to create file names that are not valid UTF-8", file=sys.stderr, flush=True)
+else:
+    CASES.append(("non-UTF-8 --config names the same file", [RESET, PLAIN,
+        ("write", raw_cfg, json.dumps({"host": "rawhost", "port": PORT, "username": "u", "password": "p"})),
+        *both("--config", raw_cfg, "config", "show"),
+        *both("--config", raw_cfg, "config", "save"),
+        *both("--config=" + raw_cfg, "config", "show"),
+        *both("--config", raw_new, "config", "save"),
+    ]))
+    CASES.append(("non-UTF-8 HOME names the same folder", [RESET, PLAIN,
+        ("env", {"HOME": raw_home}),
+        ("write", raw_home + "/.config/cli-anything-adguardhome.json", json.dumps({"host": "fromrawhome", "port": PORT, "username": "u", "password": "p"})),
+        *both("config", "show"),
+        *both("config", "save"),
+    ]))
 
 # New config files are created 0600.
 def config_mode(python, blood):
