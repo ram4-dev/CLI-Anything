@@ -421,6 +421,54 @@ priv fn run_plain_on(
     }
 }
 
+/// Accepts one keep-alive connection: answers the first GET and, after reading the second GET
+/// on the same connection, closes the listener first and the connection without answering, so
+/// pkg/http's retry on a fresh connection fails to connect.
+priv fn serve_keepalive_drop(port: std.sync.Atomic<u64>, count: std.sync.Atomic<u64>) needs { std.sys.Net } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 }) catch { _ => return }
+    let p: u16 = std.sys.Net.local_port(listener) catch { _ => { std.sys.Net.close_quiet(move listener); return } }
+    port.store(p.to_u64(), std.sync.Ordering.Release)
+    let peer = std.sys.Net.accept(listener) catch { _ => { std.sys.Net.close_quiet(move listener); return } }
+    std.sys.Net.close_quiet(move listener)
+    let (head, _): (str, u64) = read_plain_request(peer)
+    if head.is_empty() { std.sys.Net.close_quiet(move peer); return }
+    let _ = count.fetch_add(1u64, std.sync.Ordering.Release)
+    let out: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    std.sys.Net.send(peer, out) catch { _ => () }
+    let (second, _): (str, u64) = read_plain_request(peer)
+    if !second.is_empty() { let _ = count.fetch_add(1u64, std.sync.Ordering.Release) }
+    std.sys.Net.close_quiet(move peer)
+}
+
+priv struct ReuseOut {
+    first: Attempt,
+    second: Attempt,
+    count: u64,
+    port: u16,
+}
+
+priv fn run_reused_get(op: Op, use_session: bool, path1: str, path2: str) -> ReuseOut needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let port_a: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let (first, second, port): (Attempt, Attempt, u16) = scope {
+        let srv = fork { serve_keepalive_drop(port_a, count) }
+        let p: u16 = loop (i: u64 = 0u64) {
+            let v: u64 = port_a.load(std.sync.Ordering.Acquire)
+            if v != 0u64 { break v.to_u16() }
+            if i > 5000u64 { break 0u16 }
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue(i + 1u64)
+        }
+        let r1 = Request { method: "GET".clone(), url: "http://127.0.0.1:$p/one", timeout_ms: 5000u64 }
+        let one: Attempt = call_op(op, r1, path1, use_session)
+        let r2 = Request { method: "GET".clone(), url: "http://127.0.0.1:$p/two", timeout_ms: 5000u64 }
+        let two: Attempt = call_op(op, r2, path2, use_session)
+        let _ = std.tasks.Task.join_ok<()>(move srv)
+        (one, two, p)
+    }
+    ReuseOut { first, second, count: count.load(std.sync.Ordering.Acquire), port }
+}
+
 priv fn run_tls_on(
     certs: Certs,
     script: TlsScript,

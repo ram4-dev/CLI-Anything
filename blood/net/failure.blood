@@ -143,11 +143,17 @@ priv fn tls_connected(detail: str) -> bool {
 /// uploading is in the Send phase, one while waiting is in Response.
 priv fn open_failure(e: http.ClientError, url: str, body_len: u64, hop: u32) -> Failure {
     match e {
-        .Request { kind, .. } => match kind {
-            .Connect { detail } => failed(Phase.Connect, hop, true, false, "$detail", url, "$detail", true, 0, 0),
+        .Request { method, kind, .. } => {
+            // pkg/http's Reactor retries a GET or HEAD on a fresh connection when a pooled one drops
+            // before any reply byte, and does not say that it did. A Resolve or Connect failure for
+            // those methods may belong to the retry, after the first request was already received.
+            let not_known_before_wire: bool = method is .Get | .Head
+            let before_wire: bool = !not_known_before_wire
+            match kind {
+            .Connect { detail } => failed(Phase.Connect, hop, before_wire, false, "$detail", url, "$detail", true, 0, 0),
             .Dns { host, detail } => {
                 let shown = "cannot resolve $host: $detail"
-                failed(Phase.Resolve, hop, true, false, shown.clone(), url, shown, true, 0, 0)
+                failed(Phase.Resolve, hop, before_wire, false, shown.clone(), url, shown, true, 0, 0)
             },
             .Tls { kind, detail } => {
                 let shown = tls_error_detail(kind, detail.clone())
@@ -155,7 +161,7 @@ priv fn open_failure(e: http.ClientError, url: str, body_len: u64, hop: u32) -> 
                 failed(if connected { Phase.Response } else { Phase.Tls }, hop, !connected, false, shown.clone(), url, shown, true, 0, 0)
             },
             .Timeout { phase } => match phase {
-                .Connect => timeout_failure(Phase.Connect, url, "timed out connecting".clone(), hop, true),
+                .Connect => timeout_failure(Phase.Connect, url, "timed out connecting".clone(), hop, before_wire),
                 .Header => timeout_failure(Phase.Response, url, "timed out waiting for the response".clone(), hop, false),
                 .Idle => timeout_failure(Phase.Body, url, "timed out reading the body".clone(), hop, false),
                 .Total => timeout_failure(Phase.Response, url, "timed out waiting for the response".clone(), hop, false),
@@ -183,6 +189,7 @@ priv fn open_failure(e: http.ClientError, url: str, body_len: u64, hop: u32) -> 
                 failed(Phase.Prepare, hop, false, false, shown.clone(), url, shown, false, 0, 0)
             },
             .Cancelled => failed(Phase.Cancelled, hop, false, false, "cancelled".clone(), url, "cancelled".clone(), false, 0, 0),
+            }
         },
         .Response { status, kind, .. } => match kind {
             .Status => {

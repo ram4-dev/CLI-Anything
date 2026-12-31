@@ -41,7 +41,11 @@ match net.try_send(req) {
 `maybe_sent` is false only when no byte of the request could have reached any server on any hop;
 it is true for anything after the first hop, for a TLS error after the handshake, for a
 cancellation, for a download that could not create its local file, and for a redirect loop. An
-adapter chooses its message or retries from `maybe_sent` alone. `phase` says where in that hop the
+adapter chooses its message or retries from `maybe_sent` alone. With `Client.Reactor`, `pkg/http`
+retries a `GET` or `HEAD` whose pooled keep-alive connection drops before any reply byte on a
+fresh connection, and does not say that it retried; a `Resolve` or `Connect` failure (including a
+connect timeout) for those methods may belong to that retry, after the first request was already
+received, so `net` reports `maybe_sent=true`. Repeating a `GET` or `HEAD` is safe. `phase` says where in that hop the
 request failed (`Prepare` while building a hop or planning its redirect, `Resolve` host name,
 `Connect` TCP, `Tls` handshake, `Send` writing the request, `Response` waiting for the status line
 and headers, `Body` reading or decoding the body, `Cancelled` when the scope was cancelled); it

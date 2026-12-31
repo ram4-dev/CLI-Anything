@@ -246,6 +246,40 @@ test "failure: maybe_sent table with Reactor, with and without Session" {
     }
 }
 
+test "failure: a reused GET whose retry cannot connect is maybe_sent with Reactor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let tdir = std.test.TempDir.with_prefix("net-reuse") catch { _ => { assert false; return } }
+            let dir: str = std.test.TempDir.path(tdir)
+            let outs: Vec<ReuseOut> = []
+            let ops: Vec<Op> = [Op.Send, Op.Download, Op.Stream]
+            for op in ops {
+                for use_session in [false, true] {
+                    let out: ReuseOut = run_reused_get(op, use_session, "$dir/a.txt", "$dir/b.txt")
+                    outs.push(out)
+                }
+            }
+            std.test.TempDir.close_quiet(move tdir)
+            for out in outs {
+                assert out.first.made
+                match out.first.reply { .Some(r) => assert r.status == 200u16, .None => assert false }
+                assert out.count == 2u64
+                match out.second.failure {
+                    .Some(f) => {
+                        assert f.phase is .Connect
+                        assert f.hop == 0u32 && f.maybe_sent
+                        assert f.url == "http://127.0.0.1:${out.port}/two"
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
 test "failure: maybe_sent table with ClientFetch, with and without Session" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let certs: Certs = make_certs()?

@@ -33,7 +33,8 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
                 assert !f.timed_out
                 assert f.detail == "cannot resolve example.test: no such host"
                 assert f.url == "http://example.test/dns"
-                assert !f.maybe_sent && f.hop == 0u32
+                // A GET can be retried by pkg/http after a stale pooled connection drops.
+                assert f.maybe_sent && f.hop == 0u32
                 assert f.as_error() is .Connect { .. }
             },
             .Ok(_) => assert false,
@@ -42,7 +43,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
             .Err(f) => {
                 assert f.phase is .Connect
                 assert f.detail == "Connection refused"
-                assert !f.maybe_sent && f.hop == 0u32
+                assert f.maybe_sent && f.hop == 0u32
                 match f.as_error() {
                     .Connect { detail } => assert detail == "Connection refused",
                     _ => assert false,
@@ -75,7 +76,7 @@ test "phase: every pkg/http phase maps and keeps the old Error output" {
         }
         // pkg/http reports a TCP connect timeout and a TLS handshake timeout as Timeout.Connect.
         match try_send(Request { method: "GET".clone(), url: "https://example.test/timeout-connect".clone() }) {
-            .Err(f) => assert f.phase is .Connect && f.timed_out && !f.maybe_sent,
+            .Err(f) => assert f.phase is .Connect && f.timed_out && f.maybe_sent,
             .Ok(_) => assert false,
         }
         // A transport drop during the TLS handshake is still before the wire.
