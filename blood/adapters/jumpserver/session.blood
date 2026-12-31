@@ -376,6 +376,91 @@ fn map_net_error(full_url: str, move e: net.Error) -> kit.Fail {
     }
 }
 
+fn effective_port(scheme: str, port: Option<u16>) -> u16 {
+    match port {
+        .Some(n) => n,
+        .None => if scheme == "https" { 443u16 } else { 80u16 },
+    }
+}
+
+fn same_origin(a: str, b: str) -> bool {
+    let pa = net.parse_normalized(a) catch { _ => return false }
+    let pb = net.parse_normalized(b) catch { _ => return false }
+    let (pa, pb) = (pa.0, pb.0)
+    pa.scheme == pb.scheme && pa.host == pb.host && effective_port(pa.scheme, pa.port) == effective_port(pb.scheme, pb.port)
+}
+
+fn drop_header(headers: Vec<(str, str)>, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.0.clone(), name.clone()) { out.push(h.clone()) }
+    }
+    out
+}
+
+/// Sends a request with a JSON body without ever resending it to another origin on a 307/308 redirect.
+fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: str, params: kit.Value, headers: Vec<(str, str)>, body: kit.Value) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let method_now = method.clone()
+    let url_now = full_url.clone()
+    let params_now = params.clone()
+    let headers_now = headers.clone()
+    let prev_frag = net.fragment_of(url_now.clone())
+    let hops: u32 = 0u32
+    while true {
+        let req = net.Request {
+            method: method_now.clone(), url: url_now.clone(), headers: headers_now.clone(), params: params_now.clone(),
+            json: body.clone(), timeout_ms: 0, own_headers: ["authorization", "x-jms-org"], allow_redirects: false,
+        }
+        let sent: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
+        let reply = match sent {
+            .Err(err) => fail map_net_error(shown_url.clone(), err),
+            .Ok(r) => r,
+        }
+        let is_redirect = reply.status == 301u16 || reply.status == 302u16 || reply.status == 303u16 || reply.status == 307u16 || reply.status == 308u16
+        if !is_redirect { return reply }
+        let location: Option<str> = net.Reply.header(reply.clone(), "Location")
+        let loc = match location {
+            .Some(v) => if v.is_empty() { return reply } else { v.clone() },
+            .None => return reply,
+        }
+        if hops >= 30u32 { fail map_net_error(shown_url.clone(), net.Error.Other { detail: "Exceeded 30 redirects." }) }
+        let resolved = net.resolve_redirect(url_now.clone(), loc, prev_frag.clone()) catch { e => fail map_net_error(shown_url.clone(), e) }
+        let next_url = resolved.0.clone()
+        let next_prev = resolved.1.clone()
+        let next_method = method_now.clone()
+        if reply.status == 303u16 && method_now != "HEAD" { next_method = "GET".clone() }
+        if reply.status == 302u16 && method_now != "HEAD" { next_method = "GET".clone() }
+        if reply.status == 301u16 && method_now == "POST" { next_method = "GET".clone() }
+        let keep_body = reply.status == 307u16 || reply.status == 308u16
+        let cross = !same_origin(url_now.clone(), next_url.clone())
+        if keep_body && cross {
+            fail cli_error("refusing to follow a redirect that would resend the request body to another origin: ${strip_userinfo(next_url)}", .None)
+        }
+        if keep_body {
+            hops += 1u32
+            url_now = next_url
+            method_now = next_method
+            params_now = .Null
+            prev_frag = next_prev
+            continue
+        }
+        let next_headers = drop_header(drop_header(drop_header(headers_now.clone(), "Content-Length"), "Content-Type"), "Transfer-Encoding")
+        let final_headers = if cross {
+            drop_header(drop_header(drop_header(next_headers, "Authorization"), "Proxy-Authorization"), "X-JMS-ORG")
+        } else { next_headers }
+        let req = net.Request {
+            method: next_method, url: next_url, headers: final_headers, params: .Null,
+            json: .Null, timeout_ms: 0, own_headers: ["authorization", "x-jms-org"], allow_redirects: true,
+        }
+        let sent2: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
+        match sent2 {
+            .Err(err) => fail map_net_error(shown_url.clone(), err),
+            .Ok(r) => return r,
+        }
+    }
+    fail kit.Fail { kind: "RuntimeError", message: "unreachable" }
+}
+
 /// One request built like JumpServerClient.request: JSON headers, Token auth and X-JMS-ORG.
 /// GET retries 429/500/502/503/504 twice like urllib3's Retry(total=2, allowed_methods=[GET,HEAD,OPTIONS]).
 fn api_request(mut http: net.Session, s: Session, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
@@ -387,25 +472,27 @@ fn api_request(mut http: net.Session, s: Session, method: str, path: str, params
     let retryable_method = method == "GET" || method == "HEAD" || method == "OPTIONS"
     let retries: u64 = 0u64
     while true {
-        let req = net.Request {
-            method: method.clone(), url: full_url.clone(), headers: headers.clone(), params: params.clone(),
-            json: if send_json { body.clone() } else { .Null }, timeout_ms: 0,
-            own_headers: ["authorization", "x-jms-org"],
+        let reply = if send_json {
+            send_with_body(mut http, shown_url.clone(), method.clone(), full_url.clone(), params.clone(), headers.clone(), body.clone())?
+        } else {
+            let req = net.Request {
+                method: method.clone(), url: full_url.clone(), headers: headers.clone(), params: params.clone(),
+                json: .Null, timeout_ms: 0, own_headers: ["authorization", "x-jms-org"],
+            }
+            let raw: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
+            match raw {
+                .Err(err) => fail map_net_error(shown_url.clone(), err),
+                .Ok(r) => r,
+            }
         }
-        let sent: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
-        match sent {
-            .Err(err) => fail map_net_error(shown_url.clone(), err),
-            .Ok(reply) => {
-                if retryable_method && (reply.status == 429u16 || reply.status == 500u16 || reply.status == 502u16 || reply.status == 503u16 || reply.status == 504u16) {
-                    if retries < 2u64 { retries += 1; continue }
-                    let p = split_url(shown_url.clone())
-                    let tls = p.scheme == "https"
-                    let pool = if tls { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
-                    fail kit.Fail { kind: "requests.exceptions.RetryError", message: "${pool}(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path_query} (Caused by ResponseError('too many ${reply.status} error responses'))" }
-                }
-                return reply
-            },
+        if retryable_method && (reply.status == 429u16 || reply.status == 500u16 || reply.status == 502u16 || reply.status == 503u16 || reply.status == 504u16) {
+            if retries < 2u64 { retries += 1; continue }
+            let p = split_url(shown_url.clone())
+            let tls = p.scheme == "https"
+            let pool = if tls { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+            fail kit.Fail { kind: "requests.exceptions.RetryError", message: "${pool}(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path_query} (Caused by ResponseError('too many ${reply.status} error responses'))" }
         }
+        return reply
     }
     fail kit.Fail { kind: "RuntimeError", message: "unreachable" }
 }

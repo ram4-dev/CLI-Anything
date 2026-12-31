@@ -75,6 +75,20 @@ class H(http.server.BaseHTTPRequestHandler):
         }
         echo = {"method": self.command, "path": self.path, "headers": headers, "body": raw_text}
 
+        # Redirect markers: /r307/<port>/... and /r308/<port>/... go to another origin,
+        # /r307same/... and /r308same/... to the same origin, and /r307cred/... carries fake userinfo.
+        if len(segments) >= 3 and segments[0] in ("r307", "r308", "r307same", "r308same", "r307cred"):
+            tag = segments[0]
+            code = 307 if tag.startswith("r307") or tag == "r307cred" else 308
+            if tag == "r307same" or tag == "r308same":
+                target = f"http://127.0.0.1:{self.server.server_port}/" + "/".join(segments[1:])
+            else:
+                host = f"user:hunter2@127.0.0.1:{segments[1]}" if tag == "r307cred" else f"127.0.0.1:{segments[1]}"
+                target = f"http://{host}/" + "/".join(segments[2:])
+            if parsed.query:
+                target += "?" + parsed.query
+            return self.reply(code, b"", extra={"Location": target})
+
         # Special response markers can be in any path segment (a session base URL can carry one).
         for seg in segments:
             if seg in SPECIAL:

@@ -3,7 +3,9 @@ from _server import start
 from _checks import interactive_not_ported, answers_describe
 
 PORT = start("fake_jumpserver.py")
+PORT2 = start("fake_jumpserver.py")
 BASE = f"http://127.0.0.1:{PORT}"
+BASE2 = f"http://127.0.0.1:{PORT2}"
 ENV = {}
 MASKS = [
     (r'"token_expiry": [0-9][0-9.e+]*', '"token_expiry": <EXPIRY>'),
@@ -488,7 +490,35 @@ PTY_ARGS = [
 CASES = CASES + [("confirmations on a pty", [login(), ("write", "pty_pty.py", PTY_SCRIPT)] +
     [("sh", f'"{sys.executable}" pty_pty.py {str(RUN)!r} pty_out.txt {mode} ' + " ".join(repr(a) for a in args)) for mode, args in PTY_ARGS])]
 
+CASES = CASES + [
+    ("same-origin body redirect follows", [
+        login(BASE + "/r307same"), ["auth", "status"], ["auth", "logout"],
+        login(BASE + "/r308same"), ["--json", "auth", "status"], ["auth", "logout"],
+    ]),
+    ("cross-origin body redirect is refused", [
+        ["auth", "login", "-u", BASE + f"/r307/{PORT2}", "-n", "admin", "-p", "old-secret"],
+        ["--json", "auth", "login", "-u", BASE + f"/r308/{PORT2}", "-n", "admin", "-p", "old-secret"],
+        seed(base_url=BASE + f"/r307/{PORT2}"),
+        ["user", "reset-password", "u1", "-p", "new-secret", "--force"],
+        seed(base_url=BASE + f"/r308/{PORT2}"),
+        ["--json", "user", "reset-password", "u1", "-p", "new-secret", "--yes"],
+        ["auth", "login", "-u", BASE + f"/r307cred/{PORT2}", "-n", "admin", "-p", "old-secret"],
+    ]),
+]
+
+def cross_redirect_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    for (args, code, out, err) in bl:
+        if code == 0: return False
+        if "refusing to follow a redirect that would resend the request body to another origin" not in err: return False
+        if f"127.0.0.1:{PORT2}" not in err: return False
+        if "hunter2" in err or "user:" in err or "old-secret" in err or "new-secret" in err: return False
+    if all(p[1:] == b[1:] for p, b in zip(pl, bl)): return False
+    return True
+
 ACCEPTED = {
+    "cross-origin body redirect is refused": ("Blood refuses a 307/308 redirect that would resend a request body to another origin and names the target without credentials", cross_redirect_check),
     "--describe": ("Blood answers --describe; Python has no such option", describe_ok),
     "damaged session json": ("Blood refuses a damaged session file untouched and reports it; Python ignores or replaces it", damaged_check("{")),
     "damaged session non object": ("Blood refuses a non-object session file untouched; Python raises or replaces it", damaged_check("[]")),

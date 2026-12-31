@@ -15,6 +15,7 @@ plus pipe and pty confirmation cases).
 | `JUMPSERVER_URL`, `JUMPSERVER_USERNAME` or `JUMPSERVER_PASSWORD` set to bytes that are not UTF-8 and not overridden on the command line | — | refuses with `Error: NAME is not valid UTF-8` (or the JSON error envelope) exit 1, before any request or session write; a CLI option still overrides that variable |
 | a value placed in an API path (`asset_id`, `user_id`, `org_id`, `parent`, `execution_id`, ...) | — | escaped as one path segment: `/`, `?`, `#`, `%` and spaces are percent-encoded and `.`/`..` are double-encoded so they never change the endpoint |
 | connection and URL errors | — | userinfo is removed from URLs shown in errors and the username, password and token never appear in them; `Authorization` and `X-JMS-ORG` are dropped on a redirect to another scheme, host or port |
+| a 307/308 redirect of a request with a body to another origin | — | refused with an error naming the target without credentials; a same-origin redirect is still followed |
 | saving `session.json` | — | written whole with mode 0600 inside a 0700 folder, following a final link; a read-only file is refused untouched, an existing wider mode becomes 0600 and hard links keep the old content |
 | GET on 429, 500, 502, 503 or 504 | retries twice with urllib3's backoff, then raises `RetryError` | repeats the request twice immediately, then reports the same `RetryError` wording and class |
 | `--describe` | no such option: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
