@@ -177,6 +177,21 @@ def dev_stdout_check(python, blood):
                 if bo != "" or be != "Error: [Errno 2] No such file or directory: '/dev/stdout'\n": return False
     return pf == bf
 
+def non_utf8_arguments(python, blood):
+    """Blood refuses a non-UTF-8 argument with UnicodeDecodeError and leaves the project untouched; Python saves it escaped."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1 or len(pf) != len(bf): return False
+    (_, pc, po, pe) = pl[0]
+    (_, bc, bo, be) = bl[0]
+    if pc != 0 or pe != "" or "\\udcff" not in po: return False
+    if bc != 1 or be != "" or bo != '{"error": "Argument is not valid UTF-8", "type": "UnicodeDecodeError"}\n': return False
+    def get(files, name):
+        for k, v in files.items():
+            if k.endswith("/" + name): return v
+        return None
+    if get(bf, "p.json") != _mkproj(): return False
+    return "\\udcff" in (get(pf, "p.json") or "")
+
 def overwrite_check(python, blood):
     """Blood refuses to overwrite an existing regular file (project new -o and project save to another file),
     leaves it as it was, and keeps saving the project's own file through its links."""
@@ -325,6 +340,10 @@ CASES += [
         ("write", "p.json", _mkproj(scenes=[{"id": 0, "name": "A", "sources": [{"id": 0, "name": "A", "type": "color", "crop": [{"a": 1}]}]}])),
         P + ["source", "transform", "0", "--crop", "1,2,3,4"],
     ]),
+    ("non-UTF-8 arguments", [
+        ("write", "p.json", _mkproj()),
+        ["--json", *P, "scene", "add", "-n", "A\udcffB"],
+    ]),
 ]
 
 ACCEPTED = {
@@ -337,6 +356,10 @@ ACCEPTED = {
     "read-only and overwrite": (
         "Blood refuses to overwrite existing regular files, and keeps the project's own file working through links",
         overwrite_check,
+    ),
+    "non-UTF-8 arguments": (
+        "Blood refuses non-UTF-8 argument bytes before opening or changing anything; Python saves them escaped",
+        non_utf8_arguments,
     ),
 }
 

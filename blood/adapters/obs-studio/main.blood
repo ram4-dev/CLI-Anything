@@ -449,8 +449,25 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail>
     }
 }
 
+/// A command-line argument whose bytes are not UTF-8 is refused before the project is opened or changed.
+fn bad_argument() -> Option<kit.Exit> needs { std.sys.Env } {
+    let args = std.os.args_bytes()
+    let bad = false
+    let js = false
+    for i in 0..args.len() {
+        let bytes = args[i].view_of()
+        let s: Option<str> = try std.text.from_utf8_slice(bytes)
+        if s is .None { bad = true; continue }
+        if (s ?? "") == "--json" { js = true }
+    }
+    if !bad { return .None }
+    let (out, err) = kit.error_lines(naming(), kit.Fail { kind: "UnicodeDecodeError", message: "Argument is not valid UTF-8" }, js)
+    .Some(kit.Exit { code: 1, out: out, err: err })
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        if bad_argument() is .Some(e) { return kit.leave(e) }
         kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
     }
 }

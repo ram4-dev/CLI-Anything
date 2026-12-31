@@ -10,6 +10,7 @@
 | `--describe` | Click has no such option (exit 2) | answers its own description on stdout |
 | a command that changes the project with `--project`, when writing the command's output to stdout fails (for example stdout on `/dev/full`) | prints first, exits 120 and leaves the project unsaved | saves first and then prints, so the edit is kept; a failed save is warned about on stderr after the output (probed by hand on commit `31cffd6d0327398909e00337ffd758bd648912bf`) |
 | `project new -o /dev/stdout` | writes the project JSON to stdout | cannot write `/dev/stdout` yet through `kit.save_project` (Pending #118); reports `FileNotFoundError: [Errno 2] No such file or directory: '/dev/stdout'` |
+| an argument whose bytes aren't UTF-8 | decodes it with `surrogateescape` and can save `\udcXX` into the project | refuses with `UnicodeDecodeError: Argument is not valid UTF-8` (JSON: `{"error": ..., "type": "UnicodeDecodeError"}`) and exit 1, before opening or changing anything (parity case `non-UTF-8 arguments`) |
 
 The overwrite refusals are checked by parity case `read-only and overwrite`, the interactive mode by `interactive`,
 `--describe` by `--describe`, and the `/dev/stdout` gap by `dev stdout target` (commits `3feb985e73509b609b3e262ad6f6fe1f44259b17`
