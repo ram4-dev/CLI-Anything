@@ -96,6 +96,8 @@ fn run_child(move argv: Vec<std.bytes.Bytes>, prog: str) -> RawRun needs { std.s
     for i in 0..argv.len() {
         if has_nul(argv[i]) { fail kit.Fail { kind: "ValueError", message: "embedded null byte" } }
     }
+    // On macOS posix_spawnp runs an empty executable through /bin/sh and succeeds; Python raises ENOEXEC.
+    if std.os.macos() && kit.is_file(prog) && kit.file_size(prog) == 0 { fail spawn_fail(std.sys.IoError { kind: .Other(8), path: prog.clone() }, prog) }
     let watch: Option<std.sys.SignalWatcher> = if sigint_ignored() {
         .None
     } else {

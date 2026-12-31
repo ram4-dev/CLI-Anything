@@ -11,7 +11,12 @@ _ver=0.0.24; _uv=0.12.1
 _blood_env() {
   local here cache tool host sum uvhost uvsum c n st t
   here="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" && pwd -P)" || return 1
-  cache="${XDG_CACHE_HOME:-$HOME/.cache}/cli-anything-blood"; tool="$cache/toolchain/$_ver"
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/cli-anything-blood"
+  # Resolve the cache to one absolute path with no dot segments or links before downloading anything into it, so
+  # BLOOD_PKG_CACHE and the compiler get the path pkg fetch expects. If the folder can't be made, stop here.
+  mkdir -p "$cache" 2>/dev/null || { echo "can't use $cache" >&2; return 1; }
+  cache="$(cd -P "$cache" 2>/dev/null && pwd -P)" || { echo "can't use $cache" >&2; return 1; }
+  tool="$cache/toolchain/$_ver"
   case "$(uname -sm)" in
     "Darwin arm64")  host=macos-arm64;  uvhost=aarch64-apple-darwin; uvsum=77d2906988e8074fd43f2f329ec452ebbf9b0c257ba1c66451c71de70a6baf42; sum=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7 ;;
     "Linux x86_64")  host=linux-x86_64; uvhost=x86_64-unknown-linux-gnu; uvsum=90b2f223fb69d19db49e117da601f64978593417988530aa733d456141b4bcbb; sum=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;
@@ -41,10 +46,9 @@ _blood_env() {
   fi
   command -v ffmpeg >/dev/null || echo "note: ffmpeg is missing; the adapters that use it can't be verified here" >&2
   export BLOOD="$tool/blood" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$cache/pkgs"
-  # The cache and the store are named by their real paths: no `//` and no link, so a store path means one thing
-  # when we compare it against the process list.
-  mkdir -p "$cache/db" "$cache/pkgs" 2>/dev/null
-  cache="$(cd -P "$cache" 2>/dev/null && pwd -P)" || { echo "can't use $cache" >&2; return 1; }
+  # The store is named by its real path: no `//` and no link, so a store path means one thing when we compare it
+  # against the process list. The cache was resolved above, before any download.
+  mkdir -p "$cache/db" "$cache/pkgs" 2>/dev/null || { echo "can't use $cache" >&2; return 1; }
   # One compiler store per checkout: worktrees don't share a lock.
   export BLOOD_DB_DIR="$cache/db/$(printf %s "$here" | cksum | cut -d' ' -f1)"
   # Blood refuses caches others can write to, which is what `mkdir` makes under a umask of 0002.

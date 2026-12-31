@@ -16,7 +16,7 @@ FAKE = ROOT / "parity" / "fake_blender"
 BASE_PATH = os.environ.get("PATH", "/usr/bin:/bin")
 LINUX = sys.platform.startswith("linux")
 
-box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-"))
+box = pathlib.Path(tempfile.mkdtemp(prefix="blender-live-cross-")).resolve()
 home = box / "home"; home.mkdir()
 work = box / "work"; work.mkdir()
 sessions = []
@@ -113,7 +113,13 @@ def alive(pid):
         state = pathlib.Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[0]
         return state not in ("Z", "X")
     except OSError:
-        return True
+        pass
+    # macOS has no /proc: ask ps, so a zombie the parent hasn't reaped counts as gone.
+    p = subprocess.run(["/bin/ps", "-p", str(int(pid)), "-o", "stat="], capture_output=True, text=True, env={"LC_ALL": "C", "LANG": "C"})
+    if p.returncode == 0:
+        s = p.stdout.strip()
+        if s.startswith("Z") or s.startswith("X"): return False
+    return True
 
 def pollers(session_dir):
     out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
@@ -194,10 +200,26 @@ def is_poller_for_pid(pid, session_dir):
     try:
         raw = pathlib.Path(f"/proc/{int(pid)}/cmdline").read_bytes()
         args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        n = len(args)
+        return n >= 5 and args[n - 5:n] == ["preview", "live", "monitor", "--session-dir", session_dir]
     except OSError:
-        return False
-    n = len(args)
-    return n >= 5 and args[n - 5:n] == ["preview", "live", "monitor", "--session-dir", session_dir]
+        pass
+    # macOS: ps joins the arguments with spaces; match the trailing folder the way kit's is_poller_text does.
+    p = subprocess.run(["/bin/ps", "-ww", "-p", str(int(pid)), "-o", "command="], capture_output=True, text=True,
+                       env={"TZ": "UTC0", "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
+    if p.returncode != 0: return False
+    line = p.stdout.strip()
+    marker = " preview live monitor --session-dir "
+    at = line.rfind(marker)
+    if at < 0: return False
+    arg = line[at + len(marker):]
+    if not arg.startswith("/") or "\n" in arg or "\r" in arg or arg.startswith(" ") or arg.endswith(" "): return False
+    try:
+        if os.path.exists(arg) and os.path.exists(session_dir):
+            return os.path.realpath(arg) == os.path.realpath(session_dir)
+    except OSError:
+        pass
+    return arg == session_dir
 
 def record_state(session_dir, poller):
     pid = poller.get("pid")
@@ -511,6 +533,17 @@ def symlink_case(job):
     stopped = blood(env, "preview", "live", "stop", *root_args, project=parg, cwd=cwd)
     stopped_ok = stopped["poller"]["terminated"] is True and "warning" not in stopped
     gone = not alive(proc.pid)
+    if sys.platform == "darwin" and variant == "relative":
+        # macOS ps doesn't show the working folder, so an unmarked poller named with a relative --session-dir
+        # cannot be resolved: it is busy, start launches no new poller, stop warns and doesn't signal it.
+        ok = (not running and alive(proc.pid)
+              and again.get("poller", {}).get("launched") is not True
+              and not stopped_ok and stopped["poller"].get("terminated") is False and "warning" in stopped)
+        time.sleep(1.8)
+        if proc.poll() is None:
+            proc.kill(); proc.wait()
+        return f"{kind} poller, link in {placement}, {variant}", ok, "" if ok else (
+            f"running={running} start={again.get('poller')} stop={stopped.get('poller')} alive={alive(proc.pid)}")
     time.sleep(1.8)
     after = blood(env, "preview", "live", "status", *root_args, project=parg, cwd=cwd)
     sess = read_session(d)
@@ -522,6 +555,112 @@ def symlink_case(job):
     detail = "" if ok else (f"running={running} start={start_ok} stop={stopped.get('poller')} gone={gone} "
                             f"stayed={stayed} finish={finish_marker.exists()}")
     return f"{kind} poller, link in {placement}, {variant}", ok, detail
+
+
+SWAP_HOOK = r"""
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+typedef int (*open_t)(const char *, int, ...);
+struct interpose_s { const void *replacement; const void *replacee; };
+static int hook_open(const char *path, int flags, ...);
+__attribute__((used)) static struct interpose_s open_inter = { (const void *)&hook_open, (const void *)&open };
+__attribute__((used)) static struct interpose_s _interpose_hook __attribute__((section("__DATA,__interpose"))) = { (const void *)&hook_open, (const void *)&open };
+static int hook_open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
+    open_t real = (open_t)open_inter.replacee;
+    const char *ctl = getenv("BLOOD_BLENDER_SWAP_CTL");
+    size_t n = path ? strlen(path) : 0;
+    if (ctl && n >= 10 && strcmp(path + n - 10, "poller.log") == 0 && (flags & O_APPEND)) {
+        char notice[4096], release[4096];
+        snprintf(notice, sizeof notice, "%s/notice", ctl);
+        snprintf(release, sizeof release, "%s/release", ctl);
+        int nf = real(notice, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (nf >= 0) close(nf);
+        for (int i = 0; i < 60000; i++) { if (access(release, F_OK) == 0) break; usleep(1000); }
+    }
+    return real(path, flags, mode);
+}
+"""
+
+def poller_log_swap_case():
+    """A link put at poller.log while start has opened its own file and is about to launch: on macOS the path is
+    reopened with append, so the start must compare the path with its open descriptor, stop the child and fail; the
+    outside file must not change. The hook pauses the second open until the test swapped the path (no fixed times)."""
+    base = box / "logswap"; base.mkdir()
+    ctl = base / "ctl"; ctl.mkdir()
+    src = base / "swap.c"; dylib = base / "swap.dylib"
+    src.write_text(SWAP_HOOK)
+    cc = os.environ.get("BLOOD_CC") or shutil.which("clang") or "clang"
+    cenv = dict(os.environ); cenv["TMPDIR"] = str(base); cenv["HOME"] = str(base)
+    built = subprocess.run([cc, "-dynamiclib", "-o", str(dylib), str(src)], capture_output=True, text=True, timeout=60, env=cenv)
+    what = "poller.log swapped for a link while starting is refused, child stopped, outside file unchanged"
+    if built.returncode != 0:
+        check(what, False, f"helper build failed: {built.stderr[-300:]}")
+        return
+    env = env_with(FAKE)
+    env["DYLD_INSERT_LIBRARIES"] = str(dylib)
+    env["BLOOD_BLENDER_SWAP_CTL"] = str(ctl)
+    name = "logswap.json"
+    blood(env_with(FAKE), "scene", "new", "-n", "SWAP", "-o", name)
+    project = work / name
+    root = base / "root"
+    target = base / "outside.txt"; target.write_text("outside\n")
+    proc = subprocess.Popen([str(BLOOD), "--json", "--project", str(project), "preview", "live", "start",
+                             "--mode", "poll", "--source-poll-ms", "250", "--root-dir", str(root)],
+                            cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    temps.append(proc)
+    notice = ctl / "notice"
+    deadline = time.time() + 15
+    while not notice.exists() and proc.poll() is None and time.time() < deadline:
+        time.sleep(0.01)
+    if not notice.exists():
+        try: out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired: proc.kill(); out, err = proc.communicate()
+        check(what, False, f"hook notice not seen rc={proc.returncode} out={out[-200:]} err={err[-200:]}")
+        return
+    logs = sorted(root.glob("blender/live/*/poller.log"))
+    if len(logs) != 1:
+        (ctl / "release").write_text("go\n")
+        try: out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired: proc.kill(); out, err = proc.communicate()
+        check(what, False, f"expected one poller.log, found {len(logs)}")
+        return
+    log = logs[0]
+    d = str(log.parent)
+    sessions.append(d)
+    log.unlink()
+    log.symlink_to(target)
+    (ctl / "release").write_text("go\n")
+    try: out, err = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill(); out, err = proc.communicate()
+        check(what, False, "start did not return")
+        return
+    refused = proc.returncode != 0 and "changed while starting" in (out + err)
+    if proc.returncode == 0:
+        # Without the check the poller is running with its stdout on the link's target: make it leave by stopping
+        # the session record, so it prints its last answer there.
+        try:
+            sj_path = log.parent / "session.json"
+            sj = json.loads(sj_path.read_text()); sj["status"] = "stopped"; sj_path.write_text(json.dumps(sj, indent=2) + "\n")
+            deadline = time.time() + 10
+            while time.time() < deadline and target.read_text() == "outside\n":
+                time.sleep(0.02)
+        except Exception:
+            pass
+    target_ok = target.read_text() == "outside\n"
+    left = pollers(d)
+    ok = refused and target_ok and not left
+    detail = "" if ok else (f"rc={proc.returncode} refused={refused} target_ok={target_ok} left={len(left)} "
+                            f"target={target.read_text()[-120:]!r} err={(out+err)[-200:]!r}")
+    check(what, ok, detail)
 
 def contrary_case(job):
     idx, placement, kind = job
@@ -980,6 +1119,10 @@ try:
     if turn_bad:
         for seq, problems in turn_bad[:5]:
             print("  ", seq, problems)
+    if sys.platform == "darwin":
+        poller_log_swap_case()
+    else:
+        print("NOT RUN: poller.log swapped for a link while starting — the check uses a macOS DYLD interposer; Linux reopens /dev/fd/N", flush=True)
 finally:
     cleanup_box()
 sys.exit(bool(failed))

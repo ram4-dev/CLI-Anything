@@ -1,5 +1,12 @@
 namespace store.sqlite
 
+/// Runs a program in a session and process group of its own, as the Linux setsid program does; macOS has no setsid.
+const DETACH_PY: str = r#"
+import os, sys
+os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])
+"#
+
 fn folder(name: str) -> std.test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     std.test.TempDir.with_prefix("store-sqlite-$name")?
 }
@@ -1299,7 +1306,9 @@ open(done, "w").close()
 "#
     let w = try kit.write_text("$dir/exclusive_holder.py", script)
     match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
-    let line = "setsid python3 \"$dir/exclusive_holder.py\" \"$path\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
+    let w = try kit.write_text("$dir/detach.py", DETACH_PY)
+    match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
+    let line = "python3 \"$dir/detach.py\" python3 \"$dir/exclusive_holder.py\" \"$path\" \"$ready\" \"$release\" \"$done\" >/dev/null 2>&1 < /dev/null & echo $!"
     let ran = try kit.run(["/bin/sh", "-c", line], 10)
     match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
 }
@@ -1401,10 +1410,12 @@ finally:
 "#
     let w = try kit.write_text("$dir/holder.py", script)
     match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
+    let w = try kit.write_text("$dir/detach.py", DETACH_PY)
+    match w { .Err(e) => return .Err(Error { kind: "IoError", message: "$e" }), .Ok(_) => () }
     std.sys.Fs.remove("$dir/locked_${tag}") catch { _ => () }
     std.sys.Fs.remove("$dir/release_${tag}") catch { _ => () }
     std.sys.Fs.remove("$dir/unlocked_${tag}") catch { _ => () }
-    let line = "setsid python3 \"$dir/holder.py\" \"$path\" \"$dir/locked_${tag}\" \"$dir/release_${tag}\" \"$dir/unlocked_${tag}\" >/dev/null 2>&1 < /dev/null & echo $!"
+    let line = "python3 \"$dir/detach.py\" python3 \"$dir/holder.py\" \"$path\" \"$dir/locked_${tag}\" \"$dir/release_${tag}\" \"$dir/unlocked_${tag}\" >/dev/null 2>&1 < /dev/null & echo $!"
     let ran = try kit.run(["/bin/sh", "-c", line], 10)
     match ran { .Ok(r) => .Ok(r), .Err(e) => .Err(Error { kind: "IoError", message: "$e" }) }
 }
@@ -1723,8 +1734,9 @@ for i in range(10):
 c.close()
 "#
         kit.write_text("$dir/pywriter.py", script)?
+        kit.write_text("$dir/detach.py", DETACH_PY)?
         let sh = r#"
-(setsid python3 "$1/pywriter.py" "$2" 8 >/dev/null 2>&1; setsid python3 "$1/pywriter.py" "$2" 9 >/dev/null 2>&1; echo done > "$1/pywriters_done") >/dev/null 2>&1 < /dev/null &
+(python3 "$1/detach.py" python3 "$1/pywriter.py" "$2" 8 >/dev/null 2>&1; python3 "$1/detach.py" python3 "$1/pywriter.py" "$2" 9 >/dev/null 2>&1; echo done > "$1/pywriters_done") >/dev/null 2>&1 < /dev/null &
 "#
         let started = kit.run(["/bin/sh", "-c", sh, "sh", dir.clone(), path.clone()], 10)?
         assert started.code == 0
@@ -1777,6 +1789,8 @@ fn open_wal_writer(path: str, go: str, out: str, val: i64) -> () needs { std.sys
 const WAL_OPEN_WRITERS: u64 = 12
 const WAL_OPEN_ROUNDS: u64 = 75
 
+// 75 rounds of 12 writers take about 37 s on macOS; the default 30 s case timeout is too tight there.
+@timeout(ms: 120000)
 test "several writers open a WAL database with no live sidecars at once" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tdir = folder("wal-open")?

@@ -33,6 +33,14 @@ fn save_project(mut p: kit.Value, path: str, sorted: bool) needs { std.sys.Fs, s
     kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
     p.set("metadata", move meta)
     if kit.is_dir(path) { fail kit.os_fail(std.sys.IoError { kind: .IsDir, path: path.clone() }) }
+    // macOS open("missing/", "w") reports ENOENT and open("file/", "w") reports ENOTDIR; Python raises
+    // FileNotFoundError and NotADirectoryError, unlike Linux where a missing trailing slash is EISDIR.
+    if std.os.macos() && path.ends_with("/") {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone())) catch { e => {
+            let kind = if e.kind is .NotDir { std.sys.IoKind.NotDir } else if e.kind is .NotFound { std.sys.IoKind.NotFound } else { e.kind }
+            fail kit.os_fail(std.sys.IoError { kind: kind, path: path.clone() })
+        } }
+    }
     kit.save_project(path, kit.dumps(p, .{ indent: 2, sort_keys: sorted })) catch { e => fail kit.os_fail(e) }
 }
 /// `save_session`: to `path`, or where the project came from.

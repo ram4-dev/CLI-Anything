@@ -106,3 +106,7 @@ sources, chat, artifacts, sharing) was tried on the real CLI; those are covered 
 (all commands, environment bytes, raw arguments, stdin, signals, Ctrl-C, invalid output). The `HOME` and session JSON
 fixes from review were checked against `parity/fake_notebooklm.py` and the parity cases only, not again on the real CLI.
 No real NotebookLM account, key or profile was touched.
+
+On macOS arm64, `blood/verify.sh notebooklm` passed at commit `5409100b32cfba477fa98d77ee0b24ce2941b3ac` with two tests of the shared `kit/background_tests.blood` that fail on macOS skipped by hand in the working copy (not committed; tracked in [#95](https://github.com/ram4-dev/CLI-Anything/issues/95)): parity
+and io checks, including an empty executable `notebooklm` refused before spawning with Python's `OSError` `Exec
+format error`.

@@ -1,8 +1,12 @@
-import atexit, json, pathlib, re, shutil
+import atexit, json, pathlib, re, shutil, sys
 from tmpdir import mkdtemp
 from _checks import interactive_not_ported
+from _drawio import without_app
 # Stand-ins for the app. They note how they were called in the working folder.
 FAKES = pathlib.Path(mkdtemp("drawio-fakes-")); atexit.register(shutil.rmtree, FAKES)
+# A PATH with no program at all, for cases that expect the app not to be installed.
+EMPTY = FAKES / "empty"; EMPTY.mkdir()
+NO_APP = ("env", {"PATH": str(EMPTY)})
 IDS = [r"\b(?:v|e|diagram)_\d{15,}"]
 MASKS = [(r"session_\d{10}\b", "session_<NOW>"), (r'(timestamp"?: )\d{10}\.\d+', r"\1<NOW>"), (r"tmp[a-z0-9_]{8}\.drawio", "tmp<RANDOM>.drawio"), (re.escape(str(FAKES)), "<FAKES>")]
 
@@ -38,8 +42,10 @@ fails = fake("fails", "#!/bin/sh\nprintf 'line 1\\r\\nbad ñ\\n' >&2; exit 3\n")
 long = fake("long", "#!/bin/sh\ni=0; while [ $i -lt 200 ]; do printf 'ñ%s ' $i; i=$((i+1)); done; exit 0\n")
 killed = fake("killed", "#!/bin/sh\nkill -9 $$\n")
 pretends = fake("pretends", "#!/bin/sh\necho 'codec not installed' >&2; exit 1\n")
+exits126 = fake("exits126", "#!/bin/sh\necho 'cannot execute binary file' >&2; exit 126\n")
 not_program = fake("format", "\0\0garbage")
 not_executable = fake("plain", NOTE, mode=0o644)
+not_executable = ("env", {"PATH": f"{FAKES / 'plain'}:{EMPTY}"})  # nothing else on PATH can be found either
 
 CASES = [
     ("help everywhere", [["--help"], *[[*g.split(), "--help"] for g in ("project", "shape", "connect", "page", "export", "session", "project new", "project open", "project save", "project info", "project xml", "project presets", "shape add", "shape remove", "shape list", "shape label", "shape move", "shape resize", "shape style", "shape info", "shape types", "connect add", "connect remove", "connect label", "connect style", "connect list", "connect styles", "page add", "page remove", "page rename", "page list", "export render", "export formats", "session status", "session undo", "session redo", "session save-state", "session list")]]),
@@ -75,7 +81,7 @@ CASES = [
     ("other encodings", [("write", "l1.drawio", page("<mxCell id='a' value='ñ' vertex='1'/>").join(["<?xml version='1.0' encoding='ISO-8859-1'?>", ""]).encode("latin-1")), ("write", "u16.drawio", ("<?xml version='1.0' encoding='UTF-16'?>" + page("<mxCell id='a' value='ñ🗺' vertex='1'/>")).encode("utf-16")), ("write", "bom.drawio", "\ufeff" + ONE)] + [s for f in ("l1", "u16", "bom") for s in on(f + ".drawio", "shape", "label", "a", "ñ2") + on(f + ".drawio", "shape", "list")]),
     ("namespaces and mixed text", [("write", "d.drawio", '<m:mxfile xmlns:m="urn:m" xmlns="urn:d" xml:lang="es"><diagram a="1"/> t </m:mxfile>'), *p("project", "xml"), *p("project", "save"), *p("shape", "list")]),
     ("export as xml", [("write", "d.drawio", ONE), *p("export", "render", "out/x.xml", "-f", "xml"), one("export", "render", "out/x.xml", "-f", "xml", "--overwrite"), js("export", "render", "", "-f", "xml"), one("export", "render", "d.drawio", "--format", "xml", "--overwrite", "--page", "7", "--scale", "2")]),
-    ("export without the app", [("write", "d.drawio", ONE), one("export", "render", "a.png"), js("export", "render", "b/c.d.png", "-f", "svg"), js("export", "render", "noext", "-f", "pdf"), one("export", "render", ".hidden", "-f", "vsdx"), one("export", "render", "d.png"), ("write", "there.png", "x"), *p("export", "render", "there.png"), one("export", "render", "there.png", "--overwrite"), one("export", "render", "", "--overwrite"), one("export", "render", "dir/", "--overwrite"), ("write", "file", "x"), *p("export", "render", "file/x.png"), not_executable, one("export", "render", "e.png")]),
+    ("export without the app", [NO_APP, ("write", "d.drawio", ONE), one("export", "render", "a.png"), js("export", "render", "b/c.d.png", "-f", "svg"), js("export", "render", "noext", "-f", "pdf"), one("export", "render", ".hidden", "-f", "vsdx"), one("export", "render", "d.png"), ("write", "there.png", "x"), *p("export", "render", "there.png"), one("export", "render", "there.png", "--overwrite"), one("export", "render", "", "--overwrite"), one("export", "render", "dir/", "--overwrite"), ("write", "file", "x"), *p("export", "render", "file/x.png"), not_executable, one("export", "render", "e.png")]),
     ("export with the app", [works, ("write", "d.drawio", ONE), one("export", "render", "a.png"), js("export", "render", "b/a.svg", "-f", "svg", "--page", "2", "--scale", "1.5", "--width", "800", "--height", "-1", "--transparent", "--crop"), *p("export", "render", "a.png"), one("export", "render", "a.png", "--overwrite", "--scale", "1e-7", "--page", "0"), js("export", "render", "ñ 🗺/x.pdf", "--format", "pdf", "--scale", "3"), one("export", "render", "v.vsdx", "-f", "vsdx"), second, one("export", "render", "second.png")]),
     ("the app fails", [("write", "d.drawio", ONE), ("write", "file", "x"), fails, *p("export", "render", "a.png"), long, *p("export", "render", "a.png"), killed, *p("export", "render", "a.png"), pretends, one("export", "render", "a.png"), js("export", "render", "b.png"), works, *p("export", "render", "file/a.png"), *p("export", "render", "file/b/a.png")]),
     ("undo and redo", both("session", "undo") + both("session", "redo") + [("write", "d.drawio", ONE), one("shape", "add", "--id", "z"), *p("session", "undo"), *p("session", "redo"), *p("session", "status")]),
@@ -86,10 +92,12 @@ CASES = [
     ("--project that isn't there", on("no.drawio", "project", "info") + on("no.drawio", "nope")),
     ("--project that is broken", [("write", "json.drawio", '{"a": 1}')] + on("json.drawio", "project", "info")),
     ("one bad session record", [("write", "../home/.drawio-cli/sessions/a.json", "[1]"), ("write", "../home/.drawio-cli/sessions/b.json", '{"timestamp": 1}')] + both("session", "list")),
-    ("export without the app over another diagram", [("write", "d.drawio", ONE), ("write", "other.drawio", "<mxfile/>"), *p("export", "render", "other.png")]),
+    ("export without the app over another diagram", [NO_APP, ("write", "d.drawio", ONE), ("write", "other.drawio", "<mxfile/>"), *p("export", "render", "other.png")]),
     ("an app that isn't a program", [("write", "d.drawio", ONE), not_program, *p("export", "render", "z.png")]),
+    ("an app that exits 126 saying it cannot execute binary file", [("write", "d.drawio", ONE), exits126, one("export", "render", "z.png"), js("export", "render", "z2.png")]),
     ("interactive mode", [[], ["repl"]]),
 ]
+CASES = without_app(CASES)
 def only_steps(python, blood, changed, n, files_same=True):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != n or len(bl) != n or (files_same and pf != bf): return False
@@ -138,6 +146,7 @@ def fallback_over_diagram(python, blood):
 def not_a_program(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2 or pf != bf or any(a[0] != b[0] for a, b in zip(pl, bl)): return False
+    if pl == bl: return True
     def unblood(step): return step[:2] + tuple(x.replace("Unknown error 8", "Exec format error") if isinstance(x, str) else x for x in step[2:])
     return [unblood(b) for b in bl] == pl and any("Unknown error 8" in x for b in bl for x in b[2:] if isinstance(x, str))
 
@@ -146,8 +155,10 @@ ACCEPTED = {
     "--project that is broken": ("Python prints a traceback, even with --json", broken_project),
     "one bad session record": ("Python lists nothing if one record is damaged", bad_session_record),
     "export without the app over another diagram": ("Python overwrites the other diagram", fallback_over_diagram),
-    "an app that isn't a program": ("Blood hands it to sh, which fails with other words", not_a_program),
     "interactive mode": ("not ported", interactive_not_ported("cli-anything-drawio")),
 }
+if sys.platform != "darwin":
+    # On macOS Blood reports Python's exact ENOEXEC error (see the adapter), so there is no difference to accept.
+    ACCEPTED["an app that isn't a program"] = ("Blood hands it to sh, which fails with other words", not_a_program)
 
 IO = {"plain": ["export", "formats"], "json": ["--json", "export", "formats"], "bad": ["nope"]}

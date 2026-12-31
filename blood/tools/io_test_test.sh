@@ -32,7 +32,8 @@ rejects() {
 GOOD='{"plain": ["render", "presets"], "json": ["--json", "render", "presets"], "bad": ["nope"]}'
 write zzok "IO = $GOOD"
 if out="$(cd "$root" && "$root/tools/py.sh" python "$root/tools/io_test.py" zzok 2>&1)"; then
-  printf '%s' "$out" | grep -q 'io: 1 adapters, 10 checks' && ok "a right IO runs its checks: $(printf '%s' "$out" | tail -1)" || bad "a right IO ran other checks: $out"
+  need=10; [ -e /dev/full ] || need=7   # macOS has no /dev/full: its checks are skipped
+  printf '%s' "$out" | grep -q "io: 1 adapters, $need checks" && ok "a right IO runs its checks: $(printf '%s' "$out" | tail -1)" || bad "a right IO ran other checks: $out"
 else bad "a right IO failed: $out"; fi
 
 # A binary that exits 0 even when its write fails must be caught (otherwise expect could stop reporting failures).
@@ -69,5 +70,67 @@ rejects zznoexit 'IO = {"own": [{"name": "x", "args": ["render", "presets"]}]}' 
 rejects zznothing 'IO = {}' 'needs "plain", "json" and "bad" commands, or "own" cases'
 rejects zznotdict 'IO = []' 'has no IO = {...}'
 rejects zzouttype 'IO = {"own": [{"name": "x", "args": ["render", "presets"], "exit": 0, "output": 1}]}' 'needs "output" as text'
+
+# The pm2 case must never run a pm2 installed in the folders the harness adds to PATH. Fake install folders stand in
+# for one, with runnable, non-runnable and folder fakes: with a runnable one, the missing-pm2 own cases and the parity
+# cases whose PATH would reach it are left out (saying so), and every other own case puts the stand-in ahead of it.
+if out="$("$root/tools/py.sh" python - "$here" "$box" <<'PY' 2>&1
+import contextlib, importlib.util, io, os, pathlib, sys
+here, box = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(here / "parity" / "cases"))
+sys.path.insert(0, str(here / "tools"))
+import _pm2
+
+def mkdir(name):
+    d = box / name; d.mkdir(); return d
+def load(dirs, n):
+    _pm2.EXTRA_DIRS = tuple(str(d) for d in dirs)
+    buf = io.StringIO()
+    name = f"pm2_case_{n}"
+    spec = importlib.util.spec_from_file_location(name, here / "parity" / "cases" / "pm2.py")
+    m = importlib.util.module_from_spec(spec); sys.modules[name] = m
+    with contextlib.redirect_stderr(buf): spec.loader.exec_module(m)
+    return m, buf.getvalue()
+def first_on(path, dirs):
+    aug, dirs = path, [str(d) for d in dirs]
+    for d in dirs:
+        if d not in aug: aug = f"{d}:{aug}"
+    for d in aug.split(":"):
+        if d and _pm2.runnable(f"{d}/pm2"): return f"{d}/pm2"
+    return None
+
+empty1, empty2 = mkdir("extra-empty1"), mkdir("extra-empty2")
+noexec = mkdir("extra-noexec"); (noexec / "pm2").write_text("#!/bin/sh\nexit 0\n"); (noexec / "pm2").chmod(0o644)
+isdir = mkdir("extra-dir"); (isdir / "pm2").mkdir()
+inst = mkdir("extra-installed"); (inst / "pm2").write_text("#!/bin/sh\necho installed-pm2-was-run >&2\nexit 0\n"); (inst / "pm2").chmod(0o755)
+
+m, err = load([empty1, empty2], 1)
+assert "NOT RUN" not in err, err
+names = [c["name"] for c in m.IO["own"]]
+assert any(n.startswith("missing pm2") for n in names), names
+assert not m.installed
+for c in m.IO["own"]:
+    first = first_on(c["env"]["PATH"], [empty1, empty2])
+    if c["name"].startswith("missing pm2"): assert first is None, (c["name"], first)
+    else: assert first == f"{m.BIN}/pm2", (c["name"], first)
+
+m, _ = load([noexec, isdir], 2)
+assert not m.installed
+assert any(c["name"].startswith("missing pm2") for c in m.IO["own"])
+
+m, err = load([inst], 3)
+assert "NOT RUN: io_test 'missing pm2' cases" in err and str(inst / "pm2") in err, err
+names = [c["name"] for c in m.IO["own"]]
+assert names and not any(n.startswith("missing pm2") for n in names), names
+assert "without pm2" not in [t for t, _ in m.CASES], [t for t, _ in m.CASES]
+assert any("NOT RUN: without pm2" in line for line in err.splitlines()), err
+for c in m.IO["own"]:
+    first = first_on(c["env"]["PATH"], [inst])
+    assert first is None or first == f"{m.BIN}/pm2", (c["name"], first)
+hit = _pm2.reaches_installed([("env", {"PATH": "/nonexistent"}), ["process", "list"]], m.installed, m.BIN)
+assert hit == f"{inst}/pm2", hit
+print("pm2 cases never reach a fake installed pm2")
+PY
+)"; then ok "$out"; else bad "pm2 installed-pm2 protection: $out"; fi
 
 [ $fail = 0 ] && echo "✔ io_test.py rejects a wrong IO declaration and runs a right one" || exit 1

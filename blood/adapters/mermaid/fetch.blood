@@ -92,7 +92,7 @@ ${redirect_reason(status)}"
         }
         if found >= 0 { seen_counts[found.to_u64()] = count + 1u64 } else { seen_urls.push(next_url.clone()); seen_counts.push(1u64) }
         if location_has_userinfo(location.clone()) {
-            return Fetch.Rejected(kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error [Errno -2] Name or service not known>" })
+            return Fetch.Rejected(kit.Fail { kind: "urllib.error.URLError", message: "<urlopen error ${if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }}>" })
         }
         url = next_url
         prev_frag = next_frag

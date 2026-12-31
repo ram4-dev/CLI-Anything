@@ -1,8 +1,9 @@
 """The pm2 binary is a stand-in, parity/fake_pm2.py, found as `pm2` in PATH; it answers jlist from pm2-state.json in
 the working folder, which the cases write."""
-import atexit, json, os, pathlib, shutil, stat, sys
+import atexit, json, pathlib, shutil, sys
 from tmpdir import mkdtemp
 from _checks import answers_describe, interactive_not_ported
+from _pm2 import installed_pm2, own_cases, reaches_installed, stand_in_path
 
 BIN = pathlib.Path(mkdtemp("fake-pm2-"))
 atexit.register(shutil.rmtree, BIN)
@@ -47,7 +48,7 @@ for name, body, mode in (
 # An empty folder: only the machine's own /usr/bin and /bin remain.
 EMPTY = BIN / "empty"
 EMPTY.mkdir()
-PATH = f"{BIN}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+PATH = stand_in_path(BIN)
 both = lambda *a: [list(a), ["--json", *a]]
 
 MASKS = [(r'"pm_uptime": \d{10,}', '"pm_uptime": <UPTIME>')]
@@ -200,73 +201,14 @@ ACCEPTED = {
     "logs flush with an empty name": ("Python's `if name:` flushes every process for an empty name; Blood refuses it and flushes nothing", empty_flush),
 }
 
-IO = {
-    "own": [
-        {"name": "plain normal", "args": ["process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
-        {"name": "plain stdout /dev/full", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
-        {"name": "plain stdout closed pipe", "args": ["process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
-        {"name": "--json normal", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "exit": 0, "nonempty": True},
-        {"name": "--json stdout /dev/full", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "full", "exit": 120},
-        {"name": "--json stdout closed pipe", "args": ["--json", "process", "list"], "env": {"PATH": PATH}, "out": "closed", "exit": 1},
-        {"name": "missing pm2 normal", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "exit": 1, "contains": "RuntimeError: pm2 not found on this system"},
-        {"name": "missing pm2 stderr /dev/full", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "full", "exit": 120},
-        {"name": "missing pm2 stderr closed pipe", "args": ["process", "list"], "env": {"PATH": "/nonexistent"}, "err": "closed", "exit": 120},
-        {"name": "describe missing normal", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "exit": 1},
-        {"name": "describe missing stderr /dev/full", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
-        {"name": "describe missing stderr closed pipe", "args": ["process", "describe", "x"], "env": {"PATH": PATH}, "err": "closed", "exit": 1},
-        {"name": "usage error normal", "args": ["nope"], "env": {"PATH": PATH}, "exit": 2},
-        {"name": "usage error stderr /dev/full", "args": ["nope"], "env": {"PATH": PATH}, "err": "full", "exit": 120},
-        {"name": "usage error stderr closed pipe", "args": ["nope"], "env": {"PATH": PATH}, "err": "closed", "exit": 120},
-    ],
-}
-
-
-# The folders the harness adds ahead of PATH (backend.blood's EXTRA_PATH_DIRS and Python's _EXTRA_PATH_DIRS). A pm2
-# installed in one of them is found before this file's stand-in whenever PATH doesn't already name that folder, so a
-# case whose PATH would reach it is taken out before it runs, for both sides. Only stat is used: the installed pm2 is
-# never started.
-EXTRA_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
-
-def runnable(path):
-    """What the harness takes for a pm2 it can run: a non-folder whose execute bit this user can use."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    return not stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o111) != 0 and os.access(path, os.X_OK)
-
-def command_reaches(path, installed):
-    """The pm2 one command of the harness would run with `path` in effect, or None: the search is the one both sides
-    do, PATH with the extra folders it doesn't name added in front, empty entries skipped, and the first runnable pm2
-    answers. A stand-in of this file answering first makes the command safe; anything else is taken out."""
-    aug = path
-    for d in EXTRA_DIRS:
-        if d not in aug: aug = f"{d}:{aug}"
-    for d in aug.split(":"):
-        if not d: continue
-        cand = f"{d}/pm2"
-        if not runnable(cand): continue
-        if cand.startswith(f"{BIN}/"): return None   # a stand-in of this file answers first
-        return installed.get(os.path.realpath(cand), cand)
-    return None
-
-def reaches_installed(steps, installed):
-    """The installed pm2 a command of this case would find ahead of this file's stand-ins, or None. Each command is
-    judged with the PATH in effect when it runs: every `env` step updates it, and the steps that aren't a command of
-    the harness (write, call, sh: tuples) leave it alone. When in doubt, the case is taken out."""
-    path = PATH
-    for step in steps:
-        if isinstance(step, tuple):
-            if step[0] == "env": path = step[1].get("PATH", path)
-            continue
-        hit = command_reaches(path, installed)
-        if hit: return hit
-    return None
-
-installed = {os.path.realpath(f"{d}/pm2"): f"{d}/pm2" for d in EXTRA_DIRS if runnable(f"{d}/pm2")}
+# An installed pm2 ahead of the stand-in is never run: cases whose PATH would reach one are taken out, and the own
+# cases that need no installed pm2 are left out too, saying so. See _pm2.py.
+installed = installed_pm2()
 for title, steps in list(CASES):
-    hit = reaches_installed(steps, installed) if installed else None
+    hit = reaches_installed(steps, installed, BIN) if installed else None
     if hit:
         CASES.remove((title, steps))
         print(f"NOT RUN: {title} — this machine has a pm2 at {hit}, found ahead of the stand-in by the case's PATH; it is "
               "not run, neither with Python nor with Blood", file=sys.stderr, flush=True)
+
+IO = {"own": own_cases(PATH, installed, sys.stderr)}

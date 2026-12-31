@@ -21,7 +21,7 @@ mkdir -p "$box/repo/blood/tools" "$box/repo/blood/parity/cases" "$box/repo/blood
 cp "$here/tools/tmpdir.py" "$box/repo/blood/tools/"
 cp "$here/parity/run.sh" "$here/parity/parity.py" "$here/parity/fake_blender.py" "$here/parity/fake_domshell.py" "$here/parity/fake_net.py" "$here/parity/fake_obsidian.py" "$box/repo/blood/parity/" 2>/dev/null || true
 cp "$here/tools/requirements.txt" "$box/repo/blood/tools/"
-for a in $here/adapters/*/; do n="$(basename "$a")"; mkdir -p "$box/repo/blood/adapters/$n"; touch "$box/repo/blood/adapters/$n/NOTES.md"; done
+for a in "$here"/adapters/*/; do n="$(basename "$a")"; mkdir -p "$box/repo/blood/adapters/$n"; touch "$box/repo/blood/adapters/$n/NOTES.md"; done
 for c in "$here"/parity/cases/*.py; do cp "$c" "$box/repo/blood/parity/cases/"; done
 # A fake env.sh: the real one downloads a compiler. verify.sh only needs $BLOOD and $BLOOD_DB_DIR.
 printf 'BLOOD=${BLOOD:-/bin/true}\nBLOOD_DB_DIR=${BLOOD_DB_DIR:-%s/db}\n' "$box" > "$box/repo/blood/env.sh"

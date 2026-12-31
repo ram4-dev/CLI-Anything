@@ -75,7 +75,7 @@ fn connect_message(c: Client, endpoint: str, detail: str) -> str {
     let pool = if low == "https" { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
     let conn = if low == "https" { "HTTPSConnection" } else { "HTTPConnection" }
     let what = if detail.contains("refused") || detail.contains("Refused") {
-        "Failed to establish a new connection: [Errno 111] Connection refused"
+        "Failed to establish a new connection: [Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused"
     } else { detail.clone() }
     "${pool}(host='$host', port=$port): Max retries exceeded with url: $endpoint (Caused by NewConnectionError(\"${conn}(host='$host', port=$port): $what\"))"
 }
