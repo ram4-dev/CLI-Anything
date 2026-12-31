@@ -27,59 +27,109 @@ fn fail_in(prefix: str, message: str, js: bool, colored: bool) -> (str, str, u8)
     if js { (json_error_out(message), "", 1) } else { ("", skin_error("$prefix: $message", colored), 1) }
 }
 
-fn raw_opt_value(args: Vec<str>, opt: str) -> Option<str> {
-    let found: Option<str> = .None
-    let i: u64 = 0u64
-    let pre = "$opt="
-    while i < args.len() {
-        if args[i] == opt && i + 1u64 < args.len() {
-            found = .Some(args[i + 1u64].clone())
-            i += 2u64
-            continue
-        }
-        if args[i].starts_with(pre) {
-            found = .Some(args[i][opt.len() + 1u64..args[i].len()].clone())
-        }
-        i += 1u64
-    }
-    found
-}
-
 fn digit_count(s: str) -> u64 {
     let n: u64 = 0u64
     for i in 0..s.len { let b = s.byte(i); if b >= '0' && b <= '9' { n += 1u64 } }
     n
 }
 
+fn option_known(path: str, opt: str) -> bool {
+    match path {
+        "collection create" => opt == "--name" || opt == "--metadata",
+        "collection delete" => opt == "--name",
+        "document add" => opt == "--collection" || opt == "--id" || opt == "--document" || opt == "--metadata",
+        "document count" => opt == "--collection",
+        "document delete" => opt == "--collection" || opt == "--id",
+        "document get" => opt == "--collection" || opt == "--id" || opt == "--limit" || opt == "--offset",
+        "query search" => opt == "--collection" || opt == "--text" || opt == "--n-results",
+        _ => false,
+    }
+}
+
+fn option_int(path: str, opt: str) -> bool {
+    if path == "document get" { return opt == "--limit" || opt == "--offset" }
+    if path == "query search" { return opt == "--n-results" }
+    false
+}
+
+fn known_path(path: str) -> bool {
+    match path {
+        "collection create" | "collection delete" | "collection info" | "collection list"
+        | "document add" | "document count" | "document delete" | "document get"
+        | "query search" | "server heartbeat" | "server version" => true,
+        _ => false,
+    }
+}
+
 /// Click's int() refuses more than 4300 digits before any command runs; kit's parser accepts them.
-fn huge_int_usage(inv: kit.Invocation) -> Option<kit.Exit> needs { std.sys.Env } {
-    let args = std.os.args()
-    let label = ""
-    let raw = ""
-    if inv.path == "document get" {
-        if inv.given.contains("limit") {
-            match raw_opt_value(args.clone(), "--limit") {
-                .Some(v) => if digit_count(v.clone()) > 4300u64 { label = "--limit"; raw = v },
-                .None => {},
-            }
+/// Reproduces Click's order: options convert in first-seen order using their last value, after parsing,
+/// and an unknown option or --help still wins over conversion.
+fn huge_int_usage(args: Vec<str>) -> Option<kit.Exit> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { i += 1u64; break }
+        if a == "--help" { return .None }
+        if a == "--json" { i += 1u64; continue }
+        if a == "--host" { if i + 1u64 >= args.len() { return .None }; i += 2u64; continue }
+        if a.starts_with("--host=") { i += 1u64; continue }
+        if a.starts_with("-") && a.len() > 1u64 { return .None }
+        break
+    }
+    if i >= args.len() { return .None }
+    let group = args[i].clone()
+    i += 1u64
+    let path = group.clone()
+    let leaf = ""
+    if group == "collection" || group == "document" || group == "query" || group == "server" {
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--help" { return .None }
+            if a == "--" { i += 1u64; if i < args.len() { leaf = args[i].clone(); i += 1u64 }; break }
+            if !a.starts_with("-") || a.len() < 2u64 { leaf = a.clone(); i += 1u64; break }
+            return .None
         }
-        if label.is_empty() && inv.given.contains("offset") {
-            match raw_opt_value(args.clone(), "--offset") {
-                .Some(v) => if digit_count(v.clone()) > 4300u64 { label = "--offset"; raw = v },
-                .None => {},
-            }
+        if leaf.is_empty() { return .None }
+        path = "$group $leaf"
+    }
+    if !known_path(path.clone()) { return .None }
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return .None }
+        if a == "--help" { return .None }
+        if !a.starts_with("-") || a.len() < 2u64 { return .None }
+        let name = a.clone()
+        let inline: Option<str> = .None
+        if (try a.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = .Some(p.after.clone()) }
+        if name == "--help" { return .None }
+        if !option_known(path.clone(), name.clone()) { return .None }
+        let value = ""
+        if inline is .Some(v) { value = v; i += 1u64 }
+        else {
+            if i + 1u64 >= args.len() { return .None }
+            value = args[i + 1u64].clone()
+            i += 2u64
         }
-    } else if inv.path == "query search" {
-        if inv.given.contains("n_results") {
-            match raw_opt_value(args.clone(), "--n-results") {
-                .Some(v) => if digit_count(v.clone()) > 4300u64 { label = "--n-results"; raw = v },
-                .None => {},
+        let found = false
+        for k in 0..names.len() {
+            if names[k] == name { values[k] = value.clone(); found = true; break }
+        }
+        if !found { names.push(name.clone()); values.push(value.clone()) }
+    }
+    for k in 0..names.len() {
+        if option_int(path.clone(), names[k].clone()) {
+            if kit.parse_int(values[k].clone()) is .None { return .None }
+            if digit_count(values[k].clone()) > 4300u64 {
+                let label = names[k].clone()
+                let raw = values[k].clone()
+                let msg = "Usage: cli-anything-chromadb $path [OPTIONS]\nTry 'cli-anything-chromadb $path --help' for help.\n\nError: Invalid value for '$label': ${kit.str_repr(raw)} is not a valid integer.\n"
+                return .Some(kit.Exit { code: 2, err: msg })
             }
         }
     }
-    if label.is_empty() { return .None }
-    let msg = "Usage: ${inv.prog} ${inv.path} [OPTIONS]\nTry '${inv.prog} ${inv.path} --help' for help.\n\nError: Invalid value for '$label': ${kit.str_repr(raw)} is not a valid integer.\n"
-    .Some(kit.Exit { code: 2, err: msg })
+    .None
 }
 
 fn run(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
@@ -561,10 +611,6 @@ fn prepared_args(args: Vec<str>) -> Result<Vec<str>, kit.Exit> needs { std.sys.E
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    match huge_int_usage(inv.clone()) {
-        .Some(e) => return .Ok(kit.Outcome.Leave { exit: e }),
-        .None => {},
-    }
     run(inv, js)
 }
 
@@ -588,6 +634,10 @@ pub fn main() -> u8 {
         let args = match prepared_args(args) {
             .Ok(a) => a,
             .Err(e) => return kit.leave(e),
+        }
+        match huge_int_usage(args.clone()) {
+            .Some(e) => return kit.leave(e),
+            .None => {},
         }
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
