@@ -270,6 +270,83 @@ def check_stdin_line(ignored):
         p.kill(); out, err = p.communicate(); ok = False; rc = None
     return ok and rc == 0 and out == b"line:hola\n" and err == b"", f"rc={rc} out={out!r} err={err!r}"
 
+def check_stdin_lines(ignored):
+    cases = [
+        (b"y\nn\n", b"line:y\nline:n\neof\n"),
+        (b"no newline", b"line:no newline\neof\n"),
+        (b"\n", b"line:\neof\n"),
+        (b"\n\n", b"line:\nline:\neof\n"),
+        (b"a\r\nb\r\n", b"line:a\nline:b\neof\n"),
+        (b"\xc3\xb1\n", b"line:\xc3\xb1\neof\n"),
+        (b"", b"eof\n"),
+    ]
+    for inp, want in cases:
+        p = subprocess.Popen(argv_for(ignored, "lines"), env=env_for(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = p.communicate(input=inp, timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill(); p.communicate()
+            return False, f"input {inp!r} timed out"
+        if p.returncode != 0 or out != want or err != b"":
+            return False, f"input {inp!r}: rc={p.returncode} out={out!r} err={err!r} want={want!r}"
+    return True, "ok"
+
+def check_stdin_utf8_split(ignored):
+    r, w = os.pipe()
+    p = subprocess.Popen(argv_for(ignored, "lines"), env=env_for(), stdin=r, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        os.write(w, b"\xc3")
+        end = time.monotonic() + 4
+        while time.monotonic() < end and bytes_ready(r) > 0:
+            time.sleep(0.002)
+        os.write(w, b"\xb1\n")
+        os.close(w); w = None
+        out, err = p.communicate(timeout=4)
+    except Exception as e:
+        try: p.kill()
+        except OSError: pass
+        try: p.communicate(timeout=2)
+        except Exception: pass
+        return False, f"failed: {e!r}"
+    finally:
+        if w is not None:
+            try: os.close(w)
+            except OSError: pass
+        try: os.close(r)
+        except OSError: pass
+    want = b"line:\xc3\xb1\neof\n"
+    return p.returncode == 0 and out == want and err == b"", f"rc={p.returncode} out={out!r} err={err!r}"
+
+def check_stdin_file_lines(ignored):
+    path = new_path("lines.txt")
+    pathlib.Path(path).write_bytes(b"y\nn\n")
+    with open(path, "rb") as f:
+        p = subprocess.Popen(argv_for(ignored, "lines"), env=env_for(), stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = p.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill(); p.communicate()
+            return False, "timed out"
+    want = b"line:y\nline:n\neof\n"
+    return p.returncode == 0 and out == want and err == b"", f"rc={p.returncode} out={out!r} err={err!r}"
+
+def check_stdin_tty_lines(ignored):
+    master, slave = pty.openpty()
+    p = subprocess.Popen(argv_for(ignored, "lines"), env=env_for(), stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(slave)
+    try:
+        os.write(master, b"hola\nni\xc3\xb1o\n\x04")
+        out, err = p.communicate(timeout=4)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill(); p.communicate()
+        return False, "timed out"
+    finally:
+        try: os.close(master)
+        except OSError: pass
+    want = b"line:hola\nline:ni\xc3\xb1o\neof\n"
+    return rc == 0 and out == want and err == b"", f"rc={rc} out={out!r} err={err!r}"
+
 def check_fifo_data(ignored):
     fifo = new_path("data.fifo"); os.mkfifo(fifo)
     marker = new_path("fifo.marker")
@@ -452,6 +529,10 @@ CHECKS = [
     ("stdout closed pipe exits 1", False, check_closed_stdout_pipe),
     ("stderr closed pipe on usage exits 120", False, check_closed_stderr_pipe_usage),
     ("stdin line works", False, check_stdin_line),
+    ("stdin lines: pipe together, no final newline, empty, CRLF, UTF-8, EOF", False, check_stdin_lines),
+    ("stdin lines: UTF-8 split across reads", False, check_stdin_utf8_split),
+    ("stdin lines: regular file", False, check_stdin_file_lines),
+    ("stdin lines: terminal", False, check_stdin_tty_lines),
     ("FIFO data works", False, check_fifo_data),
     ("already ignored at start does not abort", False, check_ignored_start),
     ("ctrl-c cancels a wait and sends no next request", True, check_abort_wait),

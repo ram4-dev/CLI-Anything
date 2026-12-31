@@ -345,7 +345,9 @@ pub fn Invocation.read_line(inv: Invocation) -> Option<str> needs { std.sys.Fs, 
     let one = std.bytes.Bytes.with_capacity(1u64)
     let w = std.os.from_raw(0)
     defer std.os.into_raw(move w)
-    while true {
+    let got_line = false
+    let eof = false
+    while !got_line && !eof {
         if inv.ctrl_fd >= 0 {
             if inv.interrupted() { fail aborted() }
             let got = wait_read(0, inv.ctrl_fd, .None)
@@ -353,32 +355,35 @@ pub fn Invocation.read_line(inv: Invocation) -> Option<str> needs { std.sys.Fs, 
             if got == 0u8 {
                 // Descriptor not pollable (a regular file): read directly.
                 one.clear()
-                let n = std.sys.Fs.read_some(w, mut one) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
-                if n == 0u64 { break }
-                line.push_bytes(one.view_range(0, n))
+                let n = std.sys.Fs.read_some_max(w, mut one, 1u64) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
+                if n == 0u64 { eof = true } else {
+                    let b = one.byte(0u64)
+                    if b == 10u8 { got_line = true } else { line.push_byte(b) }
+                }
             } else {
                 one.clear()
-                let n = std.sys.Fs.read_some(w, mut one) catch { e => {
+                let n = std.sys.Fs.read_some_max(w, mut one, 1u64) catch { e => {
                     if e.kind is .WouldBlock { continue }
                     fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() })
                 } }
-                if n == 0u64 { break }
-                line.push_bytes(one.view_range(0, n))
+                if n == 0u64 { eof = true } else {
+                    let b = one.byte(0u64)
+                    if b == 10u8 { got_line = true } else { line.push_byte(b) }
+                }
             }
         } else {
             one.clear()
-            let n = std.sys.Fs.read_some(w, mut one) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
-            if n == 0u64 { break }
-            line.push_bytes(one.view_range(0, n))
+            let n = std.sys.Fs.read_some_max(w, mut one, 1u64) catch { e => fail os_fail(std.sys.IoError { kind: e.kind, path: "<stdin>".clone() }) }
+            if n == 0u64 { eof = true } else {
+                let b = one.byte(0u64)
+                if b == 10u8 { got_line = true } else { line.push_byte(b) }
+            }
         }
-        let view = line.view_of()
-        if std.bytes.find_byte(view, 0, line.len(), 10u8) < line.len() { break }
-        if line.len() > (1u64 << 20) { break }
+        if !got_line && line.len() > (1u64 << 20) { break }
     }
-    if line.is_empty() { return .None }
+    if line.is_empty() && !got_line { return .None }
     let raw = std.text.from_utf8_lossy(line.view_of())
-    let s = if raw.ends_with("\n") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
-    let s = if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let s = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
     .Some(s)
 }
 
