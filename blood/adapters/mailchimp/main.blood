@@ -427,8 +427,16 @@ fn run_command(inv: kit.Invocation, js: bool, route: kit.Value) -> kit.Outcome n
     let body = make_body(route, inv, usage, inv.path.clone())?
     let api = make_client()?
     if non_finite(body.clone()) is .Some(kind) { fail kit.Fail { kind: "requests.exceptions.InvalidJSONError", message: "Out of range float values are not JSON compliant: ${kind}" } }
-    let path = build_path(route, inv)
     let method = route.at("m").as_text()
+    if method != "get" {
+        for seg in route.at("s").items() {
+            if kit.Value.item(seg.clone(), 0u64).as_text() == "a" {
+                let arg = kit.Value.item(seg.clone(), 1u64).as_text()
+                if inv.text(arg.clone()).is_empty() { fail kit.Exit { code: 1, err: "Error: path argument '${arg}' must not be empty.\n" } }
+            }
+        }
+    }
+    let path = build_path(route, inv)
     let reply = send_request(api, method.clone(), path, params, body)?
     if !(reply.status < 400u16) {
         let (title, detail, raw) = error_parts(reply.clone())?

@@ -86,6 +86,8 @@ PATH_VALUES = [
     ("a#b", "/lists/a%23b", "", True),
     ("a%2Fb", "/lists/a%252Fb", "", True),
     ("a%2e%2e", "/lists/a%252e%252e", "", True),
+    ("", "/lists/", "", False),
+    (" ", "/lists/%20", "", False),
 ]
 PATH_STEPS = []
 for _v, _p, _q, _d in PATH_VALUES:
@@ -105,6 +107,20 @@ for _key, _kind in SUFFIX_GROUPS:
         SUFFIX_STEPS.append(["--json", "ping"] if _js else ["ping"])
         SUFFIX_RUNS.append((_key, _kind, _js))
 SUFFIX_STEPS.append(("env", {"MAILCHIMP_API_KEY": "testkey-us1"}))
+
+EMPTY_PATH_GROUPS = [
+    (["lists", "delete", ""], "list_id"),
+    (["lists", "update", "", "--data", "{}"], "list_id"),
+    (["lists", "create-members", "", "--data", "{}"], "list_id"),
+    (["automations", "delete", "W", ""], "workflow_email_id"),
+]
+EMPTY_PATH_STEPS = []
+EMPTY_PATH_RUNS = []
+for _args, _arg in EMPTY_PATH_GROUPS:
+    for _js in (False, True):
+        _step = ["--json", *_args] if _js else list(_args)
+        EMPTY_PATH_STEPS.append(_step)
+        EMPTY_PATH_RUNS.append((_step, _arg))
 
 CASES = [
     ("first commands", [
@@ -145,6 +161,8 @@ CASES = [
         *both("lists", "create-members", "L1", "--skip-merge-validation", "true", "--data", '{"members":[]}'),
         *both("lists", "create-lists-id", "L1", "--data", '{"members":[]}'),
         *both("lists", "delete", "L1"),
+        *both("lists", "delete", " "),
+        *both("lists", "update", " ", "--data", "{}"),
         *both("lists", "delete", "200"),
         *both("lists", "delete", "err404"),
         *both("lists", "list-lists-id-segments", "L1"),
@@ -259,6 +277,7 @@ CASES = [
         ("env", {"MAILCHIMP_API_KEY": "testkey-us1"}),
     ]),
     ("key suffix", SUFFIX_STEPS),
+    ("empty path in mutating commands", EMPTY_PATH_STEPS),
     ("key errors", [
         ("env", {"MAILCHIMP_API_KEY": ""}), *both("ping"),
         ("env", {"MAILCHIMP_API_KEY": "nodash"}), *both("ping"),
@@ -388,6 +407,21 @@ def cut_and_malformed(python, blood):
     return True
 
 
+def empty_path_refused(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != len(bl) or len(pl) != len(EMPTY_PATH_RUNS):
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be), (_, arg) in zip(pl, bl, EMPTY_PATH_RUNS):
+        if pa != ba:
+            return False
+        expected = f"Error: path argument '{arg}' must not be empty.\n"
+        if bc != 1 or bo != "" or be != expected:
+            return False
+        if (pc, po, pe) == (bc, bo, be):
+            return False
+    return True
+
+
 def non_utf8_arguments(python, blood):
     (pl, pf), (bl, bf) = python, blood
     expected = "Error: argument is not valid UTF-8\n"
@@ -429,6 +463,7 @@ ACCEPTED = {
     "key suffix": ("The suffix of the key must be letters and digits; Blood refuses any other before any request without showing the key", suffix_letters_and_digits),
     "option errors": ("shared kit quotes the recognized boolean values where Click lists them unquoted", option_errors_bool_wording),
     "non-UTF-8 arguments": ("Blood refuses arguments that are not valid UTF-8 before any request with a clear error", non_utf8_arguments),
+    "empty path in mutating commands": ("Blood refuses an empty path argument in commands that delete or modify, before any request", empty_path_refused),
     "key errors": ("Blood reports keys it cannot encode without repeating them", key_errors_no_repeat),
     "cuts and slow": ("Blood reports a malformed or cut response with net's detail", cut_and_malformed),
 }
