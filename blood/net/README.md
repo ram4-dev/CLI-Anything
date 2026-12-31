@@ -67,7 +67,9 @@ is `Response` or `Body`, and cancellation is `Cancelled`, never `Prepare`.
   `maybe_sent` is still true in both.
 - `url`: the server of the hop that failed (after redirects it is the redirect target, never the
   first URL), without credentials. For a failure before the first hop it is the requested URL,
-  also without credentials, or empty when the address cannot be parsed.
+  also without credentials, or empty when the address cannot be parsed. It keeps the query
+  string, so a `?token=` stays in `url`; whoever displays `url` decides whether to strip the
+  query.
 - `Failure.as_error()` maps back to the old `Error` (`Connect` for resolve/connect/TLS, `Timeout`
   when timed out, `Other` otherwise), keeping its exact old details. The old `send`,
   `stream_lines`, `download` and `Session` methods keep their signatures and output.
