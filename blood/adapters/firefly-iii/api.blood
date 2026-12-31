@@ -1,11 +1,128 @@
 /// HTTP, environment and output helpers of cli-anything-firefly-iii.
 namespace firefly_iii
 
-fn env_or_empty(name: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var_bytes(name) {
-        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
-        .None => "",
+/// Python's os.environ decoding: valid UTF-8 scalars, and one surrogate U+DC80..U+DCFF per invalid byte.
+fn surrogate_cps(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let need: u64 = if b < 0x80u8 { 1u64 } else if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 } else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 } else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 } else { 0u64 }
+        if need > 0u64 && i + need <= bytes.len {
+            let decoded: Option<str> = try std.text.from_utf8_slice(bytes[i..i + need])
+            if decoded is .Some(s) && s.char_count() == 1u64 {
+                for c in s.chars() { let n: u32 = c; out.push(n) }
+                i += need
+                continue
+            }
+        }
+        out.push(0xDC00u32 + b.to_u32())
+        i += 1u64
     }
+    out
+}
+
+fn hex2_upper(b: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u32).to_u64()
+    let lo = (b & 15u32).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+fn hex_digits_lower(n: u32, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..width {
+        let d = ((n >> ((width - 1u64 - i) * 4u64).to_u32()) & 15u32).to_u64()
+        out.push(digits[d..d + 1u64])
+    }
+    out
+}
+
+fn unicode_escape(c: u32) -> str {
+    if c < 0x10000u32 { "\\u${hex_digits_lower(c, 4u64)}" } else { "\\U${hex_digits_lower(c, 8u64)}" }
+}
+
+/// A base URL from environment bytes, with invalid bytes percent-encoded as requests' surrogatepass does.
+fn base_request_text(raw: [u8]) -> str {
+    let cps = surrogate_cps(raw)
+    let out = ""
+    for c in cps {
+        if c >= 0xDC80u32 && c <= 0xDCFFu32 {
+            let b1 = 0xE0u32 | (c >> 12u32)
+            let b2 = 0x80u32 | ((c >> 6u32) & 0x3Fu32)
+            let b3 = 0x80u32 | (c & 0x3Fu32)
+            out.push("%${hex2_upper(b1)}%${hex2_upper(b2)}%${hex2_upper(b3)}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// What Python's stderr (backslashreplace) shows for that base URL.
+fn base_display_text(raw: [u8]) -> str {
+    let cps = surrogate_cps(raw)
+    let out = ""
+    for c in cps {
+        if c >= 0xDC80u32 && c <= 0xDCFFu32 {
+            out.push("\\u${hex_digits_lower(c, 4u64)}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+fn env_base(name: str) -> Option<(str, str)> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => {
+            let raw = b.view_of()
+            .Some((base_request_text(raw), base_display_text(raw)))
+        },
+        .None => .None,
+    }
+}
+
+/// The Authorization header value as Python's latin-1 header encoding accepts it, or Python's UnicodeEncodeError.
+fn header_latin1(prefix: str, cps: Vec<u32>) -> Result<str, kit.Fail> {
+    let all: Vec<u32> = []
+    for c in prefix.chars() { let n: u32 = c; all.push(n) }
+    for c in cps { all.push(c) }
+    let start: u64 = 0u64
+    while start < all.len() && all[start] <= 255u32 { start += 1u64 }
+    if start < all.len() {
+        let end: u64 = start
+        while end < all.len() && all[end] > 255u32 { end += 1u64 }
+        let message: str = if end - start == 1u64 {
+            "'latin-1' codec can't encode character '${unicode_escape(all[start])}' in position $start: ordinal not in range(256)"
+        } else {
+            "'latin-1' codec can't encode characters in position $start-${end - 1u64}: ordinal not in range(256)"
+        }
+        return .Err(kit.Fail { kind: "UnicodeEncodeError", message })
+    }
+    let out = ""
+    for c in all { std.text.push_scalar(mut out, c) }
+    .Ok(out)
+}
+
+fn env_pat(name: str) -> Result<Option<str>, kit.Fail> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .None => .Ok(.None),
+        .Some(b) => {
+            let cps = surrogate_cps(b.view_of())
+            // Only the part after "Bearer ".
+            let h = header_latin1("Bearer ", cps)?
+            .Ok(.Some(h[7u64..h.len].clone()))
+        },
+    }
+}
+
+fn pat_from_text(pat: str) -> Result<str, kit.Fail> {
+    let cps: Vec<u32> = []
+    for c in pat.chars() { let n: u32 = c; cps.push(n) }
+    let h = header_latin1("Bearer ", cps)?
+    .Ok(h[7u64..h.len].clone())
 }
 
 fn trim_right_slash(s: str) -> str {
@@ -14,7 +131,26 @@ fn trim_right_slash(s: str) -> str {
     s[0..end].clone()
 }
 
-struct Server { base: str, pat: str }
+/// Drops `user:pass@` from the authority of a URL, also when it has no scheme, preserving the rest.
+fn redact_url(url: str) -> str {
+    let start: u64 = match (try url.find("://")) {
+        .Ok(p) => p + 3u64,
+        .Err(_) => if url.starts_with("//") { 2u64 } else { 0u64 },
+    }
+    let end: u64 = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = url[start..end].clone()
+    let at: u64 = match (try authority.rfind("@")) {
+        .Ok(p) => p,
+        .Err(_) => return url.clone(),
+    }
+    "${url[0..start]}${authority[at + 1u64..authority.len]}${url[end..url.len]}"
+}
+
+struct Server { base: str, shown_base: str, pat: str }
 
 fn headers(pat: str) -> Vec<(str, str)> {
     [("Authorization", "Bearer $pat"), ("Accept", "application/json"), ("Content-Type", "application/json")]
@@ -47,12 +183,138 @@ fn path_segment(s: str) -> str {
 
 fn id_text(v: kit.Value) -> str { kit.show(v) }
 
-fn connection_message(base: str) -> str { "Cannot connect to Firefly III instance: $base" }
-
-fn validate_connection_message(base: str) -> str {
-    "Cannot connect to Firefly III instance: $base\nPlease ensure:\n1. Firefly III instance is running\n2. Base URL is correct\n3. Network connection is normal"
+fn connection_message(shown_base: str, validate: bool) -> str {
+    if validate {
+        return "Cannot connect to Firefly III instance: $shown_base\nPlease ensure:\n1. Firefly III instance is running\n2. Base URL is correct\n3. Network connection is normal"
+    }
+    "Cannot connect to Firefly III instance: $shown_base"
 }
 
+fn authority_of(url: str) -> str {
+    let start: u64 = match (try url.find("://")) {
+        .Ok(p) => p + 3u64,
+        .Err(_) => if url.starts_with("//") { 2u64 } else { 0u64 },
+    }
+    let end: u64 = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    url[start..end].clone()
+}
+
+fn without_user(auth: str) -> str {
+    match (try auth.rfind("@")) {
+        .Ok(at) => auth[at + 1u64..auth.len].clone(),
+        .Err(_) => auth.clone(),
+    }
+}
+
+fn host_of(auth: str) -> str {
+    let h = without_user(auth)
+    if h.starts_with("[") {
+        match (try h.find("]")) {
+            .Ok(close) => return h[0..close + 1u64].clone(),
+            .Err(_) => return h.clone(),
+        }
+    }
+    match (try h.find(":")) {
+        .Ok(colon) => h[0..colon].clone(),
+        .Err(_) => h.clone(),
+    }
+}
+
+fn first_bad_host_char(host: str) -> str {
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b <= 32 || b == 127 || b == 47 || b == 63 || b == 35 || b == 92 || b == 64 || b == 124 {
+            return kit.str_repr(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    ""
+}
+
+/// Python requests/urllib3 wording for a URL net refused, with credentials removed.
+fn url_failure(s: Server, endpoint: str, detail: str) -> Option<kit.Fail> {
+    let full = "${s.shown_base}/api/v1$endpoint"
+    let kind = "requests.exceptions.InvalidURL"
+    if detail == "invalid URL" {
+        if full.contains("://") {
+            return .Some(kit.Fail { kind: kind.clone(), message: "Invalid URL '$full': No host supplied" })
+        }
+        let first_end: u64 = full.len()
+        for i in 0..full.len() {
+            let b = full.byte(i)
+            if b == '/' || b == '?' || b == '#' { first_end = i; break }
+        }
+        let first = full[0..first_end].clone()
+        if first.contains(":") {
+            return .Some(kit.Fail { kind: kind.clone(), message: "Invalid URL '$full': No host supplied" })
+        }
+        let bad = first_bad_host_char(first.clone())
+        if !bad.is_empty() {
+            return .Some(kit.Fail { kind: kind.clone(), message: "Failed to parse: Host '$first' contains invalid character $bad" })
+        }
+        return .Some(kit.Fail { kind: "requests.exceptions.MissingSchema", message: "Invalid URL '$full': No scheme supplied. Perhaps you meant https://$full?" })
+    }
+    if detail == "invalid URL: only http and https" {
+        return .Some(kit.Fail { kind: "requests.exceptions.InvalidSchema", message: "No connection adapters were found for '$full'" })
+    }
+    if detail == "invalid URL: no host" {
+        return .Some(kit.Fail { kind: kind.clone(), message: "Invalid URL '$full': No host supplied" })
+    }
+    if detail == "invalid URL: bad port" {
+        let auth = without_user(authority_of(full.clone()))
+        let port = match (try auth.rfind(":")) { .Ok(c) => auth[c + 1u64..auth.len].clone(), .Err(_) => "".clone() }
+        let digits = !port.is_empty()
+        let n: u64 = 0u64
+        if digits {
+            for i in 0..port.len {
+                let b = port.byte(i)
+                if b < '0' || b > '9' { digits = false; break }
+                n = n * 10u64 + (b - '0').to_u64()
+            }
+        }
+        if digits && n > 65535u64 {
+            return .Some(kit.Fail { kind: kind.clone(), message: "Failed to parse: $full" })
+        }
+        return .Some(kit.Fail { kind: kind.clone(), message: "Failed to parse: '$auth' is not a valid host or port" })
+    }
+    if detail == "invalid URL: invalid character in host" {
+        let host = host_of(authority_of(full.clone()))
+        let bad = first_bad_host_char(host.clone())
+        return .Some(kit.Fail { kind: kind.clone(), message: "Failed to parse: Host '$host' contains invalid character $bad" })
+    }
+    if detail == "invalid URL: invalid host name" {
+        let host = host_of(authority_of(full.clone()))
+        return .Some(kit.Fail { kind: kind.clone(), message: "Failed to parse: Name '$host' is not a valid IDNA label" })
+    }
+    .None
+}
+
+
+fn pool_timeout_message(s: Server, seconds: u64) -> str {
+    let auth = without_user(authority_of(s.base.clone()))
+    let host = auth.clone()
+    let port = "80".clone()
+    if s.base.starts_with("https://") { port = "443".clone() }
+    if auth.starts_with("[") {
+        match (try auth.find("]")) {
+            .Ok(close) => {
+                host = auth[0..close + 1u64].clone()
+                if close + 2u64 < auth.len && auth.byte(close + 1u64) == ':' { port = auth[close + 2u64..auth.len].clone() }
+            },
+            .Err(_) => {},
+        }
+    } else {
+        match (try auth.rfind(":")) {
+            .Ok(colon) => { host = auth[0..colon].clone(); port = auth[colon + 1u64..auth.len].clone() },
+            .Err(_) => {},
+        }
+    }
+    let pool = if s.base.starts_with("https://") { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }
+    "${pool}(host='$host', port=$port): Read timed out. (read timeout=$seconds)"
+}
 fn fail_for_status(reply: net.Reply, endpoint: str) -> kit.Fail fails { kit.Fail } {
     if reply.status == 401u16 { return kit.runtime_error("Authentication failed: Personal Access Token is invalid") }
     if reply.status == 404u16 { return kit.runtime_error("Resource not found: $endpoint") }
@@ -78,9 +340,12 @@ fn api(s: Server, method: str, endpoint: str, params: kit.Value, body: kit.Value
         timeout_ms: 30_000, own_headers: ["Authorization"],
     }
     let reply = net.send(req) catch {
-        net.Error.Connect { detail } => fail kit.runtime_error(connection_message(s.base.clone())),
+        net.Error.Connect { detail } => fail kit.runtime_error(connection_message(s.shown_base.clone(), false)),
         net.Error.Timeout => fail kit.runtime_error("Request timeout, please check network connection"),
-        net.Error.Other { detail } => fail kit.runtime_error("Request failed: $detail"),
+        net.Error.Other { detail } => match url_failure(s.clone(), endpoint.clone(), detail.clone()) {
+            .Some(e) => fail kit.runtime_error("Request failed: ${e.message}"),
+            .None => fail kit.runtime_error("Request failed: $detail"),
+        },
     }
     parse_reply(reply, endpoint)?
 }
@@ -91,9 +356,17 @@ fn validate(s: Server) -> kit.Value needs { http.Client, std.sys.Clock } fails {
         timeout_ms: 10_000, own_headers: ["Authorization"],
     }
     let reply = net.send(req) catch {
-        net.Error.Connect { detail } => fail kit.runtime_error(validate_connection_message(s.base.clone())),
-        net.Error.Timeout => fail kit.runtime_error("Request timeout, please check network connection"),
-        net.Error.Other { detail } => fail kit.runtime_error("Request failed: $detail"),
+        net.Error.Connect { detail } => fail kit.runtime_error(connection_message(s.shown_base.clone(), true)),
+        net.Error.Timeout => fail kit.Fail { kind: "requests.exceptions.ReadTimeout", message: pool_timeout_message(s.clone(), 10u64) },
+        net.Error.Other { detail } => {
+            if detail == "invalid header" {
+                fail kit.Fail { kind: "requests.exceptions.InvalidHeader", message: "Invalid leading whitespace, reserved character(s), or return character(s) in header value" }
+            }
+            match url_failure(s.clone(), "/about".clone(), detail.clone()) {
+                .Some(e) => fail e,
+                .None => fail kit.runtime_error("Request failed: $detail"),
+            }
+        },
     }
     if reply.status >= 400u16 {
         if reply.status == 401u16 { fail kit.runtime_error("Authentication failed: Personal Access Token is invalid\nPlease generate a new PAT in Firefly III Options > Profile > OAuth") }
@@ -135,6 +408,41 @@ fn split_list(s: str) -> kit.Value {
 fn date_value(inv: kit.Invocation) -> str needs { std.sys.Clock } {
     if inv.given.contains("date") { return inv.text("date") }
     kit.first_chars(kit.now_iso(), 10u64)
+}
+
+/// The int flags of the subcommands, to enforce Python's 4300-digit int() limit where kit's parser doesn't.
+fn is_int_flag(name: str, path: str) -> bool {
+    if name == "--id" { return !path.starts_with("tags ") }
+    name == "--limit" || name == "--page" || name == "--budget-id" || name == "--account-id" || name == "--decimal-places" || name == "--priority" || name == "--rule-group-id"
+}
+
+fn check_int_limit(inv: kit.Invocation) -> Option<kit.Exit> needs { std.sys.Env } {
+    if inv.path.is_empty() { return .None }
+    let argv = std.os.args()
+    let i: u64 = 1u64
+    let skip = false
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        if skip { skip = false; i += 1u64; continue }
+        if arg == "--" { break }
+        if arg.starts_with("--") {
+            let eq: Option<std.text.Pair> = match (try arg.split_once("=")) { .Ok(p) => Option.Some(p), .Err(_) => Option.None }
+            let name = match eq { .Some(p) => p.before.clone(), .None => arg.clone() }
+            let takes_value = !(name == "--json" || name == "--yes" || name == "--help")
+            let raw = match eq { .Some(p) => p.after.clone(), .None => "".clone() }
+            let has_raw = eq.is_some()
+            if takes_value && !has_raw && i + 1u64 < argv.len() { raw = argv[i + 1u64].clone(); skip = true }
+            if is_int_flag(name.clone(), inv.path.clone()) && (has_raw || takes_value) {
+                let failed = try { let _ = kit.to_int(kit.text(raw.clone()))?; false } catch { _ => true }
+                if failed {
+                    let usage = "Usage: ${inv.prog} ${inv.path} [OPTIONS]\nTry '${inv.prog} ${inv.path} --help' for help.\n\nError: Invalid value for '$name': ${kit.str_repr(raw)} is not a valid integer.\n"
+                    return .Some(kit.Exit { code: 2u8, err: usage })
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// The harness's `output(data)`: indented JSON, or its small human-readable shape.
