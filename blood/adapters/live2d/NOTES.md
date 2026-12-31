@@ -2,7 +2,7 @@
 
 ## Pending
 
-- `watch` Ctrl-C: the shared signal watchdog (#117) is not in kit yet. Without it Ctrl-C ends the process by the
+- `watch` Ctrl-C: the shared signal watchdog (#133) is not in kit yet. Without it Ctrl-C ends the process by the
   signal instead of printing `\n  Stopped watching.\n` and exiting 0. Detection and validation were tested by
   sending SIGTERM from the test after a change was seen (parity case `watch`, commit `1aab0cb`); Ctrl-C was not
   tested, as asked.
