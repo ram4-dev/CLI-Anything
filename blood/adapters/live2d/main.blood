@@ -1,0 +1,132 @@
+/// cli-anything-live2d: inspect, validate and edit Live2D Cubism model files.
+namespace live2d
+
+const VERSION: str = "0.3.0"
+
+fn inspect_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info: ModelInfo = load_model(path)?
+    let tcount = vlen(info.textures.clone())?
+    if js {
+        let data = kit.dict([
+            ("model_file", kit.text(info.path.clone())), ("version", info.version.clone()), ("moc3", info.moc3.clone()),
+            ("textures", kit.uint(tcount)), ("motions_total", kit.int(model_motion_count(info))),
+            ("motion_groups", kit.uint(info.motions.len())), ("expressions", kit.uint(info.expressions.len())),
+            ("physics", kit.boolean(vbool(info.physics.clone()))), ("pose", kit.boolean(vbool(info.pose.clone()))), ("userdata", kit.boolean(vbool(info.userdata.clone()))),
+        ])
+        return json_out(data)
+    }
+    let out = ""
+    out.push("\n  🎭 Live2D Model Inspector\n\n")
+    out.push("  File:        ${path_name(info.path.clone())}\n")
+    out.push("  Version:     ${if vbool(info.version.clone()) { vshow(info.version.clone()) } else { "N/A" }}\n")
+    out.push("  Moc3:        ${vshow(info.moc3.clone())}\n")
+    out.push("  Textures:    $tcount\n")
+    out.push("  Motions:     ${model_motion_count(info.clone())} (${info.motions.len()} groups)\n")
+    out.push("  Expressions: ${info.expressions.len()}\n")
+    out.push("  Physics:     ${if vbool(info.physics.clone()) { "✅" } else { "❌" }}\n")
+    out.push("  Pose:        ${if vbool(info.pose.clone()) { "✅" } else { "❌" }}\n")
+    out.push("  UserData:    ${if vbool(info.userdata.clone()) { "✅" } else { "❌" }}\n\n")
+    out
+}
+
+/// Click refuses an int of more than 4300 digits (Python's int() limit) while reading the command line.
+fn check_big_ints(inv: kit.Invocation) fails { kit.Exit } {
+    let doc = kit.loads(SPEC) ?? .Null
+    for node in doc.at("nodes").items() {
+        if node.at("path").as_text() != inv.path { continue }
+        for p in node.at("params").items() {
+            if p.at("ty").as_text() != "Int" { continue }
+            let name = p.at("name").as_text()
+            if !inv.given.contains(name) { continue }
+            let v = inv.args.at(name)
+            if v is .Big(digits) {
+                let count = if digits.starts_with("-") || digits.starts_with("+") { digits.len() - 1 } else { digits.len() }
+                if count > 4300 {
+                    let usage = node.at("usage").as_text()
+                    let hint = p.at("hint").as_text()
+                    fail kit.Exit { code: 2, out: "", err: "${usage}\nTry '${inv.prog} ${inv.path} --help' for help.\n\nError: Invalid value for $hint: ${kit.str_repr(vshow(v.clone()))} is not a valid integer.\n" }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the command and returns what it prints.
+fn with_code(res: (str, u8)) -> str fails { kit.Exit } {
+    if res.1 != 0 { fail kit.Exit { code: res.1, out: res.0.clone(), err: "" } }
+    res.0.clone()
+}
+
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "inspect" => inspect_cmd(inv, js)?,
+        "validate" => with_code(validate_cmd(inv, js)?)?,
+        "motions" => motions_cmd(inv, js)?,
+        "motion-info" => motion_info_cmd(inv, js)?,
+        "expressions" => expressions_cmd(inv, js)?,
+        "expr-info" => expr_info_cmd(inv, js)?,
+        "textures" => textures_cmd(inv, js)?,
+        "physics" => physics_cmd(inv, js)?,
+        "moc3" => moc3_cmd(inv, js)?,
+        "params" => params_cmd(inv, js)?,
+        "scan" => scan_cmd(inv, js)?,
+        "stats" => stats_cmd(inv, js)?,
+        "atlas" => atlas_cmd(inv, js)?,
+        "deps" => deps_cmd(inv, js)?,
+        "compare" => compare_cmd(inv, js)?,
+        "diff" => diff_cmd(inv, js)?,
+        "lint" => with_code(lint_cmd(inv, js)?)?,
+        "orphan" => orphan_cmd(inv, js)?,
+        "param-list" => param_list_cmd(inv, js)?,
+        "runtime-check" => with_code(runtime_cmd(inv, js)?)?,
+        "yoyo-check" => with_code(yoyo_cmd(inv, js)?)?,
+        "edit-motion" => edit_motion_cmd(inv, js)?,
+        "add-motion" => add_motion_cmd(inv, js)?,
+        "rm-motion" => rm_motion_cmd(inv, js)?,
+        "add-expr" => add_expr_cmd(inv, js)?,
+        "rm-expr" => rm_expr_cmd(inv, js)?,
+        "edit-texture" => edit_texture_cmd(inv, js)?,
+        "edit-model" => edit_model_cmd(inv, js)?,
+        "undo" => undo_cmd(inv, js)?,
+        "batch" => batch_cmd(inv, js)?,
+        "param-edit" => param_edit_cmd(inv, js)?,
+        "migrate" => migrate_cmd(inv, js)?,
+        "find-replace" => find_replace_cmd(inv, js)?,
+        "rename-group" => rename_group_cmd(inv, js)?,
+        "restore-file" => restore_file_cmd(inv, js)?,
+        "backup-clean" => backup_clean_cmd(inv, js)?,
+        "flatten" => with_code(flatten_cmd(inv, js)?)?,
+        "export" => export_cmd(inv, js)?,
+        "gen-motion" => gen_motion_cmd(inv, js)?,
+        "gen-expr" => gen_expr_cmd(inv, js)?,
+        "init" => init_cmd(inv, js)?,
+        "pack" => pack_cmd(inv, js)?,
+        "manifest" => manifest_cmd(inv, js)?,
+        "snapshot" => snapshot_cmd(inv, js)?,
+        "watch" => watch_cmd(inv, js)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// How this harness names errors in JSON and on stderr (`handle_error` in its Python CLI).
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", renames: [("FileNotFoundError", "file_not_found")], keep: ["ValueError", "IndexError"], traceback: true, error: "Error" }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-live2d, version $VERSION\n" }) }
+    if inv.path.is_empty() { return .Ok(kit.Outcome.Leave { exit: kit.no_repl(inv.prog) }) }
+    check_big_ints(inv.clone()) catch { kit.Exit { code, err, .. } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: "", err: err.clone() } }) }
+    try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

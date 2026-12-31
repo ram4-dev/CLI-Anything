@@ -1,0 +1,445 @@
+/// The commands that only read a model, one of its parts, or a folder of models.
+namespace live2d
+
+fn text_left(s: str, width: u64) -> str {
+    let n = std.text.char_count(s)
+    if n >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - n)}"
+}
+fn text_right(s: str, width: u64) -> str {
+    let n = std.text.char_count(s)
+    if n >= width { return s.clone() }
+    "${std.text.repeat(" ", width - n)}$s"
+}
+
+/// `f"{v:>8.2f}"`.
+fn format_f2(v: kit.Value) -> str fails { kit.Fail } {
+    if v is .Str(_) { fail kit.value_error("Unknown format code 'f' for object of type 'str'") }
+    if v is .Null { fail kit.type_error("unsupported format string passed to NoneType.__format__") }
+    let x = kit.to_float(v)?
+    text_right(kit.fixed(x, 2), 8)
+}
+
+struct ValidationResult { model_path: str, checked: i64 = 0, errors: Vec<str> = [], warnings: Vec<str> = [] }
+
+fn validation_to_dict(r: ValidationResult) -> kit.Value {
+    kit.dict([
+        ("model", kit.text(r.model_path.clone())), ("ok", kit.boolean(r.errors.is_empty())), ("checked", kit.int(r.checked)),
+        ("errors", kit.texts(r.errors.clone())), ("warnings", kit.texts(r.warnings.clone())),
+    ])
+}
+
+fn join_typed(base: str, rel: kit.Value) -> str fails { kit.Fail } {
+    if !(rel is .Str(_)) { fail kit.type_error("unsupported operand type(s) for /: 'PosixPath' and '${kit.type_name(rel)}'") }
+    join_path(base, rel.as_text())
+}
+
+fn ValidationResult.check(mut r: ValidationResult, model_dir: str, rel: kit.Value, label: str) -> Option<str> needs { std.sys.Fs } fails { kit.Fail } {
+    if !rel.truthy() { return .None }
+    r.checked += 1
+    let full = join_typed(model_dir, rel.clone())?
+    if !kit.exists(full.clone()) {
+        r.errors.push("Missing $label: ${vshow(rel)}")
+        return .None
+    }
+    .Some(full)
+}
+
+fn validate_model(info: ModelInfo, strict: bool, min_moc3_size: kit.Value) -> ValidationResult needs { std.sys.Fs } fails { kit.Fail } {
+    let result = ValidationResult { model_path: info.path.clone() }
+    let model_dir = path_parent(info.path.clone())
+    let moc3_path = result.check(model_dir.clone(), info.moc3.clone(), "Moc3")?
+    if moc3_path is .Some(found) {
+        if strict {
+            let moc3 = load_moc3(found)?
+            if !moc3.valid { result.errors.push("Invalid Moc3 header: ${vshow(info.moc3.clone())}") }
+            else if kit.less(kit.int(moc3.file_size), min_moc3_size.clone())? {
+                result.errors.push("Moc3 too small: ${vshow(info.moc3.clone())} (${moc3.file_size}B, minimum ${vshow(min_moc3_size.clone())}B)")
+            }
+        }
+    }
+    for tex in value_items(info.textures.clone())? {
+        let tex_path = result.check(model_dir.clone(), tex.clone(), "Texture")?
+        if strict && tex_path is .Some(found) {
+            if kit.file_size(found) == 0 { result.errors.push("Empty Texture: ${vshow(tex.clone())}") }
+        }
+    }
+    let _ = result.check(model_dir.clone(), info.physics.clone(), "Physics")?
+    let _ = result.check(model_dir.clone(), info.pose.clone(), "Pose")?
+    let _ = result.check(model_dir.clone(), info.userdata.clone(), "UserData")?
+    let _ = result.check(model_dir.clone(), info.display_info.clone(), "DisplayInfo")?
+    for e in info.expressions {
+        let label = "Expression[${vshow(e.name.clone())}]"
+        let _ = result.check(model_dir.clone(), e.file.clone(), label)?
+    }
+    for g in info.motions {
+        for m in g.1 {
+            let label = "Motion[${g.0}]"
+            let _ = result.check(model_dir.clone(), m.file.clone(), label)?
+        }
+    }
+    if !info.moc3.truthy() {
+        if strict { result.errors.push("No Moc3 file specified") } else { result.warnings.push("No Moc3 file specified") }
+    }
+    if !info.textures.truthy() {
+        if strict { result.errors.push("No textures specified") } else { result.warnings.push("No textures specified") }
+    }
+    result
+}
+
+fn validate_cmd(inv: kit.Invocation, js: bool) -> (str, u8) needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    let strict = inv.flag("strict")
+    let min_v = inv.args.at("min_moc3_size")
+    let result = validate_model(info.clone(), strict, min_v)?
+    if js {
+        let out = json_out(validation_to_dict(result.clone()))
+        let code: u8 = if result.errors.is_empty() { 0 } else { 1 }
+        return (out, code)
+    }
+    let out = ""
+    out.push("\n  🔍 Validation: ${path_name(info.path.clone())}\n\n")
+    if strict { out.push("  Mode: strict\n") }
+    out.push("  Files checked: ${result.checked}\n")
+    if !result.errors.is_empty() {
+        out.push("  Errors: ${result.errors.len()}\n\n")
+        for e in result.errors { out.push("  ❌ $e\n") }
+        return (out, 1)
+    }
+    out.push("  ✅ All files present!\n")
+    for w in result.warnings { out.push("  ⚠️  $w\n") }
+    out.push("\n")
+    (out, 0)
+}
+
+fn motions_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    let group = inv.opt_text("group")
+    let filter: Option<str> = match group { .Some(g) => if g.is_empty() { Option.None } else { Option.Some(g.clone()) }, .None => Option.None }
+    if js {
+        let data = kit.dict([])
+        for g in info.motions {
+            if filter is .Some(f) && g.0 != f { continue }
+            let items: Vec<kit.Value> = []
+            for m in g.1 { items.push(kit.dict([("file", m.file.clone()), ("fade_in", m.fade_in.clone()), ("fade_out", m.fade_out.clone())])) }
+            data.set(g.0.clone(), kit.list(move items))
+        }
+        return json_out(data)
+    }
+    let out = "\n  🎬 Motions: ${path_name(info.path.clone())}\n\n"
+    for g in info.motions {
+        if filter is .Some(f) && g.0 != f { continue }
+        out.push("  [${g.0}] (${g.1.len()} motions)\n")
+        for i in 0..g.1.len() {
+            let m = g.1[i].clone()
+            out.push("    $i. ${vshow(m.file)}  (fade: ${vshow(m.fade_in)}s / ${vshow(m.fade_out)}s)\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn motion_info_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("motion_path"))
+    let info = load_motion(path)?
+    if js { return json_out(motion_to_dict(info)) }
+    let out = "\n  🎬 Motion Analysis: ${path_name(info.path.clone())}\n\n"
+    out.push("  Version:     ${vshow(info.version.clone())}\n")
+    out.push("  Duration:    ${vshow(info.duration.clone())}s\n")
+    out.push("  FPS:         ${vshow(info.fps.clone())}\n")
+    out.push("  Loop:        ${if info.looping.truthy() { "Yes" } else { "No" }}\n")
+    out.push("  Curves:      ${vshow(info.curve_count.clone())}\n")
+    out.push("  Segments:    ${vshow(info.total_segment_count.clone())}\n")
+    out.push("  Points:      ${vshow(info.total_point_count.clone())}\n\n")
+    let pcs = parameter_curves(info.clone())
+    if !pcs.is_empty() {
+        out.push("  Parameters (${pcs.len()}):\n")
+        for c in pcs { out.push("    - ${vshow(c.id.clone())}  (${c.segments} keyframes)\n") }
+        out.push("\n")
+    }
+    let parts = part_curves_list(info.clone())
+    if !parts.is_empty() {
+        out.push("  Parts (${parts.len()}):\n")
+        for c in parts { out.push("    - ${vshow(c.id.clone())}  (${c.segments} keyframes)\n") }
+        out.push("\n")
+    }
+    out
+}
+
+fn expressions_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    if js {
+        let items: Vec<kit.Value> = []
+        for e in info.expressions { items.push(kit.dict([("name", e.name.clone()), ("file", e.file.clone())])) }
+        return json_out(kit.list(move items))
+    }
+    let out = "\n  😊 Expressions: ${path_name(info.path.clone())}\n\n"
+    if info.expressions.is_empty() {
+        out.push("  (none)\n")
+        return out
+    }
+    for i in 0..info.expressions.len() {
+        let e = info.expressions[i].clone()
+        out.push("  $i. ${vshow(e.name)}  →  ${vshow(e.file)}\n")
+    }
+    out.push("\n")
+    out
+}
+
+fn expr_info_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("expression_path"))
+    let info = load_expression(path)?
+    if js { return json_out(expr_to_dict(info)) }
+    let out = "\n  😊 Expression Analysis: ${path_name(info.path.clone())}\n\n"
+    out.push("  Version:  ${vshow(info.version.clone())}\n")
+    out.push("  Fade In:  ${vshow(info.fade_in.clone())}s\n")
+    out.push("  Fade Out: ${vshow(info.fade_out.clone())}s\n")
+    out.push("  Params:   ${info.params.len()}\n\n")
+    if !info.params.is_empty() {
+        out.push("  ${text_left("Parameter", 30)} ${text_right("Value", 8)}\n")
+        out.push("  ${std.text.repeat("─", 30)} ${std.text.repeat("─", 8)}\n")
+        for p in info.params {
+            out.push("  ${text_left(vshow(p.id.clone()), 30)} ${format_f2(p.value.clone())?}\n")
+        }
+    }
+    out.push("\n")
+    out
+}
+
+fn textures_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    let model_dir = path_parent(info.path.clone())
+    let texs = value_items(info.textures.clone())?
+    if js {
+        let items: Vec<kit.Value> = []
+        for tex in texs {
+            let tpath = join_typed(model_dir.clone(), tex.clone())?
+            items.push(texture_to_dict(get_texture_info(tpath)))
+        }
+        return json_out(kit.list(move items))
+    }
+    let out = "\n  🖼️  Textures: ${path_name(info.path.clone())}\n\n"
+    for i in 0..texs.len() {
+        let tex = texs[i].clone()
+        let tpath = join_typed(model_dir.clone(), tex.clone())?
+        let tinfo = get_texture_info(tpath)
+        if tinfo.width > 0 {
+            out.push("  ✅ $i. ${vshow(tex.clone())}\n")
+            out.push("     ${tinfo.width}×${tinfo.height}  ${format_size(tinfo.size_bytes)}  (${tinfo.format})\n")
+        } else {
+            out.push("  ❌ $i. ${vshow(tex.clone())}  (MISSING)\n")
+        }
+    }
+    out.push("\n")
+    out
+}
+
+fn physics_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("physics_path"))
+    let info = load_physics(path)?
+    if js { return json_out(physics_to_dict(info)?) }
+    let out = "\n  ⚡ Physics: ${path_name(info.path.clone())}\n\n"
+    out.push("  Version:  ${vshow(info.version.clone())}\n")
+    out.push("  Settings: ${info.settings.len()}\n\n")
+    for s in info.settings {
+        out.push("  [${vshow(s.id.clone())}]\n")
+        out.push("    Inputs:  ${join_texts(input_ids(s.clone()), ", ")?}\n")
+        out.push("    Outputs: ${join_texts(output_ids(s.clone()), ", ")?}\n")
+        out.push("    Vertices: ${s.vertices.len()}\n")
+        if s.normalization.truthy() {
+            out.push("    Normalization:\n")
+            let .Dict(nd) = s.normalization.clone() else { fail kit.no_attribute(s.normalization.clone(), "items") }
+            for i in 0..nd.len() {
+                let v = nd.values[i].clone()
+                let mn = kit.get(v.clone(), "Minimum", kit.Value.Null)?
+                let de = kit.get(v.clone(), "Default", kit.Value.Null)?
+                let mx = kit.get(v.clone(), "Maximum", kit.Value.Null)?
+                out.push("      ${nd.keys[i]}: min=${vshow(mn)}, default=${vshow(de)}, max=${vshow(mx)}\n")
+            }
+        }
+        out.push("\n")
+    }
+    let all_in: Vec<kit.Value> = []
+    let all_out: Vec<kit.Value> = []
+    for s in info.settings.clone() {
+        for x in input_ids(s.clone()) { all_in.push(x.clone()) }
+        for x in output_ids(s.clone()) { all_out.push(x.clone()) }
+    }
+    let sin = sorted_unique(all_in)?
+    let sout = sorted_unique(all_out)?
+    if !sin.is_empty() { out.push("  All input params:  ${join_texts(sin, ", ")?}\n") }
+    if !sout.is_empty() { out.push("  All output params: ${join_texts(sout, ", ")?}\n") }
+    out.push("\n")
+    out
+}
+
+fn moc3_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("moc3_path"))
+    let info = load_moc3(path)?
+    if js { return json_out(moc3_to_dict(info)) }
+    let out = "\n  🔧 Moc3 Info: ${path_name(info.path.clone())}\n\n"
+    out.push("  Valid:     ${if info.valid { "✅" } else { "❌" }}\n")
+    out.push("  Version:   ${info.version}\n")
+    out.push("  Size:      ${format_size(info.file_size)}\n\n")
+    out
+}
+
+fn params_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    if js { return json_out(info.groups.clone()) }
+    let out = "\n  ⚙️  Parameters: ${path_name(info.path.clone())}\n\n"
+    if info.groups.truthy() {
+        for g in value_items(info.groups.clone())? {
+            let target = kit.get(g.clone(), "Target", kit.text(""))?
+            let name = kit.get(g.clone(), "Name", kit.text(""))?
+            let ids = kit.get(g.clone(), "Ids", kit.text(""))?
+            let shown = if ids is .List(_) { join_texts(ids.items(), ", ")? } else { vshow(ids.clone()) }
+            out.push("  Group: ${vshow(name)}  Target: ${vshow(target)}  Ids: $shown\n")
+        }
+    } else {
+        out.push("  (no parameter groups defined in model3.json)\n")
+    }
+    out.push("\n")
+    out
+}
+
+fn scan_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let d = posix_path(inv.text("directory"))
+    let models = scan_directory(d.clone())?
+    let do_validate = inv.flag("do_validate")
+    if js {
+        let data: Vec<kit.Value> = []
+        for m in models.clone() {
+            data.push(model_to_dict(m.info.clone())?)
+        }
+        if do_validate {
+            for i in 0..models.len() {
+                let r = validate_model(models[i].info.clone(), false, kit.int(1024))?
+                data[i].set("validation", validation_to_dict(r))
+            }
+        }
+        return json_out(kit.list(move data))
+    }
+    let out = "\n  🔎 Scanning: $d\n\n"
+    if models.is_empty() {
+        out.push("  No .model3.json files found.\n")
+        return out
+    }
+    out.push("  Found ${models.len()} model(s):\n\n")
+    for m in models {
+        let rel = relative_to(m.path.clone(), d.clone())
+        out.push("  🎭 $rel\n")
+        out.push("     Textures: ${vlen(m.info.textures.clone())?}  Motions: ${model_motion_count(m.info.clone())}  Expressions: ${m.info.expressions.len()}\n")
+        if do_validate {
+            let r = validate_model(m.info.clone(), false, kit.int(1024))?
+            if !r.errors.is_empty() { out.push("     ⚠️  ${r.errors.len()} missing files\n") }
+            else { out.push("     ✅ All files present\n") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn stats_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let d = posix_path(inv.text("directory"))
+    let models = scan_directory(d.clone())?
+    let total_motions: i64 = 0
+    let total_expressions: i64 = 0
+    let total_textures: i64 = 0
+    let total_groups: Vec<kit.Value> = []
+    let total_size: i64 = 0
+    for m in models {
+        let info = load_model(m.path.clone())?
+        total_motions += model_motion_count(info.clone())
+        total_expressions += info.expressions.len().to_i64()
+        total_textures += vlen(info.textures.clone())?.to_i64()
+        for g in info.motions.clone() { total_groups.push(kit.text(g.0.clone())) }
+        total_size += kit.file_size(info.path.clone())
+        let model_dir = path_parent(info.path.clone())
+        for tex in value_items(info.textures.clone())? {
+            let p = join_typed(model_dir.clone(), tex)?
+            if kit.exists(p.clone()) { total_size += kit.file_size(p) }
+        }
+        for g in info.motions.clone() {
+            for mot in g.1 {
+                let p = join_typed(model_dir.clone(), mot.file.clone())?
+                if kit.exists(p.clone()) { total_size += kit.file_size(p) }
+            }
+        }
+        for e in info.expressions {
+            let p = join_typed(model_dir.clone(), e.file.clone())?
+            if kit.exists(p.clone()) { total_size += kit.file_size(p) }
+        }
+    }
+    let groups = sorted_unique(total_groups)?
+    if js {
+        return json_out(kit.dict([
+            ("directory", kit.text(d.clone())), ("models", kit.uint(models.len())), ("motions", kit.int(total_motions)),
+            ("expressions", kit.int(total_expressions)), ("textures", kit.int(total_textures)),
+            ("groups", kit.list(groups.clone())), ("total_size", kit.int(total_size)),
+        ]))
+    }
+    let out = "\n  📊 Project Stats: $d\n\n"
+    out.push("  Models:      ${models.len()}\n")
+    out.push("  Motions:     $total_motions\n")
+    out.push("  Expressions: $total_expressions\n")
+    out.push("  Textures:    $total_textures\n")
+    out.push("  Groups:      ${groups.len()} (${join_texts(groups, ", ")?})\n")
+    out.push("  Disk:        ${format_size(total_size)}\n\n")
+    out
+}
+
+fn atlas_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    let model_dir = path_parent(info.path.clone())
+    let out = "\n  🗺️  Texture Atlas: ${path_name(info.path.clone())}\n\n"
+    let texs = value_items(info.textures.clone())?
+    let widths: Vec<i64> = []
+    let heights: Vec<i64> = []
+    let shown: Vec<str> = []
+    for i in 0..texs.len() {
+        let tex = texs[i].clone()
+        let tpath = join_typed(model_dir.clone(), tex.clone())?
+        let tinfo = get_texture_info(tpath)
+        widths.push(tinfo.width)
+        heights.push(tinfo.height)
+        shown.push(vshow(tex.clone()))
+        let exists = if tinfo.width > 0 { "✅" } else { "❌" }
+        let size_str = if tinfo.width > 0 { "${tinfo.width}×${tinfo.height}" } else { "MISSING".clone() }
+        out.push("  $exists [$i] ${shown[i].clone()}  $size_str  ${format_size(tinfo.size_bytes)}\n")
+    }
+    let merge = inv.flag("merge")
+    let split = inv.flag("split")
+    let max_size_v = inv.args.at("max_size")
+    if merge {
+        out.push("\n  📦 Merge suggestions:\n")
+        let small: Vec<u64> = []
+        for i in 0..texs.len() { if widths[i] > 0 && widths[i] <= 512 && heights[i] <= 512 { small.push(i) } }
+        if small.len() >= 2 {
+            out.push("     ${small.len()} small textures could be merged into a single atlas\n")
+            for i in small { out.push("       [$i] ${shown[i]} (${widths[i]}×${heights[i]})\n") }
+        } else {
+            out.push("     No small textures to merge.\n")
+        }
+    }
+    if split {
+        out.push("\n  ✂️  Split suggestions:\n")
+        let big: Vec<u64> = []
+        for i in 0..texs.len() {
+            if kit.more(kit.int(widths[i]), max_size_v.clone())? || kit.more(kit.int(heights[i]), max_size_v.clone())? { big.push(i) }
+        }
+        if !big.is_empty() {
+            for i in big { out.push("     [$i] ${shown[i]} (${widths[i]}×${heights[i]}) exceeds ${vshow(max_size_v.clone())}px\n") }
+        } else {
+            out.push("     All textures within ${vshow(max_size_v.clone())}px limit.\n")
+        }
+    }
+    out.push("\n")
+    out
+}

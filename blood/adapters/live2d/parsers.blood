@@ -1,0 +1,416 @@
+/// The parsers of motion3, exp3, physics3, moc3 files, textures and folders.
+namespace live2d
+
+fn format_size(n: i64) -> str {
+    if n < 1024 { return "${n}B" }
+    if n < 1024 * 1024 { return "${kit.fixed(n.to_f64() / 1024.0, 1)}KB" }
+    "${kit.fixed(n.to_f64() / (1024.0 * 1024.0), 1)}MB"
+}
+
+// ── Textures ────────────────────────────────────────────────────────────────
+
+struct TextureInfo { path: str, width: i64 = 0, height: i64 = 0, size_bytes: i64 = 0, format: str = "" }
+
+fn byte_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = data.len()
+    let a = std.num.min(start, n)
+    let b = std.num.min(end, n)
+    if a < b { for i in a..b { out.push(data[i]) } }
+    out
+}
+fn be(bytes: [u8]) -> i64 {
+    let n: i64 = 0
+    for b in bytes { n = n * 256 + b.to_i64() }
+    n
+}
+fn le(bytes: [u8]) -> i64 {
+    let n: i64 = 0
+    let i: u64 = bytes.len()
+    while i > 0 { i -= 1; n = n * 256 + bytes[i].to_i64() }
+    n
+}
+
+fn texture_to_dict(t: TextureInfo) -> kit.Value {
+    let mp = (t.width.to_f64() * t.height.to_f64()) / 1_000_000.0
+    kit.dict([
+        ("file", kit.text(t.path.clone())), ("width", kit.int(t.width)), ("height", kit.int(t.height)),
+        ("size_bytes", kit.int(t.size_bytes)), ("size_display", kit.text(format_size(t.size_bytes))),
+        ("format", kit.text(t.format.clone())), ("megapixels", kit.float(kit.round(mp, 2))),
+    ])
+}
+
+fn get_texture_info(path: str) -> TextureInfo needs { std.sys.Fs } {
+    let info = TextureInfo { path: path.clone() }
+    if !kit.exists(path) { return info }
+    info.size_bytes = kit.file_size(path)
+    let suffix = path_suffix(path)
+    let fmt = kit.lower(suffix)
+    while !fmt.is_empty() && fmt.starts_with(".") { fmt = fmt[1..fmt.len()].clone() }
+    info.format = fmt
+    let data = try { read_bytes(path)? } catch { _ => return info }
+    let head = byte_slice(data.view_of(), 0, 32)
+    if head.len() >= 8 && head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4e && head[3] == 0x47 && head[4] == 0x0d && head[5] == 0x0a && head[6] == 0x1a && head[7] == 0x0a {
+        info.width = be(byte_slice(head.view_of(), 16, 20).view_of())
+        info.height = be(byte_slice(head.view_of(), 20, 24).view_of())
+        info.format = "png"
+    } else if head.len() >= 2 && head[0] == 0xff && head[1] == 0xd8 {
+        let d = data.view_of()
+        let n = d.len()
+        let i: i64 = 2
+        while i < n.to_i64() - 1 {
+            if d[i.to_u64()] == 0xff {
+                let marker = d[(i + 1).to_u64()].to_i64()
+                if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+                    info.height = be(byte_slice(d, (i + 5).to_u64(), (i + 7).to_u64()).view_of())
+                    info.width = be(byte_slice(d, (i + 7).to_u64(), (i + 9).to_u64()).view_of())
+                    info.format = "jpeg"
+                    break
+                } else if marker == 0xd9 { break } else {
+                    let length = be(byte_slice(d, (i + 2).to_u64(), (i + 4).to_u64()).view_of())
+                    i += 2 + length
+                }
+            } else { i += 1 }
+        }
+    } else if head.len() >= 12 && head[0] == 0x52 && head[1] == 0x49 && head[2] == 0x46 && head[3] == 0x46 && head[8] == 0x57 && head[9] == 0x45 && head[10] == 0x42 && head[11] == 0x50 {
+        let kind = byte_slice(head.view_of(), 12, 16)
+        if kind.len() == 4 && kind[0] == 0x56 && kind[1] == 0x50 && kind[2] == 0x38 && kind[3] == 0x20 {
+            let dims = byte_slice(data.view_of(), 26, 30)
+            let w = le(byte_slice(dims.view_of(), 0, 2).view_of()) & 0x3fff
+            let h = le(byte_slice(dims.view_of(), 2, 4).view_of()) & 0x3fff
+            info.width = w
+            info.height = h
+            info.format = "webp"
+        } else if kind.len() == 4 && kind[0] == 0x56 && kind[1] == 0x50 && kind[2] == 0x38 && kind[3] == 0x4c {
+            let bits = le(byte_slice(data.view_of(), 25, 29).view_of())
+            info.width = (bits & 0x3fff) + 1
+            info.height = ((bits >> 14) & 0x3fff) + 1
+            info.format = "webp"
+        }
+    }
+    info
+}
+
+// ── Moc3 ────────────────────────────────────────────────────────────────────
+
+struct Moc3Info { path: str, valid: bool = false, version: i64 = 0, file_size: i64 = 0 }
+
+fn moc3_to_dict(m: Moc3Info) -> kit.Value {
+    kit.dict([
+        ("file", kit.text(m.path.clone())), ("valid", kit.boolean(m.valid)), ("version", kit.int(m.version)),
+        ("file_size", kit.int(m.file_size)), ("file_size_display", kit.text(format_size(m.file_size))),
+    ])
+}
+
+fn load_moc3(path: str) -> Moc3Info needs { std.sys.Fs } fails { kit.Fail } {
+    let info = Moc3Info { path: path.clone() }
+    if !kit.exists(path) { return info }
+    info.file_size = kit.file_size(path)
+    let bytes = read_bytes(path)?
+    if bytes.len() < 8 { return info }
+    if !(bytes[0] == 0x4d && bytes[1] == 0x4f && bytes[2] == 0x43 && bytes[3] == 0x33) { return info }
+    info.valid = true
+    info.version = le(byte_slice(bytes.view_of(), 4, 8).view_of())
+    info
+}
+
+// ── Expressions ─────────────────────────────────────────────────────────────
+
+struct ExprParam { id: kit.Value, value: kit.Value, fade_in: kit.Value, fade_out: kit.Value }
+
+struct ExprInfo {
+    path: str, version: kit.Value, fade_in: kit.Value, fade_out: kit.Value, params: Vec<ExprParam> = [],
+}
+
+fn load_expression(path: str) -> ExprInfo needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Expression file not found: $path") }
+    let data = kit.read_json(path)?
+    let info = ExprInfo {
+        path: path.clone(), version: kit.get(data, "Version", kit.int(0))?,
+        fade_in: kit.get(data, "FadeInTime", kit.int(0))?, fade_out: kit.get(data, "FadeOutTime", kit.int(0))?,
+    }
+    let params = kit.get(data, "Parameters", kit.list([]))?
+    for p in kit.each(params)? {
+        info.params.push(ExprParam {
+            id: kit.get(p, "Id", kit.text(""))?, value: kit.get(p, "Value", kit.int(0))?,
+            fade_in: kit.get(p, "FadeInTime", kit.int(0))?, fade_out: kit.get(p, "FadeOutTime", kit.int(0))?,
+        })
+    }
+    info
+}
+
+fn expr_to_dict(e: ExprInfo) -> kit.Value {
+    let params: Vec<kit.Value> = []
+    for p in e.params { params.push(kit.dict([("id", p.id.clone()), ("value", p.value.clone())])) }
+    kit.dict([
+        ("file", kit.text(e.path.clone())), ("version", e.version.clone()), ("fade_in", e.fade_in.clone()),
+        ("fade_out", e.fade_out.clone()), ("param_count", kit.uint(e.params.len())), ("params", kit.list(move params)),
+    ])
+}
+
+fn expr_param_ids(e: ExprInfo) -> Vec<kit.Value> {
+    let out: Vec<kit.Value> = []
+    for p in e.params { out.push(p.id.clone()) }
+    out
+}
+
+// ── Motions ─────────────────────────────────────────────────────────────────
+
+struct MotionCurve { target: kit.Value, id: kit.Value, segments: u64 }
+
+struct MotionInfo {
+    path: str, version: kit.Value, duration: kit.Value, fps: kit.Value, looping: kit.Value,
+    curve_count: kit.Value, total_segment_count: kit.Value, total_point_count: kit.Value,
+    curves: Vec<MotionCurve> = [],
+}
+
+fn value_len(v: kit.Value) -> u64 fails { kit.Fail } { kit.size(v)? }
+fn value_items(v: kit.Value) -> Vec<kit.Value> fails { kit.Fail } {
+    if v is .Str(s) {
+        let out: Vec<kit.Value> = []
+        for c in s.chars() { out.push(kit.text(std.text.from_scalar(c))) }
+        return out
+    }
+    kit.each(v)?
+}
+fn value_at(items: Vec<kit.Value>, i: u64) -> kit.Value fails { kit.Fail } {
+    if i >= items.len() { fail kit.index_error("list index out of range") }
+    items[i].clone()
+}
+fn value_slice(items: Vec<kit.Value>, a: u64, b: u64) -> Vec<kit.Value> {
+    let out: Vec<kit.Value> = []
+    let lo = std.num.min(a, items.len())
+    let hi = std.num.min(b, items.len())
+    if lo < hi { for i in lo..hi { out.push(items[i].clone()) } }
+    out
+}
+
+fn load_motion(path: str) -> MotionInfo needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Motion file not found: $path") }
+    let data = kit.read_json(path)?
+    let meta = kit.get(data, "Meta", kit.dict([]))?
+    let info = MotionInfo {
+        path: path.clone(), version: kit.get(data, "Version", kit.int(0))?, duration: kit.get(meta, "Duration", kit.int(0))?,
+        fps: kit.get(meta, "Fps", kit.int(0))?, looping: kit.get(meta, "Loop", kit.boolean(false))?,
+        curve_count: kit.get(meta, "CurveCount", kit.int(0))?, total_segment_count: kit.get(meta, "TotalSegmentCount", kit.int(0))?,
+        total_point_count: kit.get(meta, "TotalPointCount", kit.int(0))?,
+    }
+    let curves = kit.get(data, "Curves", kit.list([]))?
+    for curve_data in kit.each(curves)? {
+        let target = kit.get(curve_data, "Target", kit.text(""))?
+        let id = kit.get(curve_data, "Id", kit.text(""))?
+        let seg_raw = kit.get(curve_data, "Segments", kit.list([]))?
+        let _ = value_len(seg_raw.clone())?
+        let items = value_items(seg_raw.clone())?
+        let n = items.len()
+        let i: u64 = 0
+        let count: u64 = 0
+        while i < n {
+            if i == 0 {
+                let _ = value_slice(items.clone(), i, i + 2)
+                count += 1
+                i += 2
+            } else {
+                let seg_type = value_at(items.clone(), i)?
+                if kit.equal(seg_type, kit.int(0)) { let _ = value_slice(items.clone(), i + 1, i + 3); count += 1; i += 3 }
+                else if kit.equal(seg_type, kit.int(1)) { let _ = value_slice(items.clone(), i + 1, i + 7); count += 1; i += 7 }
+                else if kit.equal(seg_type, kit.int(2)) { let _ = value_slice(items.clone(), i + 1, i + 3); count += 1; i += 3 }
+                else if kit.equal(seg_type, kit.int(3)) { let _ = value_slice(items.clone(), i + 1, i + 3); count += 1; i += 3 }
+                else { i += 1 }
+            }
+        }
+        info.curves.push(MotionCurve { target: target, id: id, segments: count })
+    }
+    info
+}
+
+fn is_target(c: MotionCurve, name: str) -> bool { c.target is .Str(s) && s == name }
+
+fn parameter_curves(m: MotionInfo) -> Vec<MotionCurve> {
+    let out: Vec<MotionCurve> = []
+    for c in m.curves { if is_target(c.clone(), "Parameter") { out.push(c.clone()) } }
+    out
+}
+fn model_curve_count(m: MotionInfo) -> u64 {
+    let n: u64 = 0
+    for c in m.curves { if is_target(c.clone(), "Model") { n += 1 } }
+    n
+}
+fn part_curve_count(m: MotionInfo) -> u64 {
+    let n: u64 = 0
+    for c in m.curves { if is_target(c.clone(), "Part") { n += 1 } }
+    n
+}
+fn part_curves_list(m: MotionInfo) -> Vec<MotionCurve> {
+    let out: Vec<MotionCurve> = []
+    for c in m.curves { if is_target(c.clone(), "Part") { out.push(c.clone()) } }
+    out
+}
+
+fn parameter_ids(m: MotionInfo) -> Vec<kit.Value> {
+    let out: Vec<kit.Value> = []
+    for c in parameter_curves(m) { out.push(c.id.clone()) }
+    out
+}
+
+fn motion_to_dict(m: MotionInfo) -> kit.Value {
+    let pids: Vec<kit.Value> = parameter_ids(m.clone())
+    let curves: Vec<kit.Value> = []
+    for c in m.curves {
+        curves.push(kit.dict([("target", c.target.clone()), ("id", c.id.clone()), ("keyframes", kit.uint(c.segments))]))
+    }
+    kit.dict([
+        ("file", kit.text(m.path.clone())), ("version", m.version.clone()), ("duration", m.duration.clone()),
+        ("fps", m.fps.clone()), ("loop", m.looping.clone()), ("curve_count", m.curve_count.clone()),
+        ("total_segments", m.total_segment_count.clone()), ("total_points", m.total_point_count.clone()),
+        ("parameters", kit.list(pids.clone())), ("parameter_count", kit.uint(pids.len())),
+        ("model_curves", kit.uint(model_curve_count(m.clone()))), ("part_curves", kit.uint(part_curve_count(m.clone()))),
+        ("curves", kit.list(move curves)),
+    ])
+}
+
+// ── Physics ─────────────────────────────────────────────────────────────────
+
+struct PhysicsInput { target: kit.Value, id: kit.Value, ty: kit.Value, reflect: kit.Value }
+struct PhysicsOutput { target: kit.Value, id: kit.Value, ty: kit.Value, reflect: kit.Value, scale: kit.Value, weight: kit.Value }
+struct PhysicsSetting { id: kit.Value, input: Vec<PhysicsInput> = [], output: Vec<PhysicsOutput> = [], vertices: Vec<kit.Value> = [], normalization: kit.Value }
+struct PhysicsInfo { path: str, version: kit.Value, settings: Vec<PhysicsSetting> = [] }
+
+fn load_physics(path: str) -> PhysicsInfo needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Physics file not found: $path") }
+    let data = kit.read_json(path)?
+    let info = PhysicsInfo { path: path.clone(), version: kit.get(data, "Version", kit.int(0))? }
+    let settings = kit.get(data, "PhysicsSettings", kit.list([]))?
+    for sd in kit.each(settings)? {
+        let setting = PhysicsSetting { id: kit.get(sd, "Id", kit.text(""))?, normalization: kit.get(sd, "Normalization", kit.dict([]))? }
+        let inputs = kit.get(sd, "Input", kit.list([]))?
+        for inp in kit.each(inputs)? {
+            setting.input.push(PhysicsInput {
+                target: kit.get(inp, "Target", kit.text(""))?, id: kit.get(inp, "Id", kit.text(""))?,
+                ty: kit.get(inp, "Type", kit.text(""))?, reflect: kit.get(inp, "Reflect", kit.boolean(false))?,
+            })
+        }
+        let outputs = kit.get(sd, "Output", kit.list([]))?
+        for out in kit.each(outputs)? {
+            setting.output.push(PhysicsOutput {
+                target: kit.get(out, "Target", kit.text(""))?, id: kit.get(out, "Id", kit.text(""))?,
+                ty: kit.get(out, "Type", kit.text(""))?, reflect: kit.get(out, "Reflect", kit.boolean(false))?,
+                scale: kit.get(out, "Scale", kit.float(1.0))?, weight: kit.get(out, "Weight", kit.float(1.0))?,
+            })
+        }
+        let verts = if sd.has("Vertices") { kit.member(sd, "Vertices")? } else { kit.get(sd, "Vertex", kit.list([]))? }
+        for v in kit.each(verts)? { setting.vertices.push(v.clone()) }
+        info.settings.push(setting)
+    }
+    info
+}
+
+fn input_ids(s: PhysicsSetting) -> Vec<kit.Value> {
+    let out: Vec<kit.Value> = []
+    for i in s.input { out.push(i.id.clone()) }
+    out
+}
+fn output_ids(s: PhysicsSetting) -> Vec<kit.Value> {
+    let out: Vec<kit.Value> = []
+    for o in s.output { out.push(o.id.clone()) }
+    out
+}
+
+fn join_texts(vals: Vec<kit.Value>, sep: str) -> str fails { kit.Fail } {
+    let out = ""
+    for i in 0..vals.len() {
+        if i > 0 { out.push(sep.clone()) }
+        match vals[i] {
+            .Str(_) => out.push(vals[i].as_text()),
+            _ => fail kit.type_error("sequence item $i: expected str instance, ${kit.type_name(vals[i])} found"),
+        }
+    }
+    out
+}
+
+/// `sorted(set(values))` over values read from JSON.
+fn sorted_unique(vals: Vec<kit.Value>) -> Vec<kit.Value> fails { kit.Fail } {
+    let uniq: Vec<kit.Value> = []
+    for v in vals {
+        kit.hashable(v.clone())?
+        let found = false
+        for x in uniq { if kit.equal(x.clone(), v.clone()) { found = true; break } }
+        if !found { uniq.push(v.clone()) }
+    }
+    let keys = uniq.clone()
+    kit.sorted_by(uniq, keys)?
+}
+
+fn physics_to_dict(p: PhysicsInfo) -> kit.Value fails { kit.Fail } {
+    let settings: Vec<kit.Value> = []
+    let all_in: Vec<kit.Value> = []
+    let all_out: Vec<kit.Value> = []
+    for s in p.settings {
+        let ins = input_ids(s.clone())
+        let outs = output_ids(s.clone())
+        for x in ins.clone() { all_in.push(x.clone()) }
+        for x in outs.clone() { all_out.push(x.clone()) }
+        settings.push(kit.dict([
+            ("id", s.id.clone()), ("input_count", kit.uint(s.input.len())), ("output_count", kit.uint(s.output.len())),
+            ("vertex_count", kit.uint(s.vertices.len())), ("input_params", kit.list(ins.clone())),
+            ("output_params", kit.list(outs.clone())), ("normalization", s.normalization.clone()),
+        ]))
+    }
+    kit.dict([
+        ("file", kit.text(p.path.clone())), ("version", p.version.clone()), ("setting_count", kit.uint(p.settings.len())),
+        ("settings", kit.list(move settings)), ("all_input_params", kit.list(sorted_unique(all_in)?)),
+        ("all_output_params", kit.list(sorted_unique(all_out)?)),
+    ])
+}
+
+// ── Folder scan ─────────────────────────────────────────────────────────────
+
+fn path_parts(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in p.split("/") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+fn path_less(a: str, b: str) -> bool {
+    let pa = path_parts(a)
+    let pb = path_parts(b)
+    let n = std.num.min(pa.len(), pb.len())
+    for i in 0..n {
+        if pa[i] < pb[i] { return true }
+        if pa[i] > pb[i] { return false }
+    }
+    pa.len() < pb.len()
+}
+
+fn walk_models(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let p = join_path(dir, e.name.clone())
+        if e.name.ends_with(".model3.json") { out.push(p.clone()) }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(p.clone())
+        match st {
+            .Some(s) => if s.kind is .Dir { walk_models(p, mut out) },
+            .None => {},
+        }
+    }
+}
+
+fn model_files(directory: str) -> Vec<str> needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(directory) { fail kit.not_found("Directory not found: $directory") }
+    if !kit.is_dir(directory) { fail kit.Fail { kind: "NotADirectoryError", message: "Not a directory: $directory" } }
+    let out: Vec<str> = []
+    walk_models(directory, mut out)
+    out.sort_by({ (a: str, b: str) -> Ordering => if path_less(a.clone(), b.clone()) { .Less } else if path_less(b.clone(), a.clone()) { .Greater } else { .Equal } })
+    out
+}
+
+struct ScanModel { path: str, info: ModelInfo }
+
+fn scan_directory(directory: str) -> Vec<ScanModel> needs { std.sys.Fs } fails { kit.Fail } {
+    let out: Vec<ScanModel> = []
+    for f in model_files(directory)? {
+        let loaded: Option<ModelInfo> = try { .Some(load_model(f.clone())?) } catch { _ => .None }
+        if loaded is .Some(found) { out.push(ScanModel { path: f.clone(), info: move found }) }
+    }
+    out
+}

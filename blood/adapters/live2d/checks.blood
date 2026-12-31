@@ -1,0 +1,545 @@
+/// Lint, orphans, parameter usage, runtime checks and the Yoyo export check.
+namespace live2d
+
+fn name_ok(s: str) -> bool {
+    // re.match(r'^[a-zA-Z0-9_-]+$', s): `$` also matches before one final newline.
+    let text = s.clone()
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    if text.is_empty() { return false }
+    for c in text.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn path_arg(v: kit.Value) -> str fails { kit.Fail } {
+    if !(v is .Str(_)) { fail kit.type_error("expected str, bytes or os.PathLike object, not ${kit.type_name(v)}") }
+    posix_path(v.as_text())
+}
+
+fn regex_arg(v: kit.Value) -> str fails { kit.Fail } {
+    if !(v is .Str(_)) { fail kit.type_error("expected string or bytes-like object, got '${kit.type_name(v)}'") }
+    v.as_text()
+}
+
+struct LintIssue { level: str, category: str, message: str, file: str = "", fix_hint: str = "" }
+struct LintReport { model_path: str, issues: Vec<LintIssue> = [] }
+
+fn lint_errors(r: LintReport) -> i64 { let n: i64 = 0; for i in r.issues { if i.level == "error" { n += 1 } }; n }
+fn lint_warnings(r: LintReport) -> i64 { let n: i64 = 0; for i in r.issues { if i.level == "warning" { n += 1 } }; n }
+fn lint_infos(r: LintReport) -> i64 { let n: i64 = 0; for i in r.issues { if i.level == "info" { n += 1 } }; n }
+
+fn lint_to_dict(r: LintReport) -> kit.Value {
+    let issues: Vec<kit.Value> = []
+    for i in r.issues {
+        issues.push(kit.dict([
+            ("level", kit.text(i.level.clone())), ("category", kit.text(i.category.clone())), ("message", kit.text(i.message.clone())),
+            ("file", kit.text(i.file.clone())), ("fix_hint", kit.text(i.fix_hint.clone())),
+        ]))
+    }
+    kit.dict([
+        ("model", kit.text(r.model_path.clone())), ("ok", kit.boolean(lint_errors(r.clone()) == 0)),
+        ("errors", kit.int(lint_errors(r.clone()))), ("warnings", kit.int(lint_warnings(r.clone()))),
+        ("infos", kit.int(lint_infos(r.clone()))), ("issues", kit.list(move issues)),
+    ])
+}
+
+fn is_power_of_two(n: i64) -> bool { n > 0 && (n & (n - 1)) == 0 }
+
+fn lint_model(model_path: str) -> LintReport needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(model_path.clone())?
+    let report = LintReport { model_path: model_path.clone() }
+    let model_dir = path_parent(model_path.clone())
+    let name = path_stem(model_path.clone())
+    if !name_ok(name.clone()) {
+        report.issues.push(LintIssue {
+            level: "warning", category: "naming", message: "Model name '$name' contains special characters",
+            file: path_name(model_path.clone()), fix_hint: "Use only letters, numbers, hyphens, underscores",
+        })
+    }
+    for g in info.motions.clone() {
+        for i in 0..g.1.len() {
+            let m = g.1[i].clone()
+            let mp = path_arg(m.file.clone())?
+            let fname = path_stem(mp)
+            if !name_ok(fname.clone()) {
+                report.issues.push(LintIssue {
+                    level: "info", category: "naming",
+                    message: "Motion file '$fname' in [${g.0}][$i] has special characters", file: vshow(m.file.clone()),
+                })
+            }
+        }
+    }
+    for e in info.expressions.clone() {
+        let en = regex_arg(e.name.clone())?
+        if !name_ok(en.clone()) {
+            report.issues.push(LintIssue {
+                level: "info", category: "naming", message: "Expression name '$en' has special characters", file: vshow(e.file.clone()),
+            })
+        }
+    }
+    let textures = value_items(info.textures.clone())?
+    for i in 0..textures.len() {
+        let tex = textures[i].clone()
+        let tex_path = join_typed(model_dir.clone(), tex.clone())?
+        if !kit.exists(tex_path.clone()) {
+            report.issues.push(LintIssue {
+                level: "error", category: "texture", message: "Texture [$i] not found: ${vshow(tex.clone())}", file: vshow(tex.clone()),
+            })
+            continue
+        }
+        let tinfo = get_texture_info(tex_path)
+        if tinfo.width > 0 {
+            if !is_power_of_two(tinfo.width) || !is_power_of_two(tinfo.height) {
+                report.issues.push(LintIssue {
+                    level: "warning", category: "texture",
+                    message: "Texture [$i] dimensions ${tinfo.width}×${tinfo.height} are not powers of 2",
+                    file: vshow(tex.clone()), fix_hint: "Use 512×512, 1024×1024, 2048×2048, etc. for GPU efficiency",
+                })
+            }
+            if tinfo.width > 4096 || tinfo.height > 4096 {
+                report.issues.push(LintIssue {
+                    level: "warning", category: "texture", message: "Texture [$i] is very large (${tinfo.width}×${tinfo.height})",
+                    file: vshow(tex.clone()), fix_hint: "Consider reducing to 2048×2048 or smaller for better performance",
+                })
+            }
+        }
+        if !tinfo.format.is_empty() && tinfo.format != "png" && tinfo.format != "webp" {
+            report.issues.push(LintIssue {
+                level: "warning", category: "texture",
+                message: "Texture [$i] uses ${tinfo.format} format (png or webp recommended)", file: vshow(tex.clone()),
+            })
+        }
+    }
+    for g in info.motions.clone() {
+        for i in 0..g.1.len() {
+            let m = g.1[i].clone()
+            let motion_path = join_typed(model_dir.clone(), m.file.clone())?
+            if !kit.exists(motion_path.clone()) {
+                report.issues.push(LintIssue {
+                    level: "error", category: "motion",
+                    message: "Motion file not found: [${g.0}][$i] ${vshow(m.file.clone())}", file: vshow(m.file.clone()),
+                })
+                continue
+            }
+            if kit.less(m.fade_in.clone(), kit.int(0))? {
+                report.issues.push(LintIssue {
+                    level: "error", category: "motion",
+                    message: "Negative fade_in (${vshow(m.fade_in.clone())}s) in [${g.0}][$i]", file: vshow(m.file.clone()),
+                })
+            }
+            if kit.less(m.fade_out.clone(), kit.int(0))? {
+                report.issues.push(LintIssue {
+                    level: "error", category: "motion",
+                    message: "Negative fade_out (${vshow(m.fade_out.clone())}s) in [${g.0}][$i]", file: vshow(m.file.clone()),
+                })
+            }
+            if kit.more(m.fade_in.clone(), kit.float(2.0))? {
+                report.issues.push(LintIssue {
+                    level: "warning", category: "motion",
+                    message: "Very long fade_in (${vshow(m.fade_in.clone())}s) in [${g.0}][$i]",
+                    file: vshow(m.file.clone()), fix_hint: "Most motions use 0-1s fade times",
+                })
+            }
+            let checked: Result<(), kit.Fail> = try {
+                let minfo = load_motion(motion_path.clone())?
+                if !kit.more(minfo.duration.clone(), kit.int(0))? {
+                    report.issues.push(LintIssue {
+                        level: "warning", category: "motion",
+                        message: "Motion [${g.0}][$i] has zero duration", file: vshow(m.file.clone()),
+                    })
+                }
+                if kit.less(minfo.fps.clone(), kit.int(15))? {
+                    report.issues.push(LintIssue {
+                        level: "info", category: "motion",
+                        message: "Motion [${g.0}][$i] has low FPS (${vshow(minfo.fps.clone())})", file: vshow(m.file.clone()),
+                    })
+                }
+                .Ok(())
+            } catch { kit.Fail { .. } => .Ok(()) }
+            let _ = checked
+        }
+    }
+    let expr_names: Vec<kit.Value> = []
+    for e in info.expressions.clone() {
+        let expr_path = join_typed(model_dir.clone(), e.file.clone())?
+        if !kit.exists(expr_path.clone()) {
+            report.issues.push(LintIssue {
+                level: "error", category: "expression",
+                message: "Expression file not found: ${vshow(e.name.clone())} → ${vshow(e.file.clone())}", file: vshow(e.file.clone()),
+            })
+            continue
+        }
+        kit.hashable(e.name.clone())?
+        if contains_equal(expr_names.clone(), e.name.clone()) {
+            report.issues.push(LintIssue {
+                level: "error", category: "expression",
+                message: "Duplicate expression name: '${vshow(e.name.clone())}'", file: vshow(e.file.clone()),
+            })
+        }
+        expr_names.push(e.name.clone())
+    }
+    if !info.moc3.truthy() { report.issues.push(LintIssue { level: "error", category: "structure", message: "No moc3 file referenced" }) }
+    if !info.textures.truthy() { report.issues.push(LintIssue { level: "error", category: "structure", message: "No textures defined" }) }
+    if info.motions.is_empty() { report.issues.push(LintIssue { level: "warning", category: "structure", message: "No motions defined" }) }
+    let common = ["Idle", "idle", "TapBody", "tap_body", "TapHead", "tap_head"]
+    let has_common = false
+    for g in info.motions.clone() { for c in common { if g.0 == c { has_common = true } } }
+    if !has_common {
+        report.issues.push(LintIssue {
+            level: "info", category: "structure", message: "No common motion groups found (Idle, TapBody, TapHead)",
+            fix_hint: "Most Live2D runtimes expect at least an Idle group",
+        })
+    }
+    report
+}
+
+fn lint_cmd(inv: kit.Invocation, js: bool) -> (str, u8) needs { std.sys.Fs } fails { kit.Fail } {
+    let report = lint_model(posix_path(inv.text("model_path")))?
+    let ok = lint_errors(report.clone()) == 0
+    if js {
+        return (json_out(lint_to_dict(report)), if ok { 0 } else { 1 })
+    }
+    let level = inv.text("level")
+    let min_level: i64 = if level == "error" { 0 } else if level == "warning" { 1 } else if level == "info" { 2 } else { 1 }
+    let filtered: Vec<LintIssue> = []
+    for i in report.issues.clone() {
+        let lv: i64 = if i.level == "error" { 0 } else if i.level == "warning" { 1 } else if i.level == "info" { 2 } else { 0 }
+        if lv <= min_level { filtered.push(i.clone()) }
+    }
+    let out = "\n  🔎 Lint: ${path_name(report.model_path.clone())}\n\n"
+    if filtered.is_empty() {
+        out.push("  ✅ No issues found!\n")
+    } else {
+        for i in filtered {
+            let icon = if i.level == "error" { "❌" } else if i.level == "warning" { "⚠️" } else if i.level == "info" { "ℹ️" } else { "?" }
+            out.push("  $icon [${i.category}] ${i.message}\n")
+            if !i.fix_hint.is_empty() { out.push("     💡 ${i.fix_hint}\n") }
+        }
+        out.push("\n  Summary: ${lint_errors(report.clone())} errors, ${lint_warnings(report.clone())} warnings, ${lint_infos(report.clone())} info\n")
+    }
+    out.push("\n")
+    (out, if ok { 0 } else { 1 })
+}
+
+// ── orphan ──────────────────────────────────────────────────────────────────
+
+fn walk_all_files(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        let p = join_path(dir, e.name.clone())
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(p.clone())
+        match st {
+            .Some(s) => {
+                if s.kind is .Dir { walk_all_files(p, rel.clone(), mut out) }
+                else if s.kind is .File { out.push(rel.clone()) }
+                else if s.kind is .Symlink {
+                    let real: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.clone()))
+                    if real is .Some(r) { if r.kind is .File { out.push(rel.clone()) } }
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn orphan_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let model_dir = path_parent(info.path.clone())
+    let referenced: Vec<kit.Value> = []
+    let mut_ref: Vec<kit.Value> = [info.moc3.clone(), info.physics.clone(), info.pose.clone(), info.userdata.clone(), info.display_info.clone()]
+    for v in value_items(info.textures.clone())? { mut_ref.push(v.clone()) }
+    for g in info.motions.clone() { for m in g.1 { mut_ref.push(m.file.clone()) } }
+    for e in info.expressions.clone() { mut_ref.push(e.file.clone()) }
+    for v in mut_ref.clone() {
+        kit.hashable(v.clone())?
+        if !contains_equal(referenced.clone(), v.clone()) { referenced.push(v.clone()) }
+    }
+    // discard("")
+    let kept: Vec<kit.Value> = []
+    for v in referenced.clone() { if !(v is .Str(s) && s.is_empty()) { kept.push(v.clone()) } }
+    let all_files: Vec<str> = []
+    walk_all_files(model_dir.clone(), "", mut all_files)
+    let paths: Vec<str> = []
+    let model_name = path_name(info.path.clone())
+    for rel in all_files.clone() {
+        let fname = path_name(rel.clone())
+        if fname == model_name { continue }
+        if rel.contains(".live2d-backups") || rel.starts_with(".") { continue }
+        paths.push(rel.clone())
+    }
+    let orphans: Vec<str> = []
+    for rel in paths.clone() {
+        if !contains_equal(kept.clone(), kit.text(rel.clone())) { orphans.push(rel.clone()) }
+    }
+    orphans.sort_by({ (a: str, b: str) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    if js {
+        return json_out(kit.dict([
+            ("model", kit.text(info.path.clone())), ("referenced", kit.uint(kept.len())),
+            ("total_files", kit.uint(paths.len())), ("orphans", kit.texts(orphans.clone())),
+        ]))
+    }
+    let out = "\n  👻 Orphan Files: $model_name\n\n"
+    out.push("  Referenced: ${kept.len()} files\n")
+    out.push("  Total:      ${paths.len()} files\n\n")
+    if orphans.is_empty() {
+        out.push("  ✅ No orphan files!\n")
+    } else {
+        out.push("  ${orphans.len()} orphan file(s):\n\n")
+        for o in orphans { out.push("  🗑️  $o\n") }
+    }
+    out.push("\n")
+    out
+}
+
+// ── param-list ──────────────────────────────────────────────────────────────
+
+struct ParamUse { param: kit.Value, motions: Vec<kit.Value> = [], expressions: Vec<kit.Value> = [] }
+
+fn find_use(uses: Vec<ParamUse>, pid: kit.Value) -> Option<u64> {
+    for i in 0..uses.len() { if kit.equal(uses[i].param.clone(), pid.clone()) { return .Some(i) } }
+    .None
+}
+
+fn param_list_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let model_dir = path_parent(info.path.clone())
+    let uses: Vec<ParamUse> = []
+    for g in info.motions.clone() {
+        for m in g.1.clone() {
+            let mp = join_typed(model_dir.clone(), m.file.clone())?
+            if !kit.exists(mp.clone()) { continue }
+            let learned: Result<Vec<kit.Value>, kit.Fail> = try {
+                let minfo = load_motion(mp.clone())?
+                let stem = path_arg(m.file.clone())?
+                let stem_text = path_stem(stem)
+                let ids: Vec<kit.Value> = []
+                for c in parameter_curves(minfo) {
+                    kit.hashable(c.id.clone())?
+                    let idx = match find_use(uses.clone(), c.id.clone()) {
+                        .Some(i) => i,
+                        .None => { uses.push(ParamUse { param: c.id.clone() }); uses.len() - 1 },
+                    }
+                    uses[idx].motions.push(kit.text("[${g.0}] $stem_text"))
+                    ids.push(c.id.clone())
+                }
+                .Ok(ids)
+            } catch { kit.Fail { .. } => .Ok([]) }
+            let _ = learned
+        }
+    }
+    for e in info.expressions.clone() {
+        let ep = join_typed(model_dir.clone(), e.file.clone())?
+        if !kit.exists(ep.clone()) { continue }
+        let learned: Result<(), kit.Fail> = try {
+            let einfo = load_expression(ep.clone())?
+            for p in einfo.params {
+                kit.hashable(p.id.clone())?
+                let idx = match find_use(uses.clone(), p.id.clone()) {
+                    .Some(i) => i,
+                    .None => { uses.push(ParamUse { param: p.id.clone() }); uses.len() - 1 },
+                }
+                uses[idx].expressions.push(e.name.clone())
+            }
+            .Ok(())
+        } catch { kit.Fail { .. } => .Ok(()) }
+        let _ = learned
+    }
+    if js {
+        let params = kit.dict([])
+        for u in uses.clone() {
+            params.set(py_key_str(u.param.clone()), kit.dict([
+                ("motions", kit.list(u.motions.clone())), ("expressions", kit.list(u.expressions.clone())),
+            ]))
+        }
+        return json_out(kit.dict([
+            ("model", kit.text(info.path.clone())), ("parameter_count", kit.uint(uses.len())), ("parameters", params),
+        ]))
+    }
+    let out = "\n  ⚙️  Parameter Usage: ${path_name(info.path.clone())}\n\n"
+    if uses.is_empty() {
+        out.push("  (no parameters found in motions/expressions)\n\n")
+        return out
+    }
+    let keys: Vec<kit.Value> = []
+    for u in uses.clone() { keys.push(u.param.clone()) }
+    let sorted = sorted_values(keys)?
+    for pid in sorted {
+        let u = uses[find_use(uses.clone(), pid.clone()) ?? 0].clone()
+        let total = u.motions.len() + u.expressions.len()
+        out.push("  ${vshow(pid.clone())}  ($total reference(s))\n")
+        let upto = std.num.min(u.motions.len(), 3)
+        for k in 0..upto { out.push("    📹 ${vshow(u.motions[k].clone())}\n") }
+        if u.motions.len() > 3 { out.push("    ... +${u.motions.len() - 3} more motions\n") }
+        for e in u.expressions { out.push("    😊 ${vshow(e.clone())}\n") }
+    }
+    out.push("\n")
+    out
+}
+
+// ── runtime-check ───────────────────────────────────────────────────────────
+
+struct RuntimeIssue { level: str, scope: str, msg: str }
+
+fn runtime_cmd(inv: kit.Invocation, js: bool) -> (str, u8) needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let model_dir = path_parent(info.path.clone())
+    let target = inv.text("target")
+    let issues: Vec<RuntimeIssue> = []
+    if !info.moc3.truthy() {
+        issues.push(RuntimeIssue { level: "error", scope: "common", msg: "No moc3 file referenced" })
+    } else {
+        let moc3_path = join_typed(model_dir.clone(), info.moc3.clone())?
+        if !kit.exists(moc3_path.clone()) {
+            issues.push(RuntimeIssue { level: "error", scope: "common", msg: "Moc3 file not found: ${vshow(info.moc3.clone())}" })
+        } else {
+            let size = kit.file_size(moc3_path)
+            if size < 1024 { issues.push(RuntimeIssue { level: "error", scope: "common", msg: "Moc3 file too small ($size bytes)" }) }
+        }
+    }
+    let textures = value_items(info.textures.clone())?
+    if textures.is_empty() {
+        issues.push(RuntimeIssue { level: "error", scope: "common", msg: "No textures defined" })
+    } else {
+        for i in 0..textures.len() {
+            let tex = textures[i].clone()
+            let tp = join_typed(model_dir.clone(), tex.clone())?
+            if !kit.exists(tp.clone()) {
+                issues.push(RuntimeIssue { level: "error", scope: "common", msg: "Texture [$i] missing: ${vshow(tex.clone())}" })
+            } else {
+                let tinfo = get_texture_info(tp)
+                if tinfo.width > 4096 || tinfo.height > 4096 {
+                    issues.push(RuntimeIssue { level: "warning", scope: "common", msg: "Texture [$i] very large (${tinfo.width}×${tinfo.height})" })
+                }
+            }
+        }
+    }
+    if info.motions.is_empty() { issues.push(RuntimeIssue { level: "warning", scope: "common", msg: "No motions defined" }) }
+    if target == "web-sdk" || target == "all" {
+        if !info.physics.truthy() { issues.push(RuntimeIssue { level: "warning", scope: "web-sdk", msg: "No physics file (recommended for web)" }) }
+        for g in info.motions.clone() {
+            for i in 0..g.1.len() {
+                let m = g.1[i].clone()
+                if kit.more(m.fade_in.clone(), kit.float(1.0))? || kit.more(m.fade_out.clone(), kit.float(1.0))? {
+                    issues.push(RuntimeIssue {
+                        level: "info", scope: "web-sdk",
+                        msg: "[${g.0}][$i] has long fade times (${vshow(m.fade_in.clone())}/${vshow(m.fade_out.clone())}s) — may feel sluggish on web",
+                    })
+                }
+            }
+        }
+    }
+    if target == "cubism-viewer" || target == "all" {
+        if info.expressions.is_empty() { issues.push(RuntimeIssue { level: "info", scope: "cubism-viewer", msg: "No expressions (Cubism Viewer supports them well)" }) }
+        if !has_group(info.clone(), "Idle") && !has_group(info.clone(), "idle") {
+            issues.push(RuntimeIssue { level: "warning", scope: "cubism-viewer", msg: "No Idle motion group (expected by most viewers)" })
+        }
+    }
+    if target == "yoyo" || target == "all" {
+        let idle: Option<Vec<MotionRef>> = if has_group(info.clone(), "Idle") && group_len(info.clone(), "Idle") > 0 {
+            .Some(group_motions(info.clone(), "Idle"))
+        } else if has_group(info.clone(), "idle") && group_len(info.clone(), "idle") > 0 {
+            .Some(group_motions(info.clone(), "idle"))
+        } else { .None }
+        if idle is .None {
+            issues.push(RuntimeIssue { level: "error", scope: "yoyo", msg: "No Idle group (required for Yoyo)" })
+        } else {
+            let .Some(ms) = idle else { fail kit.runtime_error("unreachable") }
+            let fast = false
+            for m in ms {
+                if !kit.more(m.fade_in.clone(), kit.float(0.5))? { fast = true }
+            }
+            if !fast { issues.push(RuntimeIssue { level: "warning", scope: "yoyo", msg: "Idle motions should have fast fade-in (≤0.5s)" }) }
+        }
+    }
+    let has_err = false
+    let errors: i64 = 0
+    let warns: i64 = 0
+    for i in issues.clone() {
+        if i.level == "error" { has_err = true; errors += 1 }
+        if i.level == "warning" { warns += 1 }
+    }
+    if js {
+        let list: Vec<kit.Value> = []
+        for i in issues.clone() {
+            list.push(kit.dict([("level", kit.text(i.level.clone())), ("scope", kit.text(i.scope.clone())), ("msg", kit.text(i.msg.clone()))]))
+        }
+        let out = json_out(kit.dict([("model", kit.text(info.path.clone())), ("target", kit.text(target.clone())), ("issues", kit.list(move list))]))
+        return (out, if has_err { 1 } else { 0 })
+    }
+    let out = "\n  🔧 Runtime Check: ${path_name(info.path.clone())}  (target: $target)\n\n"
+    if issues.is_empty() {
+        out.push("  ✅ No issues found!\n")
+    } else {
+        for i in issues {
+            let icon = if i.level == "error" { "❌" } else if i.level == "warning" { "⚠️" } else { "ℹ️" }
+            out.push("  $icon [${i.scope}] ${i.msg}\n")
+        }
+        out.push("\n  $errors error(s), $warns warning(s)\n")
+        if has_err { return (out, 1) }
+    }
+    out.push("\n")
+    (out, 0)
+}
+
+// ── yoyo-check ──────────────────────────────────────────────────────────────
+
+fn yoyo_cmd(inv: kit.Invocation, js: bool) -> (str, u8) needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let validation = validate_model(info.clone(), true, kit.int(1024))?
+    let errors = validation.errors.clone()
+    let warnings = validation.warnings.clone()
+    let groups: Vec<str> = []
+    for g in info.motions.clone() { groups.push(kit.lower(kit.ws_trim(g.0.clone()))) }
+    let required: Vec<str> = []
+    for v in inv.args.at("require_motion").items() {
+        let g = v.as_text()
+        required.push(g.clone())
+        let normalized = kit.lower(kit.ws_trim(g))
+        if !normalized.is_empty() {
+            let found = false
+            for have in groups.clone() { if have == normalized { found = true } }
+            if !found { errors.push("Missing required motion group: $normalized") }
+        }
+    }
+    if info.expressions.is_empty() {
+        warnings.push("No expressions found; Yoyo can run, but interactions will feel flat")
+    }
+    let ok = errors.is_empty()
+    let names: Vec<str> = []
+    for g in info.motions.clone() { names.push(g.0.clone()) }
+    names.sort_by({ (a: str, b: str) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let summary = kit.dict([
+        ("model_file", kit.text(info.path.clone())), ("moc3", info.moc3.clone()),
+        ("texture_count", kit.uint(vlen(info.textures.clone())?)), ("motion_count", kit.int(model_motion_count(info.clone()))),
+        ("motion_groups", kit.texts(names.clone())), ("expression_count", kit.uint(info.expressions.len())),
+    ])
+    if js {
+        let out = json_out(kit.dict([
+            ("ok", kit.boolean(ok)), ("summary", summary), ("required_motion_groups", kit.texts(required.clone())),
+            ("errors", kit.texts(errors.clone())), ("warnings", kit.texts(warnings.clone())),
+            ("validation", validation_to_dict(validation.clone())),
+        ]))
+        return (out, if ok { 0 } else { 1 })
+    }
+    let out = "\n  🧪 Yoyo Live2D export check\n\n"
+    out.push("  Model:       ${info.path.clone()}\n")
+    out.push("  Moc3:        ${vshow(info.moc3.clone())}\n")
+    out.push("  Textures:    ${vlen(info.textures.clone())?}\n")
+    let joined = if names.is_empty() { "none".clone() } else { std.text.join(names.clone(), ", ") }
+    out.push("  Motions:     ${model_motion_count(info.clone())} ($joined)\n")
+    out.push("  Expressions: ${info.expressions.len()}\n")
+    if !errors.is_empty() {
+        out.push("\n  Errors: ${errors.len()}\n")
+        for e in errors { out.push("  ❌ $e\n") }
+        return (out, 1)
+    }
+    if !warnings.is_empty() {
+        out.push("\n  Warnings: ${warnings.len()}\n")
+        for w in warnings { out.push("  ⚠️  $w\n") }
+    }
+    out.push("\n  ✅ Ready for Yoyo desktop-pet integration\n\n")
+    (out, 0)
+}

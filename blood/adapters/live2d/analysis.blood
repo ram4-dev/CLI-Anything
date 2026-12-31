@@ -1,0 +1,478 @@
+fn diff_icon(cat: str) -> str {
+    if cat == "texture" { "🖼️" } else if cat == "motion" { "🎬" } else if cat == "expression" { "😊" } else if cat == "field" { "📝" } else if cat == "param" { "⚙️" } else { "•" }
+}
+
+/// Dependency graph, comparisons, lint, orphans, parameter usage and runtime checks.
+namespace live2d
+
+fn py_key_str(v: kit.Value) -> str {
+    match v {
+        .Null => "null", .Bool(b) => if b { "true" } else { "false" }, .Str(s) => s.clone(),
+        .Int(n) => "$n", .Big(d) => d.clone(), .Float(x) => kit.float_repr(x), _ => kit.show(v.clone()),
+    }
+}
+
+fn values_equal(a: kit.Value, b: kit.Value) -> bool { kit.equal(a, b) }
+fn contains_equal(items: Vec<kit.Value>, v: kit.Value) -> bool {
+    for x in items { if kit.equal(x.clone(), v.clone()) { return true } }
+    false
+}
+
+fn sorted_values(vals: Vec<kit.Value>) -> Vec<kit.Value> fails { kit.Fail } {
+    kit.sorted_by(vals.clone(), vals)?
+}
+
+fn stable_by_total(items: Vec<(kit.Value, ParamUsage)>) -> Vec<(kit.Value, ParamUsage)> {
+    let used: Vec<bool> = []
+    for _ in items { used.push(false) }
+    let order: Vec<u64> = []
+    while order.len() < items.len() {
+        let best: i64 = -1
+        let best_total: i64 = -1
+        for i in 0..items.len() {
+            if used[i] { continue }
+            let total = items[i].1.motions.len().to_i64() + items[i].1.expressions.len().to_i64()
+            if best < 0 || total > best_total { best = i.to_i64(); best_total = total }
+        }
+        let b = best.to_u64()
+        used[b] = true
+        order.push(b)
+    }
+    let out: Vec<(kit.Value, ParamUsage)> = []
+    for i in order { out.push(items[i].clone()) }
+    out
+}
+
+struct ParamUsage { param: kit.Value, motions: Vec<str> = [], expressions: Vec<str> = [] }
+struct ImportErr { file: kit.Value, error: str }
+struct DependencyGraph { model_path: str, params: Vec<(kit.Value, ParamUsage)> = [], parse_errors: Vec<ImportErr> = [] }
+
+fn find_param(params: Vec<(kit.Value, ParamUsage)>, pid: kit.Value) -> Option<u64> {
+    for i in 0..params.len() { if kit.equal(params[i].0.clone(), pid.clone()) { return .Some(i) } }
+    .None
+}
+
+fn build_dependency_graph(info: ModelInfo) -> DependencyGraph needs { std.sys.Fs } fails { kit.Fail } {
+    let graph = DependencyGraph { model_path: info.path.clone() }
+    let model_dir = path_parent(info.path.clone())
+    for g in info.motions.clone() {
+        for m in g.1.clone() {
+            let outcome: Result<(), kit.Fail> = try {
+                let mp = join_typed(model_dir.clone(), m.file.clone())?
+                let minfo = load_motion(mp)?
+                for pid in parameter_ids(minfo) {
+                    kit.hashable(pid.clone())?
+                    let idx = match find_param(graph.params.clone(), pid.clone()) {
+                        .Some(i) => i,
+                        .None => {
+                            graph.params.push((pid.clone(), ParamUsage { param: pid.clone() }))
+                            graph.params.len() - 1
+                        },
+                    }
+                    graph.params[idx].1.motions.push("[${g.0}] ${vshow(m.file.clone())}")
+                }
+                .Ok(())
+            } catch { kit.Fail { message, .. } => { graph.parse_errors.push(ImportErr { file: m.file.clone(), error: message.clone() }); .Ok(()) } }
+            let _ = outcome
+        }
+    }
+    for e in info.expressions.clone() {
+        let outcome: Result<(), kit.Fail> = try {
+            let ep = join_typed(model_dir.clone(), e.file.clone())?
+            let einfo = load_expression(ep)?
+            for pid in expr_param_ids(einfo) {
+                kit.hashable(pid.clone())?
+                let idx = match find_param(graph.params.clone(), pid.clone()) {
+                    .Some(i) => i,
+                    .None => {
+                        graph.params.push((pid.clone(), ParamUsage { param: pid.clone() }))
+                        graph.params.len() - 1
+                    },
+                }
+                graph.params[idx].1.expressions.push(vshow(e.name.clone()))
+            }
+            .Ok(())
+        } catch { kit.Fail { message, .. } => { graph.parse_errors.push(ImportErr { file: e.file.clone(), error: message.clone() }); .Ok(()) } }
+        let _ = outcome
+    }
+    graph
+}
+
+fn deps_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info = load_model(path)?
+    let graph = build_dependency_graph(info.clone())?
+    if js {
+        let p = kit.dict([])
+        for item in stable_by_total(graph.params.clone()) {
+            let u = item.1
+            let total = u.motions.len().to_i64() + u.expressions.len().to_i64()
+            p.set(py_key_str(item.0.clone()), kit.dict([
+                ("motions", kit.texts(u.motions.clone())), ("expressions", kit.texts(u.expressions.clone())),
+                ("total_references", kit.int(total)),
+            ]))
+        }
+        return json_out(kit.dict([
+            ("model", kit.text(graph.model_path.clone())), ("param_count", kit.uint(graph.params.len())),
+            ("parse_errors", kit.uint(graph.parse_errors.len())), ("params", p),
+        ]))
+    }
+    let out = "\n  🔗 Dependency Graph: ${path_name(info.path.clone())}\n\n"
+    out.push("  Parameters: ${graph.params.len()}\n")
+    if !graph.parse_errors.is_empty() { out.push("  Parse errors: ${graph.parse_errors.len()}\n") }
+    out.push("\n")
+    for item in stable_by_total(graph.params.clone()) {
+        let u = item.1
+        let total = u.motions.len().to_i64() + u.expressions.len().to_i64()
+        out.push("  ${vshow(item.0.clone())}  (refs: $total)\n")
+        if !u.motions.is_empty() {
+            let upto = std.num.min(u.motions.len(), 3)
+            for k in 0..upto { out.push("    📹 ${u.motions[k]}\n") }
+            if u.motions.len() > 3 { out.push("    ... +${u.motions.len() - 3} more\n") }
+        }
+        for e in u.expressions { out.push("    😊 $e\n") }
+        out.push("\n")
+    }
+    if !graph.parse_errors.is_empty() {
+        out.push("  ⚠️  Parse errors:\n")
+        for err in graph.parse_errors { out.push("    ${vshow(err.file.clone())}: ${err.error}\n") }
+    }
+    out.push("\n")
+    out
+}
+
+// ── compare ─────────────────────────────────────────────────────────────────
+
+struct CompareItem { category: str, ty: str, name: kit.Value, detail: str }
+struct ModelDiff { model_a: str, model_b: str, items: Vec<CompareItem> = [] }
+
+fn compare_added(ty: str, items: Vec<CompareItem>) -> i64 {
+    let n: i64 = 0
+    for i in items { if i.ty == ty { n += 1 } }
+    n
+}
+
+fn compare_to_dict(d: ModelDiff) -> kit.Value {
+    let items: Vec<kit.Value> = []
+    let added: i64 = 0
+    let removed: i64 = 0
+    let changed: i64 = 0
+    for i in d.items.clone() {
+        if i.ty == "added" { added += 1 } else if i.ty == "removed" { removed += 1 } else { changed += 1 }
+        items.push(kit.dict([("category", kit.text(i.category.clone())), ("type", kit.text(i.ty.clone())), ("name", i.name.clone()), ("detail", kit.text(i.detail.clone()))]))
+    }
+    kit.dict([
+        ("model_a", kit.text(d.model_a.clone())), ("model_b", kit.text(d.model_b.clone())),
+        ("has_changes", kit.boolean(!d.items.is_empty())),
+        ("summary", kit.dict([("added", kit.int(added)), ("removed", kit.int(removed)), ("changed", kit.int(changed))])),
+        ("items", kit.list(move items)),
+    ])
+}
+
+fn expr_pairs(exprs: Vec<ExprRef>) -> Vec<(kit.Value, kit.Value)> fails { kit.Fail } {
+    let out: Vec<(kit.Value, kit.Value)> = []
+    for e in exprs {
+        kit.hashable(e.name.clone())?
+        let found = false
+        for i in 0..out.len() {
+            if kit.equal(out[i].0.clone(), e.name.clone()) { out[i].1 = e.file.clone(); found = true; break }
+        }
+        if !found { out.push((e.name.clone(), e.file.clone())) }
+    }
+    out
+}
+fn pair_find(pairs: Vec<(kit.Value, kit.Value)>, key: kit.Value) -> Option<kit.Value> {
+    for p in pairs { if kit.equal(p.0.clone(), key.clone()) { return .Some(p.1.clone()) } }
+    .None
+}
+
+fn group_len(info: ModelInfo, name: str) -> u64 {
+    for g in info.motions { if g.0 == name { return g.1.len() } }
+    0
+}
+fn group_motions(info: ModelInfo, name: str) -> Vec<MotionRef> {
+    for g in info.motions { if g.0 == name { return g.1.clone() } }
+    []
+}
+fn has_group(info: ModelInfo, name: str) -> bool {
+    for g in info.motions { if g.0 == name { return true } }
+    false
+}
+
+fn compare_models(a: ModelInfo, b: ModelInfo) -> ModelDiff fails { kit.Fail } {
+    let diff = ModelDiff { model_a: a.path.clone(), model_b: b.path.clone() }
+    // Textures
+    let tex_a = value_items(a.textures.clone())?
+    let tex_b = value_items(b.textures.clone())?
+    for t in tex_a.clone() { kit.hashable(t.clone())? }
+    for t in tex_b.clone() { kit.hashable(t.clone())? }
+    for t in tex_b.clone() { if !contains_equal(tex_a.clone(), t.clone()) { diff.items.push(CompareItem { category: "texture", ty: "added", name: t.clone(), detail: "" }) } }
+    for t in tex_a.clone() { if !contains_equal(tex_b.clone(), t.clone()) { diff.items.push(CompareItem { category: "texture", ty: "removed", name: t.clone(), detail: "" }) } }
+    // Expressions
+    let expr_a = expr_pairs(a.expressions.clone())?
+    let expr_b = expr_pairs(b.expressions.clone())?
+    for p in expr_b.clone() {
+        if pair_find(expr_a.clone(), p.0.clone()) is .None { diff.items.push(CompareItem { category: "expression", ty: "added", name: p.0.clone(), detail: "" }) }
+    }
+    for p in expr_a.clone() {
+        if pair_find(expr_b.clone(), p.0.clone()) is .None { diff.items.push(CompareItem { category: "expression", ty: "removed", name: p.0.clone(), detail: "" }) }
+    }
+    for p in expr_a.clone() {
+        if pair_find(expr_b.clone(), p.0.clone()) is .Some(bf) {
+            if !kit.equal(p.1.clone(), bf.clone()) {
+                diff.items.push(CompareItem { category: "expression", ty: "changed", name: p.0.clone(), detail: "${vshow(p.1.clone())} → ${vshow(bf.clone())}" })
+            }
+        }
+    }
+    // Motion groups
+    for g in b.motions.clone() {
+        if !has_group(a.clone(), g.0.clone()) {
+            diff.items.push(CompareItem { category: "motion_group", ty: "added", name: kit.text(g.0.clone()), detail: "${g.1.len()} motions" })
+        }
+    }
+    for g in a.motions.clone() {
+        if !has_group(b.clone(), g.0.clone()) {
+            diff.items.push(CompareItem { category: "motion_group", ty: "removed", name: kit.text(g.0.clone()), detail: "${g.1.len()} motions" })
+        }
+    }
+    for g in a.motions.clone() {
+        if !has_group(b.clone(), g.0.clone()) { continue }
+        let files_a: Vec<kit.Value> = []
+        let files_b: Vec<kit.Value> = []
+        for m in g.1.clone() { kit.hashable(m.file.clone())?; files_a.push(m.file.clone()) }
+        for m in group_motions(b.clone(), g.0.clone()) { kit.hashable(m.file.clone())?; files_b.push(m.file.clone()) }
+        for m in group_motions(b.clone(), g.0.clone()) {
+            if !contains_equal(files_a.clone(), m.file.clone()) {
+                diff.items.push(CompareItem { category: "motion", ty: "added", name: kit.text("[${g.0}] ${vshow(m.file.clone())}"), detail: "" })
+            }
+        }
+        for m in g.1.clone() {
+            if !contains_equal(files_b.clone(), m.file.clone()) {
+                diff.items.push(CompareItem { category: "motion", ty: "removed", name: kit.text("[${g.0}] ${vshow(m.file.clone())}"), detail: "" })
+            }
+        }
+    }
+    if !values_equal(a.moc3.clone(), b.moc3.clone()) {
+        diff.items.push(CompareItem { category: "moc3", ty: "changed", name: kit.text("moc3"), detail: "${vshow(a.moc3.clone())} → ${vshow(b.moc3.clone())}" })
+    }
+    if a.physics.truthy() != b.physics.truthy() {
+        if b.physics.truthy() { diff.items.push(CompareItem { category: "physics", ty: "added", name: b.physics.clone(), detail: "" }) }
+        else { diff.items.push(CompareItem { category: "physics", ty: "removed", name: a.physics.clone(), detail: "" }) }
+    }
+    // Param groups
+    let ga = param_groups(a.clone())?
+    let gb = param_groups(b.clone())?
+    for p in gb.clone() {
+        if pair_find(ga.clone(), p.0.clone()) is .None { diff.items.push(CompareItem { category: "param_group", ty: "added", name: p.0.clone(), detail: "" }) }
+    }
+    for p in ga.clone() {
+        if pair_find(gb.clone(), p.0.clone()) is .None { diff.items.push(CompareItem { category: "param_group", ty: "removed", name: p.0.clone(), detail: "" }) }
+    }
+    for p in ga.clone() {
+        if pair_find(gb.clone(), p.0.clone()) is .Some(bv) {
+            if !kit.equal(p.1.clone(), bv.clone()) {
+                diff.items.push(CompareItem { category: "param_group", ty: "changed", name: p.0.clone(), detail: "${vshow(p.1.clone())} → ${vshow(bv.clone())}" })
+            }
+        }
+    }
+    diff
+}
+
+fn param_groups(info: ModelInfo) -> Vec<(kit.Value, kit.Value)> fails { kit.Fail } {
+    let out: Vec<(kit.Value, kit.Value)> = []
+    for g in value_items(info.groups.clone())? {
+        let name = kit.get(g.clone(), "Name", kit.text(""))?
+        kit.hashable(name.clone())?
+        let ids = kit.get(g.clone(), "Ids", kit.text(""))?
+        let found = false
+        for i in 0..out.len() { if kit.equal(out[i].0.clone(), name.clone()) { out[i].1 = ids.clone(); found = true; break } }
+        if !found { out.push((name.clone(), ids.clone())) }
+    }
+    out
+}
+
+fn compare_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info_a = load_model(posix_path(inv.text("model_a")))?
+    let info_b = load_model(posix_path(inv.text("model_b")))?
+    let diff = compare_models(info_a.clone(), info_b.clone())?
+    if js { return json_out(compare_to_dict(diff)) }
+    let out = "\n  🔀 Model Comparison\n\n"
+    out.push("  A: ${path_name(info_a.path.clone())}\n")
+    out.push("  B: ${path_name(info_b.path.clone())}\n\n")
+    if diff.items.is_empty() {
+        out.push("  ✅ Models are identical!\n\n")
+        return out
+    }
+    let added = compare_added("added", diff.items.clone())
+    let removed = compare_added("removed", diff.items.clone())
+    let changed = compare_added("changed", diff.items.clone())
+    out.push("  Added:    $added\n")
+    out.push("  Removed:  $removed\n")
+    out.push("  Changed:  $changed\n\n")
+    if added > 0 {
+        out.push("  ➕ Added:\n")
+        for i in diff.items.clone() { if i.ty == "added" { out.push("    [${i.category}] ${vshow(i.name.clone())}\n") } }
+        out.push("\n")
+    }
+    if removed > 0 {
+        out.push("  ➖ Removed:\n")
+        for i in diff.items.clone() { if i.ty == "removed" { out.push("    [${i.category}] ${vshow(i.name.clone())}\n") } }
+        out.push("\n")
+    }
+    if changed > 0 {
+        out.push("  🔄 Changed:\n")
+        for i in diff.items.clone() { if i.ty == "changed" { out.push("    [${i.category}] ${vshow(i.name.clone())}: ${i.detail}\n") } }
+    }
+    out.push("\n")
+    out
+}
+
+// ── diff (detailed) ─────────────────────────────────────────────────────────
+
+struct DiffItem { category: str, name: kit.Value, detail: str, value_a: kit.Value = kit.Value.Null, value_b: kit.Value = kit.Value.Null }
+struct DetailedDiff { model_a: str, model_b: str, items: Vec<DiffItem> = [] }
+
+fn detailed_to_dict(d: DetailedDiff) -> kit.Value {
+    let items: Vec<kit.Value> = []
+    for i in d.items {
+        items.push(kit.dict([
+            ("category", kit.text(i.category.clone())), ("name", i.name.clone()), ("detail", kit.text(i.detail.clone())),
+            ("value_a", i.value_a.clone()), ("value_b", i.value_b.clone()),
+        ]))
+    }
+    kit.dict([
+        ("model_a", kit.text(d.model_a.clone())), ("model_b", kit.text(d.model_b.clone())),
+        ("has_changes", kit.boolean(!d.items.is_empty())), ("changes", kit.uint(d.items.len())), ("items", kit.list(move items)),
+    ])
+}
+
+fn set_diff_keys(a: Vec<kit.Value>, b: Vec<kit.Value>) -> (Vec<kit.Value>, Vec<kit.Value>) fails { kit.Fail } {
+    // Added: in b, not in a; removed: in a, not in b.
+    let added: Vec<kit.Value> = []
+    let removed: Vec<kit.Value> = []
+    for x in b.clone() { if !contains_equal(a.clone(), x.clone()) { added.push(x.clone()) } }
+    for x in a.clone() { if !contains_equal(b.clone(), x.clone()) { removed.push(x.clone()) } }
+    (sorted_values(added)?, sorted_values(removed)?)
+}
+
+fn motion_ref_dict(m: MotionRef) -> kit.Value {
+    kit.dict([("file", m.file.clone()), ("fade_in", m.fade_in.clone()), ("fade_out", m.fade_out.clone())])
+}
+
+fn diff_models(a: ModelInfo, b: ModelInfo) -> DetailedDiff fails { kit.Fail } {
+    let d = DetailedDiff { model_a: a.path.clone(), model_b: b.path.clone() }
+    let fields: Vec<(str, kit.Value, kit.Value)> = [
+        ("moc3", a.moc3.clone(), b.moc3.clone()), ("physics", a.physics.clone(), b.physics.clone()),
+        ("pose", a.pose.clone(), b.pose.clone()), ("userdata", a.userdata.clone(), b.userdata.clone()),
+        ("version", a.version.clone(), b.version.clone()),
+    ]
+    for f in fields {
+        if !values_equal(f.1.clone(), f.2.clone()) {
+            d.items.push(DiffItem { category: "field", name: kit.text(f.0.clone()), detail: "${kit.repr(f.1.clone())} → ${kit.repr(f.2.clone())}", value_a: f.1.clone(), value_b: f.2.clone() })
+        }
+    }
+    let ta = value_items(a.textures.clone())?
+    let tb = value_items(b.textures.clone())?
+    for t in ta.clone() { kit.hashable(t.clone())? }
+    for t in tb.clone() { kit.hashable(t.clone())? }
+    let (tadd, trem) = set_diff_keys(ta, tb)?
+    for t in tadd { d.items.push(DiffItem { category: "texture", name: t.clone(), detail: "added" }) }
+    for t in trem { d.items.push(DiffItem { category: "texture", name: t.clone(), detail: "removed" }) }
+    // Expressions
+    let ea = expr_pairs(a.expressions.clone())?
+    let eb = expr_pairs(b.expressions.clone())?
+    let na: Vec<kit.Value> = []
+    let nb: Vec<kit.Value> = []
+    for p in ea.clone() { na.push(p.0.clone()) }
+    for p in eb.clone() { nb.push(p.0.clone()) }
+    let (eadd, erem) = set_diff_keys(na.clone(), nb.clone())?
+    for n in eadd {
+        let f = pair_find(eb.clone(), n.clone()) ?? kit.text("")
+        d.items.push(DiffItem { category: "expression", name: n.clone(), detail: "added → ${vshow(f.clone())}", value_b: f.clone() })
+    }
+    for n in erem {
+        let f = pair_find(ea.clone(), n.clone()) ?? kit.text("")
+        d.items.push(DiffItem { category: "expression", name: n.clone(), detail: "removed (was → ${vshow(f.clone())})", value_a: f.clone() })
+    }
+    let common_names: Vec<kit.Value> = []
+    for n in na.clone() { if contains_equal(nb.clone(), n.clone()) { common_names.push(n.clone()) } }
+    let common_sorted = sorted_values(common_names)?
+    for n in common_sorted {
+        let fa = pair_find(ea.clone(), n.clone()) ?? kit.text("")
+        let fb = pair_find(eb.clone(), n.clone()) ?? kit.text("")
+        if !values_equal(fa.clone(), fb.clone()) {
+            d.items.push(DiffItem { category: "expression", name: n.clone(), detail: "file: ${vshow(fa.clone())} → ${vshow(fb.clone())}", value_a: fa.clone(), value_b: fb.clone() })
+        }
+    }
+    // Motions
+    let ga: Vec<kit.Value> = []
+    let gb: Vec<kit.Value> = []
+    for g in a.motions.clone() { kit.hashable(kit.text(g.0.clone()))?; ga.push(kit.text(g.0.clone())) }
+    for g in b.motions.clone() { gb.push(kit.text(g.0.clone())) }
+    let (gadd, grem) = set_diff_keys(ga.clone(), gb.clone())?
+    for gn in gadd {
+        let name = gn.as_text()
+        let ms = group_motions(b.clone(), name.clone())
+        for i in 0..ms.len() {
+            d.items.push(DiffItem { category: "motion", name: kit.text("[$name][$i] ${vshow(ms[i].file.clone())}"), detail: "added" })
+        }
+    }
+    for gn in grem {
+        let name = gn.as_text()
+        let ms = group_motions(a.clone(), name.clone())
+        for i in 0..ms.len() {
+            d.items.push(DiffItem { category: "motion", name: kit.text("[$name][$i] ${vshow(ms[i].file.clone())}"), detail: "removed" })
+        }
+    }
+    let common_groups: Vec<kit.Value> = []
+    for g in ga.clone() { if contains_equal(gb.clone(), g.clone()) { common_groups.push(g.clone()) } }
+    let common_groups_sorted = sorted_values(common_groups)?
+    for gn in common_groups_sorted {
+        let name = gn.as_text()
+        let ma = group_motions(a.clone(), name.clone())
+        let mb = group_motions(b.clone(), name.clone())
+        let max_len = std.num.max(ma.len(), mb.len())
+        for i in 0..max_len {
+            if i >= ma.len() {
+                let m = mb[i].clone()
+                d.items.push(DiffItem { category: "motion", name: kit.text("[$name][$i] ${vshow(m.file.clone())}"), detail: "added" })
+            } else if i >= mb.len() {
+                let m = ma[i].clone()
+                d.items.push(DiffItem { category: "motion", name: kit.text("[$name][$i] ${vshow(m.file.clone())}"), detail: "removed" })
+            } else {
+                let m1 = ma[i].clone()
+                let m2 = mb[i].clone()
+                let changes: Vec<str> = []
+                if !values_equal(m1.file.clone(), m2.file.clone()) { changes.push("file: ${vshow(m1.file.clone())} → ${vshow(m2.file.clone())}") }
+                if !values_equal(m1.fade_in.clone(), m2.fade_in.clone()) { changes.push("fade_in: ${vshow(m1.fade_in.clone())} → ${vshow(m2.fade_in.clone())}") }
+                if !values_equal(m1.fade_out.clone(), m2.fade_out.clone()) { changes.push("fade_out: ${vshow(m1.fade_out.clone())} → ${vshow(m2.fade_out.clone())}") }
+                if !changes.is_empty() {
+                    d.items.push(DiffItem {
+                        category: "motion", name: kit.text("[$name][$i]"), detail: std.text.join(changes, "; "),
+                        value_a: motion_ref_dict(m1.clone()), value_b: motion_ref_dict(m2.clone()),
+                    })
+                }
+            }
+        }
+    }
+    d
+}
+
+fn diff_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info_a = load_model(posix_path(inv.text("model_a")))?
+    let info_b = load_model(posix_path(inv.text("model_b")))?
+    let d = diff_models(info_a.clone(), info_b.clone())?
+    if js { return json_out(detailed_to_dict(d)) }
+    let out = "\n  🔀 Diff: ${path_name(info_a.path.clone())} vs ${path_name(info_b.path.clone())}\n\n"
+    if d.items.is_empty() {
+        out.push("  ✅ No differences!\n\n")
+        return out
+    }
+    for item in d.items.clone() {
+        let icon = diff_icon(item.category.clone())
+        out.push("  $icon [${item.category}] ${vshow(item.name.clone())}\n")
+        out.push("     ${item.detail}\n")
+    }
+    out.push("\n  Total: ${d.items.len()} difference(s)\n\n")
+    out
+}

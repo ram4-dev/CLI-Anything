@@ -1,0 +1,356 @@
+/// Commands that write a new file: export, generators, templates, packaging and manifests.
+namespace live2d
+
+fn same_existing(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if !kit.exists(a.clone()) || !kit.exists(b.clone()) { return false }
+    let ra: Option<str> = try std.sys.Fs.resolve(a)
+    let rb: Option<str> = try std.sys.Fs.resolve(b)
+    match (ra, rb) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Refuses an output that would replace a regular file or one of the inputs. Special files (/dev/null, FIFOs,
+/// /dev/stdout) are written as Python does.
+fn guard_output(path: str, inputs: Vec<str>) needs { std.sys.Fs } fails { kit.Fail } {
+    for inp in inputs {
+        if same_existing(path.clone(), inp.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Output file is the same as the input file: $path. Choose a different output path." }
+        }
+    }
+    if kit.is_file(path.clone()) {
+        // A read-only file fails like Python's open for writing, without touching it.
+        let fd = std.sys.Fs.open(path.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path.clone()) }
+        std.sys.Fs.close_quiet(move fd)
+        fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $path. Use a different output path." }
+    }
+}
+
+/// A special target (/dev/null, /dev/stdout, a FIFO): write through the open descriptor as Python's open does.
+fn write_special(path: str, bytes: [u8]) needs { std.sys.Fs } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Truncate) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path.clone()) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path.clone()) }
+}
+
+fn write_output_text(path: str, body: str) needs { std.sys.Fs } fails { kit.Fail } {
+    if kit.exists(path.clone()) && !kit.is_file(path.clone()) {
+        let bytes = std.bytes.of_str(body)
+        write_special(path, bytes.view_of())?
+        return
+    }
+    kit.write_new(path, body, 0o666) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+}
+
+fn write_output_bytes(path: str, body: Vec<u8>) needs { std.sys.Fs } fails { kit.Fail } {
+    if kit.exists(path.clone()) && !kit.is_file(path.clone()) {
+        write_special(path, body.view_of())?
+        return
+    }
+    std.sys.Fs.write(path, body) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, path) }
+}
+
+fn export_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let fmt = inv.text("fmt")
+    let text = ""
+    if fmt == "json" {
+        text = json_pretty(model_to_dict(info.clone())?)
+    } else if fmt == "csv" {
+        let lines: Vec<str> = ["type,group,name,file"]
+        for tex in value_items(info.textures.clone())? { lines.push("texture,,,${vshow(tex.clone())}") }
+        for e in info.expressions.clone() { lines.push("expression,,${vshow(e.name.clone())},${vshow(e.file.clone())}") }
+        for g in info.motions.clone() {
+            for m in g.1.clone() {
+                let fname = path_stem(path_arg(m.file.clone())?)
+                lines.push("motion,${g.0},$fname,${vshow(m.file.clone())}")
+            }
+        }
+        text = std.text.join(lines, "\n")
+    }
+    let out = inv.opt_text("out")
+    match out {
+        .Some(given) => if !given.is_empty() {
+            let target = posix_path(given.clone())
+            guard_output(target.clone(), [info.path.clone()])?
+            write_output_text(target, text)?
+            return "  ✅ Exported to $given\n"
+        },
+        .None => {},
+    }
+    "${text}\n"
+}
+
+fn gen_motion_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    let name = inv.text("name")
+    let duration = inv.float("duration")
+    let fps = inv.float("fps")
+    let do_loop = inv.flag("do_loop")
+    let raw_out = match inv.opt_text("out") { .Some(o) => o.clone(), .None => "${name}.motion3.json" }
+    let data = kit.dict([
+        ("Version", kit.int(1)),
+        ("Meta", kit.dict([
+            ("Duration", kit.float(duration)), ("Fps", kit.float(fps)), ("Loop", kit.boolean(do_loop)),
+            ("CurveCount", kit.int(0)), ("TotalSegmentCount", kit.int(0)), ("TotalPointCount", kit.int(0)),
+        ])),
+        ("Curves", kit.list([])),
+    ])
+    let target = posix_path(raw_out.clone())
+    guard_output(target.clone(), [])?
+    write_output_text(target, json_pretty(data))?
+    let out = "  ✅ Generated: $raw_out\n"
+    out.push("     Duration: ${kit.float_repr(duration)}s  FPS: ${kit.float_repr(fps)}  Loop: ${if do_loop { "True" } else { "False" }}\n\n")
+    out
+}
+
+fn gen_expr_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    let name = inv.text("name")
+    let fade_in = inv.float("fade_in")
+    let fade_out = inv.float("fade_out")
+    let raw_out = match inv.opt_text("out") { .Some(o) => o.clone(), .None => "${name}.exp3.json" }
+    let data = kit.dict([
+        ("Version", kit.int(1)), ("FadeInTime", kit.float(fade_in)), ("FadeOutTime", kit.float(fade_out)),
+        ("Parameters", kit.list([])),
+    ])
+    let target = posix_path(raw_out.clone())
+    guard_output(target.clone(), [])?
+    write_output_text(target, json_pretty(data))?
+    let out = "  ✅ Generated: $raw_out\n"
+    out.push("     Fade: ${kit.float_repr(fade_in)}s / ${kit.float_repr(fade_out)}s\n")
+    out.push("     Edit with: cli-anything-live2d param-edit $raw_out -p ParamId -v 1.0\n\n")
+    out
+}
+
+fn sorted_rel_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    walk_all_files(dir, "", mut all)
+    all.sort_by({ (a: str, b: str) -> Ordering => if path_less(a.clone(), b.clone()) { .Less } else if path_less(b.clone(), a.clone()) { .Greater } else { .Equal } })
+    all
+}
+
+fn init_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let name = inv.text("name")
+    let dir = inv.text("dir")
+    let output_dir = join_path(posix_path(dir), name.clone())
+    let model_path = "$output_dir/${name}.model3.json"
+    let phys_path = "$output_dir/${name}.physics3.json"
+    let idle_path = "$output_dir/motions/idle_01.motion3.json"
+    let moc3_path = "$output_dir/${name}.moc3"
+    for target in [model_path.clone(), phys_path.clone(), idle_path.clone(), moc3_path.clone()] {
+        if kit.is_file(target.clone()) {
+            fail kit.Fail { kind: "FileExistsError", message: "Output file already exists: $target. Use a different output directory or name." }
+        }
+    }
+    kit.make_dirs(output_dir.clone()) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, output_dir.clone()) }
+    let model3 = kit.dict([
+        ("Version", kit.int(3)),
+        ("FileReferences", kit.dict([
+            ("Moc", kit.text("${name}.moc3")), ("Textures", kit.list([kit.text("textures/texture_00.png")])),
+            ("Physics", kit.text("${name}.physics3.json")), ("Pose", kit.text("")), ("UserData", kit.text("")),
+            ("Expressions", kit.list([])),
+            ("Motions", kit.dict([("Idle", kit.list([kit.dict([("File", kit.text("motions/idle_01.motion3.json")), ("FadeInTime", kit.float(0.5)), ("FadeOutTime", kit.float(0.5))])]))])),
+        ])),
+        ("Groups", kit.list([
+            kit.dict([("Target", kit.text("Parameter")), ("Name", kit.text("EyeBlink")), ("Ids", kit.text("ParamEyeLOpen,ParamEyeROpen"))]),
+            kit.dict([("Target", kit.text("Parameter")), ("Name", kit.text("LipSync")), ("Ids", kit.text("ParamMouthOpenY"))]),
+        ])),
+    ])
+    write_output_text(model_path.clone(), json_pretty(model3))?
+    let physics = kit.dict([("Version", kit.int(3)), ("PhysicsSettings", kit.list([]))])
+    write_output_text(phys_path, kit.dumps(physics, .{ indent: 2 }))?
+    let motion = kit.dict([
+        ("Version", kit.int(3)),
+        ("Meta", kit.dict([
+            ("Duration", kit.float(2.0)), ("Fps", kit.float(30.0)), ("Loop", kit.boolean(true)),
+            ("AreBeziersRestricted", kit.boolean(false)), ("CurveCount", kit.int(0)),
+            ("TotalSegmentCount", kit.int(0)), ("TotalPointCount", kit.int(0)),
+            ("UserDataCount", kit.int(0)), ("TotalUserDataSize", kit.int(0)),
+        ])),
+        ("Curves", kit.list([])),
+    ])
+    kit.make_dirs("$output_dir/motions") catch { std.sys.IoError { kind, .. } => fail io_fail(kind, "$output_dir/motions".clone()) }
+    write_output_text(idle_path, kit.dumps(motion, .{ indent: 2 }))?
+    kit.make_dirs("$output_dir/textures") catch { std.sys.IoError { kind, .. } => fail io_fail(kind, "$output_dir/textures".clone()) }
+    kit.make_dirs("$output_dir/expressions") catch { std.sys.IoError { kind, .. } => fail io_fail(kind, "$output_dir/expressions".clone()) }
+    let moc3_data: Vec<u8> = [0x4d, 0x4f, 0x43, 0x33, 3, 0, 0, 0]
+    write_output_bytes(moc3_path, moc3_data)?
+    let rels = sorted_rel_files(output_dir.clone())
+    if js {
+        return json_out(kit.dict([
+            ("name", kit.text(name.clone())), ("directory", kit.text(output_dir.clone())),
+            ("model_file", kit.text(model_path.clone())), ("files", kit.texts(rels.clone())),
+        ]))
+    }
+    let out = "\n  🆕 Template: $name\n\n"
+    out.push("  Directory: $output_dir\n")
+    out.push("  Files:\n")
+    for r in rels { out.push("    $r\n") }
+    out.push("\n")
+    out.push("  Edit ${path_name(model_path)} to start building your model!\n\n")
+    out
+}
+
+// ── pack ────────────────────────────────────────────────────────────────────
+
+fn add_unique(mut files: Vec<str>, p: str) {
+    for f in files.clone() { if f == p { return } }
+    files.push(p.clone())
+}
+
+fn extra_value(extra: Vec<(str, kit.Value)>, key: str) -> kit.Value {
+    for kv in extra { if kv.0 == key { return kv.1.clone() } }
+    kit.Value.Null
+}
+
+fn pack_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let model_dir = path_parent(info.path.clone())
+    let given = inv.opt_text("out")
+    let out_raw = match given { .Some(o) => o.clone(), .None => path_with_suffix(info.path.clone(), ".zip")? }
+    let out_path = posix_path(out_raw.clone())
+    let include_motions = !inv.flag("no_motions")
+    let include_expressions = !inv.flag("no_expressions")
+    let files: Vec<str> = []
+    let missing: Vec<kit.Value> = []
+    add_unique(mut files, info.path.clone())
+    if info.moc3.truthy() {
+        let p = join_typed(model_dir.clone(), info.moc3.clone())?
+        if kit.exists(p.clone()) { add_unique(mut files, p) } else { missing.push(info.moc3.clone()) }
+    }
+    for tex in value_items(info.textures.clone())? {
+        let p = join_typed(model_dir.clone(), tex.clone())?
+        if kit.exists(p.clone()) { add_unique(mut files, p) } else { missing.push(tex.clone()) }
+    }
+    for item in [info.physics.clone(), info.pose.clone(), info.userdata.clone(), info.display_info.clone()] {
+        if item.truthy() {
+            let p = join_typed(model_dir.clone(), item.clone())?
+            if kit.exists(p.clone()) { add_unique(mut files, p) } else { missing.push(item.clone()) }
+        }
+    }
+    if include_motions {
+        for g in info.motions.clone() {
+            for m in g.1.clone() {
+                let p = join_typed(model_dir.clone(), m.file.clone())?
+                if kit.exists(p.clone()) { add_unique(mut files, p) } else { missing.push(m.file.clone()) }
+                let sound = extra_value(m.extra.clone(), "Sound")
+                if sound.truthy() {
+                    let sp = join_typed(model_dir.clone(), sound.clone())?
+                    if kit.exists(sp.clone()) { add_unique(mut files, sp) } else { missing.push(sound.clone()) }
+                }
+            }
+        }
+    }
+    if include_expressions {
+        for e in info.expressions.clone() {
+            let p = join_typed(model_dir.clone(), e.file.clone())?
+            if kit.exists(p.clone()) { add_unique(mut files, p) } else { missing.push(e.file.clone()) }
+        }
+    }
+    files.sort_by({ (a: str, b: str) -> Ordering => if path_less(a.clone(), b.clone()) { .Less } else if path_less(b.clone(), a.clone()) { .Greater } else { .Equal } })
+    let arch = store.zip.new()
+    let total_size: i64 = 0
+    for f in files.clone() {
+        let bytes = read_bytes(f.clone())?
+        let arcname = relative_to(f.clone(), model_dir.clone())
+        store.zip.Archive.put(mut arch, arcname, bytes.clone(), .Deflated) catch {
+            store.zip.Error { kind, message } => fail kit.Fail { kind: kind.clone(), message: message.clone() }
+        }
+        total_size += kit.file_size(f)
+    }
+    guard_output(out_path.clone(), [info.path.clone()])?
+    let data = store.zip.Archive.to_bytes(arch)
+    write_output_bytes(out_path.clone(), data)?
+    let missing_list = kit.list(missing.clone())
+    if js {
+        return json_out(kit.dict([
+            ("output", kit.text(out_path.clone())), ("files_count", kit.uint(files.len())),
+            ("total_size", kit.int(total_size)), ("total_size_display", kit.text(format_size(total_size))),
+            ("missing_files", missing_list),
+        ]))
+    }
+    let out = "\n  📦 Package: ${path_name(out_path.clone())}\n\n"
+    out.push("  Files:  ${files.len()}\n")
+    out.push("  Size:   ${format_size(total_size)}\n")
+    if !missing.is_empty() {
+        out.push("\n  ⚠️  Missing (${missing.len()}):\n")
+        for m in missing { out.push("    - ${vshow(m.clone())}\n") }
+    }
+    out.push("\n")
+    out
+}
+
+// ── manifest ────────────────────────────────────────────────────────────────
+
+fn manifest_entry(path: str, base: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    let data = read_bytes(path.clone())?
+    let digest = std.crypto.sha256(data.view_of())
+    let bytes: Vec<u8> = []
+    for b in digest { bytes.push(b) }
+    kit.dict([
+        ("path", kit.text(relative_to(path, base))), ("size", kit.int(data.len().to_i64())),
+        ("sha256", kit.text(std.text.to_hex(bytes))),
+    ])
+}
+
+fn manifest_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let model_dir = path_parent(info.path.clone())
+    let files: Vec<kit.Value> = []
+    files.push(manifest_entry(info.path.clone(), model_dir.clone())?)
+    if info.moc3.truthy() {
+        let p = join_typed(model_dir.clone(), info.moc3.clone())?
+        if kit.exists(p.clone()) { files.push(manifest_entry(p, model_dir.clone())?) }
+    }
+    for tex in value_items(info.textures.clone())? {
+        let p = join_typed(model_dir.clone(), tex)?
+        if kit.exists(p.clone()) { files.push(manifest_entry(p, model_dir.clone())?) }
+    }
+    for g in info.motions.clone() {
+        for m in g.1 {
+            let p = join_typed(model_dir.clone(), m.file.clone())?
+            if kit.exists(p.clone()) { files.push(manifest_entry(p, model_dir.clone())?) }
+        }
+    }
+    for e in info.expressions.clone() {
+        let p = join_typed(model_dir.clone(), e.file.clone())?
+        if kit.exists(p.clone()) { files.push(manifest_entry(p, model_dir.clone())?) }
+    }
+    for item in [info.physics.clone(), info.pose.clone(), info.userdata.clone(), info.display_info.clone()] {
+        if item.truthy() {
+            let p = join_typed(model_dir.clone(), item)?
+            if kit.exists(p.clone()) { files.push(manifest_entry(p, model_dir.clone())?) }
+        }
+    }
+    let total_size: i64 = 0
+    for f in files.clone() { total_size += f.at("size").as_i64() }
+    if js {
+        return json_out(kit.dict([
+            ("model", kit.text(info.path.clone())), ("files", kit.uint(files.len())), ("total_size", kit.int(total_size)),
+            ("entries", kit.list(files.clone())),
+        ]))
+    }
+    let out = "\n  📋 Manifest: ${path_name(info.path.clone())}\n\n"
+    out.push("  ${text_left("File", 45)} ${text_right("Size", 10)}  SHA256 (short)\n")
+    out.push("  ${std.text.repeat("─", 45)} ${std.text.repeat("─", 10)}  ${std.text.repeat("─", 16)}\n")
+    for f in files.clone() {
+        let p = f.at("path").as_text()
+        let size_str = format_size(f.at("size").as_i64())
+        let sha = f.at("sha256").as_text()
+        out.push("  ${text_left(p, 45)} ${text_right(size_str, 10)}  ${sha[0..std.num.min(12, sha.len())].clone()}\n")
+    }
+    out.push("\n  Total: ${files.len()} files, ${format_size(total_size)}\n\n")
+    let opt_out = inv.opt_text("out")
+    if opt_out is .Some(o) {
+        if !o.is_empty() {
+            let target = posix_path(o.clone())
+            guard_output(target.clone(), [info.path.clone()])?
+            let body = kit.dumps(kit.dict([
+                ("files", kit.list(files.clone())), ("total", kit.uint(files.len())), ("total_size", kit.int(total_size)),
+            ]), .{ indent: 2 })
+            write_output_text(target, body)?
+            out.push("  ✅ Written to $o\n\n")
+        }
+    }
+    out
+}
