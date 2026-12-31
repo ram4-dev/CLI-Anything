@@ -11,6 +11,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ROOT / "dist" / "kitcheck"
 IGNORED = ROOT / "tools" / "ctrlc_ignored.sh"
 VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
+FILTERS = [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "-k"]
+CURRENT_TIMEOUT = 4.0
 PATTERN = b"0123456789" * 200000
 HELP = b"h" * 300000 + b"\n"
 USAGE = b"Usage: ctrlc-probe " + b"u" * 100000
@@ -47,7 +49,9 @@ def wait_file(path, proc=None, timeout=15):
         time.sleep(0.002)
     return False
 
-def finish(proc, timeout=4):
+def finish(proc, timeout=None):
+    if timeout is None:
+        timeout = CURRENT_TIMEOUT
     try:
         out, err = proc.communicate(timeout=timeout)
         return True, proc.returncode, out or b"", err or b""
@@ -110,14 +114,45 @@ def wait_bytes(fd, want, proc=None, timeout=15):
         time.sleep(0.002)
     return False
 
-def abort_run(cmd, marker, *, stdout=None, stderr=None, stdin=None, env=None, preexec=None, timeout=4, signal_when="marker", after_signal=None):
-    """Start cmd, wait for marker (or pipe full), send SIGINT, expect Aborted exit 1."""
+def proc_sleeping(pid):
+    """(state, wchan) from /proc when the process is asleep in the kernel, else None."""
+    try:
+        state = ""
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("State:"):
+                state = line.split()[1]
+                break
+        wchan = open(f"/proc/{pid}/wchan").read().strip()
+        if state in ("S", "D") and wchan not in ("", "0"):
+            return state, wchan
+    except OSError:
+        pass
+    return None
+
+def wait_blocked(proc, timeout=15):
+    """Wait until the process sleeps in the kernel (a fact, not a delay), when /proc is available."""
+    if not os.path.isdir("/proc"):
+        return True
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        if proc_sleeping(proc.pid) is not None:
+            return True
+        time.sleep(0.002)
+    return False
+
+def abort_run(cmd, marker, *, stdout=None, stderr=None, stdin=None, env=None, preexec=None, timeout=None, signal_when="marker", after_signal=None):
+    """Start cmd, wait for marker and for the process to sleep, send SIGINT, expect Aborted exit 1."""
     p = subprocess.Popen(cmd, env=env, stdin=stdin or subprocess.DEVNULL, stdout=stdout or subprocess.PIPE,
                          stderr=stderr or subprocess.PIPE, preexec_fn=preexec)
     if signal_when == "marker":
         if marker is not None and not wait_file(marker, p):
             ok, rc, out, err = finish(p)
             return False, f"never reached marker (rc={rc})"
+        if marker is not None and not wait_blocked(p):
+            ok, rc, out, err = finish(p)
+            return False, f"never slept in the wait (rc={rc})"
     if after_signal is not None:
         after_signal(p)
     else:
@@ -239,7 +274,7 @@ def check_abort_pty_same_unread(ignored):
             finish(p); return False, "terminal never filled"
         t0 = time.monotonic()
         send_int(p)
-        ok, rc, _, _ = finish(p, 4)
+        ok, rc, _, _ = finish(p)
         dt = time.monotonic() - t0
     finally:
         try: os.close(master)
@@ -253,9 +288,11 @@ def check_aborted_once(ignored):
     p = subprocess.Popen(argv_for(ignored, "check"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=hit), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if not wait_file(marker, p):
         finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never slept in the wait"
     for _ in range(3):
         send_int(p)
-    ok, rc, out, err = finish(p, 4)
+    ok, rc, out, err = finish(p)
     if not ok:
         return False, "did not abort (timeout)"
     good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(hit)
@@ -438,14 +475,44 @@ def check_abort_save(ignored):
     data = pathlib.Path(path).read_bytes() if os.path.exists(path) else b""
     return out == b"" and err == ABORTED and data == b"saved\n", f"rc={rc} out={out!r} err={err!r} data={data!r}"
 
+def check_abort_precheck(ignored):
+    marker = new_path("precheck.marker"); hit = new_path("precheck.hit")
+    p = subprocess.Popen(argv_for(ignored, "precheck"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=hit), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if not wait_file(marker, p):
+        finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never slept before the request"
+    send_int(p)
+    ok, rc, out, err = finish(p)
+    if not ok:
+        return False, "did not abort (timeout)"
+    good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(hit)
+    return good, f"rc={rc} out={out!r} err={err!r} hit={os.path.exists(hit)}"
+
+def check_abort_cancelable_finish(ignored):
+    marker = new_path("finish.marker"); hit = new_path("finish.hit")
+    p = subprocess.Popen(argv_for(ignored, "finish"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=hit), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if not wait_file(marker, p):
+        finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never slept in the operation"
+    send_int(p)
+    ok, rc, out, err = finish(p)
+    if not ok:
+        return False, "did not abort (timeout)"
+    good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(hit)
+    return good, f"rc={rc} out={out!r} err={err!r} hit={os.path.exists(hit)}"
+
 def check_abort_stdin(ignored):
     marker = new_path("stdin.marker")
     p = subprocess.Popen(argv_for(ignored, "input"), env=env_for(CTRLC_MARKER=marker), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if not wait_file(marker, p):
         finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never blocked reading stdin"
     send_int(p)
     try:
-        rc = p.wait(timeout=4)
+        rc = p.wait(timeout=CURRENT_TIMEOUT)
         out = p.stdout.read(); err = p.stderr.read()
     except subprocess.TimeoutExpired:
         p.kill(); p.wait(); p.stdin.close(); p.stdout.close(); p.stderr.close()
@@ -476,8 +543,10 @@ def check_abort_stdout_pipe(ignored):
     os.close(w)
     if not wait_file(marker, p) or not wait_bytes(r, 1, p):
         finish(p); os.close(r); return False, "no output reached the pipe"
+    if not wait_blocked(p):
+        finish(p); os.close(r); return False, "never blocked writing the pipe"
     send_int(p)
-    ok, rc, _, err = finish(p, 4)
+    ok, rc, _, err = finish(p)
     data = drain(r); os.close(r)
     if not ok: return False, "did not abort (timeout)"
     good = rc == 1 and err == ABORTED and 0 < len(data) <= len(PATTERN) and PATTERN.startswith(data)
@@ -490,17 +559,10 @@ def check_abort_unread_pty(ignored):
     os.close(slave)
     if not wait_file(marker, p):
         finish(p); os.close(master); return False, "never reached marker"
-    end = time.monotonic() + 10
-    ready = False
-    while time.monotonic() < end:
-        if bytes_ready(master) >= 2048:
-            ready = True; break
-        if p.poll() is not None: break
-        time.sleep(0.002)
-    if not ready:
+    if not wait_pty_blocked(master, p):
         finish(p); data = drain(master); os.close(master); return False, f"terminal never filled ({len(data)} bytes)"
     send_int(p)
-    ok, rc, _, err = finish(p, 4)
+    ok, rc, _, err = finish(p)
     data = drain(master); os.close(master)
     if not ok: return False, "did not abort (timeout)"
     good = rc == 1 and err == ABORTED and 0 < len(data) <= len(PATTERN) and PATTERN.startswith(data)
@@ -519,8 +581,10 @@ def blocked_output_check(ignored, args, which, expected):
     os.close(w)
     if not wait_bytes(r, 1, p):
         finish(p); os.close(r); return False, "no output reached the pipe"
+    if not wait_blocked(p):
+        finish(p); os.close(r); return False, "never blocked writing the pipe"
     send_int(p)
-    ok, rc, out, err = finish(p, 4)
+    ok, rc, out, err = finish(p)
     data = drain(r); os.close(r)
     if not ok: return False, "did not abort (timeout)"
     if which == "stdout":
@@ -545,9 +609,11 @@ def check_ignored_start(ignored):
     p = subprocess.Popen([str(IGNORED), str(BIN), "hold"], env=env_for(CTRLC_MARKER=marker, CTRLC_GO=go), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if not wait_file(marker, p):
         finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never slept in the wait"
     send_int(p)
     pathlib.Path(go).write_text("go")
-    ok, rc, out, err = finish(p, 4)
+    ok, rc, out, err = finish(p)
     return ok and rc == 0 and out == b"ok\n" and err == b"", f"rc={rc} out={out!r} err={err!r}"
 
 def check_blocked_pending(ignored):
@@ -556,7 +622,7 @@ def check_blocked_pending(ignored):
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
         os.kill(os.getpid(), signal.SIGINT)
     p = subprocess.Popen(argv_for(ignored, "check"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=""), stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=preexec)
-    ok, rc, out, err = finish(p, 4)
+    ok, rc, out, err = finish(p)
     if not ok:
         return False, "did not abort (timeout)"
     good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(marker)
@@ -569,8 +635,10 @@ def check_blocked_live(ignored):
     p = subprocess.Popen(argv_for(ignored, "check"), env=env_for(CTRLC_MARKER=marker, CTRLC_HIT=hit), stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=preexec)
     if not wait_file(marker, p):
         finish(p); return False, "never reached marker"
+    if not wait_blocked(p):
+        finish(p); return False, "never slept in the wait"
     send_int(p)
-    ok, rc, out, err = finish(p, 4)
+    ok, rc, out, err = finish(p)
     if not ok:
         return False, "did not abort (timeout)"
     good = rc == 1 and out == b"" and err == ABORTED and not os.path.exists(hit)
@@ -593,6 +661,8 @@ CHECKS = [
     ("ctrl-c cancels a wait and sends no next request", True, check_abort_wait),
     ("ctrl-c before a request stops it", True, check_abort_check),
     ("ctrl-c lets a save finish", True, check_abort_save),
+    ("ctrl-c pending before cancelable stops it before the operation", True, check_abort_precheck),
+    ("ctrl-c during an operation that finishes aborts after its body", True, check_abort_cancelable_finish),
     ("ctrl-c cuts stdin", True, check_abort_stdin),
     ("ctrl-c cuts a FIFO read", True, check_abort_fifo),
     ("ctrl-c on a full stdout pipe", True, check_abort_stdout_pipe),
@@ -609,16 +679,23 @@ CHECKS = [
 ]
 
 def main():
+    global CURRENT_TIMEOUT
     failures = 0
     neg_failed = 0
     neg_passed_nonabort = 0
+    ran = 0
     for name, aborting, fn in CHECKS:
+        if FILTERS and not any(f in name for f in FILTERS):
+            continue
+        ran += 1
+        CURRENT_TIMEOUT = 4.0
         ok, detail = fn(False)
         if not ok:
             failures += 1
             print(f"✖ normal: {name}: {detail}")
         elif VERBOSE:
             print(f"✔ normal: {name}")
+        CURRENT_TIMEOUT = 1.5
         if aborting:
             nok, ndetail = fn(True)
             if nok:
@@ -640,7 +717,7 @@ def main():
     if failures:
         print(f"FAILED: {failures} check(s)")
         return 1
-    print(f"ok: {len(CHECKS)} Ctrl-C checks passed; the ignoring version failed {neg_failed} aborting checks and passed {neg_passed_nonabort} non-aborting checks")
+    print(f"ok: {ran} Ctrl-C checks passed; the ignoring version failed {neg_failed} aborting checks and passed {neg_passed_nonabort} non-aborting checks")
     return 0
 
 try:

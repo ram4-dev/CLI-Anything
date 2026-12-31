@@ -68,8 +68,12 @@ stay 120 and 1 as before.
 An adapter switches to `kit.start_watched` when every wait is inside `inv.cancelable` (or `read_line`/`read_text`),
 its own watcher is gone, and it launches no programs until #119 (a child inherits the ignored SIGXFSZ, and
 `cancelable` does not cut a child's wait). `tools/ctrlc_test.py` (after building `dist/kitcheck`) checks the contract
-with `KITCHECK_CTRLC_PROBE=1`, and runs the same checks against `tools/ctrlc_ignored.sh` (the same program with
-SIGINT ignored), where every aborting check fails.
+with `KITCHECK_CTRLC_PROBE=1` (sending SIGINT only after a fact says the probe is in the wait, such as
+`/proc/PID/wchan` showing it asleep), and runs the same checks against `tools/ctrlc_ignored.sh` (the same program
+with SIGINT ignored), where every aborting check fails; `verify.sh` runs it and it takes under a minute.
+`tools/ctrlc_mutations.sh` builds four broken versions of the piece (no cancellation while an operation runs,
+`read_line` not watching Ctrl-C, `cancelable` without its check before or after the operation) and shows each
+one fails.
 
 A failed write to stdout or stderr never exits 0. `kit.echo`, `kit.echo_err` and `kit.write_raw` write with the no-SIGPIPE calls, so a closed reader comes back as `IoError` instead of killing the process; `kit.start`, `kit.write_done`, `kit.leave` and `kit.report` return the write error's code instead of the command's, and so do the direct writes of ollama (live stream), openscreen and browser. The code follows the Python harnesses on Linux, plain and `--json`, with the real commands:
 

@@ -3,7 +3,7 @@
 /// ignored before it starts (tools/ctrlc_ignored.sh).
 namespace kitcheck
 
-const SPEC_TEMPLATE: str = r####"{"prog":"ctrlc-probe","nodes":[{"path":"","group":true,"hidden":false,"help":"","help_text":"@@HELP@@","usage":"@@USAGE@@","no_args":false,"alone":true,"loose":false,"extra":false,"help_opts":["--help"],"params":[{"name":"version","kind":"option","opts":["--version"],"off":[],"flag":"version","ty":"Bool","required":false,"default":null,"multiple":false,"nargs":1,"is_flag":true,"count":false,"hint":"","missing":"","choices":[],"case_sensitive":true}]},{"path":"wait","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe wait","usage":"Usage: ctrlc-probe wait","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"check","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe check","usage":"Usage: ctrlc-probe check","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"save","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe save","usage":"Usage: ctrlc-probe save","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"input","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe input","usage":"Usage: ctrlc-probe input","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"fifo","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe fifo","usage":"Usage: ctrlc-probe fifo","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"big","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe big","usage":"Usage: ctrlc-probe big","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"hold","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe hold","usage":"Usage: ctrlc-probe hold","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"lines","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe lines","usage":"Usage: ctrlc-probe lines","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"normal","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe normal","usage":"Usage: ctrlc-probe normal","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]}]}"####
+const SPEC_TEMPLATE: str = r####"{"prog":"ctrlc-probe","nodes":[{"path":"","group":true,"hidden":false,"help":"","help_text":"@@HELP@@","usage":"@@USAGE@@","no_args":false,"alone":true,"loose":false,"extra":false,"help_opts":["--help"],"params":[{"name":"version","kind":"option","opts":["--version"],"off":[],"flag":"version","ty":"Bool","required":false,"default":null,"multiple":false,"nargs":1,"is_flag":true,"count":false,"hint":"","missing":"","choices":[],"case_sensitive":true}]},{"path":"wait","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe wait","usage":"Usage: ctrlc-probe wait","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"check","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe check","usage":"Usage: ctrlc-probe check","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"save","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe save","usage":"Usage: ctrlc-probe save","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"input","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe input","usage":"Usage: ctrlc-probe input","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"fifo","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe fifo","usage":"Usage: ctrlc-probe fifo","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"big","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe big","usage":"Usage: ctrlc-probe big","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"hold","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe hold","usage":"Usage: ctrlc-probe hold","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"precheck","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe precheck","usage":"Usage: ctrlc-probe precheck","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"finish","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe finish","usage":"Usage: ctrlc-probe finish","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"lines","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe lines","usage":"Usage: ctrlc-probe lines","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]},{"path":"normal","group":false,"hidden":false,"help":"","help_text":"Usage: ctrlc-probe normal","usage":"Usage: ctrlc-probe normal","no_args":false,"alone":false,"loose":false,"extra":false,"help_opts":["--help"],"params":[]}]}"####
 
 fn ctrlc_spec() -> str {
     SPEC_TEMPLATE.replace("@@HELP@@", std.text.repeat("h", 300000u64)).replace("@@USAGE@@", "Usage: ctrlc-probe ${std.text.repeat("u", 100000u64)}")
@@ -45,13 +45,38 @@ fn run_cmd(inv: kit.Invocation, _js: bool) -> kit.Outcome needs { std.sys.Fs, st
     }
     match inv.path {
         "wait" => {
-            touch(marker)
             let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<(), kit.Fail> => {
                 let _ = tok
+                touch(marker)
                 try { std.tasks.sleep(std.time.Duration { ns: 30_000_000_000 })?; .Ok(()) } catch { _ => .Err(kit.aborted()) }
             } })
             match r {
                 .Ok(_) => { touch(hit); kit.Outcome.Done { out: "done\n" } },
+                .Err(e) => fail e,
+            }
+        },
+        "precheck" => {
+            touch(marker)
+            wait_cut(inv)
+            let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<u64, kit.Fail> => {
+                let _ = tok
+                touch(hit)
+                .Ok(7u64)
+            } })
+            match r {
+                .Ok(_) => kit.Outcome.Done { out: "ran\n" },
+                .Err(e) => fail e,
+            }
+        },
+        "finish" => {
+            let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<u64, kit.Fail> => {
+                let _ = tok
+                touch(marker)
+                while !inv.interrupted() { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+                .Ok(7u64)
+            } })
+            match r {
+                .Ok(_) => { touch(hit); kit.Outcome.Done { out: "ok\n" } },
                 .Err(e) => fail e,
             }
         },
