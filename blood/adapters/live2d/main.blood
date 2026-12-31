@@ -30,13 +30,35 @@ fn inspect_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails 
     out
 }
 
+/// Click refuses an int of more than 4300 digits (Python's int() limit) while reading the command line.
+fn check_big_ints(inv: kit.Invocation) fails { kit.Exit } {
+    let doc = kit.loads(SPEC) ?? .Null
+    for node in doc.at("nodes").items() {
+        if node.at("path").as_text() != inv.path { continue }
+        for p in node.at("params").items() {
+            if p.at("ty").as_text() != "Int" { continue }
+            let name = p.at("name").as_text()
+            if !inv.given.contains(name) { continue }
+            let v = inv.args.at(name)
+            if v is .Big(digits) {
+                let count = if digits.starts_with("-") || digits.starts_with("+") { digits.len() - 1 } else { digits.len() }
+                if count > 4300 {
+                    let usage = node.at("usage").as_text()
+                    let hint = p.at("hint").as_text()
+                    fail kit.Exit { code: 2, out: "", err: "${usage}\nTry '${inv.prog} ${inv.path} --help' for help.\n\nError: Invalid value for $hint: ${kit.str_repr(vshow(v.clone()))} is not a valid integer.\n" }
+                }
+            }
+        }
+    }
+}
+
 /// Runs the command and returns what it prints.
 fn with_code(res: (str, u8)) -> str fails { kit.Exit } {
     if res.1 != 0 { fail kit.Exit { code: res.1, out: res.0.clone(), err: "" } }
     res.0.clone()
 }
 
-fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
     match inv.path {
         "inspect" => inspect_cmd(inv, js)?,
         "validate" => with_code(validate_cmd(inv, js)?)?,
@@ -59,6 +81,29 @@ fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, st
         "param-list" => param_list_cmd(inv, js)?,
         "runtime-check" => with_code(runtime_cmd(inv, js)?)?,
         "yoyo-check" => with_code(yoyo_cmd(inv, js)?)?,
+        "edit-motion" => edit_motion_cmd(inv, js)?,
+        "add-motion" => add_motion_cmd(inv, js)?,
+        "rm-motion" => rm_motion_cmd(inv, js)?,
+        "add-expr" => add_expr_cmd(inv, js)?,
+        "rm-expr" => rm_expr_cmd(inv, js)?,
+        "edit-texture" => edit_texture_cmd(inv, js)?,
+        "edit-model" => edit_model_cmd(inv, js)?,
+        "undo" => undo_cmd(inv, js)?,
+        "batch" => batch_cmd(inv, js)?,
+        "param-edit" => param_edit_cmd(inv, js)?,
+        "migrate" => migrate_cmd(inv, js)?,
+        "find-replace" => find_replace_cmd(inv, js)?,
+        "rename-group" => rename_group_cmd(inv, js)?,
+        "restore-file" => restore_file_cmd(inv, js)?,
+        "backup-clean" => backup_clean_cmd(inv, js)?,
+        "flatten" => with_code(flatten_cmd(inv, js)?)?,
+        "export" => export_cmd(inv, js)?,
+        "gen-motion" => gen_motion_cmd(inv, js)?,
+        "gen-expr" => gen_expr_cmd(inv, js)?,
+        "init" => init_cmd(inv, js)?,
+        "pack" => pack_cmd(inv, js)?,
+        "manifest" => manifest_cmd(inv, js)?,
+        "snapshot" => snapshot_cmd(inv, js)?,
         _ => fail kit.no_repl(inv.prog),
     }
 }
@@ -72,6 +117,7 @@ fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
     if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-live2d, version $VERSION\n" }) }
     if inv.path.is_empty() { return .Ok(kit.Outcome.Leave { exit: kit.no_repl(inv.prog) }) }
+    check_big_ints(inv.clone()) catch { kit.Exit { code, err, .. } => return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: code, out: "", err: err.clone() } }) }
     try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
         kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
         kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),

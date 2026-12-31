@@ -93,8 +93,8 @@ struct ExprRef { name: kit.Value, file: kit.Value }
 
 struct MotionRef {
     file: kit.Value = kit.text(""),
-    fade_in: kit.Value = kit.int(0),
-    fade_out: kit.Value = kit.int(0),
+    fade_in: kit.Value = kit.float(0.0),
+    fade_out: kit.Value = kit.float(0.0),
     extra: Vec<(str, kit.Value)> = [],
 }
 
@@ -253,7 +253,7 @@ fn backups_in(bdir: str) -> Vec<str> needs { std.sys.Fs } {
             if st is .Some(s) { if !(s.kind is .Dir) { names.push(n.clone()) } }
         }
     }
-    names.sort_by({ (a: str, b: str) -> Ordering => if a > b { .Greater } else if a < b { .Less } else { .Equal } })
+    names.sort_by({ (a: str, b: str) -> Ordering => if a > b { .Less } else if a < b { .Greater } else { .Equal } })
     names
 }
 
@@ -290,8 +290,8 @@ fn snapshot_backup(model_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.
 
 fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } {
     if !kit.exists(a) || !kit.exists(b) { return false }
-    let ab = try { read_bytes(a) } catch { _ => return false }
-    let bb = try { read_bytes(b) } catch { _ => return false }
+    let ab = try { read_bytes(a)? } catch { _ => return false }
+    let bb = try { read_bytes(b)? } catch { _ => return false }
     ab == bb
 }
 
@@ -325,17 +325,20 @@ fn restore_backup(model_path: str, backup_name: Option<str>) -> str needs { std.
     let bdir = backup_dir_for(model_path)
     let pname = path_name(model_path)
     if !kit.is_dir(bdir) { fail kit.not_found("No backups found for $pname") }
-    let src = match backup_name {
-        .Some(name) => "$bdir/$name",
+    let chosen: Option<str> = match backup_name {
+        .Some(name) => if name.is_empty() { Option.None } else { Option.Some(name.clone()) },
+        .None => Option.None,
+    }
+    let src = match chosen {
+        .Some(name) => if name.starts_with("/") { posix_path(name) } else { join_path(bdir.clone(), name) },
         .None => {
             let backups = backups_in(bdir)
             if backups.is_empty() { fail kit.not_found("No backups found for $pname") }
             "$bdir/${backups[0]}"
         },
     }
-    if backup_name is .Some(name) && name.starts_with("/") { src = posix_path(name) }
-    if !kit.exists(src) { fail kit.not_found("Backup not found: $src") }
-    copy_restore(src, model_path)?
+    if !kit.exists(src.clone()) { fail kit.not_found("Backup not found: $src") }
+    copy_restore(src.clone(), model_path)?
     src
 }
 

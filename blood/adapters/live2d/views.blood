@@ -416,7 +416,7 @@ fn atlas_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs } fails {
     }
     let merge = inv.flag("merge")
     let split = inv.flag("split")
-    let max_size = inv.int("max_size")
+    let max_size_v = inv.args.at("max_size")
     if merge {
         out.push("\n  📦 Merge suggestions:\n")
         let small: Vec<u64> = []
@@ -431,11 +431,13 @@ fn atlas_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs } fails {
     if split {
         out.push("\n  ✂️  Split suggestions:\n")
         let big: Vec<u64> = []
-        for i in 0..texs.len() { if widths[i] > max_size || heights[i] > max_size { big.push(i) } }
+        for i in 0..texs.len() {
+            if kit.more(kit.int(widths[i]), max_size_v.clone())? || kit.more(kit.int(heights[i]), max_size_v.clone())? { big.push(i) }
+        }
         if !big.is_empty() {
-            for i in big { out.push("     [$i] ${shown[i]} (${widths[i]}×${heights[i]}) exceeds ${max_size}px\n") }
+            for i in big { out.push("     [$i] ${shown[i]} (${widths[i]}×${heights[i]}) exceeds ${vshow(max_size_v.clone())}px\n") }
         } else {
-            out.push("     All textures within ${max_size}px limit.\n")
+            out.push("     All textures within ${vshow(max_size_v.clone())}px limit.\n")
         }
     }
     out.push("\n")

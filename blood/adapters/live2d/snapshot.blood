@@ -1,0 +1,142 @@
+/// The HTML preview of a model (`snapshot`).
+namespace live2d
+
+fn texture_to_data_uri(tex_path: str) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(tex_path.clone()) { return "" }
+    let data = read_bytes(tex_path.clone())?
+    let b64 = std.enc.base64_str(data.view_of(), .Standard)
+    let suffix = kit.lower(path_suffix(tex_path))
+    let ext = if suffix.starts_with(".") { suffix[1..suffix.len()].clone() } else { suffix.clone() }
+    let mime = if ext == "png" { "image/png" } else if ext == "jpg" || ext == "jpeg" { "image/jpeg" } else if ext == "webp" { "image/webp" } else { "image/png" }
+    "data:$mime;base64,$b64"
+}
+
+struct PreviewTexture { path: str, src: str, exists: bool }
+
+fn generate_html(info: ModelInfo, embed: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    let model_dir = path_parent(info.path.clone())
+    let textures: Vec<PreviewTexture> = []
+    for tex in value_items(info.textures.clone())? {
+        let tex_path = join_typed(model_dir.clone(), tex.clone())?
+        let exists = kit.exists(tex_path.clone())
+        let src = if embed {
+            texture_to_data_uri(tex_path.clone())?
+        } else if exists {
+            relative_to(tex_path.clone(), model_dir.clone())
+        } else { "" }
+        textures.push(PreviewTexture { path: vshow(tex.clone()), src: src, exists: exists })
+    }
+    let motions_html = ""
+    for g in info.motions.clone() {
+        let rows = ""
+        for i in 0..g.1.len() {
+            let m = g.1[i].clone()
+            let motion_path = join_typed(model_dir.clone(), m.file.clone())?
+            let exists = kit.exists(motion_path)
+            let status = if exists { "✅" } else { "❌" }
+            rows.push("<tr><td>$i</td><td>${vshow(m.file.clone())}</td><td>${vshow(m.fade_in.clone())}s</td><td>${vshow(m.fade_out.clone())}s</td><td>$status</td></tr>\n")
+        }
+        motions_html.push("\n        <h3>[${g.0}] (${g.1.len()} motions)</h3>\n        <table>\n            <tr><th>#</th><th>File</th><th>Fade In</th><th>Fade Out</th><th>Status</th></tr>\n            $rows\n        </table>")
+    }
+    let expr_html = ""
+    if !info.expressions.is_empty() {
+        let rows = ""
+        for e in info.expressions.clone() {
+            let expr_path = join_typed(model_dir.clone(), e.file.clone())?
+            let exists = kit.exists(expr_path)
+            let status = if exists { "✅" } else { "❌" }
+            rows.push("<tr><td>${vshow(e.name.clone())}</td><td>${vshow(e.file.clone())}</td><td>$status</td></tr>\n")
+        }
+        expr_html = "\n        <h3>Expressions (${info.expressions.len()})</h3>\n        <table>\n            <tr><th>Name</th><th>File</th><th>Status</th></tr>\n            $rows\n        </table>"
+    }
+    let tex_html = ""
+    for t in textures.clone() {
+        if t.exists {
+            tex_html.push("\n            <div class=\"tex-card\">\n                <img src=\"${t.src}\" alt=\"${t.path}\" />\n                <p>${t.path}</p>\n            </div>")
+        } else {
+            tex_html.push("\n            <div class=\"tex-card missing\">\n                <p>❌ ${t.path}</p>\n            </div>")
+        }
+    }
+    let t = std.sys.Clock.wall()
+    let local = t.ns + (std.sys.Clock.zone_offset(t) ?? 0) * 1_000_000_000
+    let iso = kit.iso(local)
+    let stamp = "${iso[0..10].clone()} ${iso[11..16].clone()}"
+    let stem = path_stem(info.path.clone())
+    let name = path_name(info.path.clone())
+    let version = if info.version.truthy() { vshow(info.version.clone()) } else { "N/A" }
+    let moc3_badge = if info.moc3.truthy() { "ok" } else { "missing" }
+    let moc3_text = if info.moc3.truthy() { vshow(info.moc3.clone()) } else { "none" }
+    let physics_badge = if info.physics.truthy() { "ok" } else { "missing" }
+    let physics_text = if info.physics.truthy() { vshow(info.physics.clone()) } else { "none" }
+    let pose_badge = if info.pose.truthy() { "ok" } else { "missing" }
+    let pose_text = if info.pose.truthy() { vshow(info.pose.clone()) } else { "none" }
+    let out = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\"/>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>\n<title>Live2D Preview — $stem</title>\n<style>\n"
+    out.push("    * { margin: 0; padding: 0; box-sizing: border-box; }\n")
+    out.push("    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #1a1a2e; color: #eee; padding: 24px; }\n")
+    out.push("    h1 { font-size: 24px; margin-bottom: 8px; color: #e94560; }\n")
+    out.push("    .meta { color: #888; margin-bottom: 24px; font-size: 14px; }\n")
+    out.push("    .stats { display: flex; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }\n")
+    out.push("    .stat { background: #16213e; padding: 16px 24px; border-radius: 12px; text-align: center; min-width: 100px; }\n")
+    out.push("    .stat .num { font-size: 28px; font-weight: bold; color: #e94560; }\n")
+    out.push("    .stat .label { font-size: 12px; color: #888; margin-top: 4px; }\n")
+    out.push("    h2 { font-size: 18px; margin: 24px 0 12px; color: #0f3460; }\n")
+    out.push("    h2 { color: #e94560; }\n")
+    out.push("    h3 { font-size: 14px; margin: 12px 0 8px; color: #aaa; }\n")
+    out.push("    table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 13px; }\n")
+    out.push("    th { background: #16213e; padding: 8px 12px; text-align: left; font-weight: 600; }\n")
+    out.push("    td { padding: 8px 12px; border-bottom: 1px solid #2a2a4a; }\n")
+    out.push("    tr:hover { background: #16213e; }\n")
+    out.push("    .tex-grid { display: flex; gap: 12px; flex-wrap: wrap; }\n")
+    out.push("    .tex-card { background: #16213e; border-radius: 8px; padding: 12px; text-align: center; }\n")
+    out.push("    .tex-card img { max-width: 200px; max-height: 200px; border-radius: 4px; }\n")
+    out.push("    .tex-card p { font-size: 12px; color: #888; margin-top: 8px; word-break: break-all; }\n")
+    out.push("    .tex-card.missing { border: 1px dashed #e94560; }\n")
+    out.push("    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; }\n")
+    out.push("    .badge.ok { background: #1b4332; color: #95d5b2; }\n")
+    out.push("    .badge.missing { background: #3d0000; color: #ff6b6b; }\n")
+    out.push("    footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid #2a2a4a; color: #555; font-size: 12px; }\n")
+    out.push("</style>\n</head>\n<body>\n")
+    out.push("    <h1>🎭 $stem</h1>\n")
+    out.push("    <div class=\"meta\">\n        $name · Version $version · Generated $stamp\n    </div>\n\n")
+    out.push("    <div class=\"stats\">\n")
+    out.push("        <div class=\"stat\"><div class=\"num\">${vlen(info.textures.clone())?}</div><div class=\"label\">Textures</div></div>\n")
+    out.push("        <div class=\"stat\"><div class=\"num\">${model_motion_count(info.clone())}</div><div class=\"label\">Motions</div></div>\n")
+    out.push("        <div class=\"stat\"><div class=\"num\">${info.expressions.len()}</div><div class=\"label\">Expressions</div></div>\n")
+    out.push("        <div class=\"stat\"><div class=\"num\">${info.motions.len()}</div><div class=\"label\">Groups</div></div>\n")
+    out.push("    </div>\n\n")
+    out.push("    <div class=\"meta\">\n")
+    out.push("        Moc3: <span class=\"badge $moc3_badge\">$moc3_text</span>\n")
+    out.push("        Physics: <span class=\"badge $physics_badge\">$physics_text</span>\n")
+    out.push("        Pose: <span class=\"badge $pose_badge\">$pose_text</span>\n")
+    out.push("    </div>\n\n")
+    out.push("    <h2>🖼️ Textures</h2>\n")
+    out.push("    <div class=\"tex-grid\">$tex_html</div>\n\n")
+    out.push("    <h2>🎬 Motions</h2>\n")
+    out.push("    $motions_html\n\n")
+    out.push("    <h2>😊 Expressions</h2>\n")
+    if expr_html.is_empty() {
+        out.push("    <p style=\"color:#888\">No expressions defined.</p>\n\n")
+    } else {
+        out.push("    $expr_html\n\n")
+    }
+    out.push("    <footer>\n        Generated by cli-anything-live2d · ${info.path.clone()}\n    </footer>\n</body>\n</html>")
+    out
+}
+
+fn snapshot_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { kit.Fail } {
+    let info = load_model(posix_path(inv.text("model_path")))?
+    let opt_out = inv.opt_text("out")
+    let out_str = match opt_out {
+        .Some(o) => o.clone(),
+        .None => {
+            let raw_name = path_name(info.path.clone())
+            let short = raw_name.replace(".model3.json", "").replace(".json", "")
+            join_path(path_parent(info.path.clone()), "${short}.html")
+        },
+    }
+    let target = posix_path(out_str.clone())
+    guard_output(target.clone(), [info.path.clone()])?
+    let html = generate_html(info.clone(), inv.flag("embed"))?
+    write_output_text(target.clone(), html)?
+    "  ✅ Preview: $target\n\n"
+}

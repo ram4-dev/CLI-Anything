@@ -1,0 +1,711 @@
+/// Commands that edit a model, an expression or its backups.
+namespace live2d
+
+/// `str.replace` with Python's rule for an empty pattern.
+fn py_replace(s: str, find: str, replace: str) -> str {
+    if !find.is_empty() { return s.replace(find.clone(), replace.clone()) }
+    let out = replace.clone()
+    for c in s.chars() {
+        std.text.push_scalar(mut out, c)
+        out.push(replace.clone())
+    }
+    out
+}
+
+fn group_index(groups: Vec<(str, Vec<MotionRef>)>, name: str) -> Option<u64> {
+    for i in 0..groups.len() { if groups[i].0 == name { return .Some(i) } }
+    .None
+}
+
+fn keys_list_repr(groups: Vec<(str, Vec<MotionRef>)>) -> str {
+    let parts: Vec<str> = []
+    for g in groups { parts.push(kit.str_repr(g.0.clone())) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+fn confirm_action(prompt: str) -> () needs { std.sys.Stdio } fails { kit.Exit } {
+    kit.echo(prompt) catch { std.sys.IoError { kind, .. } => fail kit.Exit { code: kit.write_code(kind), out: "", err: "" } }
+    let line = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { done = true; break }
+        for b in buf.view_of() {
+            if b == 10 { done = true; break }
+            if !done { line.push_byte(b) }
+        }
+    }
+    let raw: Option<str> = try std.text.from_utf8_slice(line.view_of())
+    let answer = match raw { .Some(s) => kit.lower(kit.ws_trim(s)), .None => "".clone() }
+    if answer != "y" && answer != "yes" {
+        fail kit.Exit { code: 1, out: "", err: "Aborted!\n" }
+    }
+}
+
+fn edit_motion_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let group = inv.text("group")
+    let index_v = inv.args.at("index")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let gi = match group_index(info.motions.clone(), group.clone()) {
+        .Some(i) => i,
+        .None => fail kit.value_error("Group '$group' not found. Available: ${keys_list_repr(info.motions.clone())}"),
+    }
+    let motions = info.motions[gi].1.clone()
+    if kit.less(index_v.clone(), kit.int(0))? || kit.more(index_v.clone(), kit.int(motions.len().to_i64() - 1))? {
+        fail kit.value_error("Index ${vshow(index_v.clone())} out of range. Group '$group' has ${motions.len()} motions (0-${motions.len().to_i64() - 1})")
+    }
+    let index = index_v.as_i64()
+    let motion = motions[index.to_u64()].clone()
+    let changes: Vec<str> = []
+    match inv.opt_float("fade_in") {
+        .Some(f) => { motion.fade_in = kit.float(f); changes.push("fade_in=${kit.float_repr(f)}") },
+        .None => {},
+    }
+    match inv.opt_float("fade_out") {
+        .Some(f) => { motion.fade_out = kit.float(f); changes.push("fade_out=${kit.float_repr(f)}") },
+        .None => {},
+    }
+    match inv.opt_text("new_file") {
+        .Some(f) => { motion.file = kit.text(f.clone()); changes.push("file=$f") },
+        .None => {},
+    }
+    if changes.is_empty() { return "  Nothing to change. Use --fade-in, --fade-out, or --file.\n" }
+    info.motions[gi].1[index.to_u64()] = motion.clone()
+    let _ = save_model(info.clone())?
+    let out = "  ✅ [$group][$index] ${vshow(motion.file.clone())}\n"
+    for c in changes { out.push("     $c\n") }
+    out.push("\n")
+    out
+}
+
+fn add_motion_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let group = inv.text("group")
+    let motion_file = inv.text("motion_file")
+    let fade_in = inv.float("fade_in")
+    let fade_out = inv.float("fade_out")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let gi = match group_index(info.motions.clone(), group.clone()) {
+        .Some(i) => i,
+        .None => { info.motions.push((group.clone(), [])); info.motions.len() - 1 },
+    }
+    info.motions[gi].1.push(MotionRef { file: kit.text(motion_file.clone()), fade_in: kit.float(fade_in), fade_out: kit.float(fade_out) })
+    let count = info.motions[gi].1.len()
+    let _ = save_model(info.clone())?
+    "  ✅ Added to [$group] (now $count motions)\n     $motion_file  (fade: ${kit.float_repr(fade_in)}s / ${kit.float_repr(fade_out)}s)\n\n"
+}
+
+fn rm_motion_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    if !inv.flag("yes") { confirm_action("Are you sure? [y/N]: ")? }
+    let p = posix_path(inv.text("model_path"))
+    let group = inv.text("group")
+    let index_v = inv.args.at("index")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let gi = match group_index(info.motions.clone(), group.clone()) {
+        .Some(i) => i,
+        .None => fail kit.value_error("Group '$group' not found."),
+    }
+    let motions = info.motions[gi].1.clone()
+    if kit.less(index_v.clone(), kit.int(0))? || kit.more(index_v.clone(), kit.int(motions.len().to_i64() - 1))? {
+        fail kit.value_error("Index ${vshow(index_v.clone())} out of range (0-${motions.len().to_i64() - 1})")
+    }
+    let index = index_v.as_i64()
+    let removed = try { info.motions[gi].1.remove(index.to_u64())? } catch { std.NotFound { .. } => MotionRef {} }
+    if info.motions[gi].1.is_empty() {
+        let empty: Vec<MotionRef> = []
+        let _ = try { info.motions.remove(gi)? } catch { std.NotFound { .. } => (group.clone(), empty) }
+    }
+    let _ = save_model(info.clone())?
+    "  ✅ Removed [$group][$index]: ${vshow(removed.file.clone())}\n\n"
+}
+
+fn add_expr_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let name = inv.text("name")
+    let file = inv.text("file")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    for e in info.expressions.clone() {
+        if kit.equal(e.name.clone(), kit.text(name.clone())) {
+            fail kit.value_error("Expression '$name' already exists (→ ${vshow(e.file.clone())})")
+        }
+    }
+    info.expressions.push(ExprRef { name: kit.text(name.clone()), file: kit.text(file.clone()) })
+    let _ = save_model(info)?
+    "  ✅ Added expression: $name → $file\n\n"
+}
+
+fn rm_expr_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    if !inv.flag("yes") { confirm_action("Are you sure? [y/N]: ")? }
+    let p = posix_path(inv.text("model_path"))
+    let name = inv.text("name")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let at: i64 = -1
+    for i in 0..info.expressions.len() {
+        if kit.equal(info.expressions[i].name.clone(), kit.text(name.clone())) { at = i.to_i64(); break }
+    }
+    if at < 0 { fail kit.value_error("Expression '$name' not found.") }
+    let removed = try { info.expressions.remove(at.to_u64())? } catch { std.NotFound { .. } => ExprRef { name: kit.text(""), file: kit.text("") } }
+    let _ = save_model(info)?
+    "  ✅ Removed expression: $name (was → ${vshow(removed.file.clone())})\n\n"
+}
+
+fn edit_texture_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let index_v = inv.args.at("index")
+    let new_path = inv.text("new_path")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let texs = info.textures.clone()
+    let n = vlen(texs.clone())?.to_i64()
+    if kit.less(index_v.clone(), kit.int(0))? || kit.more(index_v.clone(), kit.int(n - 1))? {
+        fail kit.value_error("Index ${vshow(index_v.clone())} out of range. Model has $n textures (0-${n - 1})")
+    }
+    let index = index_v.as_i64()
+    let .List(items) = texs.clone() else {
+        fail kit.type_error("'${kit.type_name(texs.clone())}' object does not support item assignment")
+    }
+    let old = items[index.to_u64()].clone()
+    let updated = texs.clone()
+    updated.edit_item(index.to_u64()) { mut x => x = kit.text(new_path.clone()) }
+    info.textures = updated
+    let _ = save_model(info)?
+    "  ✅ Texture [$index]: ${vshow(old)} → $new_path\n\n"
+}
+
+fn edit_model_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let changes: Vec<str> = []
+    match inv.opt_text("moc3") { .Some(v) => { info.moc3 = kit.text(v.clone()); changes.push("moc3=$v") }, .None => {} }
+    match inv.opt_text("physics") { .Some(v) => { info.physics = kit.text(v.clone()); changes.push("physics=$v") }, .None => {} }
+    match inv.opt_text("pose") { .Some(v) => { info.pose = kit.text(v.clone()); changes.push("pose=$v") }, .None => {} }
+    match inv.opt_text("userdata") { .Some(v) => { info.userdata = kit.text(v.clone()); changes.push("userdata=$v") }, .None => {} }
+    if changes.is_empty() { return "  Nothing to change. Use --moc3, --physics, --pose, or --userdata.\n" }
+    let _ = save_model(info.clone())?
+    let out = "  ✅ Updated ${path_name(info.path.clone())}\n"
+    for c in changes { out.push("     $c\n") }
+    out.push("\n")
+    out
+}
+
+// ── undo ────────────────────────────────────────────────────────────────────
+
+fn undo_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    if inv.flag("do_list") {
+        let backups = list_backups_info(p.clone())
+        if backups.is_empty() { return "  No backups found.\n" }
+        let out = "\n  📋 Backups for ${path_name(p.clone())}\n\n"
+        for b in backups {
+            out.push("  ${b.at("file").as_text()}  (${b.at("size").as_i64()} bytes)\n")
+        }
+        out.push("\n")
+        return out
+    }
+    let src = restore_backup(p, inv.opt_text("backup_name"))?
+    "  ✅ Restored from: ${path_name(src)}\n\n"
+}
+
+// ── batch ───────────────────────────────────────────────────────────────────
+
+fn batch_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let d = posix_path(inv.text("directory"))
+    let models = scan_directory(d.clone())?
+    if models.is_empty() { return "  No models found.\n" }
+    let set_fade_in = inv.opt_float("set_fade_in")
+    let set_fade_out = inv.opt_float("set_fade_out")
+    let add_motion_group = inv.opt_text("add_motion_group")
+    let add_motion_file = inv.opt_text("add_motion_file")
+    let add_expr_name = inv.opt_text("add_expr_name")
+    let add_expr_file = inv.opt_text("add_expr_file")
+    let set_moc3 = inv.opt_text("set_moc3")
+    let dry_run = inv.flag("dry_run")
+    let actions: Vec<str> = []
+    if set_fade_in is .Some(f) { actions.push("fade_in=${kit.float_repr(f)}") }
+    if set_fade_out is .Some(f) { actions.push("fade_out=${kit.float_repr(f)}") }
+    let group_add = match (add_motion_group.clone(), add_motion_file.clone()) { (.Some(a), .Some(b)) => if !a.is_empty() && !b.is_empty() { true } else { false }, _ => false }
+    if group_add {
+        actions.push("add motion [${add_motion_group.clone() ?? ""}] → ${add_motion_file.clone() ?? ""}")
+    }
+    let expr_add = match (add_expr_name.clone(), add_expr_file.clone()) { (.Some(a), .Some(b)) => if !a.is_empty() && !b.is_empty() { true } else { false }, _ => false }
+    if expr_add {
+        actions.push("add expression ${add_expr_name.clone() ?? ""} → ${add_expr_file.clone() ?? ""}")
+    }
+    if set_moc3 is .Some(v) { if !v.is_empty() { actions.push("moc3=$v") } }
+    if actions.is_empty() {
+        return "  Nothing to do. Use --set-fade-in, --set-fade-out, --add-motion-*, --add-expr-*, --set-moc3.\n"
+    }
+    let out = "\n  🔧 Batch: ${models.len()} model(s)\n\n"
+    for a in actions { out.push("     $a\n") }
+    out.push("\n")
+    for m in models {
+        let info = load_model(m.path.clone())?
+        let changed = false
+        if !dry_run { let _ = auto_backup(m.path.clone())? }
+        if set_fade_in is .Some(f) {
+            for gi in 0..info.motions.len() {
+                for mi in 0..info.motions[gi].1.len() {
+                    info.motions[gi].1[mi].fade_in = kit.float(f);
+                    changed = true
+                }
+            }
+        }
+        if set_fade_out is .Some(f) {
+            for gi in 0..info.motions.len() {
+                for mi in 0..info.motions[gi].1.len() {
+                    info.motions[gi].1[mi].fade_out = kit.float(f)
+                    changed = true
+                }
+            }
+        }
+        if group_add {
+            let g = add_motion_group.clone() ?? ""
+            let f = add_motion_file.clone() ?? ""
+            let gi = match group_index(info.motions.clone(), g.clone()) {
+                .Some(i) => i,
+                .None => { info.motions.push((g.clone(), [])); info.motions.len() - 1 },
+            }
+            info.motions[gi].1.push(MotionRef { file: kit.text(f) })
+            changed = true
+        }
+        if expr_add {
+            let n = add_expr_name.clone() ?? ""
+            let f = add_expr_file.clone() ?? ""
+            let exists = false
+            for e in info.expressions.clone() { if kit.equal(e.name.clone(), kit.text(n.clone())) { exists = true } }
+            if !exists {
+                info.expressions.push(ExprRef { name: kit.text(n), file: kit.text(f) })
+                changed = true
+            }
+        }
+        if set_moc3 is .Some(v) { if !v.is_empty() { info.moc3 = kit.text(v.clone()); changed = true } }
+        let status = if dry_run { "would change".clone() } else if changed { "✅ updated".clone() } else { "no change".clone() }
+        out.push("  ${relative_to(m.path.clone(), d.clone())}  → $status\n")
+        if changed && !dry_run { let _ = save_model(info)? }
+    }
+    out.push("\n")
+    out
+}
+
+// ── param-edit ──────────────────────────────────────────────────────────────
+
+fn param_edit_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let p = posix_path(inv.text("expression_path"))
+    let param_id = inv.text("param_id")
+    let value = inv.float("value")
+    let fade_in = inv.opt_float("fade_in")
+    let fade_out = inv.opt_float("fade_out")
+    if !kit.exists(p.clone()) { fail kit.not_found("Expression file not found: $p") }
+    let data = kit.read_json(p.clone())?
+    let params = kit.get(data.clone(), "Parameters", kit.list([]))?
+    let items = kit.each(params.clone())?
+    let found = false
+    for i in 0..items.len() {
+        if !(items[i] is .Dict(_)) { fail kit.no_attribute(items[i].clone(), "get") }
+        if kit.equal(kit.get(items[i].clone(), "Id", kit.text(""))?, kit.text(param_id.clone())) {
+            items[i].set("Value", kit.float(value))
+            if fade_in is .Some(f) { items[i].set("FadeInTime", kit.float(f)) }
+            if fade_out is .Some(f) { items[i].set("FadeOutTime", kit.float(f)) }
+            found = true
+            break
+        }
+    }
+    let message = ""
+    if !found {
+        let new_param = kit.dict([("Id", kit.text(param_id.clone())), ("Value", kit.float(value))])
+        if fade_in is .Some(f) { new_param.set("FadeInTime", kit.float(f)) }
+        if fade_out is .Some(f) { new_param.set("FadeOutTime", kit.float(f)) }
+        items.push(new_param)
+        message = "  ✅ Added $param_id=${kit.float_repr(value)}"
+    } else {
+        message = "  ✅ Updated $param_id=${kit.float_repr(value)}"
+    }
+    let updated = data.clone()
+    kit.put(mut updated, "Parameters", kit.list(items.clone()))?
+    write_output_text_allow(p.clone(), json_pretty(updated))?
+    "${message}\n\n"
+}
+
+/// Writes a file that is meant to be replaced, with kit's file rules (refuses read-only).
+fn write_output_text_allow(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    kit.save_project(path, body) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
+}
+
+// ── migrate ─────────────────────────────────────────────────────────────────
+
+fn migrate_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let info = load_model(p.clone())?
+    let target = inv.args.at("target_version")
+    let dry_run = inv.flag("dry_run")
+    let out = "\n  🔄 Migrate: ${path_name(info.path.clone())}\n\n"
+    out.push("  Current version: ${vshow(info.version.clone())}\n")
+    out.push("  Target version:  ${vshow(target.clone())}\n")
+    let current = if info.version.truthy() { kit.to_int(info.version.clone())? } else { kit.int(0) }
+    if kit.less(target.clone(), current.clone())? || kit.equal(target.clone(), current.clone()) {
+        out.push("\n  ✅ Already at version ${vshow(current.clone())}, no migration needed.\n\n")
+        return out
+    }
+    let changes: Vec<str> = []
+    let data = kit.read_json(p.clone())?
+    let refs = kit.get(data.clone(), "FileReferences", kit.dict([]))?
+    if kit.less(current.clone(), kit.int(2))? && !kit.contains(refs.clone(), "Motions")? {
+        kit.put(mut refs, "Motions", kit.dict([]))?
+        changes.push("Added Motions structure")
+    }
+    if data.has("FileReferences") {
+        kit.put(mut data, "FileReferences", refs.clone())?
+    }
+    let data2 = data
+    if kit.less(current.clone(), kit.int(3))? && !kit.contains(data2.clone(), "Groups")? {
+        kit.put(mut data2, "Groups", kit.list([]))?
+        changes.push("Added Groups array")
+    }
+    kit.put(mut data2, "Version", target.clone())?
+    changes.push("Version ${vshow(current.clone())} → ${vshow(target.clone())}")
+    if changes.is_empty() {
+        out.push("  No structural changes needed.\n")
+    } else {
+        for c in changes { out.push("  • $c\n") }
+    }
+    if dry_run {
+        out.push("\n  (dry run — not saved)\n")
+    } else {
+        let _ = auto_backup(p.clone())?
+        write_output_text_allow(p.clone(), json_pretty(data2.clone()))?
+        out.push("\n  ✅ Saved.\n")
+    }
+    out.push("\n")
+    out
+}
+
+// ── find-replace ────────────────────────────────────────────────────────────
+
+fn find_replace_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let find = inv.text("find")
+    let replace = inv.text("replace")
+    let dry_run = inv.flag("dry_run")
+    let info = load_model(p.clone())?
+    let changes: Vec<str> = []
+    // textures
+    let texs = value_items(info.textures.clone())?
+    for i in 0..texs.len() {
+        let tex = texs[i].clone()
+        if kit.contains(tex.clone(), find.clone())? {
+            if !(tex is .Str(_)) { fail kit.type_error("'${kit.type_name(tex.clone())}' object does not support item assignment") }
+            let new_tex = py_replace(tex.as_text(), find.clone(), replace.clone())
+            changes.push("texture [$i]: ${vshow(tex.clone())} → $new_tex")
+            if !dry_run { texs[i] = kit.text(new_tex.clone()) }
+        }
+    }
+    if !dry_run { info.textures = kit.list(texs.clone()) }
+    // motions
+    for gi in 0..info.motions.len() {
+        for mi in 0..info.motions[gi].1.len() {
+            let f = info.motions[gi].1[mi].file.clone()
+            if kit.contains(f.clone(), find.clone())? {
+                if !(f is .Str(_)) { fail kit.type_error("'${kit.type_name(f.clone())}' object has no attribute 'replace'") }
+                let nf = py_replace(f.as_text(), find.clone(), replace.clone())
+                changes.push("motion [${info.motions[gi].0}][$mi]: ${vshow(f.clone())} → $nf")
+                if !dry_run { info.motions[gi].1[mi].file = kit.text(nf) }
+            }
+        }
+    }
+    // expressions
+    for ei in 0..info.expressions.len() {
+        let ef = info.expressions[ei].file.clone()
+        if kit.contains(ef.clone(), find.clone())? {
+            if !(ef is .Str(_)) { fail kit.type_error("'${kit.type_name(ef.clone())}' object has no attribute 'replace'") }
+            let nf = py_replace(ef.as_text(), find.clone(), replace.clone())
+            changes.push("expression ${vshow(info.expressions[ei].name.clone())}: ${vshow(ef.clone())} → $nf")
+            if !dry_run { info.expressions[ei].file = kit.text(nf) }
+        }
+        let en = info.expressions[ei].name.clone()
+        if kit.contains(en.clone(), find.clone())? {
+            if !(en is .Str(_)) { fail kit.type_error("'${kit.type_name(en.clone())}' object has no attribute 'replace'") }
+            let nn = py_replace(en.as_text(), find.clone(), replace.clone())
+            changes.push("expression name: ${vshow(en.clone())} → $nn")
+            if !dry_run { info.expressions[ei].name = kit.text(nn) }
+        }
+    }
+    // top-level
+    let fields = [("moc3", info.moc3.clone()), ("physics", info.physics.clone()), ("pose", info.pose.clone()), ("userdata", info.userdata.clone())]
+    for f in fields {
+        if f.1.truthy() && kit.contains(f.1.clone(), find.clone())? {
+            if !(f.1 is .Str(_)) { fail kit.type_error("'${kit.type_name(f.1.clone())}' object has no attribute 'replace'") }
+            let nv = py_replace(f.1.as_text(), find.clone(), replace.clone())
+            changes.push("${f.0}: ${vshow(f.1.clone())} → $nv")
+            if !dry_run {
+                if f.0 == "moc3" { info.moc3 = kit.text(nv.clone()) }
+                else if f.0 == "physics" { info.physics = kit.text(nv.clone()) }
+                else if f.0 == "pose" { info.pose = kit.text(nv.clone()) }
+                else if f.0 == "userdata" { info.userdata = kit.text(nv.clone()) }
+            }
+        }
+    }
+    if changes.is_empty() { return "  No occurrences of '$find' found.\n" }
+    let out = "\n  🔍 Find & Replace: '$find' → '$replace'\n\n"
+    let icon = if !dry_run { "📝" } else { "👀" }
+    for c in changes.clone() { out.push("  $icon $c\n") }
+    if !dry_run {
+        let _ = auto_backup(p.clone())?
+        let _ = save_model(info)?
+        out.push("\n  ✅ Saved (${changes.len()} change(s))\n")
+    } else {
+        out.push("\n  (dry run — ${changes.len()} change(s) would be made)\n")
+    }
+    out.push("\n")
+    out
+}
+
+// ── rename-group ────────────────────────────────────────────────────────────
+
+fn rename_group_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let old = inv.text("old")
+    let new_name = inv.text("new_name")
+    let _ = auto_backup(p.clone())?
+    let info = load_model(p)?
+    let gi = match group_index(info.motions.clone(), old.clone()) {
+        .Some(i) => i,
+        .None => fail kit.value_error("Group '$old' not found. Available: ${keys_list_repr(info.motions.clone())}"),
+    }
+    if group_index(info.motions.clone(), new_name.clone()) is .Some(_) {
+        fail kit.value_error("Group '$new_name' already exists.")
+    }
+    let moved: (str, Vec<MotionRef>) = try { info.motions.remove(gi)? } catch { std.NotFound { .. } => (old.clone(), []) }
+    let count = moved.1.len()
+    info.motions.push((new_name.clone(), moved.1))
+    let _ = save_model(info)?
+    "  ✅ Renamed group: $old → $new_name ($count motions)\n\n"
+}
+
+// ── restore-file ────────────────────────────────────────────────────────────
+
+fn restore_file_cmd(inv: kit.Invocation, _js: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let target_file = inv.text("target_file")
+    let backup_name = inv.opt_text("backup_name")
+    let bdir = backup_dir_for(p.clone())
+    let pname = path_name(p.clone())
+    if !kit.is_dir(bdir.clone()) { fail kit.not_found("No backups found for $pname") }
+    let chosen: Option<str> = match backup_name {
+        .Some(name) => if name.is_empty() { Option.None } else { Option.Some(name.clone()) },
+        .None => Option.None,
+    }
+    let backup_path = match chosen {
+        .Some(name) => if name.starts_with("/") { posix_path(name) } else { join_path(bdir.clone(), name) },
+        .None => {
+            let backups = backups_in(bdir.clone())
+            if backups.is_empty() { fail kit.not_found("No backups found") }
+            "$bdir/${backups[0]}"
+        },
+    }
+    if !kit.exists(backup_path.clone()) { fail kit.not_found("Backup not found: $backup_path") }
+    let out = ""
+    if target_file == pname {
+        copy_restore(backup_path.clone(), p.clone())?
+        out.push("  ✅ Restored $pname from ${path_name(backup_path.clone())}\n")
+    } else {
+        out.push("  ℹ️  Backups only store the .model3.json file.\n")
+        out.push("     To restore other files, use your version control (git).\n")
+    }
+    out.push("\n")
+    out
+}
+
+// ── backup-clean ────────────────────────────────────────────────────────────
+
+fn backup_clean_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let keep_v = inv.args.at("keep")
+    let dry_run = inv.flag("dry_run")
+    let bdir = backup_dir_for(p.clone())
+    if !kit.is_dir(bdir.clone()) { return "  No backups found.\n" }
+    let backups = backups_in(bdir.clone())
+    let len = backups.len().to_i64()
+    let start: i64 = if kit.less(keep_v.clone(), kit.int(0))? {
+        match keep_v.clone() { .Int(k) => std.num.max(len + k, 0), _ => 0 }
+    } else if kit.less(keep_v.clone(), kit.int(len))? {
+        keep_v.as_i64()
+    } else { len }
+    let to_delete: Vec<str> = []
+    for i in 0..backups.len() {
+        if i.to_i64() >= start { to_delete.push(backups[i].clone()) }
+    }
+    if js {
+        let deleted: Vec<str> = []
+        if !dry_run {
+            for name in to_delete.clone() {
+                std.sys.Fs.remove("$bdir/$name") catch { std.sys.IoError { kind, .. } => fail io_fail(kind, "$bdir/$name".clone()) }
+                deleted.push(name.clone())
+            }
+        }
+        return json_out(kit.dict([
+            ("total", kit.uint(backups.len())), ("keep", keep_v.clone()), ("delete", kit.uint(to_delete.len())),
+            ("deleted", kit.texts(deleted.clone())), ("dry_run", kit.boolean(dry_run)), ("files", kit.texts(to_delete.clone())),
+        ]))
+    }
+    let out = "\n  🧹 Backup Cleanup\n\n"
+    out.push("  Total backups: ${backups.len()}\n")
+    let keeping = if kit.less(keep_v.clone(), kit.int(len))? { vshow(keep_v.clone()) } else { "$len".clone() }
+    out.push("  Keeping:       $keeping\n")
+    out.push("  Deleting:      ${to_delete.len()}\n\n")
+    for name in to_delete.clone() {
+        if dry_run {
+            out.push("  👀 would delete: $name\n")
+        } else {
+            std.sys.Fs.remove("$bdir/$name") catch { std.sys.IoError { kind, .. } => fail io_fail(kind, "$bdir/$name".clone()) }
+            out.push("  🗑️  deleted: $name\n")
+        }
+    }
+    if !dry_run && !to_delete.is_empty() {
+        out.push("\n  ✅ Cleaned ${to_delete.len()} backup(s)\n")
+    } else if to_delete.is_empty() {
+        out.push("  Nothing to clean.\n")
+    }
+    out.push("\n")
+    out
+}
+
+// ── flatten ─────────────────────────────────────────────────────────────────
+
+fn flatten_cmd(inv: kit.Invocation, js: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let p = posix_path(inv.text("model_path"))
+    let out = posix_path(inv.text("out_dir"))
+    let dry_run = inv.flag("dry_run")
+    let info = load_model(p.clone())?
+    let model_dir = path_parent(info.path.clone())
+    let files: Vec<(str, str)> = []
+    files.push((info.path.clone(), path_name(info.path.clone())))
+    if info.moc3.truthy() {
+        let mp = path_arg(info.moc3.clone())?
+        files.push((join_typed(model_dir.clone(), info.moc3.clone())?, path_name(mp)))
+    }
+    for tex in value_items(info.textures.clone())? {
+        let tp = path_arg(tex.clone())?
+        files.push((join_typed(model_dir.clone(), tex.clone())?, path_name(tp)))
+    }
+    for g in info.motions.clone() {
+        for m in g.1.clone() {
+            let mf = path_arg(m.file.clone())?
+            files.push((join_typed(model_dir.clone(), m.file.clone())?, path_name(mf)))
+            let sound = extra_value(m.extra.clone(), "Sound")
+            if sound is .Str(s) && !s.is_empty() {
+                let sp = path_arg(sound.clone())?
+                files.push((join_typed(model_dir.clone(), sound.clone())?, path_name(sp)))
+            }
+        }
+    }
+    for e in info.expressions.clone() {
+        let ep = path_arg(e.file.clone())?
+        files.push((join_typed(model_dir.clone(), e.file.clone())?, path_name(ep)))
+    }
+    for item in [info.physics.clone(), info.pose.clone(), info.userdata.clone(), info.display_info.clone()] {
+        if item.truthy() {
+            let rp = path_arg(item.clone())?
+            let full = join_typed(model_dir.clone(), item.clone())?
+            if kit.exists(full.clone()) { files.push((full, path_name(rp))) }
+        }
+    }
+    let seen: Vec<(str, str)> = []
+    let unique: Vec<(str, str)> = []
+    let collisions: Vec<(str, str, str)> = []
+    for f in files.clone() {
+        let src = f.0.clone()
+        let name = f.1.clone()
+        if !kit.exists(src.clone()) { continue }
+        let mut_found = false
+        for s in seen.clone() {
+            if s.0 == name {
+                mut_found = true
+                if s.1 != src { collisions.push((name.clone(), s.1.clone(), src.clone())) }
+            }
+        }
+        if !mut_found { seen.push((name.clone(), src.clone())); unique.push((src.clone(), name.clone())) }
+    }
+    let out_str = ""
+    if !collisions.is_empty() {
+        let mut_c = false
+        let _ = mut_c
+        out_str.push("\n  ❌ Basename collisions detected:\n\n")
+        for c in collisions.clone() {
+            out_str.push("     ${c.0}:\n")
+            out_str.push("       ${relative_to(c.1.clone(), model_dir.clone())}\n")
+            out_str.push("       ${relative_to(c.2.clone(), model_dir.clone())}\n")
+        }
+        out_str.push("\n  Cannot flatten — rename files to avoid collisions first.\n\n")
+        return (out_str, 1)
+    }
+    out_str.push("\n  📦 Flatten: ${path_name(info.path.clone())} → $out\n\n")
+    if dry_run {
+        for u in unique.clone() {
+            out_str.push("  👀 ${relative_to(u.0.clone(), model_dir.clone())} → ${u.1}\n")
+        }
+        out_str.push("\n  (dry run — ${unique.len()} files would be copied)\n\n")
+        return (out_str, 0)
+    }
+    // Refuse to replace files already there.
+    for u in unique.clone() {
+        let dest = join_path(out.clone(), u.1.clone())
+        guard_output(dest.clone(), [u.0.clone()])?
+    }
+    kit.make_dirs(out.clone()) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { fail kit.Fail { kind: "FileExistsError", message: "[Errno 17] File exists: '${kit.str_repr(out.clone())}'" } }
+            fail io_fail(kind, out.clone())
+        },
+    }
+    for u in unique.clone() {
+        let dest = join_path(out.clone(), u.1.clone())
+        let bytes = read_bytes(u.0.clone())?
+        write_output_bytes(dest, bytes)?
+        out_str.push("  ✅ ${u.1}\n")
+    }
+    let flat_info = load_model(p.clone())?
+    flat_info.moc3 = if flat_info.moc3.truthy() { kit.text(path_name(path_arg(flat_info.moc3.clone())?)) } else { kit.text("") }
+    let texs: Vec<kit.Value> = []
+    for t in value_items(flat_info.textures.clone())? { texs.push(kit.text(path_name(path_arg(t.clone())?))) }
+    flat_info.textures = kit.list(texs)
+    flat_info.physics = if flat_info.physics.truthy() { kit.text(path_name(path_arg(flat_info.physics.clone())?)) } else { kit.text("") }
+    flat_info.pose = if flat_info.pose.truthy() { kit.text(path_name(path_arg(flat_info.pose.clone())?)) } else { kit.text("") }
+    flat_info.userdata = if flat_info.userdata.truthy() { kit.text(path_name(path_arg(flat_info.userdata.clone())?)) } else { kit.text("") }
+    flat_info.display_info = if flat_info.display_info.truthy() { kit.text(path_name(path_arg(flat_info.display_info.clone())?)) } else { kit.text("") }
+    for gi in 0..flat_info.motions.len() {
+        for mi in 0..flat_info.motions[gi].1.len() {
+            let mf = flat_info.motions[gi].1[mi].file.clone()
+            flat_info.motions[gi].1[mi].file = kit.text(path_name(path_arg(mf)?))
+            let sound = extra_value(flat_info.motions[gi].1[mi].extra.clone(), "Sound")
+            if sound is .Str(s) && !s.is_empty() {
+                let nn = kit.text(path_name(path_arg(sound.clone())?))
+                let es = flat_info.motions[gi].1[mi].extra.clone()
+                for k in 0..es.len() { if es[k].0 == "Sound" { flat_info.motions[gi].1[mi].extra[k].1 = nn.clone() } }
+            }
+        }
+    }
+    for ei in 0..flat_info.expressions.len() {
+        let ef = flat_info.expressions[ei].file.clone()
+        flat_info.expressions[ei].file = kit.text(path_name(path_arg(ef)?))
+    }
+    flat_info.path = join_path(out.clone(), path_name(info.path.clone()))
+    let _ = save_model(flat_info)?
+    if js {
+        let entries: Vec<kit.Value> = []
+        for u in unique.clone() { entries.push(kit.text(u.1.clone())) }
+        out_str.push(json_out(kit.dict([
+            ("files", kit.uint(unique.len())), ("out_dir", kit.text(out.clone())), ("entries", kit.list(entries)),
+        ])))
+    } else {
+        out_str.push("\n  ✅ Flattened ${unique.len()} files to $out\n\n")
+    }
+    (out_str, 0)
+}

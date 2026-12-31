@@ -397,7 +397,7 @@ fn walk_models(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
 
 fn model_files(directory: str) -> Vec<str> needs { std.sys.Fs } fails { kit.Fail } {
     if !kit.exists(directory) { fail kit.not_found("Directory not found: $directory") }
-    if !kit.is_dir(directory) { fail kit.os_fail(std.sys.io(.NotDir, directory.clone())) }
+    if !kit.is_dir(directory) { fail kit.Fail { kind: "NotADirectoryError", message: "Not a directory: $directory" } }
     let out: Vec<str> = []
     walk_models(directory, mut out)
     out.sort_by({ (a: str, b: str) -> Ordering => if path_less(a.clone(), b.clone()) { .Less } else if path_less(b.clone(), a.clone()) { .Greater } else { .Equal } })
