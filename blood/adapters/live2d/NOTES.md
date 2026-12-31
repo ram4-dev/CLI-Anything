@@ -19,15 +19,17 @@
 | an output path that is the input model, directly, through `..` or through a symlink | overwrites the model | refuses with `FileExistsError: Output file is the same as the input file: <path>...` and leaves the model and the link as they were |
 | saving a model whose path is a symlink | replaces the link with a new regular file, leaving its target unchanged | writes through the link and keeps it, updating the target (`kit.save_project`) |
 | saving a read-only model | replaces it (temporary file + rename in a writable folder) | refuses with `PermissionError` and leaves it untouched (`kit.save_project`) |
-| `undo --backup` / `restore-file --backup` | joins the given path to the backup folder, so `../` and absolute paths work | only accepts a plain file name inside `.live2d-backups/<stem>/`; anything with `/`, `.` or `..` is `ValueError: Backup name must be a file name in the backup folder: <name>` |
+| `undo --backup` / `restore-file --backup` | — | only accepts a plain file name inside `.live2d-backups/<stem>/`; anything with `/`, `.` or `..` is `ValueError: Backup name must be a file name in the backup folder: <name>` |
+| `snapshot` HTML text and attributes | — | escapes model names, paths and texts for text and attribute contexts (`&`, `<`, `>`, `"`, `'`); a `javascript:` image URL is left empty |
 | `--version` followed by an invalid command or an invalid/missing argument | Click's eager version prints the version and exits 0 | the shared kit parser reports that command-line error first (exit 2); valid `--version` and `--json --version` work as in Python |
 | backups and restored copies | `shutil.copy2` copies content, mode and timestamps | content and mode are kept; timestamps are not copied |
 
 The output-refusal changes are parity cases `outputs refuse existing files` and `outputs refuse the input file`;
 the symlink and read-only model changes are `model symlink` and `read-only files`, all in commit `1aab0cb` with
 checks that assert the exact logs and the sentinel files left by both versions. The backup-name restriction is
-`restore backup path` (same commit). The `--version` row is a shared-kit parsing limit, like dify-workflow's note;
-it is not in the parity cases (valid `--version` is in `help`).
+`restore backup path` (same commit); the snapshot HTML escaping is `snapshot escapes model text` (`c092066`). The
+`--version` row is a shared-kit parsing limit, like dify-workflow's note; it is not in the parity cases (valid
+`--version` is in `help`).
 
 ### Error names
 
