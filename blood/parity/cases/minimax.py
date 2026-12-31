@@ -550,6 +550,11 @@ def tts_output_not_utf8(python, blood):
         }
     return pf == want_pf and bf == {}
 
+def interactive_crash_allowed(pc, po, pe, banner, platform=None):
+    """Python's prompt_toolkit REPL on macOS crashes with EINVAL at EOF instead of printing Goodbye!."""
+    if platform is None: platform = sys.platform
+    return platform == "darwin" and pc == 1 and pe == "CRASH OSError: [Errno 22] Invalid argument\n" and po.startswith(banner) and "Goodbye!" not in po
+
 def interactive_exact(python, blood):
     """The not-ported REPL difference, with each side's exact output pinned."""
     if not interactive_not_ported("cli-anything-minimax")(python, blood):
@@ -573,13 +578,12 @@ def interactive_exact(python, blood):
                 if (po, pe) != (linux_out, linux_err):
                     return False
             elif pc == 1:
-                if pe != "CRASH OSError: [Errno 22] Invalid argument\n" or not po.startswith(banner) or "Goodbye!" in po:
+                if not interactive_crash_allowed(pc, po, pe, banner):
                     return False
             else:
                 return False
         elif pa == ["repl"]:
-            py_ok = (pc, po, pe) == (0, linux_out, linux_err) or (
-                pc == 1 and pe == "CRASH OSError: [Errno 22] Invalid argument\n" and po.startswith(banner) and "Goodbye!" not in po)
+            py_ok = (pc, po, pe) == (0, linux_out, linux_err) or interactive_crash_allowed(pc, po, pe, banner)
             if not py_ok:
                 return False
             if (bc, bo, be) != (2, "", "Usage: cli-anything-minimax [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-minimax --help' for help.\n\nError: No such command 'repl'.\n"):

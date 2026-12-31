@@ -55,8 +55,10 @@ fi
 # A draw.io case that expects no app must search an empty PATH, and when the macOS app file exists it is left out
 # and says so, using a fake app file (the real app is never started).
 if out="$("$root/tools/py.sh" python - "$here" "$box" <<'PY' 2>&1
-import importlib.util, io, os, pathlib, sys
+import contextlib, importlib.util, io, os, pathlib, sys
 here, box = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+os.environ["HOME"] = str(box)
+os.environ["TMPDIR"] = str(box / "tmp")
 sys.path.insert(0, str(here / "parity" / "cases"))
 sys.path.insert(0, str(here / "tools"))
 import _drawio
@@ -68,14 +70,38 @@ assert [t for t, _ in kept] == ["other"], kept
 assert "NOT RUN: export without the app" in buf.getvalue() and str(fake) in buf.getvalue(), buf.getvalue()
 buf2 = io.StringIO()
 assert _drawio.without_app(cases, mac_app=str(box / "absent"), out=buf2) == cases and buf2.getvalue() == ""
+# Without the app, the no-app cases are present and search only an empty PATH.
+_drawio.MAC_APP = str(box / "absent")
 spec = importlib.util.spec_from_file_location("drawio_case", here / "parity" / "cases" / "drawio.py")
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-for title, steps in m.CASES:
-    if title.startswith("export without the app"):
-        env = steps[0]
-        assert env[0] == "env" and env[1]["PATH"] == str(m.EMPTY), (title, env)
-        assert not any(m.EMPTY.iterdir()), list(m.EMPTY.iterdir())
+no_app = [(title, steps) for title, steps in m.CASES if title.startswith("export without the app")]
+assert len(no_app) == 2, [t for t, _ in m.CASES]
+for title, steps in no_app:
+    env = steps[0]
+    assert env[0] == "env" and env[1]["PATH"] == str(m.EMPTY), (title, env)
+    assert not any(m.EMPTY.iterdir()), list(m.EMPTY.iterdir())
+# With the app file present, drawio.py itself must leave the no-app cases out and say so.
+_drawio.MAC_APP = str(fake)
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    spec = importlib.util.spec_from_file_location("drawio_case_with_app", here / "parity" / "cases" / "drawio.py")
+    m2 = importlib.util.module_from_spec(spec); spec.loader.exec_module(m2)
+assert not any(title.startswith("export without the app") for title, _ in m2.CASES), [t for t, _ in m2.CASES]
+assert "NOT RUN: export without the app" in err.getvalue() and str(fake) in err.getvalue(), err.getvalue()
 print("drawio no-app cases hide installed programs")
+# The macOS interactive crash of Python is accepted only on macOS.
+spec = importlib.util.spec_from_file_location("mermaid_case", here / "parity" / "cases" / "mermaid.py")
+mm = importlib.util.module_from_spec(spec); spec.loader.exec_module(mm)
+assert not mm.macos_crash_allowed(1, "banner\n", "CRASH OSError: [Errno 22] Invalid argument\n", platform="linux")
+assert not mm.macos_crash_allowed(1, "banner\n", "CRASH OSError: [Errno 22] Invalid argument\n", platform="freebsd")
+assert mm.macos_crash_allowed(1, "banner\n", "CRASH OSError: [Errno 22] Invalid argument\n", platform="darwin")
+spec = importlib.util.spec_from_file_location("minimax_case", here / "parity" / "cases" / "minimax.py")
+mx = importlib.util.module_from_spec(spec); spec.loader.exec_module(mx)
+b = "banner\n"
+assert not mx.interactive_crash_allowed(1, b + "x", "CRASH OSError: [Errno 22] Invalid argument\n", b, platform="linux")
+assert not mx.interactive_crash_allowed(1, b + "x", "CRASH OSError: [Errno 22] Invalid argument\n", b, platform="freebsd")
+assert mx.interactive_crash_allowed(1, b + "x", "CRASH OSError: [Errno 22] Invalid argument\n", b, platform="darwin")
+print("macOS interactive crash is accepted only on macOS")
 PY
 )"; then ok "$out"; else bad "drawio no-app protection: $out"; fi
 

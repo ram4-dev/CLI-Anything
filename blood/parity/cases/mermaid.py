@@ -451,9 +451,14 @@ def interactive_check(python, blood):
         elif berr != refusal: return False
         if pcode not in (0, 1): return False
         if "cli-anything-mermaid" not in pout or "Type help for commands, quit to exit" not in pout: return False
-        macos_crash = pcode == 1 and perr == "CRASH OSError: [Errno 22] Invalid argument\n" and "Goodbye!" not in pout
+        macos_crash = macos_crash_allowed(pcode, pout, perr)
         if not ("Goodbye!" in pout or "Aborted!" in perr or macos_crash): return False
     return True
+
+def macos_crash_allowed(pcode, pout, perr, platform=None):
+    """Python's prompt_toolkit REPL on macOS crashes with EINVAL at EOF instead of printing Goodbye!."""
+    if platform is None: platform = sys.platform
+    return platform == "darwin" and pcode == 1 and perr == "CRASH OSError: [Errno 22] Invalid argument\n" and "Goodbye!" not in pout
 
 def credentials_check(python, blood):
     """Only the printed share URLs differ: Blood leaves the userinfo out."""
