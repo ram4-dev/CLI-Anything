@@ -74,7 +74,7 @@ plus pipe and pty confirmation cases).
 ## Pending
 
 - Ctrl-C / SIGINT is not handled by this adapter: there is no signal watcher, no chunked stdout write
-  and no pending-prompt abort. It waits for the shared kit piece for Ctrl-C and output (#117); Ctrl-C
+  and no pending-prompt abort. It waits for the shared kit piece for Ctrl-C and output (#133); Ctrl-C
   is not tested.
 - The harness launches no programs, so the shared launch helper (#119) is not used and there are no
   PATH, child-environment or cut-output cases.
@@ -108,6 +108,7 @@ plus pipe and pty confirmation cases).
 - Non-UTF-8 command-line arguments, file-system write failures other than a read-only session file
   (folder in place of a file, disk full, broken pipes while prompting), and the case of `~` in a
   server-provided replay URL were not tested.
+- With `ulimit -f 0`, saving the session dies on SIGXFSZ and leaves a zero-byte `.session.json.blood-tmp-*` beside the intact session (#118).
 - `HOME` unset with Python would consult the account's home folder; it was not run in parity because the
   tests must not use the person's HOME. Blood refuses it before any path is used.
 
