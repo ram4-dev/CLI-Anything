@@ -279,6 +279,32 @@ test "phase: body cut and body timeout keep the counts and the old detail" {
     }
 }
 
+test "phase: a malformed URL keeps no userinfo in url or detail" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let urls: Vec<str> = [
+            "http:/user:pass@h/x",
+            "http:user:pass@h/x",
+            "http:\\user:pass@h/x",
+            "http://user:pa#ss@127.0.0.1/x",
+        ]
+        for raw in urls {
+            match try_send(Request { method: "GET".clone(), url: raw.clone() }) {
+                .Err(f) => {
+                    assert f.phase is .Prepare && f.hop == 0u32 && !f.maybe_sent
+                    assert f.url.is_empty()
+                    assert !f.detail.contains("user") && !f.detail.contains("pass") && !f.detail.contains("pa#ss")
+                    match f.as_error() {
+                        .Other { detail } => assert !detail.contains("user") && !detail.contains("pass") && !detail.contains("pa#ss"),
+                        _ => assert false,
+                    }
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
 test "phase: a failure before the first request keeps its cleaned URL and maybe_sent false" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         match try_send(Request { method: "BREW".clone(), url: "http://user:secret@example.test/path?q=1".clone() }) {

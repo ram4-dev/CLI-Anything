@@ -83,35 +83,10 @@ pub fn Failure.as_error(f: Failure) -> Error {
 }
 
 /// A URL as requests would keep it, without userinfo, for a failure before a hop starts.
+/// Empty when the address cannot be parsed, since it may carry credentials in any form.
 priv fn clean_url(raw: str) -> str {
-    let (parts, _): (Parts, Option<(str, str)>) = parse_normalized(raw) catch { _ => return strip_userinfo(raw) }
+    let (parts, _): (Parts, Option<(str, str)>) = parse_normalized(raw) catch { _ => return "" }
     requote_parts(parts)
-}
-
-priv fn strip_userinfo(raw: str) -> str {
-    let s: str = leading_trim(raw).clone()
-    let scheme_end = s.find("://") catch { std.NotFound { .. } => return s.clone() }
-    let after: u64 = scheme_end + 3u64
-    let bytes: [u8] = s
-    let end: u64 = loop (i: u64 = after) {
-        if i >= bytes.len { break i }
-        let b: u8 = bytes[i]
-        if b == '/' || b == '?' || b == '#' { break i }
-        continue(i + 1u64)
-    }
-    let at: Option<u64> = loop (i: u64 = after, found: Option<u64> = Option.None) {
-        if i >= end { break found }
-        if bytes[i] == '@' { continue(i + 1u64, Option.Some(i)) }
-        continue(i + 1u64, found)
-    }
-    match at {
-        .Some(pos) => {
-            let out: str = s[0..after].clone()
-            out.push(s[pos + 1u64..bytes.len].clone())
-            out
-        },
-        .None => s,
-    }
 }
 
 /// An old `Error` raised while building a hop. `phase` is where it belongs in the new
