@@ -148,10 +148,8 @@ The config/session order, body-serialization order (saved non-finite messages be
 in `stream` are compared; `httpx base with nan in stream` checks that a non-finite temperature is reported before
 the address error for `httpx://`.
 
-Earlier on macOS (at the previous HEAD, before these follow-ups): `blood/build.sh novita`, `blood/parity/run.sh
-novita` (30 cases, all green) and `tools/py.sh python blood/tools/io_test.py novita`; `blood/verify.sh novita`
-stopped earlier in `store`'s tests because macOS has no `setsid` (#94), as expected, and `/dev/full` is absent so
-`io_test.py` ran the closed-pipe checks only. This revision was not re-run on macOS.
+On macOS arm64, `blood/verify.sh novita` passed at the HEAD of this branch (full sha in the PR): 50 cases, 444
+commands, and io checks; `/dev/full` is absent so `io_test.py` ran the closed-pipe checks only.
 
 Not tested: the 60-second request timeout (parity can't wait a minute per case); TLS to the real host (Blood's TLS
 is unaudited and TLS 1.3 only); redirects (the stand-in returns none); `HOME` unset (the known difference

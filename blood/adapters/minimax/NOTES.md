@@ -97,3 +97,7 @@ HTTP); on that failure `chat` prints only `MiniMax API error: ` with empty detai
 Parity (`blood/parity/run.sh minimax`, 47 cases, 381 commands) and `io_test.py minimax` (22 checks) passed in
 `blood/verify.sh minimax` wrapped in `heavy-turn --mem 2G` on commit `e203a3b762b04c75c1bf358eb966c15758907e18`;
 the commit after it only updates this paragraph.
+
+On macOS arm64, `blood/verify.sh minimax` passed at the HEAD of this branch (full sha in the PR): 47
+cases, 381 commands, and io checks. The interactive-mode check accepts Python's `OSError: [Errno 22]` crash at EOF
+only when `sys.platform == "darwin"`.

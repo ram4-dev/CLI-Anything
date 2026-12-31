@@ -176,3 +176,7 @@ Not tried against mermaid.ink or mermaid.live: they are online services, tested 
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
 with zlib and requiring the same decompressed state (36 cases, 479 commands with the full parity suite green on
 the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.
+
+On macOS arm64, `blood/verify.sh mermaid` passed at the HEAD of this branch (full sha in the PR): 36
+cases, 479 commands, and io checks. The interactive-mode check accepts Python's `OSError: [Errno 22]` crash at EOF
+only when `sys.platform == "darwin"`; on Linux it expects `Goodbye!`/`Aborted!` as before.

@@ -7,7 +7,7 @@
 | `--project` with a missing or broken file | traceback, nothing on stdout with `--json` | the harness's own error, also as JSON |
 | `session list` | one damaged record makes it fail | skips that record |
 | `export render` without the app | replaces any `.drawio` with the output's name, even another diagram | refuses without `--overwrite` |
-| `export render`, app file without `#!` that isn't a binary | `Exec format error` | the system hands it to `sh`: it may run, or fail with other words |
+| `export render`, app file without `#!` that isn't a binary | `Exec format error` | on macOS, `OSError` `Exec format error` before running it, as Python; on Linux the system hands it to `sh`: it may run, or fail with other words |
 | files in encodings other than UTF-8, UTF-16, ASCII, Latin-1 | opens other single-byte ones | refuses them as unknown |
 | order of words inside `<!ELEMENT>`, `<!ATTLIST>`, `<!NOTATION>` | checked | not checked |
 | plain output with stdout on a closed pipe | prints `Unexpected error: [Errno 32] Broken pipe` and exits 120 | exits 1 (Click's EPIPE code), writing nothing |
@@ -29,3 +29,7 @@
 ## Tried on the real thing
 
 Files only, read and written by both versions. The desktop app was not installed, so no real export.
+
+On macOS arm64, `blood/verify.sh drawio` passed at the HEAD of this branch (full sha in the PR): 39 cases, 674
+commands, io checks and the fake app files, including a `#!/bin/sh` wrapper that exits 126 saying `cannot
+execute binary file`, which matches Python's export failure instead of becoming `Exec format error`.

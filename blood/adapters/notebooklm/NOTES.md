@@ -106,3 +106,7 @@ sources, chat, artifacts, sharing) was tried on the real CLI; those are covered 
 (all commands, environment bytes, raw arguments, stdin, signals, Ctrl-C, invalid output). The `HOME` and session JSON
 fixes from review were checked against `parity/fake_notebooklm.py` and the parity cases only, not again on the real CLI.
 No real NotebookLM account, key or profile was touched.
+
+On macOS arm64, `blood/verify.sh notebooklm` passed at the HEAD of this branch (full sha in the PR): parity
+and io checks, including an empty executable `notebooklm` refused before spawning with Python's `OSError` `Exec
+format error`.

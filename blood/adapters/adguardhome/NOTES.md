@@ -88,6 +88,11 @@ a copy built to ignore Ctrl-C failed every aborting Ctrl-C case (the already-ign
 80 runs of the FIFO read were stable. Code and tests were checked at commit `a0b161d8f800677c78668ae8e7d7882290e11430`; this note is the only change
 after it. Credentials in `--host` were checked across output and every error kind the stand-in produces. With `HOME` unset the port refuses before any request and works with `--config`. Raw local sockets were used to check the broken gzip, cut body, ftp redirect, 1xx status, custom reason phrase, overlong label, `127.1`/`0x7f.1`, non-UTF-8 username and 5000-level JSON answers listed above.
 
+On macOS arm64, `blood/verify.sh adguardhome` passed at the HEAD of this branch (full sha in the PR): 41/41 cases
+(924 commands) and io checks. The two non-UTF-8 file-name cases (`--config` and `HOME`) are not run there, with a
+notice, because macOS refuses to create file names that are not valid UTF-8. The syscall-level cut cases and the
+real AdGuardHome run below are Linux-only.
+
 Also tried with the official AdGuardHome v1.0.3 Linux amd64 binary in a temporary folder on 127.0.0.1 (high web and DNS
 ports, configured through its install wizard, test credentials): both versions gave the same stdout, stderr and exit
 code for `config show`, `server status`, `server version`, `tls status`, `filter status/list/toggle on/off`,
