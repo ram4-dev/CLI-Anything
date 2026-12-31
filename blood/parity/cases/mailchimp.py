@@ -150,6 +150,15 @@ CASES = [
         *both("lists", "list-lists-id-segments", "L1"),
         *both("lists", "list-preview-a-segment", "L1"),
     ]),
+    ("non-finite JSON", [
+        *both("lists", "create", "--data", "NaN"),
+        *both("lists", "create", "--data", "[Infinity]"),
+        *both("lists", "create", "--data", "1e400"),
+        *both("lists", "create", "--data", '{"a": [1, {"b": -Infinity}]}'),
+        *both("lists", "update", "L1", "--data", "NaN"),
+        *both("campaigns", "update-campaigns-id-content", "C1", "--data", "[Infinity]"),
+        *both("lists", "create", "--data", '{"ok": true, "deep": [[[{"x": 1e400}]]]}'),
+    ]),
     ("options and encoding", [
         *both("lists", "list", "--fields", "a,b", "--exclude-fields", "", "--count", "0",
               "--offset", "-3", "--include_total_contacts", "false", "--email", "ñ 🚀 +&="),

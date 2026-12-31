@@ -121,6 +121,30 @@ fn make_body(route: kit.Value, inv: kit.Invocation, usage: str, path: str) -> ki
     body
 }
 
+/// The first non-finite float json.dumps refuses, with requests' message suffix.
+fn non_finite(v: kit.Value) -> Option<str> {
+    match v {
+        .Float(x) => {
+            if std.f64.is_nan(x) { return .Some("nan".clone()) }
+            if std.f64.is_infinite(x) { if x > 0.0 { return .Some("inf".clone()) } else { return .Some("-inf".clone()) } }
+            .None
+        },
+        .List(items) => {
+            for item in items {
+                if non_finite(item) is .Some(kind) { return .Some(kind) }
+            }
+            .None
+        },
+        .Dict(d) => {
+            for i in 0..d.len() {
+                if non_finite(d.values[i]) is .Some(kind) { return .Some(kind) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 struct Api { key: str, base: str }
 
 fn latin1_key_error() -> kit.Fail {
@@ -401,6 +425,7 @@ fn run_command(inv: kit.Invocation, js: bool, route: kit.Value) -> kit.Outcome n
     let params = make_params(route, inv, usage.clone(), inv.path.clone())?
     let body = make_body(route, inv, usage, inv.path.clone())?
     let api = make_client()?
+    if non_finite(body.clone()) is .Some(kind) { fail kit.Fail { kind: "requests.exceptions.InvalidJSONError", message: "Out of range float values are not JSON compliant: ${kind}" } }
     let path = build_path(route, inv)
     let method = route.at("m").as_text()
     let reply = send_request(api, method.clone(), path, params, body)?
