@@ -491,6 +491,8 @@ CASES = CASES + [("confirmations on a pty", [login(), ("write", "pty_pty.py", PT
     [("sh", f'"{sys.executable}" pty_pty.py {str(RUN)!r} pty_out.txt {mode} ' + " ".join(repr(a) for a in args)) for mode, args in PTY_ARGS])]
 
 CASES = CASES + [
+    ("retry waits between GET retries", [seed(base_url=BASE + "/slowretry"), ["asset", "list"]]),
+    ("Retry-After header controls the wait", [seed(base_url=BASE + "/retryafter"), ["--json", "asset", "list"]]),
     ("same-origin body redirect follows", [
         login(BASE + "/r307same"), ["auth", "status"], ["auth", "logout"],
         login(BASE + "/r308same"), ["--json", "auth", "status"], ["auth", "logout"],

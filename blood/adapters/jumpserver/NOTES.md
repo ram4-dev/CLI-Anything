@@ -17,7 +17,7 @@ plus pipe and pty confirmation cases).
 | connection and URL errors | — | userinfo is removed from URLs shown in errors and the username, password and token never appear in them; `Authorization` and `X-JMS-ORG` are dropped on a redirect to another scheme, host or port |
 | a 307/308 redirect of a request with a body to another origin | — | refused with an error naming the target without credentials; a same-origin redirect is still followed |
 | saving `session.json` | — | written whole with mode 0600 inside a 0700 folder, following a final link; a read-only file is refused untouched, an existing wider mode becomes 0600 and hard links keep the old content |
-| GET on 429, 500, 502, 503 or 504 | retries twice with urllib3's backoff, then raises `RetryError` | repeats the request twice immediately, then reports the same `RetryError` wording and class |
+| GET on 429, 500, 502, 503 or 504 | retries twice with urllib3's backoff, then raises `RetryError` | retries twice with the same waits (0 s then 1 s), honors `Retry-After` seconds or an IMF-fixdate, then reports the same `RetryError` wording and class |
 | `--describe` | no such option: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 
 ## Error names
@@ -95,9 +95,9 @@ plus pipe and pty confirmation cases).
   connection was made. No real HTTPS server was tried.
 - `HTTP(S)_PROXY` is ignored by `net`; `User-Agent` is `blood` where requests sends its own; a server
   phrase other than Python's `HTTPStatus` table reads differently through `net`.
-- Retry backoff sleeps are skipped (the requests are repeated immediately), and connection errors are
-  not retried; the final error wording and class are compared for refused ports, invalid URLs and
-  retried 5xx GETs. A server whose phrase is non-standard, a timeout (neither side applies one), and a
+- Connection errors are not retried; retry waits follow urllib3's backoff and `Retry-After` seconds or an
+  IMF-fixdate (other date forms fall back to the backoff). The final error wording and class are compared
+  for refused ports, invalid URLs and retried 5xx GETs. A server whose phrase is non-standard, a timeout (neither side applies one), and a
   response cut off after the request was sent were not compared against requests' wording; a cut is
   reported as `connection closed before the response ended`/`malformed response` without claiming the
   request could not be sent.

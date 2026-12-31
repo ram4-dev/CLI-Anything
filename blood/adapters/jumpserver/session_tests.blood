@@ -98,3 +98,16 @@ test "certificate errors hide internal formats and --insecure is explained" {
     let only_insecure = !plain.message.contains("--insecure") && expired.message.contains("#137")
     assert clean && explained && only_insecure
 }
+
+test "retry waits match urllib3 backoff and Retry-After" {
+    let now = 784111777.0
+    assert retry_wait_seconds(1u64, .None, 0.0) == 0.0
+    assert retry_wait_seconds(2u64, .None, 0.0) == 1.0
+    assert retry_wait_seconds(1u64, .Some("3".clone()), 0.0) == 3.0
+    assert retry_wait_seconds(2u64, .Some(" 2 ".clone()), 0.0) == 2.0
+    assert retry_wait_seconds(2u64, .Some("0".clone()), 0.0) == 1.0
+    assert retry_wait_seconds(1u64, .Some("99999".clone()), 0.0) == 21600.0
+    assert retry_wait_seconds(1u64, .Some("Sun, 06 Nov 1994 08:49:40 GMT".clone()), now) == 3.0
+    assert retry_wait_seconds(2u64, .Some("Sun, 06 Nov 1994 08:49:37 GMT".clone()), now) == 1.0
+    assert retry_wait_seconds(1u64, .Some("not a date".clone()), now) == 0.0
+}

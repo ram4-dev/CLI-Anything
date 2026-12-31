@@ -480,6 +480,72 @@ fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: 
     fail kit.Fail { kind: "RuntimeError", message: "unreachable" }
 }
 
+const RETRY_AFTER_MAX: f64 = 21600.0
+
+fn month_number(name: str) -> Option<u8> {
+    match std.text.ascii_lower_str(name) {
+        "jan" => .Some(1u8), "feb" => .Some(2u8), "mar" => .Some(3u8), "apr" => .Some(4u8),
+        "may" => .Some(5u8), "jun" => .Some(6u8), "jul" => .Some(7u8), "aug" => .Some(8u8),
+        "sep" => .Some(9u8), "oct" => .Some(10u8), "nov" => .Some(11u8), "dec" => .Some(12u8),
+        _ => .None,
+    }
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+/// Seconds since the epoch of an IMF-fixdate Retry-After, or None on another format.
+fn parse_imf_date(raw: str) -> Option<i64> {
+    let parts = std.text.split_whitespace(std.text.trim(raw))
+    if parts.len() != 6u64 { return .None }
+    let day = std.num.parse_u64(parts[1].clone()) ?? return .None
+    let month = month_number(parts[2].clone()) ?? return .None
+    let year = std.num.parse_u64(parts[3].clone()) ?? return .None
+    let clocks = parts[4].clone().split(":")
+    if clocks.len() != 3u64 { return .None }
+    let hour = std.num.parse_u64(clocks[0].clone()) ?? return .None
+    let minute = std.num.parse_u64(clocks[1].clone()) ?? return .None
+    let second = std.num.parse_u64(clocks[2].clone()) ?? return .None
+    if hour > 23u64 || minute > 59u64 || second > 59u64 { return .None }
+    let date = std.time.parse_date("${year}-${pad2(month.to_u64())}-${pad2(day)}") catch { _ => return .None }
+    let days = std.time.days_from_civil(date)
+    .Some(days * 86400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64())
+}
+
+fn parse_retry_after(raw: str, now_secs: f64) -> Option<f64> {
+    let s = std.text.trim(raw)
+    if s.is_empty() { return .None }
+    let digits = true
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { digits = false; break }
+        if n <= 21600u64 {
+            n = n * 10u64 + (b - '0').to_u64()
+            if n > 21600u64 { n = 21600u64 }
+        }
+    }
+    if digits { return .Some(n.to_f64()) }
+    let epoch = parse_imf_date(s) ?? return .None
+    let diff = epoch.to_f64() - now_secs
+    if diff <= 0.0 { return .Some(0.0) }
+    if diff > RETRY_AFTER_MAX { return .Some(RETRY_AFTER_MAX) }
+    .Some(diff)
+}
+
+/// urllib3's sleep: Retry-After when it is positive, then the 0.5 factor backoff (0 s, then 1 s).
+fn retry_wait_seconds(retry_number: u64, header: Option<str>, now_secs: f64) -> f64 {
+    if header is .Some(value) {
+        let parsed = parse_retry_after(value.clone(), now_secs)
+        if parsed is .Some(secs) && secs > 0.0 { return secs }
+    }
+    if retry_number <= 1u64 { return 0.0 }
+    let value: f64 = 0.5
+    for _ in 1..retry_number { value = value * 2.0 }
+    if value > 120.0 { 120.0 } else { value }
+}
+
 /// One request built like JumpServerClient.request: JSON headers, Token auth and X-JMS-ORG.
 /// GET retries 429/500/502/503/504 twice like urllib3's Retry(total=2, allowed_methods=[GET,HEAD,OPTIONS]).
 fn api_request(mut http: net.Session, s: Session, method: str, path: str, params: kit.Value, body: kit.Value, send_json: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
@@ -505,7 +571,14 @@ fn api_request(mut http: net.Session, s: Session, method: str, path: str, params
             }
         }
         if retryable_method && (reply.status == 429u16 || reply.status == 500u16 || reply.status == 502u16 || reply.status == 503u16 || reply.status == 504u16) {
-            if retries < 2u64 { retries += 1; continue }
+            if retries < 2u64 {
+                retries += 1
+                let now_secs = std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+                let header = net.Reply.header(reply.clone(), "Retry-After")
+                let wait = retry_wait_seconds(retries, header, now_secs)
+                if wait > 0.0 { std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000_000_000.0).to_i64() }) }
+                continue
+            }
             let p = split_url(shown_url.clone())
             let tls = p.scheme == "https"
             let pool = if tls { "HTTPSConnectionPool" } else { "HTTPConnectionPool" }

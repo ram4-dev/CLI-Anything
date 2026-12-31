@@ -50,6 +50,8 @@ JSON_SPECIAL = {
     "jsonstring": "hi", "jsonlist": [1, "dos", None], "jsonnull": None, "jsonnum": 5,
 }
 
+RETRY_STATE = {}
+
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
@@ -74,6 +76,23 @@ class H(http.server.BaseHTTPRequestHandler):
             "authorization": self.headers.get("authorization"), "x-jms-org": self.headers.get("x-jms-org"),
         }
         echo = {"method": self.command, "path": self.path, "headers": headers, "body": raw_text}
+
+        # Retry markers: failures until enough time passed, keyed per client.
+        if "slowretry" in segments or "retryafter" in segments:
+            tag = "slowretry" if "slowretry" in segments else "retryafter"
+            key = (tag, self.headers.get("User-Agent", ""))
+            now = time.monotonic()
+            if tag == "slowretry":
+                RETRY_STATE.setdefault(key, now)
+                if now - RETRY_STATE[key] < 0.9:
+                    return self.reply(503, {"detail": "try again"}, extra={"Retry-After": "0"})
+            else:
+                if key not in RETRY_STATE:
+                    RETRY_STATE[key] = now
+                    return self.reply(503, {"detail": "try again"}, extra={"Retry-After": "1"})
+                if now - RETRY_STATE[key] < 0.8:
+                    return self.reply(503, {"detail": "try again"}, extra={"Retry-After": "1"})
+            RETRY_STATE.pop(key, None)
 
         # Redirect markers: /r307/<port>/... and /r308/<port>/... go to another origin,
         # /r307same/... and /r308same/... to the same origin, and /r307cred/... carries fake userinfo.
