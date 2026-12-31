@@ -1275,179 +1275,171 @@ ACCEPTED["env replaces every line of a key"] = ("heterogeneous .env lines are pa
 
 
 # ── masking keys inside TOML, YAML, JSON and .env text stored in a string value ────────────────
+MASK_PAD_EQ = "".join(f"pad{i} = \"p\"\n" for i in range(300))
+MASK_PAD_COLON = "".join(f"pad{i}: p\n" for i in range(300))
+MASK_PAD_ENV = "".join(f"PAD{i}=p\n" for i in range(300))
+MASK_PAD_JSON = "p" * 4200
 
-MASK_CODEX = '# codex comment\nmodel = "gpt-5"\nexperimental_bearer_token = "sk-bearer-1234567890abcdef" # trailing\nheaders = { Authorization = "Bearer abcdefghijklmnop", X = "1" }\n[model_providers.x]\napi_key = "sk-nested-1234567890abcdef"\n'
-MASK_YAML = 'model: hermes\n# yaml comment\napi_key: sk-yaml-1234567890abcdef\nnested:\n  token: "short"\n  secret: "sk-literal-1234567890"\n  keep: value\nflow: {Authorization: "Bearer flowtoken1234567890", keep: yes}\n'
+MASK_TEXT_VALUES = {
+    "env_key_small": ("MODEL=x\nAPI_KEY=sk-mask-env-1234567890\n", "***"),
+    "env_key_large": ("MODEL=x\n" + MASK_PAD_ENV + "API_KEY=sk-mask-envlarge-1234567890\n", "***"),
+    "toml_key_small": ('model = "gpt"\napi_key = "sk-mask-toml-1234567890"\n', "***"),
+    "toml_key_large": ('model = "gpt"\n' + MASK_PAD_EQ + 'api_key = "sk-mask-tomllarge-1234567890"\n', "***"),
+    "yaml_key_small": ("model: hermes\napi_key: sk-mask-yaml-1234567890\n", "***"),
+    "yaml_key_large": ("model: hermes\n" + MASK_PAD_COLON + "api_key: sk-mask-yamllarge-1234567890\n", "***"),
+    "json_key_small": ('{"model": "gpt", "apiKey": "sk-mask-json-1234567890"}\n', "***"),
+    "json_key_large": ('{"model": "gpt", "pad": "' + MASK_PAD_JSON + '", "apiKey": "sk-mask-jsonlarge-1234567890"}\n', "***"),
+    "json_escape": ('{"model": "gpt", "api\\u005fkey": "sk-mask-esc-1234567890"}\n', "***"),
+    "plain_toml": ('model = "gpt"\nbase_url = "http://example.test"\n', None),
+    "plain_yaml": ("model: hermes\ncount: 3\n", None),
+    "plain_env": ("MODEL=x\nCOUNT=2\n", None),
+    "plain_large": (MASK_PAD_COLON + "model: hermes\n", None),
+    "plain_url": ("https://example.test/api?api_key=sk-mask-url-1234567890\n", None),
+    "plain_none": ("hello world\n", None),
+}
+for _k, (_v, _e) in list(MASK_TEXT_VALUES.items()):
+    if _e is None: MASK_TEXT_VALUES[_k] = (_v, _v)
+
+MASK_REVIEW_VALUES = {
+    "env_comment_small": ("MODEL=x\n#OPENAI_API_KEY=sk-rev-envcomment-1234567890\n", "***"),
+    "env_comment_large": ("MODEL=x\n" + MASK_PAD_ENV + "#OPENAI_API_KEY=sk-rev-envcommentlarge-1234567890\n", "***"),
+    "toml_comment_small": ('model = "gpt"\n# api_key = "sk-rev-tomlcomment-1234567890"\n', "***"),
+    "toml_comment_large": ('model = "gpt"\n' + MASK_PAD_EQ + '# api_key = "sk-rev-tomlcommentlarge-1234567890"\n', "***"),
+    "yaml_comment_small": ("model: hermes\n# api_key: sk-rev-yamlcomment-1234567890\n", "***"),
+    "yaml_comment_large": ("model: hermes\n" + MASK_PAD_COLON + "# api_key: sk-rev-yamlcommentlarge-1234567890\n", "***"),
+    "toml_quote_small": ('name = \'unterminated\nOPENAI_KEY = "sk-rev-tomlquote-1234567890"\n', "***"),
+    "toml_quote_large": ('name = \'unterminated\n' + MASK_PAD_EQ + 'OPENAI_KEY = "sk-rev-tomlquotelarge-1234567890"\n', "***"),
+    "yaml_quote_small": ("note: it's here\nOPENAI_KEY: sk-rev-yamlquote-1234567890\nother: don't\nbroken: [\n", "***"),
+    "yaml_quote_large": ("note: it's here\n" + MASK_PAD_COLON + "OPENAI_KEY: sk-rev-yamlquotelarge-1234567890\nother: don't\nbroken: [\n", "***"),
+    "json_backtick_small": ('{\n  "note": `,\n  "OPENAI_KEY": "sk-rev-jsonquote-1234567890"\n}\n', "***"),
+    "json_backtick_large": ('{"pad": "' + MASK_PAD_JSON + '", "note": `, "OPENAI_KEY": "sk-rev-jsonquotelarge-1234567890"}\n', "***"),
+    "env_quote_small": ("# don't commit\nOPENAI_KEY=sk-rev-envquote-1234567890\nbasura\n", "***"),
+    "env_quote_large": ("# don't commit\n" + MASK_PAD_ENV + "OPENAI_KEY=sk-rev-envquotelarge-1234567890\nbasura\n", "***"),
+    "env_cr_small": ("A=1\rOPENAI_API_KEY=sk-rev-envcr-1234567890\r", "***"),
+    "env_cr_large": ("PAD=abc\r" * 700 + "A=1\rOPENAI_API_KEY=sk-rev-envcrlarge-1234567890\r", "***"),
+    "yaml_cr_large": ("a: 1" + "\r" + "api_key: sk-rev-yamlcr-1234567890\n" + MASK_PAD_COLON, "***"),
+    "yaml_nel_large": ("a: 1" + "\u0085" + "api_key: sk-rev-yamlnel-1234567890\n" + MASK_PAD_COLON, "***"),
+    "yaml_ls_large": ("a: 1" + "\u2028" + "api_key: sk-rev-yamlls-1234567890\n" + MASK_PAD_COLON, "***"),
+}
+
+def _mask_value_dict(base):
+    vals = {}
+    for k, v in base.items(): vals[k] = v[0]
+    return vals
+
+MASK_TEXT_SENSITIVE = {k for k, (_, e) in MASK_TEXT_VALUES.items() if e == "***"}
+MASK_REVIEW_SENSITIVE = {k for k, (_, e) in MASK_REVIEW_VALUES.items() if e == "***"}
+MASK_TEXT_EXPECT = {k: v for k, (v, e) in MASK_TEXT_VALUES.items()}
+MASK_REVIEW_EXPECT = {k: v for k, (v, e) in MASK_REVIEW_VALUES.items()}
+MASK_TEXT_SECRETS = [
+    "sk-mask-env-1234567890", "sk-mask-envlarge-1234567890", "sk-mask-toml-1234567890",
+    "sk-mask-tomllarge-1234567890", "sk-mask-yaml-1234567890", "sk-mask-yamllarge-1234567890",
+    "sk-mask-json-1234567890", "sk-mask-jsonlarge-1234567890", "sk-mask-esc-1234567890",
+]
+MASK_REVIEW_SECRETS = [
+    "sk-rev-envcomment-1234567890", "sk-rev-envcommentlarge-1234567890",
+    "sk-rev-tomlcomment-1234567890", "sk-rev-tomlcommentlarge-1234567890",
+    "sk-rev-yamlcomment-1234567890", "sk-rev-yamlcommentlarge-1234567890",
+    "sk-rev-tomlquote-1234567890", "sk-rev-tomlquotelarge-1234567890",
+    "sk-rev-yamlquote-1234567890", "sk-rev-yamlquotelarge-1234567890",
+    "sk-rev-jsonquote-1234567890", "sk-rev-jsonquotelarge-1234567890",
+    "sk-rev-envquote-1234567890", "sk-rev-envquotelarge-1234567890",
+    "sk-rev-envcr-1234567890", "sk-rev-envcrlarge-1234567890",
+    "sk-rev-yamlcr-1234567890", "sk-rev-yamlnel-1234567890", "sk-rev-yamlls-1234567890",
+]
+
 MASK_SEED_PY = r'''import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
-db.execute("DELETE FROM providers WHERE id IN ('mx','mh')")
-db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("mx", "codex", "Mask Codex", None, 0, 10, json.dumps({"config": __CODEX__})))
-db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", ("mh", "hermes", "Mask Hermes", None, 0, 11, json.dumps({"config": __YAML__})))
-vals = {
- "env_text": '# env comment\nexport API_KEY="sk-env-1234567890abcdef"  # tail\nKEEP=1\n',
- "toml_text": 'model = "gpt-5"\napi_key = "sk-toml-1234567890abcdef" # c\nnested = { token = "short", keep = "yes" }\n',
- "json_text": '{\n  "model": "gpt",\n  "apiKey": "sk-json-1234567890abcdef",\n  "nested": {"token": "short", "keep": true}\n}\n',
- "bad_json": '{\n  "apiKey": "sk-bad-1234567890abcdef",\n  "keep": 1,\n',
- "bad_toml": 'model = "gpt"\napi_key = "sk-badtoml-1234567890abcdef"\nbroken = [\n',
- "bad_yaml": 'model: gpt\napi_key: "sk-badyaml-1234567890abcdef\n',
- "bad_array": '[[auth]]\n  anything: sk-arraytable-1234567890abcdef\n',
- "plain": 'hello world',
-}
+vals = __VALS__
 for k, v in vals.items():
     db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
+provs = __PROVS__
+for pid, app, text in provs:
+    db.execute("DELETE FROM providers WHERE id=?", (pid,))
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (pid, app, "Mask " + pid, None, 0, 90 + len(pid), json.dumps({"config": text})))
 db.commit(); db.close()
-'''.replace("__CODEX__", repr(MASK_CODEX)).replace("__YAML__", repr(MASK_YAML))
+'''
 
-MASK_STEPS = [
-    ("write", "seed.py", SEED), ("write", "mask_seed.py", MASK_SEED_PY),
-    sh_in(SEED_IN + ' && python3 mask_seed.py "$HOME/.cc-switch/cc-switch.db"'),
-    *both("providers", "get", "mx", "-a", "codex"),
-    *both("providers", "get", "mh", "-a", "hermes"),
-    *both("settings", "list"),
-    *both("settings", "get", "env_text"),
-    *both("settings", "get", "toml_text"),
-    *both("settings", "get", "json_text"),
-    *both("settings", "get", "bad_json"),
-    *both("settings", "get", "bad_toml"),
-    *both("settings", "get", "bad_yaml"),
-    *both("settings", "get", "bad_array"),
-    *both("settings", "get", "plain"),
-    ["settings", "set", "note_toml", 'api_key = "sk-set-1234567890abcdef"'],
-    *both("settings", "get", "note_toml"),
-]
-CASES.append(("masking keys inside text values", MASK_STEPS))
+def _mask_seed(vals, provs):
+    return MASK_SEED_PY.replace("__VALS__", repr(_mask_value_dict(vals))).replace("__PROVS__", repr(provs))
 
-def mask_text_ok(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
-    secrets = [
-        "sk-bearer-1234567890abcdef", "Bearer abcdefghijklmnop", "sk-nested-1234567890abcdef",
-        "sk-yaml-1234567890abcdef", "Bearer flowtoken1234567890", "sk-literal-1234567890",
-        "sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef",
-        "sk-bad-1234567890abcdef", "sk-badtoml-1234567890abcdef", "sk-badyaml-1234567890abcdef",
-        "sk-arraytable-1234567890abcdef", "sk-set-1234567890abcdef", "short",
-    ]
-    mapping = {s: (s[:8] + "..." + s[-4:]) if len(s) > 12 else "***" for s in secrets}
-    def expected(out):
-        for s in sorted(mapping, key=len, reverse=True):
-            out = out.replace(s, mapping[s])
-        return out
-    whole_keys = {"bad_array", "bad_json", "bad_toml", "bad_yaml"}
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or pe != "" or be != "": return False
-        for s in secrets:
-            if s in bo: return False
-        if pa in (["settings", "list"], ["--json", "settings", "list"]):
-            if pa[0] == "--json":
-                obj = json.loads(bo)
-                for row_key in ("bad_array", "bad_json", "bad_toml", "bad_yaml"):
-                    if obj.get(row_key) != "***": return False
-                for s in ("sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef"):
-                    if not any(mapping[s] in str(v) for v in obj.values()): return False
-            else:
+def _mask_steps(seed_text, vals, provs):
+    steps = [("write", "seed.py", SEED), ("write", "mask_seed.py", seed_text),
+             sh_in(SEED_IN + ' && python3 mask_seed.py "$HOME/.cc-switch/cc-switch.db"')]
+    for pid, app, _text in provs:
+        steps += both("providers", "get", pid, "-a", app)
+    steps += both("settings", "list")
+    for k in vals:
+        steps += both("settings", "get", k)
+    steps += [["settings", "set", "note_toml", 'api_key = "sk-set-1234567890"'],
+              *both("settings", "get", "note_toml"),
+              ["settings", "set", "note_plain", 'model = "gpt"\n'],
+              *both("settings", "get", "note_plain")]
+    return steps
+
+MASK_TEXT_PROVS = [("mp1", "codex", MASK_TEXT_VALUES["toml_key_large"][0]),
+                   ("mp2", "hermes", MASK_TEXT_VALUES["yaml_key_large"][0])]
+MASK_REVIEW_PROVS = [("mrp1", "codex", MASK_REVIEW_VALUES["toml_comment_large"][0]),
+                     ("mrp2", "hermes", MASK_REVIEW_VALUES["yaml_ls_large"][0])]
+
+MASK_TEXT_STEPS = _mask_steps(_mask_seed(MASK_TEXT_VALUES, MASK_TEXT_PROVS), MASK_TEXT_VALUES, MASK_TEXT_PROVS)
+CASES.append(("masking keys inside text values", MASK_TEXT_STEPS))
+
+MASK_REVIEW_STEPS = _mask_steps(_mask_seed(MASK_REVIEW_VALUES, MASK_REVIEW_PROVS), MASK_REVIEW_VALUES, MASK_REVIEW_PROVS)
+CASES.append(("masking review examples", MASK_REVIEW_STEPS))
+
+def _make_mask_check(base, sensitive, secrets):
+    listed = {k: (v if e is None else e) for k, (v, e) in base.items()}
+    expected = dict(listed)
+    expected.update({"note_toml": "***", "note_plain": 'model = "gpt"\n'})
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        if len(pl) != len(bl) or pf != bf: return False
+        large = [v for k, (v, _e) in base.items() if len(v.encode("utf-8")) > 4096]
+        if not large: return False
+        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+            if pa != ba or pc != bc or pe != "" or be != "": return False
+            if pa[:2] == ["settings", "get"]:
+                k = pa[2]
+                if bo != expected[k] + "\n": return False
+                sens = k in sensitive or k == "note_toml"
+                if sens and po == bo: return False
+                if not sens and bo != po: return False
+            elif pa[:3] == ["--json", "settings", "get"]:
+                k = pa[3]
+                try: obj = json.loads(bo)
+                except Exception: return False
+                if obj != {k: expected[k]}: return False
+            elif pa[:2] == ["settings", "set"]:
+                k = pa[2]
+                nod = "***" if k == "note_toml" else pa[3]
+                if bo != f"Set '{k}' = '{nod}'\n": return False
+            elif pa[:2] == ["providers", "get"]:
+                if "config: ***" not in bo: return False
+                if any(s in bo for s in secrets): return False
+            elif pa[:3] == ["--json", "providers", "get"]:
+                try: obj = json.loads(bo)
+                except Exception: return False
+                if obj.get("settings_config", {}).get("config") != "***": return False
+            elif pa[:3] == ["--json", "settings", "list"]:
+                try: obj = json.loads(bo)
+                except Exception: return False
+                for k, v in listed.items():
+                    if obj.get(k) != v: return False
+                if any(s in bo for s in secrets): return False
+            elif pa[:2] == ["settings", "list"]:
                 if "Key" not in bo or "Value" not in bo: return False
-                for row_key in ("bad_array", "bad_json", "bad_toml", "bad_yaml", "env_text", "json_text", "plain", "toml_text"):
-                    if row_key not in bo: return False
-                for s in ("sk-env-1234567890abcdef", "sk-toml-1234567890abcdef", "sk-json-1234567890abcdef"):
-                    if mapping[s] not in bo: return False
-                if bo.count("***") < 1: return False
-        elif pa in (["providers", "get", "mh", "-a", "hermes"], ["--json", "providers", "get", "mh", "-a", "hermes"]):
-            if "***" not in bo: return False
-        elif len(pa) >= 3 and pa[0] == "settings" and pa[1] == "get" and pa[2] in whole_keys:
-            if bo != "***\n": return False
-        elif len(pa) >= 4 and pa[0] == "--json" and pa[1] == "settings" and pa[2] == "get" and pa[3] in whole_keys:
-            if json.loads(bo).get(pa[3]) != "***": return False
-        elif bo != expected(po):
-            return False
-    return True
+                for k in listed:
+                    if k not in bo: return False
+                if any(s in bo for s in secrets): return False
+                if "***" not in bo: return False
+            else:
+                if bo != po: return False
+        return True
+    return check
 
-ACCEPTED["masking keys inside text values"] = ("Blood masks keys inside stored TOML, YAML, JSON and .env text with the field rule when the format is readable and every sensitive value is a simple one-line scalar, and replaces the whole text with *** when a key name appears in damaged text or any other shape, keeping the rest of readable text and its line breaks", mask_text_ok)
-
-# ── masking keys: every review example ────────────────────────────────────────
-
-REVIEW_VALUES = [
-    ("rv_jsonc", '{\n  // comment\n  "openai": { "options": { "apiKey": "sk-rv-jsonc-1234567890" } }, \n}\n', ["sk-rv-jsonc-1234567890"], "***\n"),
-    ("rv_bad_json", '{"name":"x","api_key":"sk-rv-badjson-1234567890", }\n', ["sk-rv-badjson-1234567890"], "***\n"),
-    ("rv_bad_obj", '{"name":"x", "auth": {"value": "sk-rv-auth-1234567890"}, }\n', ["sk-rv-auth-1234567890"], "***\n"),
-    ("rv_env_multiline", 'PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nlinebody-rv-env-1234567890\n-----END PRIVATE KEY-----"\nKEEP=1\n', ["linebody-rv-env-1234567890"], "***\n"),
-    ("rv_toml_multiline", 'api_key = """\nsk-rv-tomlml-1234567890\n"""\nbroken =\n', ["sk-rv-tomlml-1234567890"], "***\n"),
-    ("rv_yaml_flow", 'main: {api_key: sk-rv-flow-1234567890,\n    base_url: http://example.test}\n', ["sk-rv-flow-1234567890"], "***\n"),
-    ("rv_yaml_multiline", 'api_key: "first line\nsk-rv-yamlml-1234567890\nmore"\n', ["sk-rv-yamlml-1234567890"], "***\n"),
-    ("rv_yaml_explicit", '? api_key\n: sk-rv-explicit-1234567890\n', ["sk-rv-explicit-1234567890"], "***\n"),
-    ("rv_toml_escaped", '"api\\u005fkey" = "sk-rv-tomlesc-1234567890"\n', ["sk-rv-tomlesc-1234567890"], "***\n"),
-    ("rv_yaml_escaped", '"api\\x5fkey": sk-rv-yamlesc-1234567890\n', ["sk-rv-yamlesc-1234567890"], "***\n"),
-    ("rv_toml_quotes", 'api_key = """sk-rv-tomlquotes-1234567890"""""\n', ["sk-rv-tomlquotes-1234567890"], "***\n"),
-    ("rv_yaml_anchor", '? &k\n: sk-rv-anchor-1234567890\napi_key: *k\n', ["sk-rv-anchor-1234567890"], "***\n"),
-    ("rv_yaml_list", '- {token: X, name: "a, b"}\n', ["a, b"], "***\n"),
-    ("rv_yaml_tag", 'token: &ancla !!str sk-rv-tag-1234567890\n', ["sk-rv-tag-1234567890"], "***\n"),
-    ("rv_yaml_plain", 'model: hermes\napi_key: sk-rv-plain-1234567890\n', ["sk-rv-plain-1234567890"], 'model: hermes\napi_key: sk-rv-pl...7890\n'),
-]
-REVIEW_SECRETS = [s for _, _, secrets, _ in REVIEW_VALUES for s in secrets]
-REVIEW_VALS = {k: v for k, v, _, _ in REVIEW_VALUES}
-REVIEW_SEED_PY = ("import json, sqlite3, sys\n"
-    "db = sqlite3.connect(sys.argv[1])\n"
-    f"vals = {REVIEW_VALS!r}\n"
-    "for k, v in vals.items(): db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (k, v))\n"
-    "db.execute(\"INSERT INTO providers VALUES (?,?,?,?,?,?,?)\", ('rvp1','codex','Review Codex',None,0,20,json.dumps({'config': vals['rv_toml_multiline']})))\n"
-    "db.execute(\"INSERT INTO providers VALUES (?,?,?,?,?,?,?)\", ('rvp2','hermes','Review Hermes',None,0,21,json.dumps({'config': vals['rv_yaml_flow']})))\n"
-    "db.commit(); db.close()\n")
-REVIEW_STEPS = [
-    ("write", "seed.py", SEED), ("write", "review_seed.py", REVIEW_SEED_PY),
-    sh_in(SEED_IN + ' && python3 review_seed.py "$HOME/.cc-switch/cc-switch.db"'),
-    *[step for k, _, _, _ in REVIEW_VALUES for step in both("settings", "get", k)],
-    *both("settings", "list"),
-    ["settings", "set", "rv_set", REVIEW_VALUES[5][1]],
-    *both("settings", "get", "rv_set"),
-    *both("providers", "get", "rvp1", "-a", "codex"),
-    *both("providers", "get", "rvp2", "-a", "hermes"),
-]
-CASES.append(("masking review examples", REVIEW_STEPS))
-
-def review_mask_ok(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
-    whole = {k for k, _, _, exp in REVIEW_VALUES if exp == "***\n"}
-    want_plain = "model: hermes\napi_key: sk-rv-pl...7890\n"
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or pe != "" or be != "": return False
-        for s in REVIEW_SECRETS:
-            if s and s in bo: return False
-        if pa[:2] == ["settings", "get"]:
-            key = pa[2]
-            if key == "rv_set":
-                if bo != "***\n": return False
-            elif key == "rv_yaml_plain":
-                if not bo.startswith("model: hermes\n") or "sk-rv-pl...7890" not in bo: return False
-            elif bo != "***\n": return False
-        elif pa[:3] == ["--json", "settings", "get"]:
-            key = pa[3]
-            val = json.loads(bo).get(key)
-            if key == "rv_set":
-                if val != "***": return False
-            elif key == "rv_yaml_plain":
-                if val != want_plain: return False
-            elif val != "***": return False
-        elif pa[:2] == ["providers", "get"]:
-            if "config: ***" not in bo: return False
-        elif pa[:3] == ["--json", "providers", "get"]:
-            obj = json.loads(bo)
-            if obj.get("settings_config", {}).get("config") != "***": return False
-        elif pa and pa[0] == "settings" and "set" in pa:
-            if "***" not in bo: return False
-        elif pa and pa[-1] == "list":
-            for k in REVIEW_VALS:
-                if k not in bo: return False
-        elif pa and pa[0] == "--json" and pa[-1] == "list":
-            obj = json.loads(bo)
-            for k in REVIEW_VALS:
-                if k not in obj: return False
-                if k == "rv_yaml_plain":
-                    if obj[k] != want_plain: return False
-                elif obj[k] != "***": return False
-    return True
-
-ACCEPTED["masking review examples"] = ("Blood replaces the whole stored text with *** when a sensitive key name appears in damaged or complex text, in an escaped key name, with anchored or tagged values, or with multi-line or split values, and masks simple YAML lines in place", review_mask_ok)
-
+ACCEPTED["masking keys inside text values"] = ("Blood replaces a stored text whole with *** when any key-like word appears in it, at any size, without interpreting quotes or line breaks; text without one and one-line http(s) URLs are left as is", _make_mask_check(MASK_TEXT_VALUES, MASK_TEXT_SENSITIVE, MASK_TEXT_SECRETS))
+ACCEPTED["masking review examples"] = ("Blood replaces commented keys, damaged quotes (single, double, backtick), backslash escapes and non-LF line separators whole with *** at any size, small and over 4096 bytes", _make_mask_check(MASK_REVIEW_VALUES, MASK_REVIEW_SENSITIVE, MASK_REVIEW_SECRETS))
 
 # ── Codex config.toml merge matrix: 12 existing shapes x 7 providers, compared through tomllib ────
 

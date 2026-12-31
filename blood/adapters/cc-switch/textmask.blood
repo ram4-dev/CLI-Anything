@@ -1,26 +1,5 @@
 /// Masking keys inside TOML, YAML, JSON and .env text stored as one string value.
 namespace cc_switch
-fn mask_secret_string(s: str) -> str {
-    let text = s.clone()
-    if text.char_count() > 12 {
-        return "${kit.first_chars(text, 8)}...${kit.last_chars(text, 4)}"
-    }
-    "***".clone()
-}
-fn json_quote_str(s: str) -> str { kit.dumps(kit.text(s), .{ ascii: false }) }
-fn path_is_sensitive(keys: Vec<str>) -> bool {
-    for k in keys { if is_sensitive_key(k) { return true } }
-    false
-}
-fn apply_edits(text: str, edits: Vec<(u64, u64, str)>) -> str {
-    let sorted = edits.clone(); sorted.sort_by({ (a: (u64, u64, str), b: (u64, u64, str)) -> Ordering => a.0.cmp(b.0) }); let out = ""; let cur: u64 = 0
-    for e in sorted {
-        if e.0 < cur { continue }
-        out.push(text[cur..e.0].clone()); out.push(e.2); cur = e.1
-    }
-    out.push(text[cur..text.len()].clone())
-    out
-}
 fn hex_at(s: str, at: u64, count: u64) -> Option<u32> {
     if at + count > s.len() { return .None }
     let v: u32 = 0; let i = at
@@ -34,6 +13,9 @@ fn hex_at(s: str, at: u64, count: u64) -> Option<u32> {
         i += 1
     }
     .Some(v)
+}
+fn push_scalar_safe(mut out: str, cp: u32) {
+    if cp >= 0xD800 && cp <= 0xDFFF { out.push("?") } else { std.text.push_scalar(mut out, cp) }
 }
 fn decode_escapes(s: str) -> str {
     let out = ""; let i: u64 = 0; let n = s.len()
@@ -74,421 +56,44 @@ fn decode_escapes(s: str) -> str {
     }
     out
 }
-fn push_scalar_safe(mut out: str, cp: u32) {
-    if cp >= 0xD800 && cp <= 0xDFFF { out.push("?") } else { std.text.push_scalar(mut out, cp) }
-}
-fn decode_name(raw: str) -> str {
-    let t = kit.strip(raw.clone())
-    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { return decode_escapes(t[1..t.len() - 1].clone()) }
-    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") { return t[1..t.len() - 1].clone().replace("''", "'") }
-    if t.len() >= 2 && t.starts_with("`") && t.ends_with("`") { return decode_escapes(t[1..t.len() - 1].clone()) }
-    decode_escapes(t)
-}
-fn key_byte(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
-        b == 95 || b == 45 || b == 46 || b == 92 || b >= 128
-}
-fn wide_has_key(text: str) -> bool {
-    let n = text.len(); let i: u64 = 0
-    while i < n {
-        let b = text.byte(i)
-        if b == 34 || b == 39 || b == 96 {
-            let q = b; let start = i + 1; let j = start; let closed = false
-            while j < n {
-                let c = text.byte(j)
-                if q != 39 && c == 92 && j + 1 < n { j += 2; continue }
-                if c == q {
-                    if q == 39 && j + 1 < n && text.byte(j + 1) == 39 { j += 2; continue }
-                    closed = true
-                    break
-                }
-                j += 1
-            }
-            let inner = text[start..j].clone()
-            let decoded = if q == 39 { inner.clone().replace("''", "'") } else { decode_escapes(inner.clone()) }
-            if is_sensitive_key(inner) || is_sensitive_key(decoded) { return true }
-            i = if closed { j + 1 } else { n }
-            continue
-        }
-        if key_byte(b) {
-            let start = i
-            while i < n && key_byte(text.byte(i)) { i += 1 }
-            let tok = text[start..i].clone()
-            if is_sensitive_key(tok.clone()) || is_sensitive_key(decode_name(tok)) { return true }
-            continue
-        }
-        i += 1
+fn token_has_key(tok: str) -> bool {
+    if is_sensitive_key(tok.clone()) { return true }
+    for part in std.text.split(tok, ".") {
+        if is_sensitive_key(part) { return true }
     }
     false
 }
-fn yaml_key_text(v: store.yaml.Value) -> str {
-    match v {
-        .Str { value } => value.clone(),
-        .Int { value } => "$value",
-        .Big { digits } => digits.clone(),
-        .Bool { value } => if value { "true".clone() } else { "false".clone() },
-        .Float { value } => kit.float_repr(value),
-        .Date { text } => text.clone(),
-        .DateTime { text } => text.clone(),
-        .Null => "null".clone(),
-        _ => "".clone(),
-    }
-}
-fn collect_secrets_yaml(v: store.yaml.Value, key: str, mut out: Vec<str>, mut has: bool, mut simple: bool) {
-    if is_sensitive_key(key) {
-        has = true
-        match v {
-            .Str { value } => {
-                if !value.is_empty() { out.push(value.clone()) }
-                if value.contains("\n") || value.contains("\r") { simple = false }
-            },
-            _ => simple = false,
-        }
-        return
-    }
-    match v {
-        .Map { entries } => {
-            for pair in entries {
-                collect_secrets_yaml(pair.1.clone(), yaml_key_text(pair.0.clone()), mut out, mut has, mut simple)
+fn text_has_key(text: str) -> bool {
+    let tok = ""
+    for c in text.chars() {
+        if c == 95 || c == 45 || c == 46 || is_alnum(c) {
+            std.text.push_scalar(mut tok, c)
+        } else {
+            if !tok.is_empty() {
+                if token_has_key(tok.clone()) { return true }
+                tok = ""
             }
-        },
-        .List { items } => {
-            for it in items { collect_secrets_yaml(it.clone(), key.clone(), mut out, mut has, mut simple) }
-        },
-        _ => (),
-    }
-}
-fn collect_yaml_strings(v: store.yaml.Value, mut out: Vec<str>) {
-    match v {
-        .Str { value } => out.push(value.clone()),
-        .Date { text } => out.push(text.clone()),
-        .DateTime { text } => out.push(text.clone()),
-        .Map { entries } => {
-            for pair in entries {
-                out.push(yaml_key_text(pair.0.clone())); collect_yaml_strings(pair.1.clone(), mut out)
-            }
-        },
-        .List { items } => { for it in items { collect_yaml_strings(it.clone(), mut out) } },
-        _ => (),
-    }
-}
-fn collect_secrets(v: kit.Value, key: str, mut out: Vec<str>, mut has: bool, mut simple: bool) {
-    if is_sensitive_key(key) {
-        has = true
-        match v {
-            .Str(s) => {
-                if !s.is_empty() { out.push(s.clone()) }
-                if s.contains("\n") || s.contains("\r") { simple = false }
-            },
-            _ => simple = false,
         }
-        return
     }
-    match v {
-        .Dict(d) => {
-            for i in 0..d.len() { collect_secrets(d.values[i].clone(), d.keys[i].clone(), mut out, mut has, mut simple) }
-        },
-        .List(items) => {
-            for it in items { collect_secrets(it.clone(), key.clone(), mut out, mut has, mut simple) }
-        },
-        _ => (),
-    }
+    !tok.is_empty() && token_has_key(tok)
 }
-fn collect_all_strings(v: kit.Value, mut out: Vec<str>) {
-    match v {
-        .Str(s) => out.push(s.clone()),
-        .Dict(d) => {
-            for i in 0..d.len() {
-                out.push(d.keys[i].clone()); collect_all_strings(d.values[i].clone(), mut out)
-            }
-        },
-        .List(items) => { for it in items { collect_all_strings(it.clone(), mut out) } },
-        _ => (),
-    }
+fn is_url_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 133 || c == 160 || c == 5760 ||
+        (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
 }
-fn verify_masked_vals(secrets: Vec<str>, masked_text: str, vals: Vec<str>) -> bool {
-    if secrets.is_empty() { return true }
-    let seen = kit.Dict.new()
-    for s in vals.clone() { seen.set(s, kit.boolean(true)) }
-    for s in secrets.clone() {
-        if !s.is_empty() && seen.has(s.clone()) { return false }
-    }
-    let work = masked_text.len() * secrets.len()
-    if work <= 2_000_000 {
-        for s in secrets {
-            if !s.is_empty() && masked_text.contains(s.clone()) { return false }
-        }
+fn is_http_url(text: str) -> bool {
+    if !(text.starts_with("http://") || text.starts_with("https://")) { return false }
+    for c in text.chars() {
+        if is_url_space(c) { return false }
     }
     true
-}
-fn verify_masked(secrets: Vec<str>, masked_text: str, masked_doc: kit.Value) -> bool {
-    let vals: Vec<str> = []; collect_all_strings(masked_doc, mut vals); verify_masked_vals(secrets, masked_text, vals)
-}
-fn mask_structured(text: str, doc: kit.Value, kind: str) -> str {
-    let secrets: Vec<str> = []; let has = false; let simple = true; collect_secrets(doc, "".clone(), mut secrets, mut has, mut simple)
-    if !has { return text.clone() }
-    if !simple { return "***".clone() }
-    let masked: Option<str> = match kind {
-        "json" => mask_json_text(text.clone()),
-        "toml" => mask_toml_text(text.clone()),
-        _ => .None,
-    }
-    match masked {
-        .Some(m) => {
-            let doc2: Option<kit.Value> = match kind {
-                "json" => parse_config_opt(m.clone()),
-                "toml" => match try_parse_toml(m.clone()) { .Ok(v) => .Some(v), .Err(_) => .None },
-                _ => .None,
-            }
-            match doc2 {
-                .Some(v) => if verify_masked(secrets, m.clone(), v) { return m },
-                .None => (),
-            }
-        },
-        .None => (),
-    }
-    "***".clone()
-}
-fn mask_yaml_safe(text: str, doc: store.yaml.Value) -> str {
-    let secrets: Vec<str> = []; let has = false; let simple = true; collect_secrets_yaml(doc, "".clone(), mut secrets, mut has, mut simple)
-    if !has { return text.clone() }
-    if !simple { return "***".clone() }
-    match yaml_simple_mask(text) {
-        .Some(pair) => {
-            let m = pair.0
-            match yaml_simple_mask(m.clone()) {
-                .Some(pair2) => {
-                    if pair2.1.len() == secrets.len() && verify_masked_vals(secrets, m.clone(), pair2.1) { return m }
-                },
-                .None => (),
-            }
-        },
-        .None => (),
-    }
-    "***".clone()
-}
-fn looks_yaml(text: str) -> bool {
-    let t = kit.strip(text.clone())
-    if t.starts_with("---") { return true }
-    for raw in text.split("\n") {
-        let line = kit.strip(raw.clone())
-        if line.is_empty() || line.starts_with("#") || line.starts_with("---") || line.starts_with("...") { continue }
-        let rest = if line.starts_with("- ") { kit.strip(line[2..line.len()].clone()) } else { line.clone() }
-        if rest.is_empty() { continue }
-        let quote = 0u8; let i: u64 = 0
-        while i < rest.len() {
-            let b = rest.byte(i)
-            if quote != 0 {
-                if b == quote { quote = 0 }
-            } else if b == '"' || b == '\'' {
-                quote = b
-            } else if b == '=' {
-                break
-            } else if b == ':' {
-                let at_end = i + 1 >= rest.len(); let next_ws = !at_end && (rest.byte(i + 1) == ' ' || rest.byte(i + 1) == '\t')
-                if at_end || next_ws {
-                    let key = kit.strip(rest[0..i].clone())
-                    if !key.is_empty() && !key.starts_with("{") && !key.starts_with("[") { return true }
-                }
-            }
-            i += 1
-        }
-    }
-    false
-}
-fn looks_env_lines(text: str) -> bool {
-    let any = false
-    for raw in text.split("\n") {
-        let line = kit.strip(raw.clone())
-        if line.is_empty() || line.starts_with("#") { continue }
-        match env_line_parts(raw.clone()) {
-            .Some(_) => any = true,
-            .None => return false,
-        }
-    }
-    any
-}
-fn env_mask_span(body: str) -> Option<(str, u64, u64)> {
-    let n = body.len(); let mut_pos: u64 = 0
-    while mut_pos < n && (body.byte(mut_pos) == ' ' || body.byte(mut_pos) == '\t') { mut_pos += 1 }
-    if body[mut_pos..n].clone().starts_with("export") && mut_pos + 6 < n &&
-        (body.byte(mut_pos + 6) == ' ' || body.byte(mut_pos + 6) == '\t') { mut_pos += 6 }
-    let delim: i64 = -1; let kk = mut_pos
-    while kk < n {
-        let b = body.byte(kk)
-        if b == '=' { delim = kk.to_i64(); break }
-        if b == ':' {
-            let nxt = if kk + 1 < n { body.byte(kk + 1) } else { 32 }
-            if kk + 1 >= n || nxt == ' ' || nxt == '\t' { delim = kk.to_i64(); break }
-        }
-        kk += 1
-    }
-    if delim < 0 { return .None }
-    let eq = delim.to_u64(); let key = kit.strip(body[mut_pos..eq].clone())
-    if !is_valid_env_key(key.clone()) { return .None }
-    let vs = eq + 1; let mut_start = vs
-    while mut_start < n && (body.byte(mut_start) == ' ' || body.byte(mut_start) == '\t') { mut_start += 1 }
-    let ve = n
-    while ve > mut_start && (body.byte(ve - 1) == ' ' || body.byte(ve - 1) == '\t') { ve -= 1 }
-    .Some((key, mut_start, ve))
-}
-fn mask_env_text(text: str) -> str {
-    let edits: Vec<(u64, u64, str)> = []; let n = text.len(); let i: u64 = 0
-    while i < n {
-        let line_start = i
-        while i < n && text.byte(i) != '\n' { i += 1 }
-        let line = text[line_start..i].clone()
-        let body_end = if !line.is_empty() && line.byte(line.len() - 1) == '\r' { line.len() - 1 } else { line.len() }
-        let body = line[0..body_end].clone()
-        match env_mask_span(body.clone()) {
-            .Some(span) => {
-                if is_sensitive_key(span.0) && span.2 > span.1 {
-                    let ve0 = span.2; let quote = 0u8; let j = span.1; let ve = ve0
-                    while j < ve {
-                        let b = body.byte(j)
-                        if quote != 0 {
-                            if (quote == '"' || quote == 96) && b == '\\' { j += 2; continue }
-                            if b == quote { quote = 0 }
-                        } else if b == '"' || b == '\'' || b == 96 {
-                            quote = b
-                        } else if b == '#' && (j == span.1 || body.byte(j - 1) == ' ' || body.byte(j - 1) == '\t') {
-                            ve = j
-                            break
-                        }
-                        j += 1
-                    }
-                    let mut_end = ve
-                    while mut_end > span.1 && (body.byte(mut_end - 1) == ' ' || body.byte(mut_end - 1) == '\t') { mut_end -= 1 }
-                    if mut_end > span.1 {
-                        let raw_value = body[span.1..mut_end].clone(); let parsed = env_parse_value(raw_value); let masked = mask_secret_string(parsed); let first = body.byte(span.1)
-                        let rep = if first == '"' {
-                            json_quote_str(masked)
-                        } else if first == '\'' {
-                            if masked.contains("'") { json_quote_str(masked) } else { "'${masked}'" }
-                        } else if first == 96 {
-                            json_quote_str(masked)
-                        } else if masked.contains(" ") || masked.contains("#") || masked.contains("\t") || masked.contains("\n") {
-                            json_quote_str(masked)
-                        } else {
-                            masked
-                        }
-                        edits.push((line_start + span.1, line_start + mut_end, rep))
-                    }
-                }
-            },
-            .None => (),
-        }
-        if i < n && text.byte(i) == '\n' { i += 1 }
-    }
-    apply_edits(text.clone(), edits)
-}
-fn mask_env_safe(text: str) -> str {
-    let parsed = parse_env_file(text.clone()); let secrets: Vec<str> = []; let has = false; let simple = true
-    for i in 0..parsed.len() {
-        let k = parsed.keys[i].clone()
-        if is_sensitive_key(k.clone()) {
-            has = true; let v = parsed.values[i].clone()
-            if v is .Str(s) {
-                if !s.is_empty() { secrets.push(s.clone()) }
-                if s.contains("\n") || s.contains("\r") { simple = false }
-            } else { simple = false }
-        }
-    }
-    if !has { return text.clone() }
-    if !simple { return "***".clone() }
-    let masked = mask_env_text(text); let parsed2 = parse_env_file(masked.clone()); let vals: Vec<str> = []
-    for i in 0..parsed2.len() {
-        vals.push(parsed2.keys[i].clone())
-        match parsed2.values[i] { .Str(s) => vals.push(s.clone()), other => vals.push(shown(other.clone())) }
-    }
-    if verify_masked_vals(secrets, masked.clone(), vals) { masked } else { "***".clone() }
 }
 fn mask_text(text: str) -> str {
     if text.is_empty() { return text.clone() }
     let t = kit.strip(text.clone())
-    if t.is_empty() { return text.clone() }
-    if !t.contains("=") && !t.contains(":") && !t.starts_with("{") && !t.starts_with("[") { return text.clone() }
-    if t.starts_with("{") || t.starts_with("[") {
-        if text.len() > 4096 {
-            if wide_has_key(text.clone()) { return "***".clone() }
-            return text.clone()
-        }
-        let parsed: Option<kit.Value> = try { .Some(kit.loads(text.clone())?) } catch { kit.BadJson { message: _ } => .None }
-        if parsed is .Some(v) {
-            if v is .Dict(_) || v is .List(_) { return mask_structured(text.clone(), v, "json") }
-            return text.clone()
-        }
-        if wide_has_key(text.clone()) { return "***".clone() }
-        return text.clone()
-    }
-    if looks_yaml(t.clone()) {
-        if text.len() > 4096 {
-            match yaml_simple_mask(text.clone()) {
-                .Some(pair) => {
-                    let masked = pair.0; let secrets = pair.1
-                    if secrets.is_empty() { return text.clone() }
-                    match yaml_simple_mask(masked.clone()) {
-                        .Some(pair2) => {
-                            if pair2.1.len() == secrets.len() && verify_masked_vals(secrets, masked.clone(), pair2.1) { return masked }
-                        },
-                        .None => (),
-                    }
-                    return "***".clone()
-                },
-                .None => {
-                    if wide_has_key(text.clone()) { return "***".clone() }
-                    return text.clone()
-                },
-            }
-        }
-        let loaded: Result<store.yaml.Value, ()> = try { .Ok(store.yaml.load(text.clone())?) } catch { _ => .Err(()) }
-        match loaded {
-            .Ok(yv) => {
-                let composite = yv is .Map { .. } || yv is .List { .. }
-                if composite { return mask_yaml_safe(text.clone(), yv) }
-                return text.clone()
-            },
-            .Err(_) => {
-                if wide_has_key(text.clone()) { return "***".clone() }
-                return text.clone()
-            },
-        }
-    }
-    if looks_env_lines(text.clone()) {
-        let has_export = t.starts_with("export") || text.contains("\nexport"); let toml_shape = t.contains("{") || t.contains("[") || t.contains("\"\"\"") || t.contains("'''") || t.contains(" = ")
-        if toml_shape && !has_export {
-            if text.len() > 4096 {
-                if wide_has_key(text.clone()) { return "***".clone() }
-                return text.clone()
-            }
-            match try_parse_toml(text.clone()) {
-                .Ok(v) => if v is .Dict(_) { return mask_structured(text.clone(), v, "toml") },
-                .Err(_) => {
-                    if wide_has_key(text.clone()) { return "***".clone() }
-                    return text.clone()
-                },
-            }
-        }
-        return mask_env_safe(text.clone())
-    }
-    if t.contains("=") || (t.starts_with("[") && t.contains("]")) {
-        if text.len() > 4096 {
-            if wide_has_key(text.clone()) { return "***".clone() }
-            return text.clone()
-        }
-        match try_parse_toml(text.clone()) {
-            .Ok(v) => {
-                if v is .Dict(_) { return mask_structured(text.clone(), v, "toml") }
-                return text.clone()
-            },
-            .Err(_) => {
-                let tr = kit.strip(text.clone())
-                let is_url = (tr.starts_with("http://") || tr.starts_with("https://")) && !tr.contains("\n")
-                if !is_url && wide_has_key(text.clone()) { return "***".clone() }
-                return text.clone()
-            },
-        }
-    }
-    if wide_has_key(text.clone()) { return "***".clone() }
+    if !t.contains("=") && !t.contains(":") { return text.clone() }
+    if is_http_url(t.clone()) { return text.clone() }
+    if text_has_key(text.clone()) { return "***".clone() }
+    if text.contains("\\") && text_has_key(decode_escapes(text.clone())) { return "***".clone() }
     text.clone()
 }

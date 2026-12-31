@@ -30,7 +30,7 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 | a broken `config.toml` | — | `Error: Invalid Codex config.toml: ...`, exit 1, with the shared `store` TOML parser's wording |
 | `--db` pointing to `/dev/null` or a directory | — | fails with `sqlite3.OperationalError: attempt to write a readonly database` / `unable to open database file` |
 | a `providers get` human line whose `settings_config` is not an object | prints the heading and then fails | the same heading on stdout and the same traceback last line on stderr |
-| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | — | masks keys that look like credentials inside the text in every output: in place with `first8...last4` or `***` only when the format parses and every sensitive value is a simple one-line scalar; when a sensitive key name appears in damaged text, an escaped key name, a multi-line or split value, a flow table, an anchor, a tag or otherwise unreadable text, the whole text becomes `***`; after masking it is read again and any surviving sensitive value turns the whole text into `***`; `.env` text keeps its quotes and comments when masked in place |
+| any output with TOML, YAML, JSON or `.env` stored as one string value (`providers get`, `settings list/get/set`) | — | if a text has `=` or `:` anywhere and any run of letters, digits, `_`, `-` and `.` (or one of its dot-separated parts, or the same after resolving backslash escapes) looks like a credential key name, the whole text becomes `***`, at any size and without parsing its format, quotes or line breaks; text with neither `=` nor `:` and a one-line `http(s)://` URL without spaces stay as they are; non-text JSON fields are masked as fields |
 
 ### Error names
 
@@ -77,13 +77,10 @@ and the same human tables. The comparison side is set up with `click==8.3.1`, `p
 
 ## Known differences and small limits left as they are
 
-- Masking stored text over 4096 bytes takes a linear path: YAML uses simple one-line `key: value` lines and turns
-  the text into `***` if a sensitive key name appears on any complex or escaped line; JSON and TOML text over
-  4096 bytes is not parsed by the masker and becomes `***` when a key name appears, otherwise it is left as is.
-- A key inside a URL query (`?api_key=...`) or a JSON document stored as one string inside another JSON document
-  is outside the four formats the masking handles and is left as is.
-- Anchored or tagged values, flow tables with a sensitive key, escaped key names, explicit YAML keys and multi-line
-  values become the whole text `***` instead of keeping their surrounding text.
+- Masking a stored text is all or nothing: when any key-like word appears anywhere, also inside a comment or a
+  damaged part, the whole text becomes `***` instead of keeping surrounding text. A one-line `http(s)://` URL
+  without spaces, including a key inside its query, is left as is. Non-text JSON values stored inside a text are
+  also scanned as words when the text itself is scanned.
 - An empty `.claude/settings.json` is read as an empty object and written.
 - When stdout is `/dev/full`, the command exits 120 and the backup stderr line can be lost.
 - `--app` with `İ` reports a differently worded invalid-app error.
@@ -127,9 +124,9 @@ the harness queries (`providers`, `proxy_config`, `mcp_servers`, `skills`, `skil
 Tested at commit `e581549` (code and cases; the commit after it only updates these notes): `heavy-turn --mem 2G -- blood/verify.sh cc-switch` ended `ALL GREEN` (check, the shared suites,
 `parity/cases/cc-switch.py` with 64 cases and 615 commands, and `io_test.py cc-switch` with 10 checks). The parity
 cases cover help, usage errors, empty/odd/old databases, masking of fields (one character per Unicode 15 block),
-masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, in place for simple readable
-text and whole `***` for damaged, escaped, multi-line, flow, anchored or tagged text, plus every review example in
-one case), numbers and the 4300-digit limit, scientific float sums, database paths including `#?%`, symlinks,
+masking of keys inside TOML, YAML, JSON and `.env` text values (human and `--json`, small and over 4096 bytes,
+commented keys, damaged quotes and backticks, escaped names, `\r`, U+0085 and U+2028 separators, text without
+keys and a one-line URL unchanged), numbers and the 4300-digit limit, scientific float sums, database paths including `#?%`, symlinks,
 `:memory:`, `/dev/null`, environment variants non-UTF-8 included, Codex TOML merging (a 12 x 7 matrix comparing
 `tomllib` data and comment lines, dotted keys, multi-line strings and arrays, dotted inline `model_providers`
 entries, and comments above replaced or deleted tables), a deliberately broken merge to prove the TOML
@@ -147,11 +144,6 @@ codex files and the database unchanged, two concurrent `set-current` processes p
 (whole target and 0600 temporary files), checks refusing a non-empty `PYTHONPATH` instead of skipping, and a
 scaling check for `settings list --json` (16,000 rows in about 0.07 s here, 4,000/16,000 ratio under the
 threshold). Every case builds its environment from zero, with no inherited `HOME` or `CCSWITCH_HOME`.
-
-An out-of-parity randomized run built 4,000 stored texts (1,000 JSON, 1,000 TOML, 1,000 YAML, 1,000 `.env`), each
-with a known secret, damaged them, and checked that no secret appeared in `--json settings list`: 0 leaks, 0.04 s.
-The same run over 200,000-line texts here took 0.40 s for YAML (3.2 MB, simple lines masked in place) and 0.43 s
-for damaged JSON (`***`).
 
 An out-of-parity matrix of 884 fixed pairs (26 existing shapes x 34 provider shapes, including multi-line and
 dotted/inline forms) and 1,000 random combinations compared `tomllib` data of the merged config: 820 of the 884
