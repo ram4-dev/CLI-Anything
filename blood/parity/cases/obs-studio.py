@@ -248,8 +248,8 @@ _BROKEN_B = [_mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name"
 CASES += [
     ("broken project members A", _broken_steps(_BROKEN_A, READ_CMDS)),
     ("broken project members B", _broken_steps(_BROKEN_B, READ_CMDS)),
-    ("broken project mutations A", _broken_steps(_BROKEN_A[:6], MUT_CMDS)),
-    ("broken project mutations B", _broken_steps(_BROKEN_B[:10], MUT_CMDS)),
+    ("broken project mutations A", _broken_steps(_BROKEN_A, MUT_CMDS)),
+    ("broken project mutations B", _broken_steps(_BROKEN_B, MUT_CMDS)),
     ("autosave failures warn", [NEW, P + ["scene", "add", "-n", "A"],
         ("write", "p.json", _mkproj(metadata=None)), P + ["scene", "add", "-n", "B"], ["--json", *P, "scene", "add", "-n", "C"],
         ("write", "p.json", _mkproj(metadata=[])), P + ["scene", "add", "-n", "D"], ["--json", *P, "scene", "add", "-n", "E"],

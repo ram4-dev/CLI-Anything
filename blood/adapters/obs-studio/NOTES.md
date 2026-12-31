@@ -21,8 +21,8 @@ path is walked as given: a missing folder before `..` fails with the path as typ
 
 Values from a project or from options that are broken (wrong types, non-finite numbers, strings where numbers are
 expected, empty scenes/transitions/audio lists, wrong `active_scene`, broken `metadata`) fail or answer as Python does
-(parity cases `broken files`, `broken project members A/B`, `broken project mutations A/B`, `autosave failures warn`,
-commits `3feb985e73509b609b3e262ad6f6fe1f44259b17` and `31cffd6d0327398909e00337ffd758bd648912bf`). Integers past
+(parity cases `broken files`, `broken project members A/B`, `broken project mutations A/B` over every broken project,
+`autosave failures warn`, commits `3feb985e73509b609b3e262ad6f6fe1f44259b17` and `31cffd6d0327398909e00337ffd758bd648912bf`). Integers past
 64 bits stay exact in options, JSON and files; more than 4300 digits fail as Python's `int()` and JSON decoder do
 (parity cases `large numbers` and `json huge int`, commit `31cffd6d0327398909e00337ffd758bd648912bf`).
 
@@ -49,6 +49,10 @@ commits `3feb985e73509b609b3e262ad6f6fe1f44259b17` and `31cffd6d0327398909e00337
   cannot write `/dev/stdout` yet (`dev stdout target`, commit `31cffd6d0327398909e00337ffd758bd648912bf`). Its atomic
   replace also breaks hard links and changes the inode: saving one name of a hard link leaves the other with the old
   content (probed by hand on commit `31cffd6d0327398909e00337ffd758bd648912bf`).
+- Shared `kit` JSON handling (#121) is not in yet: a lone surrogate read from a project (`"\ud800"`) becomes U+FFFD,
+  so any save rewrites it that way in untouched fields where Python keeps the escape; a JSON nested 100,000 levels
+  crashes Blood with SIGSEGV where Python exits 1; a project nested 2,000 levels makes a mutating command fail in
+  Python (`RecursionError: maximum recursion depth exceeded`, nothing saved) while Blood saves it.
 - Ctrl-C and output handling (#117) are not hand-written and not tested here; there is no signal watcher of its own.
   A failed write to stdout or stderr never exits 0, checked by `tools/io_test.py` (generic `plain`/`json`/`bad`, commit
   `3feb985e73509b609b3e262ad6f6fe1f44259b17`).
