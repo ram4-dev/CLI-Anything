@@ -1,4 +1,4 @@
-import atexit, json, pathlib, re, shutil, subprocess, sys
+import atexit, json, os, pathlib, re, shutil, subprocess, sys
 from _server import start
 from _checks import answers_describe, interactive_not_ported
 from tmpdir import mkdtemp
@@ -591,6 +591,8 @@ def hostile_names_contained(python, blood):
         return {"code": 0, "out": f"Downloaded 1 image(s) to <WORK>/_hostile/out\n[0]\n  status: downloaded\n  path: {path}\n  filename: {filename}\n  size_bytes: 3\n", "err": ""}
     def refuse(mode, msg):
         return env(mode, 1, msg, "RuntimeError")
+    try: os.mkdir("a\0")
+    except ValueError as e: nul_mkdir_msg = str(e)
     escape_out = {
         1: ("escape.png", "_hostile/escape.png", {"out": "D"}),
         2: ("escape2.png", "_hostile/escape2.png", {"out": "D", "out/a": "D"}),
@@ -610,7 +612,7 @@ def hostile_names_contained(python, blood):
             continue
         if idx not in hostile: return False
         if idx in (0, 21, 27):
-            py_run = env(mode, 1, "mkdir: embedded null character in path", "ValueError")
+            py_run = env(mode, 1, nul_mkdir_msg, "ValueError")
             bl_run = env(mode, 1, "embedded null byte", "ValueError")
             py_out, bl_out = {"out": "D"}, {}
         elif idx == 22:
