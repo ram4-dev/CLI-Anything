@@ -134,11 +134,11 @@ SHAPES = [
     ("shape info", [RESET] + [s for k in ("infonull", "infolist", "infomissingid", "infometa", "infometaempty")
         for s in at(BASE + "/shape/" + k, "collection", "info", "x")]),
     ("shape get", [RESET] + [s for k in ("getempty", "getnull", "getnoids", "getshortdocs", "getshortmeta",
-        "getnonstr", "getmetanull", "getlongdocs", "getidsempty") for s in at(BASE + "/shape/" + k, "document", "get", "--collection", "x")]),
+        "getnonstr", "getmetanull", "getlongdocs", "getidsempty", "getbigdict") for s in at(BASE + "/shape/" + k, "document", "get", "--collection", "x")]),
     ("shape add and delete", [RESET] + [s for k in ("addobj", "addnull") for s in at(BASE + "/shape/" + k, "document", "add", "--collection", "x", "--id", "a", "--document", "d")]
         + [s for k in ("addobj", "addnull") for s in at(BASE + "/shape/" + k, "document", "delete", "--collection", "x", "--id", "a")]),
     ("shape count", [RESET] + [s for k in ("cntstr", "cntnull") for s in at(BASE + "/shape/" + k, "document", "count", "--collection", "x")]),
-    ("shape query", [RESET] + [s for k in ("qempty", "qids", "qemptyout", "qshort", "qnonstr", "qlongdoc", "qmetanull")
+    ("shape query", [RESET] + [s for k in ("qempty", "qids", "qemptyout", "qshort", "qnonstr", "qlongdoc", "qmetanull", "qbigdict")
         for s in at(BASE + "/shape/" + k, "query", "search", "--collection", "x", "--text", "t")]),
 ]
 CASES += SHAPES

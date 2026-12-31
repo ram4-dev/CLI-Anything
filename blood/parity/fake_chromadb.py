@@ -261,7 +261,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if kind == "qnonstr": return self.out(200, {"ids": [["a", 5]], "documents": [[5, None]], "distances": [[0.5, "x"]], "metadatas": [[None, {"k": "v"}]]})
         if kind == "qlongdoc": return self.out(200, {"ids": [["a"]], "documents": [["z" * 200]], "distances": [[0.5]]})
         if kind == "qmetanull": return self.out(200, {"ids": [["a"]], "documents": [["d"]], "distances": [[0.5]], "metadatas": [[None]]})
+        if kind == "qbigdict": return self.out(200, {"ids": [["a"]], "documents": [[{f"k{i}": i for i in range(121)}]], "distances": [[0.5]], "metadatas": [[{}]]})
         if kind == "getidsempty": return self.out(200, {"ids": [""], "documents": [""], "metadatas": [None]})
+        if kind == "getbigdict": return self.out(200, {"ids": ["a"], "documents": [{f"k{i}": i for i in range(81)}], "metadatas": [{}]})
         return self.out(404, {"detail": "no such shape"})
 
 if __name__ == "__main__":

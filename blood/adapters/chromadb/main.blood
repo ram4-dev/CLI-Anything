@@ -9,7 +9,7 @@ fn preview_value(doc: kit.Value, hard: u64) -> str fails { kit.Fail } {
     if n > hard {
         if doc is .Str(s) { return "${kit.first_chars(s, hard)}..." }
         if doc is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
-        if doc is .Dict(_) { fail kit.type_error("unhashable type: 'slice'") }
+        if doc is .Dict(_) { fail kit.Fail { kind: "KeyError", message: "slice(None, $hard, None)" } }
     }
     if doc is .Str(s) { s.clone() } else { kit.show(doc) }
 }
