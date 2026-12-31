@@ -23,6 +23,8 @@
 
 Session files, trajectories, bundle manifests and summaries, and poller logs the harness owns are read without following a final link: a direct, chained or broken link counts as absent. On write they are replaced whole and a final link becomes an own file, leaving its target untouched. The poller's log is opened as an own file before the child starts: on Linux the child gets that file through `/dev/fd/N`; on macOS the path is reopened with append while the descriptor stays open, then checked against the descriptor by device and inode after launch, stopping the child and failing the start if the path changed. Saving to a path with a trailing slash: on macOS `missing/` gives `FileNotFoundError` and an existing file `x.json/` gives `NotADirectoryError`, as Python; on Linux the shared `kit.save_project` reports `IsADirectoryError` for both. The project folder, `.cli-anything`, `previews`, `--root-dir` and the session folder may be links or lie behind one; preview searches don't descend into a subfolder that is a link.
 
+On macOS only, by reading the code and not tested: between opening the poller log path for the child and comparing it with the descriptor by device and inode after launch, the child could write to another file if the path changed in that window.
+
 A `trajectory.json` without read permission counts as empty in `preview live status` and `preview live stop`: `status` responds and `stop` stops the session. In `preview latest`, a `--root-dir` that is a symlink loop reports `No Blender preview bundle found`.
 
 ## Numbers read from files and options
