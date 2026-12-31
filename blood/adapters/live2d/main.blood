@@ -1,0 +1,207 @@
+/// cli-anything-live2d: inspect, validate and edit Live2D Cubism model files.
+namespace live2d
+
+const VERSION: str = "0.3.0"
+
+/// `str(Path(s))` for a POSIX path: doubled slashes and `.` parts go, `..` stays.
+fn posix_path(s: str) -> str {
+    if s.is_empty() { return "." }
+    let absolute = s.starts_with("/")
+    let doubled = s.starts_with("//") && !s.starts_with("///")
+    let parts: Vec<str> = []
+    for p in s.split("/") { if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+fn path_name(p: str) -> str {
+    let n = p.len()
+    let at = p.rfind("/") catch { std.NotFound { .. } => return p.clone() }
+    p[at + 1..n].clone()
+}
+
+fn path_parent(p: str) -> str {
+    let absolute = p.starts_with("/")
+    let doubled = p.starts_with("//") && !p.starts_with("///")
+    let parts: Vec<str> = []
+    for part in p.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    if parts.is_empty() {
+        if doubled { return "//" }
+        if absolute { return "/" }
+        return "."
+    }
+    let _ = try parts.pop()
+    let body = std.text.join(parts, "/")
+    if absolute { if doubled { return "//$body" } else { return "/$body" } }
+    if body.is_empty() { "." } else { body }
+}
+
+/// `Path(p).suffix`: the last `.name` of the last part, when the dot isn't first or last.
+fn path_suffix(p: str) -> str {
+    let name = path_name(p)
+    let at = name.rfind(".") catch { std.NotFound { .. } => return "" }
+    if at == 0 || at + 1 == name.len() { return "" }
+    name[at..name.len()].clone()
+}
+
+fn path_stem(p: str) -> str {
+    let name = path_name(p)
+    let suffix = path_suffix(p)
+    if suffix.is_empty() { return name }
+    name[0..name.len() - suffix.len()].clone()
+}
+
+/// `Path(p).with_suffix(suffix)` for a path with a name.
+fn path_with_suffix(p: str, suffix: str) -> str fails { kit.Fail } {
+    let name = path_name(p)
+    if name.is_empty() { fail kit.value_error("PosixPath('$p') has an empty name") }
+    let stem = path_stem(p)
+    let parent = path_parent(p)
+    if parent == "." { "${stem}$suffix" } else if parent == "/" { "/${stem}$suffix" } else { "$parent/${stem}$suffix" }
+}
+
+/// A model as Python's `ModelInfo` keeps it: fields of the JSON untouched until saved again.
+struct ExprRef { name: kit.Value, file: kit.Value }
+
+struct MotionRef {
+    file: kit.Value = kit.text(""),
+    fade_in: kit.Value = kit.int(0),
+    fade_out: kit.Value = kit.int(0),
+    /// The members the file had besides File, FadeInTime and FadeOutTime, in order.
+    extra: Vec<(str, kit.Value)> = [],
+}
+
+struct ModelInfo {
+    path: str,
+    version: kit.Value = kit.text(""),
+    moc3: kit.Value = kit.text(""),
+    textures: kit.Value = kit.list([]),
+    physics: kit.Value = kit.text(""),
+    pose: kit.Value = kit.text(""),
+    userdata: kit.Value = kit.text(""),
+    display_info: kit.Value = kit.text(""),
+    expressions: Vec<ExprRef> = [],
+    motions: Vec<(str, Vec<MotionRef>)> = [],
+    groups: kit.Value = kit.list([]),
+}
+
+fn load_model(path: str) -> ModelInfo needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Model file not found: $path") }
+    if path_suffix(path) != ".json" { fail kit.value_error("Expected .model3.json, got: ${path_suffix(path)}") }
+    let data = kit.read_json(path)?
+    let refs = kit.get(data, "FileReferences", kit.dict([]))?
+    let info = ModelInfo {
+        path: path.clone(),
+        version: kit.get(data, "Version", kit.text(""))?,
+        moc3: kit.get(refs, "Moc", kit.text(""))?,
+        textures: kit.get(refs, "Textures", kit.list([]))?,
+        physics: kit.get(refs, "Physics", kit.text(""))?,
+        pose: kit.get(refs, "Pose", kit.text(""))?,
+        userdata: kit.get(refs, "UserData", kit.text(""))?,
+        display_info: kit.get(refs, "DisplayInfo", kit.text(""))?,
+        groups: kit.get(data, "Groups", kit.list([]))?,
+    }
+    let exprs = kit.get(refs, "Expressions", kit.list([]))?
+    for item in kit.each(exprs)? {
+        info.expressions.push(ExprRef { name: kit.get(item, "Name", kit.text(""))?, file: kit.get(item, "File", kit.text(""))? })
+    }
+    let motions = kit.get(refs, "Motions", kit.dict([]))?
+    let .Dict(mdict) = motions else { fail kit.no_attribute(motions, "items") }
+    for gi in 0..mdict.len() {
+        let group_name = mdict.keys[gi].clone()
+        let list: Vec<MotionRef> = []
+        for m in kit.each(mdict.values[gi])? {
+            let .Dict(md) = m else { fail kit.no_attribute(m, "items") }
+            let extra: Vec<(str, kit.Value)> = []
+            for i in 0..md.len() {
+                let k = md.keys[i].clone()
+                if k != "File" && k != "FadeInTime" && k != "FadeOutTime" { extra.push((k.clone(), md.values[i].clone())) }
+            }
+            list.push(MotionRef {
+                file: kit.get(m, "File", kit.text(""))?,
+                fade_in: kit.get(m, "FadeInTime", kit.int(0))?,
+                fade_out: kit.get(m, "FadeOutTime", kit.int(0))?,
+                extra: move extra,
+            })
+        }
+        info.motions.push((group_name, move list))
+    }
+    return info
+}
+
+/// `len(v)` of a model list field, failing as Python does when it isn't sized.
+fn vlen(v: kit.Value) -> u64 fails { kit.Fail } { kit.size(v)? }
+
+/// `bool(v)`.
+fn vbool(v: kit.Value) -> bool { v.truthy() }
+
+/// `f"{v}"`.
+fn vshow(v: kit.Value) -> str { kit.show(v) }
+
+fn json_pretty(v: kit.Value) -> str { kit.dumps(v, .{ indent: 2, ascii: false }) }
+
+fn json_out(v: kit.Value) -> str { "${json_pretty(v)}\n" }
+
+/// The counts and paths the read commands show.
+fn model_motion_count(info: ModelInfo) -> i64 {
+    let n: i64 = 0
+    for g in info.motions { n += g.1.len().to_i64() }
+    n
+}
+
+fn inspect_cmd(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs } fails { kit.Fail } {
+    let path = posix_path(inv.text("model_path"))
+    let info: ModelInfo = load_model(path)?
+    let tcount = vlen(info.textures.clone())?
+    if js {
+        let data = kit.dict([
+            ("model_file", kit.text(info.path.clone())), ("version", info.version.clone()), ("moc3", info.moc3.clone()),
+            ("textures", kit.uint(tcount)), ("motions_total", kit.int(model_motion_count(info))),
+            ("motion_groups", kit.uint(info.motions.len())), ("expressions", kit.uint(info.expressions.len())),
+            ("physics", kit.boolean(vbool(info.physics))), ("pose", kit.boolean(vbool(info.pose))), ("userdata", kit.boolean(vbool(info.userdata))),
+        ])
+        return json_out(data)
+    }
+    let out = ""
+    out.push("\n  🎭 Live2D Model Inspector\n\n")
+    out.push("  File:        ${path_name(info.path)}\n")
+    out.push("  Version:     ${if vbool(info.version) { vshow(info.version) } else { "N/A" }}\n")
+    out.push("  Moc3:        ${vshow(info.moc3)}\n")
+    out.push("  Textures:    $tcount\n")
+    out.push("  Motions:     ${model_motion_count(info)} (${info.motions.len()} groups)\n")
+    out.push("  Expressions: ${info.expressions.len()}\n")
+    out.push("  Physics:     ${if vbool(info.physics) { "✅" } else { "❌" }}\n")
+    out.push("  Pose:        ${if vbool(info.pose) { "✅" } else { "❌" }}\n")
+    out.push("  UserData:    ${if vbool(info.userdata) { "✅" } else { "❌" }}\n\n")
+    out
+}
+
+/// Runs the command and returns what it prints.
+fn run(inv: kit.Invocation, js: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "inspect" => inspect_cmd(inv, js)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// How this harness names errors in JSON and on stderr (`handle_error` in its Python CLI).
+fn naming() -> kit.Naming {
+    kit.Naming { json_flag: "use_json", renames: [("FileNotFoundError", "file_not_found")], keep: ["ValueError", "IndexError"], traceback: true, error: "Error" }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-live2d, version $VERSION\n" }) }
+    if inv.path.is_empty() { return .Ok(kit.Outcome.Leave { exit: kit.no_repl(inv.prog) }) }
+    try { .Ok(kit.Outcome.Done { out: run(inv, js)? }) } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        kit.start(SPEC, naming(), { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

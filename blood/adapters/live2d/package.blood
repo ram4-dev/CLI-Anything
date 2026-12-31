@@ -1,0 +1,9 @@
+Package {
+    name: "live2d"
+    version: "1.0.0"
+    entry: "live2d.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}
