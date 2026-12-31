@@ -3,9 +3,6 @@ namespace cc_switch
 struct LivePlan {
     target: str,
     body: str,
-    backup_if_lost: bool,
-    candidates: Vec<str>,
-    old_ok: bool,
     delete_file: bool,
 }
 struct PreparedOp {
@@ -18,14 +15,11 @@ struct PreparedOp {
     in_place: bool,
     delete_file: bool,
 }
-fn live_plan(target: str, body: str, backup_if_lost: bool, candidates: Vec<str>, old_ok: bool) -> LivePlan {
-    LivePlan { target: target.clone(), body: body.clone(), backup_if_lost: backup_if_lost, candidates: candidates.clone(), old_ok: old_ok, delete_file: false }
+fn live_plan(target: str, body: str) -> LivePlan {
+    LivePlan { target: target.clone(), body: body.clone(), delete_file: false }
 }
 fn live_delete(target: str) -> LivePlan {
-    LivePlan { target: target.clone(), body: "".clone(), backup_if_lost: false, candidates: Vec<str>.new(), old_ok: true, delete_file: true }
-}
-fn live_delete_kept(target: str, backup_if_lost: bool, old_ok: bool) -> LivePlan {
-    LivePlan { target: target.clone(), body: "".clone(), backup_if_lost: backup_if_lost, candidates: Vec<str>.new(), old_ok: old_ok, delete_file: true }
+    LivePlan { target: target.clone(), body: "".clone(), delete_file: true }
 }
 fn remove_quiet(path: str) needs { std.sys.Fs } {
     if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
@@ -90,14 +84,17 @@ fn stage_temp(full: str, shown: str, body: str, existing: bool) -> Option<str>  
     }
     .Some(temp)
 }
-fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+fn prepare_op(plan: LivePlan, registry: kit.Dict) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     refuse_link_loop(plan.target.clone())?
     let full = kit.resolve(plan.target.clone()); let shown = kit.abspath(plan.target.clone())
     if plan.delete_file {
         if kit.exists(full.clone()) && kit.is_dir(full.clone()) { fail io_fail(.IsDir, shown.clone()) }
         let backup_path = ""
-        if plan.backup_if_lost && !plan.old_ok && kit.exists(full.clone()) && kit.is_file(full.clone()) {
-            backup_path = make_backup(full.clone(), shown.clone())?
+        if kit.exists(full.clone()) && kit.is_file(full.clone()) {
+            let raw = std.sys.Fs.read(full.clone()) catch { e => fail io_fail(e.kind, shown.clone()) }
+            if !registry_matches(registry.clone(), full.clone(), raw.view_of()) {
+                backup_path = make_backup(full.clone(), shown.clone())?
+            }
         }
         return PreparedOp { target: plan.target.clone(), full: full, shown: shown, body: "".clone(), backup_path: backup_path, temp: "".clone(), in_place: false, delete_file: true }
     }
@@ -111,11 +108,8 @@ fn prepare_op(plan: LivePlan) -> PreparedOp  needs { std.sys.Fs, std.sys.Env } f
             let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { e => fail io_fail(e.kind, shown.clone()) }
             std.sys.Fs.close_quiet(move fd)
         }
-        let (differs, matches_candidate) = match old_decoded {
-            .Some(t) => (t != plan.body, plan.candidates.contains(t.clone())),
-            .None => (true, false),
-        }
-        if is_file && differs && plan.backup_if_lost && !plan.old_ok && !matches_candidate {
+        let differs = match old_decoded { .Some(t) => t != plan.body, .None => true }
+        if is_file && differs && !registry_matches(registry.clone(), full.clone(), raw.view_of()) {
             backup_path = make_backup(full.clone(), shown.clone())?
         }
     }
@@ -162,13 +156,30 @@ fn rename_into(temp: str, full: str, shown: str) needs { std.sys.Fs } fails { ki
         e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() })
     }
 }
-/// Prepares every temporary before replacing any target, then renames each into place. On failure before any
-/// rename, everything prepared is removed and the error is unchanged; after a partial rename the error names
-/// the files that already changed and any backups kept.
+/// Prepares every temporary and copy before replacing any target, then replaces each and records its hash.
 fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let reg_path = registry_path()?
+    let _ = try kit.make_dirs(kit.parent(reg_path.clone()))
+    let existed = kit.exists(reg_path.clone())
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(reg_path.clone()), .ReadWriteCreate, 0o600)
+    match opened {
+        .Ok(fd) => {
+            defer close_and_clean(move fd, reg_path.clone(), existed)
+            let _ = try std.sys.set_file_mode(fd, 0o600)
+            let _ = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+            let registry = load_registry(reg_path.clone())
+            run_ops_core(plans, reg_path, mut registry)?
+        },
+        .Err(_) => {
+            let empty = kit.Dict.new()
+            run_ops_core(plans, "".clone(), mut empty)?
+        },
+    }
+}
+fn run_ops_core(plans: Vec<LivePlan>, reg_path: str, mut registry: kit.Dict) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let prepared: Vec<PreparedOp> = []
     for plan in plans {
-        let result: Result<PreparedOp, kit.Fail> = try prepare_op(plan)
+        let result: Result<PreparedOp, kit.Fail> = try prepare_op(plan, registry.clone())
         match result {
             .Ok(op) => prepared.push(op),
             .Err(e) => {
@@ -177,17 +188,30 @@ fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } 
             },
         }
     }
-    let done: Vec<str> = []; let warnings: Vec<str> = []; let i: u64 = 0
+    let done: Vec<str> = []; let warnings: Vec<str> = []; let backup_paths: Vec<str> = []; let i: u64 = 0
     while i < prepared.len() {
         let shown = prepared[i].shown.clone(); let backup = prepared[i].backup_path.clone()
         if prepared[i].delete_file {
+            let removed = true
             if kit.exists(prepared[i].full.clone()) {
-                std.sys.Fs.remove(prepared[i].full.clone()) catch {
-                    e => fail partial_fail(io_fail(e.kind, shown.clone()), done.clone(), "".clone(), warnings.clone())
+                let result: Result<(), std.sys.IoError> = try std.sys.Fs.remove(prepared[i].full.clone())
+                match result {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        removed = false
+                        warnings.push("Kept existing live config: $shown\n")
+                    },
                 }
             }
-            done.push(shown.clone())
-            if !prepared[i].backup_path.is_empty() { warnings.push(prepared[i].backup_path.clone()) }
+            if removed {
+                let _ = registry.remove(prepared[i].full.clone())
+                write_registry(reg_path.clone(), registry.clone())
+                done.push(shown.clone())
+            }
+            if !backup.is_empty() {
+                warnings.push("Backed up existing live config to: $backup\n")
+                backup_paths.push(backup.clone())
+            }
             i += 1
             continue
         }
@@ -196,12 +220,11 @@ fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } 
             match result {
                 .Ok(_) => (),
                 .Err(e) => {
-                    // The current file may be partly written: keep its backup and name it.
                     for j in i + 1..prepared.len() {
                         remove_quiet(prepared[j].temp.clone()); remove_quiet(prepared[j].backup_path.clone())
                     }
-                    if !backup.is_empty() { warnings.push(backup.clone()) }
-                    fail partial_fail(e, done.clone(), shown.clone(), warnings.clone())
+                    if !backup.is_empty() { backup_paths.push(backup.clone()) }
+                    fail partial_fail(e, done.clone(), shown.clone(), backup_paths.clone())
                 },
             }
         } else {
@@ -213,12 +236,18 @@ fn run_ops(plans: Vec<LivePlan>) -> Vec<str>  needs { std.sys.Fs, std.sys.Env } 
                     for j in i + 1..prepared.len() {
                         remove_quiet(prepared[j].temp.clone()); remove_quiet(prepared[j].backup_path.clone())
                     }
-                    fail partial_fail(e, done.clone(), "".clone(), warnings.clone())
+                    fail partial_fail(e, done.clone(), "".clone(), backup_paths.clone())
                 },
             }
         }
+        let hash = sha256_hex_text(prepared[i].body.clone())
+        registry.set(prepared[i].full.clone(), kit.text(hash))
+        write_registry(reg_path.clone(), registry.clone())
         done.push(shown)
-        if !backup.is_empty() { warnings.push(backup) }
+        if !backup.is_empty() {
+            warnings.push("Backed up existing live config to: $backup\n")
+            backup_paths.push(backup)
+        }
         i += 1
     }
     warnings

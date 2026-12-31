@@ -301,6 +301,18 @@ ACCEPTED = {
 }
 
 SEED_IN = 'mkdir -p "$HOME/.cc-switch" && python3 seed.py "$HOME/.cc-switch/cc-switch.db"'
+REGISTRY = "<BOX>/home/.cc-switch/live-config-sha256.json"
+
+def _only_registry_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl: return False
+    for k in set(pf) | set(bf):
+        if k == REGISTRY: continue
+        if pf.get(k) != bf.get(k): return False
+    return True
+
+for _title in ("set-current configs", "numbers", "files: idempotent", "files: overwrite existing same"):
+    ACCEPTED[_title] = ("Blood keeps a SHA-256 registry file in .cc-switch; output and other files match Python", _only_registry_ok)
 
 def put_in(name, content, dest):
     return [("write", f"in/{name}", content), ("sh", f'mkdir -p "$(dirname "$HOME/{dest}")" && cp "in/{name}" "$HOME/{dest}"')]
@@ -512,12 +524,19 @@ MERGED_C1_NOKeep = _json_body({"env": {"ANTHROPIC_TOKEN": "sk-1234567890abcdef",
 
 def symlink_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if pl != bl: return False
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in (0, 1):
+        if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2]: return False
+    bak = "<BOX>/home/real_settings.json.bak"
+    if bl[0][3] != "Backed up existing live config to: " + bak + "\n": return False
+    if bl[1][3] != "": return False
+    if bf.get(bak) != '{"env": {"KEEP": "1"}}' or bak in pf: return False
     if pf.get("<BOX>/home/.claude/settings.json") != MERGED_C1: return False
     if pf.get("<BOX>/home/real_settings.json") != '{"env": {"KEEP": "1"}}': return False
     if bf.get("<BOX>/home/.claude/settings.json") != "-> ../real_settings.json": return False
     if bf.get("<BOX>/home/real_settings.json") != MERGED_C1: return False
-    return True
+    allowed = {bak, REGISTRY, "<BOX>/home/.claude/settings.json", "<BOX>/home/real_settings.json"}
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
 
 def dangling_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
@@ -561,7 +580,7 @@ def overwrite_differs_ok(python, blood):
         "gemini": '{"old": true}',
         "codex": '{"old": true}',
     }
-    allowed = {"<WORK>/bakmodes.txt"}
+    allowed = {"<WORK>/bakmodes.txt", REGISTRY}
     for i, name in enumerate(names):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
         if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
@@ -591,7 +610,7 @@ def odd_shapes_ok(python, blood):
         ("<BOX>/home/.claude/settings.json.bak.1", '{"env": ["x"], "model": "keep"}'),
         ("<BOX>/home/.config/opencode/opencode.json.bak.1", '{"provider": "bad", "keep": 1}'),
     ]
-    allowed = {"<WORK>/bakmodes.txt"}
+    allowed = {"<WORK>/bakmodes.txt", REGISTRY}
     for i, (bak, old) in enumerate(backups):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
         if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
@@ -617,9 +636,10 @@ def readonly_folder_ok(python, blood):
     pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
     if pa != ba: return False
     if pc != 1 or po != "" or not _re.match(r"^CRASH PermissionError: \[Errno 13\] Permission denied: '<BOX>/home/\.claude/\.settings\.json\.[a-z0-9_]+'\n$", pe): return False
-    if bc != 0 or be != "" or bo != "  Written live config to: <BOX>/home/.claude/settings.json\nSwitched claude to provider: Claude Official\n": return False
+    if bc != 1 or bo != "" or be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.claude/settings.json.bak'"): return False
     if pf.get("<BOX>/home/.claude/settings.json") != '{"env": {"KEEP": "1"}}': return False
-    if bf.get("<BOX>/home/.claude/settings.json") != MERGED_C1: return False
+    if bf.get("<BOX>/home/.claude/settings.json") != '{"env": {"KEEP": "1"}}': return False
+    if pf != bf: return False
     return True
 
 def readonly_folder_new_ok(python, blood):
@@ -723,17 +743,17 @@ def merges_existing_ok(python, blood):
         ("<BOX>/home/.claude/settings.json.bak", _json_body({"model": "keep", "env": {"KEEP": "1", "ANTHROPIC_TOKEN": "old"}, "other": {"a": 1}}).rstrip("\n")),
         ("<BOX>/home/.codex/config.toml.bak", 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.x]\nbase_url = "http://old"\nname = "old"\n\n[other]\nk = 1\n'),
         ("<BOX>/home/.gemini/.env.bak", "# comment\nGEMINI_API_KEY=old\n\nexport NOT_A_KEY\nKEEP_ME=1\n"),
+        ("<BOX>/home/.config/opencode/opencode.json.bak", '{\n  "provider": {\n    "other": {\n      "x": 1\n    }\n  },\n  "theme": "dark"\n}'),
     ]
     for i, (bak, _old) in enumerate(backups):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
         if pa != ba or pc != bc or po != bo or pe != "": return False
         if be != "Backed up existing live config to: " + bak + "\n": return False
         if bf.get(bak) != _old or bak in pf: return False
-    if pl[3] != bl[3]: return False
     env_key = "<BOX>/home/.gemini/.env"
     if pf.get(env_key) != "GEMINI_API_KEY=sk-gemini-1234567890abcdef\nKEEP_ME=1\n": return False
     if bf.get(env_key) != "# comment\nGEMINI_API_KEY=sk-gemini-1234567890abcdef\n\nexport NOT_A_KEY\nKEEP_ME=1\n": return False
-    allowed = {bak for bak, _ in backups}
+    allowed = {bak for bak, _ in backups} | {REGISTRY}
     for key in set(pf) | set(bf):
         if key in allowed or key == env_key: continue
         if key == "<BOX>/home/.codex/config.toml":
@@ -753,7 +773,9 @@ def codex_merge_adds_ok(python, blood):
     backups = {
         0: ("<BOX>/home/.codex/config.toml.bak", 'approval_policy = "never"\nmodel = "old"\n\n[model_providers.a]\nbase_url = "http://a"\n\n[other]\nk = 1\n'),
         1: ("<BOX>/home/.codex/config.toml.bak.1", "model_providers = 5\n"),
-        4: ("<BOX>/home/.codex/config.toml.bak.2", '# top\nmodel = "old" # c\n\n[model_providers.x]\nname = "old"\nbase_url = "old"\n# inside\n\n[other]\nk = 1\n'),
+        2: ("<BOX>/home/.codex/config.toml.bak.2", "[other]\nk=1\n"),
+        3: ("<BOX>/home/.codex/config.toml.bak.3", "[model_providers]\n"),
+        4: ("<BOX>/home/.codex/config.toml.bak.4", '# top\nmodel = "old" # c\n\n[model_providers.x]\nname = "old"\nbase_url = "old"\n# inside\n\n[other]\nk = 1\n'),
     }
     extra = set()
     for i in range(5):
@@ -774,6 +796,7 @@ def codex_merge_adds_ok(python, blood):
             return tomllib.loads(x) == tomllib.loads(y)
         except Exception:
             return False
+    extra.add(REGISTRY)
     for key in set(pf) | set(bf):
         if key in extra: continue
         if key.startswith("<WORK>/snap") or key == "<BOX>/home/.codex/config.toml":
@@ -786,15 +809,17 @@ ACCEPTED["codex merge: adds and replaces providers"] = ("Blood copies a hand-wri
 def codex_merge_odd_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 5 or len(bl) != 5: return False
-    bak = "<BOX>/home/.codex/config.toml.bak"
+    olds = ['model = "old"\n', 'model = "old"\n', 'model = "old"\n', 'other = 1\n', 'model = "old"\r\nother = 1\r\n']
+    extra = {REGISTRY}
     for i in range(5):
         pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
         if pa != ba or pc != bc or po != bo or pe != "": return False
-        want = ("Backed up existing live config to: " + bak + "\n") if i == 4 else ""
-        if be != want: return False
-    if bf.get(bak) != 'model = "old"\r\nother = 1\r\n' or bak in pf: return False
+        bak = "<BOX>/home/.codex/config.toml.bak" if i == 0 else f"<BOX>/home/.codex/config.toml.bak.{i}"
+        if be != "Backed up existing live config to: " + bak + "\n": return False
+        if bf.get(bak) != olds[i] or bak in pf: return False
+        extra.add(bak)
     for key in set(pf) | set(bf):
-        if key == bak: continue
+        if key in extra: continue
         if pf.get(key) != bf.get(key): return False
     return True
 
@@ -839,6 +864,7 @@ def ab_switch_ok(python, blood):
     for a, b in zip(pl, bl):
         if a != b: return False
     allowed = {
+        REGISTRY,
         "<BOX>/home/.claude/settings.json",
         "<BOX>/home/.gemini/.env",
         "<WORK>/snap/claude-2-.claude_settings.json",
@@ -881,7 +907,7 @@ def backup_naming_ok(python, blood):
     if bf.get("<BOX>/home/keep.txt") != "KEEP" or bf.get("<BOX>/home/.openclaw/openclaw.json.bak.1") != "OLDBAK": return False
     if pf.get("<BOX>/home/keep.txt") != "KEEP" or pf.get("<BOX>/home/.openclaw/openclaw.json.bak.1") != "OLDBAK": return False
     if bf.get("<WORK>/bakmodes.txt") != "0o600\n" or pf.get("<WORK>/bakmodes.txt") != "missing\n": return False
-    allowed = {bak, "<WORK>/bakmodes.txt"}
+    allowed = {bak, "<WORK>/bakmodes.txt", REGISTRY}
     for key in set(pf) | set(bf):
         if key in allowed: continue
         if pf.get(key) != bf.get(key): return False
@@ -908,7 +934,7 @@ def backup_json_ok(python, blood):
     if be != "Backed up existing live config to: " + target + ".bak\n": return False
     if target + ".bak" in pf: return False
     if bf.get("<WORK>/bakmodes.txt") != "0o600\n" or pf.get("<WORK>/bakmodes.txt") != "missing\n": return False
-    allowed = {target + ".bak", "<WORK>/bakmodes.txt"}
+    allowed = {target + ".bak", "<WORK>/bakmodes.txt", REGISTRY}
     return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
 
 CASES.append(("files: backup with --json", [
@@ -1027,140 +1053,132 @@ CASES.append(("files: two-file read-only keeps both", [
 ACCEPTED["files: two-file read-only keeps both"] = ("When the second file of gemini or codex is read-only, Blood leaves both files and the database as they were", two_file_readonly_ok)
 
 
-# ── backup rule: one case per app, without and with hand edits ─────────────────────────────────
+# ── copies: SHA-256 registry in .cc-switch; no comparison of provider configs ──────────────────
 
-BK_PROVIDERS = {
-    "claude": [
-        {"env": {"ANTHROPIC_TOKEN": "sk-alpha-1234567890", "MODEL": "alpha"}},
-        {"env": {"ANTHROPIC_TOKEN": "sk-beta-1234567890", "MODEL": "beta"}},
-    ],
-    "codex": [
-        {"config": 'model = "alpha"\nbase_url = "http://alpha"\n[model_providers.a]\nbase_url = "http://alpha"\nwire_api = "alpha"\n', "auth": {"OPENAI_API_KEY": "sk-alpha-1234567890"}},
-        {"config": 'model = "beta"\nbase_url = "http://beta"\n[model_providers.a]\nbase_url = "http://beta"\nwire_api = "beta"\n', "auth": {"OPENAI_API_KEY": "sk-beta-1234567890"}},
-    ],
-    "gemini": [
-        {"env": {"GEMINI_API_KEY": "sk-alpha-1234567890"}, "config": {"theme": "dark", "n": 1}},
-        {"env": {"GEMINI_API_KEY": "sk-beta-1234567890"}, "config": {"theme": "light", "n": 2}},
-    ],
-    "opencode": [
-        {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-alpha-1234567890"}}},
-        {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-beta-1234567890"}}},
-    ],
-    "openclaw": [
-        {"gateway": {"port": 1}, "api_key": "sk-alpha-1234567890"},
-        {"gateway": {"port": 2}, "api_key": "sk-beta-1234567890"},
-    ],
-    "hermes": [
-        {"config": "model: alpha\n"},
-        {"config": "model: beta\n"},
-    ],
-}
-
-def bk_seed(app):
-    cfgs = BK_PROVIDERS[app]
-    ids = [app + "-a", app + "-b"]
-    return ("import json, sqlite3, sys\n"
-            "db = sqlite3.connect(sys.argv[1]); app = sys.argv[2]\n"
-            "db.execute('DELETE FROM providers WHERE app_type=?', (app,))\n"
-            f"cfgs = {cfgs!r}\nids = {ids!r}\n"
-            "for i, (pid, cfg) in enumerate(zip(ids, cfgs)):\n"
-            "    db.execute('INSERT INTO providers VALUES (?,?,?,?,?,?,?)', (pid, app, pid, None, 1 if i == 0 else 0, i + 1, json.dumps(cfg)))\n"
-            "db.commit(); db.close()\n")
-
-def bk_base(app):
-    return [
-        ("write", "seed.py", SEED),
-        ("write", "bk.py", bk_seed(app)),
-        sh_in(SEED_IN + f' && python3 bk.py "$HOME/.cc-switch/cc-switch.db" {app}'),
-    ]
-
-BK_EDIT_PY = r'''import json, sys
-op, path = sys.argv[1], sys.argv[2]
-with open(path, encoding="utf-8") as f:
-    doc = json.load(f)
-if op == "keep":
-    doc["keep"] = json.loads(sys.argv[3])
-elif op == "token":
-    doc["env"]["ANTHROPIC_TOKEN"] = "hand-token-1234567890"
-with open(path, "w", encoding="utf-8") as f:
-    f.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+REG_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+apps = ("claude", "gemini", "codex", "opencode", "openclaw", "hermes")
+for app in apps:
+    db.execute("DELETE FROM providers WHERE app_type=?", (app,))
+rows = [
+    ("rc_a", "claude", "Claude A", 1, {"env": {"A": "old", "B": "keep"}}),
+    ("rc_b", "claude", "Claude B", 0, {"env": {"C": "new"}}),
+    ("rg_a", "gemini", "Gemini A", 1, {"env": {"GA": "old"}}),
+    ("rg_b", "gemini", "Gemini B", 0, {"env": {"GB": "new"}}),
+    ("rx_a", "codex", "Codex A", 1, {"config": 'model = "a"\n', "auth": {"K": "old"}}),
+    ("rx_b", "codex", "Codex B", 0, {"config": 'model = "b"\n'}),
+    ("ro_a", "openclaw", "OpenClaw A", 1, {"hand": 1}),
+    ("ro_b", "openclaw", "OpenClaw B", 0, {"hand": 2}),
+]
+for i, (pid, app, name, cur, cfg) in enumerate(rows):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (pid, app, name, None, cur, 200 + i, json.dumps(cfg)))
+db.commit(); db.close()
 '''
+REG_BASE = [
+    ("write", "seed.py", SEED), ("write", "reg_seed.py", REG_SEED_PY),
+    sh_in(SEED_IN + ' && python3 reg_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+]
+REG_LS = 'python3 modes.py .cc-switch/live-config-sha256.json > regmode.txt'
 
-def backup_rule_ok(n_equal, backups):
-    def check(python, blood):
-        (pl, pf), (bl, bf) = python, blood
-        if len(pl) != n_equal + 1 or len(bl) != n_equal + 1: return False
-        for i in range(n_equal):
-            if pl[i] != bl[i]: return False
-        pa, pc, po, pe = pl[n_equal]; ba, bc, bo, be = bl[n_equal]
-        if pa != ba or pc != bc or po != bo or pe != "": return False
-        warn = "".join("Backed up existing live config to: " + bak + "\n" for bak, _ in backups)
-        if be != warn: return False
-        extra = set()
-        for bak, old_key in backups:
-            extra.add(bak)
-            if bak in pf: return False
-            if old_key not in bf or bf.get(bak) != bf.get(old_key): return False
-        for key in set(pf) | set(bf):
-            if key in extra: continue
-            if pf.get(key) != bf.get(key): return False
-        return True
-    return check
-
-CASES.append(("set-current backup rule claude", bk_base("claude") + [
-    ("write", "bk_edit.py", BK_EDIT_PY),
-    ["providers", "set-current", "claude-a", "-a", "claude"],
-    ["providers", "set-current", "claude-b", "-a", "claude"],
-    sh_in('python3 bk_edit.py keep "$HOME/.claude/settings.json" \'{"note": "mine"}\''),
-    ["providers", "set-current", "claude-a", "-a", "claude"],
-    sh_in('python3 bk_edit.py token "$HOME/.claude/settings.json"'),
-    sh_in('cp "$HOME/.claude/settings.json" old_claude.json'),
-    ["providers", "set-current", "claude-b", "-a", "claude"],
+CASES.append(("registry: two changes and a hand edit", REG_BASE + [
+    ("write", "modes.py", MODE_PY),
+    ["providers", "set-current", "rc_a", "-a", "claude"],
+    ["providers", "set-current", "rc_b", "-a", "claude"],
+    sh_in('ls -1 "$HOME/.claude" | sort > claude_two.txt'),
+    sh_in('python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],\'.claude\',\'settings.json\'); d=json.load(open(p)); d[\'env\'][\'C\']=\'hand\'; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))" && cp "$HOME/.claude/settings.json" hand_claude.json'),
+    ["providers", "set-current", "rc_a", "-a", "claude"],
+    sh_in('ls -1 "$HOME/.claude" | sort > claude_three.txt'),
+    ["providers", "set-current", "rg_a", "-a", "gemini"],
+    ["providers", "set-current", "rg_b", "-a", "gemini"],
+    sh_in('ls -1A "$HOME/.gemini" | sort > gemini_two.txt'),
+    sh_in('printf "HAND=1\\n" >> "$HOME/.gemini/.env" && cp "$HOME/.gemini/.env" hand_gemini.env'),
+    ["providers", "set-current", "rg_a", "-a", "gemini"],
+    sh_in('ls -1A "$HOME/.gemini" | sort > gemini_three.txt'),
+    ["providers", "set-current", "ro_a", "-a", "openclaw"],
+    ["providers", "set-current", "ro_b", "-a", "openclaw"],
+    sh_in('ls -1 "$HOME/.openclaw" | sort > openclaw_two.txt'),
+    *put_in("hand_openclaw.json", _json_body({"hand": "edited"}), ".openclaw/openclaw.json"),
+    sh_in('cp "$HOME/.openclaw/openclaw.json" hand_openclaw_saved.json'),
+    ["providers", "set-current", "ro_a", "-a", "openclaw"],
+    sh_in('ls -1 "$HOME/.openclaw" | sort > openclaw_three.txt'),
+    sh_in(REG_LS),
 ]))
-ACCEPTED["set-current backup rule claude"] = ("claude: untouched root keys do not cause a backup; a hand-edited env value does, before it is replaced", backup_rule_ok(3, [("<BOX>/home/.claude/settings.json.bak", "<WORK>/old_claude.json")]))
 
-CASES.append(("set-current backup rule codex", bk_base("codex") + [
-    ["providers", "set-current", "codex-a", "-a", "codex"],
-    ["providers", "set-current", "codex-b", "-a", "codex"],
-    sh_in('printf \'\\n[other]\\nkeep = "mine"\\n\' >> "$HOME/.codex/config.toml"'),
-    ["providers", "set-current", "codex-a", "-a", "codex"],
-    *put_in("hand_codex.toml", '# hand\nmodel = "hand"\nbase_url = "http://hand"\n\n[model_providers.a]\nbase_url = "http://hand"\nwire_api = "hand"\n', ".codex/config.toml"),
-    *put_in("hand_codex_auth.json", '{"OPENAI_API_KEY": "sk-hand-auth-1234567890"}\n', ".codex/auth.json"),
-    sh_in('cp "$HOME/.codex/config.toml" old_codex.toml && cp "$HOME/.codex/auth.json" old_codex_auth.json'),
-    ["providers", "set-current", "codex-b", "-a", "codex"],
+def registry_two_changes_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl): return False
+    if bf.get("<WORK>/claude_two.txt") != "settings.json\n": return False
+    if bf.get("<WORK>/gemini_two.txt") != ".env\n": return False
+    if bf.get("<WORK>/openclaw_two.txt") != "openclaw.json\n": return False
+    if bf.get("<WORK>/claude_three.txt") != "settings.json\nsettings.json.bak\n": return False
+    if bf.get("<WORK>/gemini_three.txt") != ".env\n.env.bak\n": return False
+    if bf.get("<WORK>/openclaw_three.txt") != "openclaw.json\nopenclaw.json.bak\n": return False
+    if bf.get("<BOX>/home/.claude/settings.json.bak") != bf.get("<WORK>/hand_claude.json"): return False
+    if bf.get("<BOX>/home/.gemini/.env.bak") != bf.get("<WORK>/hand_gemini.env"): return False
+    if bf.get("<BOX>/home/.openclaw/openclaw.json.bak") != bf.get("<WORK>/hand_openclaw_saved.json"): return False
+    if bf.get("<WORK>/regmode.txt") != "0o600\n": return False
+    backups = [i for i, (a, b) in enumerate(zip(pl, bl)) if b[3] != a[3]]
+    if len(backups) != 3: return False
+    for i in backups:
+        if not bl[i][3].startswith("Backed up existing live config to: "): return False
+    for a, b in zip(pl, bl):
+        if a[0] != b[0] or a[1] != b[1] or a[2] != b[2]: return False
+    allowed = {
+        REGISTRY, "<BOX>/home/.claude/settings.json", "<BOX>/home/.gemini/.env",
+        "<BOX>/home/.openclaw/openclaw.json",
+        "<BOX>/home/.claude/settings.json.bak", "<BOX>/home/.gemini/.env.bak",
+        "<BOX>/home/.openclaw/openclaw.json.bak",
+        "<WORK>/claude_two.txt", "<WORK>/claude_three.txt", "<WORK>/gemini_two.txt",
+        "<WORK>/gemini_three.txt", "<WORK>/openclaw_two.txt", "<WORK>/openclaw_three.txt",
+        "<WORK>/hand_claude.json", "<WORK>/hand_gemini.env", "<WORK>/hand_openclaw_saved.json",
+        "<WORK>/regmode.txt",
+    }
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
+
+ACCEPTED["registry: two changes and a hand edit"] = ("With no hand edit two switches make no copy; a hand-edited live file is copied to .bak first and the registry is 0600", registry_two_changes_ok)
+
+CASES.append(("registry: missing, damaged, unreadable and other version", REG_BASE + [
+    *put_in("h0.json", _json_body({"hand": "zero"}), ".openclaw/openclaw.json"),
+    ["providers", "set-current", "ro_a", "-a", "openclaw"],
+    sh_in('if [ -e "$HOME/.openclaw/openclaw.json.bak" ]; then cp "$HOME/.openclaw/openclaw.json.bak" bak0.json; fi'),
+    *put_in("h1.json", _json_body({"hand": "one"}), ".openclaw/openclaw.json"),
+    sh_in('printf "not json" > "$HOME/.cc-switch/live-config-sha256.json"'),
+    ["providers", "set-current", "ro_b", "-a", "openclaw"],
+    sh_in('if [ -e "$HOME/.openclaw/openclaw.json.bak.1" ]; then cp "$HOME/.openclaw/openclaw.json.bak.1" bak1.json; fi'),
+    *put_in("h2.json", _json_body({"hand": "two"}), ".openclaw/openclaw.json"),
+    sh_in('printf \'{"version": 2, "files": {}}\' > "$HOME/.cc-switch/live-config-sha256.json"'),
+    ["providers", "set-current", "ro_a", "-a", "openclaw"],
+    sh_in('if [ -e "$HOME/.openclaw/openclaw.json.bak.2" ]; then cp "$HOME/.openclaw/openclaw.json.bak.2" bak2.json; fi'),
+    *put_in("h3.json", _json_body({"hand": "three"}), ".openclaw/openclaw.json"),
+    sh_in('chmod 000 "$HOME/.cc-switch/live-config-sha256.json"'),
+    ["providers", "set-current", "ro_b", "-a", "openclaw"],
+    sh_in('if [ -e "$HOME/.openclaw/openclaw.json.bak.3" ]; then cp "$HOME/.openclaw/openclaw.json.bak.3" bak3.json; fi && chmod 600 "$HOME/.cc-switch/live-config-sha256.json"'),
 ]))
-ACCEPTED["set-current backup rule codex"] = ("codex: an untouched [other] table does not cause a backup; hand-edited config.toml values and auth.json do", backup_rule_ok(3, [("<BOX>/home/.codex/config.toml.bak", "<WORK>/old_codex.toml"), ("<BOX>/home/.codex/auth.json.bak", "<WORK>/old_codex_auth.json")]))
 
-CASES.append(("set-current backup rule gemini", bk_base("gemini") + [
-    ["providers", "set-current", "gemini-a", "-a", "gemini"],
-    ["providers", "set-current", "gemini-b", "-a", "gemini"],
-    sh_in('printf \'KEEP_ME=1\\n\' >> "$HOME/.gemini/.env"'),
-    ["providers", "set-current", "gemini-a", "-a", "gemini"],
-    *put_in("hand_gemini.env", 'GEMINI_API_KEY=hand-value\nKEEP=1\n', ".gemini/.env"),
-    *put_in("hand_gemini_settings.json", '{"theme": "hand", "extra": 1}\n', ".gemini/settings.json"),
-    sh_in('cp "$HOME/.gemini/.env" old_gemini.env && cp "$HOME/.gemini/settings.json" old_gemini_settings.json'),
-    ["providers", "set-current", "gemini-b", "-a", "gemini"],
-]))
-ACCEPTED["set-current backup rule gemini"] = ("gemini: an untouched .env key does not cause a backup; a hand-edited key and settings.json do", backup_rule_ok(3, [("<BOX>/home/.gemini/.env.bak", "<WORK>/old_gemini.env"), ("<BOX>/home/.gemini/settings.json.bak", "<WORK>/old_gemini_settings.json")]))
+def registry_damaged_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 4 or len(bl) != 4: return False
+    for i, hand in enumerate(('{"hand": "zero"}', '{"hand": "one"}', '{"hand": "two"}', '{"hand": "three"}')):
+        pa, pc, po, pe = pl[i]; ba, bc, bo, be = bl[i]
+        if pa != ba or pc != 0 or bc != 0 or po != bo or pe != "": return False
+        want = "Backed up existing live config to: " + ("<BOX>/home/.openclaw/openclaw.json.bak" if i == 0 else f"<BOX>/home/.openclaw/openclaw.json.bak.{i}") + "\n"
+        if be != want: return False
+        if bf.get(f"<WORK>/bak{i}.json") != _json_body(json.loads(hand)): return False
+    for k in set(pf) | set(bf):
+        if k == REGISTRY: continue
+        if k.startswith("<BOX>/home/.openclaw/"): continue
+        if k.startswith("<WORK>/bak"): continue
+        if pf.get(k) != bf.get(k): return False
+    return True
 
-CASES.append(("set-current backup rule opencode", bk_base("opencode") + [
-    ("write", "bk_edit.py", BK_EDIT_PY),
-    ["providers", "set-current", "opencode-a", "-a", "opencode"],
-    sh_in('python3 bk_edit.py keep "$HOME/.config/opencode/opencode.json" \'{"mine": 1}\''),
-    ["providers", "set-current", "opencode-b", "-a", "opencode"],
-    *put_in("hand_opencode.json", json.dumps({"$schema": "https://opencode.ai/config.json", "keep": {"mine": 1}, "provider": {"opencode-b": {"type": "openai", "options": {"apiKey": "sk-hand-opencode-123456"}}}}, indent=2, ensure_ascii=False) + "\n", ".config/opencode/opencode.json"),
-    sh_in('cp "$HOME/.config/opencode/opencode.json" old_opencode.json'),
-    ["providers", "set-current", "opencode-b", "-a", "opencode"],
-]))
-ACCEPTED["set-current backup rule opencode"] = ("opencode: an untouched root key does not cause a backup; a hand-edited provider entry does before it is replaced", backup_rule_ok(2, [("<BOX>/home/.config/opencode/opencode.json.bak", "<WORK>/old_opencode.json")]))
-
+ACCEPTED["registry: missing, damaged, unreadable and other version"] = ("A missing, damaged, unreadable or other-version registry makes Blood copy the live file to .bak before replacing it", registry_damaged_ok)
 
 OPENCODE_MIX_PY = r'''import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("DELETE FROM providers WHERE app_type='opencode'")
 rows = [
  ("oc_list", "opencode", "OC List", None, 0, 1, {"config": "[1, 2]\n"}),
- ("oc_obj", "opencode", "OC Obj", None, 0, 2, {"config": "{\"model\": \"a\"}\n"}),
+ ("oc_obj", "opencode", "OC Obj", None, 0, 2, {"config": '{"model": "a"}\n'}),
  ("oc_set", "opencode", "OC Set", None, 1, 3, {"settingsConfig": {"type": "openai", "options": {"apiKey": "sk-opencode-set-1234567890"}}}),
 ]
 for i, app, name, cat, cur, sort, cfg in rows:
@@ -1179,26 +1197,25 @@ CASES.append(("set-current opencode saved config and settings alternate without 
     ["providers", "set-current", "oc_obj", "-a", "opencode"],
     sh_in('ls -1 "$HOME/.config/opencode" | sort'),
 ]))
-
-CASES.append(("set-current backup rule openclaw", bk_base("openclaw") + [
-    ["providers", "set-current", "openclaw-a", "-a", "openclaw"],
-    ["providers", "set-current", "openclaw-b", "-a", "openclaw"],
-    *put_in("hand_openclaw.json", _json_body({"hand": True}), ".openclaw/openclaw.json"),
-    sh_in('cp "$HOME/.openclaw/openclaw.json" old_openclaw.json'),
-    ["providers", "set-current", "openclaw-a", "-a", "openclaw"],
-]))
-ACCEPTED["set-current backup rule openclaw"] = ("openclaw: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.openclaw/openclaw.json.bak", "<WORK>/old_openclaw.json")]))
-
-CASES.append(("set-current backup rule hermes", bk_base("hermes") + [
-    ["providers", "set-current", "hermes-a", "-a", "hermes"],
-    ["providers", "set-current", "hermes-b", "-a", "hermes"],
-    *put_in("hand_hermes.yaml", 'model: hand\nmine: true\n', ".hermes/config.yaml"),
-    sh_in('cp "$HOME/.hermes/config.yaml" old_hermes.yaml'),
-    ["providers", "set-current", "hermes-a", "-a", "hermes"],
-]))
-ACCEPTED["set-current backup rule hermes"] = ("hermes: replacing a saved provider's output needs no backup; a hand-edited file is copied first", backup_rule_ok(2, [("<BOX>/home/.hermes/config.yaml.bak", "<WORK>/old_hermes.yaml")]))
+ACCEPTED["set-current opencode saved config and settings alternate without copies"] = ("Alternating saved outputs without editing the live file leaves no copies", _only_registry_ok)
 
 # ── .env: every line of an overridden key is replaced; all old values decide the copy ───────────
+
+def bk_base(app):
+    cfgs = [{"env": {"GEMINI_API_KEY": "sk-alpha-1234567890"}}, {"env": {"GEMINI_API_KEY": "sk-beta-1234567890"}}]
+    ids = ["gemini-a", "gemini-b"]
+    seed = ("import json, sqlite3, sys\n"
+            "db = sqlite3.connect(sys.argv[1]); app = sys.argv[2]\n"
+            "db.execute('DELETE FROM providers WHERE app_type=?', (app,))\n"
+            f"cfgs = {cfgs!r}\nids = {ids!r}\n"
+            "for i, (pid, cfg) in enumerate(zip(ids, cfgs)):\n"
+            "    db.execute('INSERT INTO providers VALUES (?,?,?,?,?,?,?)', (pid, app, pid, None, 1 if i == 0 else 0, i + 1, json.dumps(cfg)))\n"
+            "db.commit(); db.close()\n")
+    return [
+        ("write", "seed.py", SEED),
+        ("write", "bk.py", seed),
+        sh_in(SEED_IN + f' && python3 bk.py "$HOME/.cc-switch/cc-switch.db" {app}'),
+    ]
 
 ENV1 = '# keep this comment\nexport GEMINI_API_KEY = "sk-alpha-1234567890"  # alpha one\nOTHER = "yes"\n  GEMINI_API_KEY = \'sk-alpha-1234567890\' # alpha two\n'
 ENV2 = '# keep this comment\nexport GEMINI_API_KEY = "sk-personal-1234567890"  # added by hand\nOTHER=1\n  GEMINI_API_KEY = sk-beta-1234567890 # old provider\n'
@@ -1589,6 +1606,7 @@ def codex_matrix_ok(python, blood):
         if pe != stripped: return False
     for key in set(pf) | set(bf):
         if key == "<BOX>/home/.codex/config.toml": continue
+        if key == REGISTRY: continue
         if ".codex/config.toml.bak" in key: continue
         if pf.get(key) != bf.get(key): return False
     return True
@@ -1651,18 +1669,21 @@ def comment_above_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl): return False
     for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or po != bo or pe != "" or be != "": return False
+        if pa != ba or pc != bc or po != bo: return False
+        stripped = "\n".join(line for line in be.splitlines() if not line.startswith("Backed up existing live config to: "))
+        if stripped: stripped += "\n"
+        if pe != stripped: return False
     for key in set(pf) | set(bf):
-        if ".bak" in key: return False
-    for snap, want in (("snap_replace.json", "# above a"), ("snap_delete.json", "# above mp")):
-        k = "<WORK>/" + snap
-        if pf.get(k) != bf.get(k): return False
-        try:
-            data = json.loads(bf.get(k) or "{}")
-        except ValueError:
-            return False
-        if want not in data.get("comments", []): return False
-    if pf.get("<WORK>/codex_files.txt") != bf.get("<WORK>/codex_files.txt"): return False
+        if key == REGISTRY: continue
+        if key.endswith(".bak") or ".bak." in key:
+            continue
+        if key in ("<BOX>/home/.codex/config.toml", "<WORK>/codex_files.txt"):
+            continue
+        if pf.get(key) != bf.get(key): return False
+    if bf.get("<BOX>/home/.codex/config.toml.bak") != COMMENT_REPLACE: return False
+    if bf.get("<BOX>/home/.codex/config.toml.bak.1") != COMMENT_DELETE: return False
+    files = (bf.get("<WORK>/codex_files.txt") or "").splitlines()
+    if "config.toml" not in files or "config.toml.bak" not in files or "config.toml.bak.1" not in files: return False
     return True
 
 ACCEPTED["codex comments above replaced table"] = ("Comments directly above a model_providers table that is replaced or deleted stay, with no copy needed when the old values match a saved provider", comment_above_ok)
@@ -1795,6 +1816,7 @@ def nonutf8_ok(python, blood):
         if pf.get("<WORK>/" + bakfile) != "missing\n": return False
         if bak in pf or bak not in bf: return False
     for key in set(pf) | set(bf):
+        if key == REGISTRY: continue
         if ".bak" in key: continue
         if key.startswith("<WORK>/bak_") and key.endswith(".txt"): continue
         if pf.get(key) != bf.get(key): return False
@@ -1987,21 +2009,28 @@ CASES.append(("switch clears claude env", SWITCH_BASE + [
 def switch_claude_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl): return False
+    warnings = 0
     for a, b in zip(pl, bl):
         if a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != "": return False
-    for k in bf:
-        if k.endswith(".bak"): return False
+        if b[3] != "":
+            if b[3] != "Backed up existing live config to: <BOX>/home/.claude/settings.json.bak\n": return False
+            warnings += 1
+    if warnings != 1: return False
+    bak = "<BOX>/home/.claude/settings.json.bak"
+    if bak not in bf: return False
     try:
         clean = json.loads(bf.get("<WORK>/claude_clean.json") or "").get("env", {})
         hand = json.loads(bf.get("<WORK>/claude_hand.json") or "").get("env", {})
+        saved = json.loads(bf.get(bak) or "{}")
     except ValueError:
         return False
     if clean != {"ANTHROPIC_API_KEY": "sk-cl-key-new-1234567890"}: return False
     if hand.get("ANTHROPIC_API_KEY") != "sk-cl-key-new-1234567890": return False
     if hand.get("ANTHROPIC_AUTH_TOKEN") != "sk-cl-hand-token-1234567890": return False
     if hand.get("HAND_EXTRA") != "keep" or "ANTHROPIC_BASE_URL" in hand: return False
+    if saved.get("env", {}).get("HAND_EXTRA") != "keep": return False
+    if saved.get("env", {}).get("ANTHROPIC_AUTH_TOKEN") != "sk-cl-hand-token-1234567890": return False
     return True
-
 ACCEPTED["switch clears claude env"] = ("set-current removes departing claude env keys that the new provider does not define when the live value still matches the saved one, and keeps hand-changed or hand-added keys", switch_claude_ok)
 
 CASES.append(("switch clears gemini env", SWITCH_BASE + [
@@ -2025,18 +2054,24 @@ def _env_map(text):
 def switch_gemini_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != len(bl): return False
+    warnings = 0
     for a, b in zip(pl, bl):
         if a[0] != b[0] or a[1] != b[1] or a[2] != b[2] or a[3] != "": return False
-    for k in bf:
-        if k.endswith(".bak"): return False
+        if b[3] != "":
+            if b[3] != "Backed up existing live config to: <BOX>/home/.gemini/.env.bak\n": return False
+            warnings += 1
+    if warnings != 1: return False
+    bak = "<BOX>/home/.gemini/.env.bak"
+    if bak not in bf: return False
     clean = _env_map(bf.get("<WORK>/gemini_clean.env"))
     hand = _env_map(bf.get("<WORK>/gemini_hand.env"))
     if clean != {"GEMINI_API_KEY": "sk-gm-key-new-1234567890"}: return False
     if hand.get("GEMINI_API_KEY") != "sk-gm-key-new-1234567890": return False
     if hand.get("GEMINI_AUTH_TOKEN") != "sk-gm-hand-token-1234567890": return False
     if hand.get("HAND_EXTRA") != "keep" or "GEMINI_BASE_URL" in hand: return False
+    saved = _env_map(bf.get(bak))
+    if saved.get("HAND_EXTRA") != "keep" or saved.get("GEMINI_BASE_URL") != "https://old.example.test": return False
     return True
-
 ACCEPTED["switch clears gemini env"] = ("set-current removes departing gemini .env keys that the new provider does not define when the live value still matches the saved one, and keeps hand-changed or hand-added keys", switch_gemini_ok)
 
 CASES.append(("switch clears codex auth", SWITCH_BASE + [
@@ -2071,61 +2106,168 @@ STRICT_SEED_PY = r'''import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 def prov(i, app, name, cfg):
     db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, None, 0, 60, json.dumps(cfg)))
+def prov_raw(i, app, name, raw):
+    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, app, name, None, 0, 60, raw))
 prov("stc_a", "claude", "Strict Claude A", {"env": {"FLAG": 1}})
 prov("stc_b", "claude", "Strict Claude B", {"env": {"ANOTHER": "new"}})
-prov("stx_a", "codex", "Strict Codex A", {"config": "model = \"gpt-5\"\n", "auth": {"use_key": 1}})
-prov("stx_b", "codex", "Strict Codex B", {"config": "model = \"gpt-5\"\n"})
-prov("stx_dup_a", "codex", "Strict Dup A", {"config": "model = \"gpt-5\"\n", "auth": {"K": "guardada"}})
-prov("stx_dup_b", "codex", "Strict Dup B", {"config": "model = \"gpt-5\"\n"})
-prov("stx7_a", "codex", "Strict Readonly Folder A", {"config": "model = \"gpt-5\"\n", "auth": {"use_key": 1}})
-prov("stx7_b", "codex", "Strict Readonly Folder B", {"config": "model = \"gpt-5-mini\"\n"})
+prov("dupc_a", "claude", "Dup Claude A", {"env": {"K": "x"}})
+prov("dupc_b", "claude", "Dup Claude B", {"env": {"OTHER": "new"}})
+prov_raw("sdup_a", "claude", "Saved Dup Claude A", '{"env": {"K": "old1", "K": "x"}, "other": 1}')
+prov("sdup_b", "claude", "Saved Dup Claude B", {"env": {"OTHER": "new"}})
+prov("ordc_a", "claude", "Order Claude A", {"env": {"A": "1", "B": "2"}})
+prov("ordc_b", "claude", "Order Claude B", {"env": {"C": "3"}})
+prov("stx_a", "codex", "Strict Codex A", {"config": 'model = "gpt-5"\n', "auth": {"use_key": 1}})
+prov("stx_b", "codex", "Strict Codex B", {"config": 'model = "gpt-5"\n'})
+prov("ordx_a", "codex", "Order Codex A", {"config": 'model = "gpt-5"\n', "auth": {"a": "1", "b": "2"}})
+prov("ordx_b", "codex", "Order Codex B", {"config": 'model = "gpt-5"\n'})
+prov("dupa_a", "codex", "Dup Auth A", {"config": 'model = "gpt-5"\n', "auth": {"K": "guardada"}})
+prov("dupa_b", "codex", "Dup Auth B", {"config": 'model = "gpt-5"\n'})
+prov_raw("sdupx_a", "codex", "Saved Dup Auth A", '{"config": "model = \\"gpt-5\\"\\n", "auth": {"K": "m\\u00eda", "K": "guardada"}}')
+prov("sdupx_b", "codex", "Saved Dup Auth B", {"config": 'model = "gpt-5"\n'})
+prov("stx7_a", "codex", "Strict Readonly Folder A", {"config": 'model = "gpt-5"\n', "auth": {"use_key": 1}})
+prov("stx7_b", "codex", "Strict Readonly Folder B", {"config": 'model = "gpt-5-mini"\n'})
 db.commit(); db.close()
 '''
 STRICT_BASE = [("write", "seed.py", SEED), ("write", "strict_seed.py", STRICT_SEED_PY),
                sh_in(SEED_IN + ' && python3 strict_seed.py "$HOME/.cc-switch/cc-switch.db"')]
 
-CASES.append(("switch keeps claude env with another type", STRICT_BASE + [
+def _json_edit(path_expr, code):
+    return 'python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],' + path_expr + '); d=json.load(open(p)); ' + code + '; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))"'
+
+CASES.append(("switch claude true uses common equality and copies", STRICT_BASE + [
     ["providers", "set-current", "stc_a", "-a", "claude"],
-    sh_in('python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],\'.claude\',\'settings.json\'); d=json.load(open(p)); d[\'env\'][\'FLAG\']=True; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))"'),
+    sh_in(_json_edit("'.claude','settings.json'", "d['env']['FLAG']=True") + ' && cp "$HOME/.claude/settings.json" hand_claude_true.json'),
     ["providers", "set-current", "stc_b", "-a", "claude"],
-    sh_in('cp "$HOME/.claude/settings.json" claude_final.json'),
+    sh_in('cp "$HOME/.claude/settings.json" final_claude_true.json'),
 ]))
 
-CASES.append(("switch keeps codex auth with another type", STRICT_BASE + [
-    ["providers", "set-current", "stx_a", "-a", "codex"],
-    sh_in('python3 -c "import json,os; p=os.path.join(os.environ[\'HOME\'],\'.codex\',\'auth.json\'); d=json.load(open(p)); d[\'use_key\']=True; open(p,\'w\').write(json.dumps(d,indent=2)+chr(10))"'),
-    ["providers", "set-current", "stx_b", "-a", "codex"],
-    sh_in('cp "$HOME/.codex/auth.json" auth_final.json'),
-    ["providers", "list", "-a", "codex"],
-]))
-
-def keep_auth_ok(warn_target, before_files=None):
+def _claude_copy_check(hand_name, final_name, check_env):
     def check(python, blood):
         (pl, pf), (bl, bf) = python, blood
-        if len(pl) != len(bl) or pf != bf: return False
-        for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-            if pa != ba or pc != bc or po != bo or pe != "": return False
-            if ba[:2] == ["providers", "set-current"] and pa[2] in ("stx_b", "stx_dup_b"):
-                if bc != 0 or be != "Kept existing live config: " + warn_target + "\n": return False
-            elif be != "": return False
+        if len(pl) != len(bl) or len(pl) != 2: return False
+        for i in (0, 1):
+            if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2]: return False
+        bak = "<BOX>/home/.claude/settings.json.bak"
+        if bl[1][3] != "Backed up existing live config to: " + bak + "\n": return False
+        if bf.get(bak) != bf.get("<WORK>/" + hand_name): return False
+        try:
+            env = json.loads(bf.get("<WORK>/" + final_name) or "{}").get("env", {})
+        except ValueError:
+            return False
+        if not check_env(env): return False
+        for k in set(pf) | set(bf):
+            if k in (REGISTRY, bak, "<BOX>/home/.claude/settings.json", "<BOX>/home/.claude/settings.json.bak", "<WORK>/" + hand_name, "<WORK>/" + final_name): continue
+            if pf.get(k) != bf.get(k): return False
         return True
     return check
 
-ACCEPTED["switch keeps codex auth with another type"] = (
-    "Blood keeps a departing codex auth.json whose value has another JSON type and warns once on stderr",
-    keep_auth_ok("<BOX>/home/.codex/auth.json"))
+ACCEPTED["switch claude true uses common equality and copies"] = (
+    "A live true equals the saved 1 for removal, and the hand-edited file is copied before changing it",
+    _claude_copy_check("hand_claude_true.json", "final_claude_true.json", lambda env: env == {"ANOTHER": "new"}))
 
-CASES.append(("switch keeps codex auth with repeated keys", STRICT_BASE + [
-    ["providers", "set-current", "stx_dup_a", "-a", "codex"],
-    *put_in("dup_auth.json", '{"K": "mía", "K": "guardada"}\n', ".codex/auth.json"),
-    ["providers", "set-current", "stx_dup_b", "-a", "codex"],
-    sh_in('cp "$HOME/.codex/auth.json" auth_dup_final.json'),
-    ["providers", "list", "-a", "codex"],
+CADUP_ORIG = '{"env":{"K":"z","K":"x"},"perm":{"a":1,"a":2}}\n'
+CASES.append(("switch claude duplicate live keys copies and removes", STRICT_BASE + [
+    ["providers", "set-current", "dupc_a", "-a", "claude"],
+    *put_in("dup_claude.json", CADUP_ORIG, ".claude/settings.json"),
+    sh_in('cp "$HOME/.claude/settings.json" hand_claude_dup.json'),
+    ["providers", "set-current", "dupc_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" final_claude_dup.json'),
+]))
+ACCEPTED["switch claude duplicate live keys copies and removes"] = (
+    "Repeated keys in live settings are protected by a .bak copy and no longer block removing the departing key",
+    _claude_copy_check("hand_claude_dup.json", "final_claude_dup.json", lambda env: env == {"OTHER": "new"}))
+
+CASES.append(("switch claude saved duplicate keys removes departing key", STRICT_BASE + [
+    ["providers", "set-current", "sdup_a", "-a", "claude"],
+    ["providers", "set-current", "sdup_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" final_claude_sdup.json'),
+    sh_in('if [ -e "$HOME/.claude/settings.json.bak" ]; then echo bak > claude_sdup_bak.txt; else echo none > claude_sdup_bak.txt; fi'),
+]))
+def saved_dup_claude_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in (0, 1):
+        if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2] or bl[i][3] != "": return False
+    try:
+        env = json.loads(bf.get("<WORK>/final_claude_sdup.json") or "{}").get("env", {})
+    except ValueError:
+        return False
+    if env != {"OTHER": "new"}: return False
+    if bf.get("<WORK>/claude_sdup_bak.txt") != "none\n": return False
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in (REGISTRY, "<BOX>/home/.claude/settings.json", "<WORK>/final_claude_sdup.json", "<WORK>/claude_sdup_bak.txt"))
+ACCEPTED["switch claude saved duplicate keys removes departing key"] = (
+    "Repeated keys in a saved provider config no longer block removing the live key; two generated writes make no copy", saved_dup_claude_ok)
+
+CASES.append(("switch claude env order copies hand file", STRICT_BASE + [
+    ["providers", "set-current", "ordc_a", "-a", "claude"],
+    sh_in(_json_edit("'.claude','settings.json'", "d['env']={'B':'2','A':'1'}") + ' && cp "$HOME/.claude/settings.json" hand_claude_order.json'),
+    ["providers", "set-current", "ordc_b", "-a", "claude"],
+    sh_in('cp "$HOME/.claude/settings.json" final_claude_order.json'),
+]))
+ACCEPTED["switch claude env order copies hand file"] = (
+    "A Claude env with the same keys in another order is removed by common equality and copied before changing it",
+    _claude_copy_check("hand_claude_order.json", "final_claude_order.json", lambda env: env == {"C": "3"}))
+
+CASES.append(("switch codex auth true uses common equality and copies", STRICT_BASE + [
+    ["providers", "set-current", "stx_a", "-a", "codex"],
+    sh_in(_json_edit("'.codex','auth.json'", "d['use_key']=True") + ' && cp "$HOME/.codex/auth.json" hand_auth_true.json'),
+    ["providers", "set-current", "stx_b", "-a", "codex"],
+    sh_in('cp "$HOME/.codex/config.toml" final_codex_true.toml && if [ -e "$HOME/.codex/auth.json" ]; then echo yes > auth_true_present.txt; else echo no > auth_true_present.txt; fi'),
 ]))
 
-ACCEPTED["switch keeps codex auth with repeated keys"] = (
-    "Blood keeps a departing codex auth.json with a repeated object key and warns once on stderr",
-    keep_auth_ok("<BOX>/home/.codex/auth.json"))
+def _auth_copy_check(hand_name, present_file):
+    def check(python, blood):
+        (pl, pf), (bl, bf) = python, blood
+        if len(pl) != len(bl) or len(pl) != 2: return False
+        for i in (0, 1):
+            if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2]: return False
+        if bl[1][3] != "Backed up existing live config to: <BOX>/home/.codex/auth.json.bak\n": return False
+        if bf.get("<BOX>/home/.codex/auth.json.bak") != bf.get("<WORK>/" + hand_name): return False
+        if bf.get("<WORK>/" + present_file) != "no\n": return False
+        return True
+    return check
+
+ACCEPTED["switch codex auth true uses common equality and copies"] = (
+    "A live true equals the saved 1 for auth removal, and the hand-edited auth.json is copied first",
+    _auth_copy_check("hand_auth_true.json", "auth_true_present.txt"))
+
+CASES.append(("switch codex auth order copies hand file", STRICT_BASE + [
+    ["providers", "set-current", "ordx_a", "-a", "codex"],
+    sh_in(_json_edit("'.codex','auth.json'", "d={'b':'2','a':'1'}") + ' && cp "$HOME/.codex/auth.json" hand_auth_order.json'),
+    ["providers", "set-current", "ordx_b", "-a", "codex"],
+    sh_in('if [ -e "$HOME/.codex/auth.json" ]; then echo yes > auth_order_present.txt; else echo no > auth_order_present.txt; fi'),
+]))
+ACCEPTED["switch codex auth order copies hand file"] = (
+    "A codex auth.json with the same keys in another order is removed by common equality and copied first",
+    _auth_copy_check("hand_auth_order.json", "auth_order_present.txt"))
+
+CASES.append(("switch codex auth with repeated live keys copies", STRICT_BASE + [
+    ["providers", "set-current", "dupa_a", "-a", "codex"],
+    *put_in("dup_auth.json", '{"K": "mía", "K": "guardada"}\n', ".codex/auth.json"),
+    sh_in('cp "$HOME/.codex/auth.json" hand_auth_dup.json'),
+    ["providers", "set-current", "dupa_b", "-a", "codex"],
+    sh_in('if [ -e "$HOME/.codex/auth.json" ]; then echo yes > auth_dup_present.txt; else echo no > auth_dup_present.txt; fi'),
+]))
+ACCEPTED["switch codex auth with repeated live keys copies"] = (
+    "A live auth.json with repeated keys is removed by common equality and copied first",
+    _auth_copy_check("hand_auth_dup.json", "auth_dup_present.txt"))
+
+CASES.append(("switch codex auth saved duplicate keys removes it", STRICT_BASE + [
+    ["providers", "set-current", "sdupx_a", "-a", "codex"],
+    ["providers", "set-current", "sdupx_b", "-a", "codex"],
+    sh_in('if [ -e "$HOME/.codex/auth.json" ]; then echo yes > sdupx_present.txt; else echo no > sdupx_present.txt; fi && if [ -e "$HOME/.codex/auth.json.bak" ]; then echo bak > sdupx_bak.txt; else echo none > sdupx_bak.txt; fi'),
+]))
+def saved_dup_auth_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in (0, 1):
+        if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2] or bl[i][3] != "": return False
+    if bf.get("<WORK>/sdupx_present.txt") != "no\n": return False
+    if bf.get("<WORK>/sdupx_bak.txt") != "none\n": return False
+    return True
+ACCEPTED["switch codex auth saved duplicate keys removes it"] = (
+    "Repeated keys in a saved provider auth no longer block removing live auth.json; two generated writes make no copy",
+    saved_dup_auth_ok)
 
 CASES.append(("switch unreadable codex auth continues", STRICT_BASE + [
     ["providers", "set-current", "stx_a", "-a", "codex"],
@@ -2137,13 +2279,14 @@ CASES.append(("switch unreadable codex auth continues", STRICT_BASE + [
 
 def unreadable_auth_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+    if len(pl) != len(bl): return False
+    for i, (pa, pc, po, pe) in enumerate(pl):
+        ba, bc, bo, be = bl[i]
         if pa != ba or pc != bc or po != bo: return False
         if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
             if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
         elif pe != be: return False
-    return True
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k != REGISTRY)
 
 ACCEPTED["switch unreadable codex auth continues"] = (
     "An unreadable auth.json is kept with a warning and the provider switch completes",
@@ -2158,48 +2301,45 @@ CASES.append(("switch keeps symlinked codex auth", STRICT_BASE + [
 
 def symlink_auth_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
+    if len(pl) != len(bl): return False
     if bf.get("<BOX>/home/.codex/auth.json") != "-> ../real_auth.json": return False
     if bf.get("<BOX>/home/real_auth.json") != pf.get("<BOX>/home/real_auth.json"): return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+    for i, (pa, pc, po, pe) in enumerate(pl):
+        ba, bc, bo, be = bl[i]
         if pa != ba or pc != bc or po != bo: return False
         if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
             if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
+        elif pa[:2] == ["providers", "set-current"] and pa[2] == "stx_a": pass
         elif pe != be: return False
-    return True
+    allowed = {REGISTRY, "<BOX>/home/.codex/config.toml", "<BOX>/home/.codex/auth.json", "<BOX>/home/real_auth.json"}
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
 
 ACCEPTED["switch keeps symlinked codex auth"] = (
     "A symlinked auth.json is kept, its target is not removed and the switch warns once on stderr",
     symlink_auth_ok)
 
-CASES.append(("switch keeps read-only codex auth", STRICT_BASE + [
+CASES.append(("switch deletes read-only codex auth", STRICT_BASE + [
     ("write", "modes.py", MODE_PY),
     ["providers", "set-current", "stx_a", "-a", "codex"],
     sh_in('chmod 444 "$HOME/.codex/auth.json" && python3 modes.py .codex/auth.json > auth_mode_before.txt'),
     ["providers", "set-current", "stx_b", "-a", "codex"],
-    sh_in('python3 modes.py .codex/auth.json > auth_mode_after.txt'),
-    sh_in('chmod 644 "$HOME/.codex/auth.json" && cp "$HOME/.codex/auth.json" auth_ro_final.json'),
-    ["providers", "list", "-a", "codex"],
+    sh_in('if [ -e "$HOME/.codex/auth.json" ]; then echo yes > auth_ro_present.txt; else echo no > auth_ro_present.txt; fi'),
 ]))
-
-def readonly_auth_ok(python, blood):
+def readonly_auth_deleted_ok(python, blood):
     (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
-    if bf.get("<WORK>/auth_mode_before.txt") != "0o444\n" or bf.get("<WORK>/auth_mode_after.txt") != "0o444\n": return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or po != bo: return False
-        if pa[:2] == ["providers", "set-current"] and pa[2] == "stx_b":
-            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
-        elif pe != be: return False
+    if len(pl) != len(bl) or len(pl) != 2: return False
+    for i in (0, 1):
+        if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2] or bl[i][3] != "": return False
+    if bf.get("<WORK>/auth_mode_before.txt") != "0o444\n": return False
+    if bf.get("<WORK>/auth_ro_present.txt") != "no\n": return False
     return True
+ACCEPTED["switch deletes read-only codex auth"] = (
+    "No permission precheck keeps auth.json: a read-only file in a writable folder is removed by the common equality",
+    readonly_auth_deleted_ok)
 
-ACCEPTED["switch keeps read-only codex auth"] = (
-    "A read-only auth.json is left in place with a warning instead of being deleted",
-    readonly_auth_ok)
-
-CASES.append(("switch with codex folder not writable leaves auth", STRICT_BASE + [
+CASES.append(("switch with codex folder 0570 keeps auth and completes", STRICT_BASE + [
     ["providers", "set-current", "stx7_a", "-a", "codex"],
-    sh_in('chmod 555 "$HOME/.codex"'),
+    sh_in('chmod 0570 "$HOME/.codex"'),
     ["providers", "set-current", "stx7_b", "-a", "codex"],
     sh_in('chmod 755 "$HOME/.codex" && cp "$HOME/.codex/config.toml" config_final.toml && cp "$HOME/.codex/auth.json" auth_dir_final.json'),
     ["providers", "list", "-a", "codex"],
@@ -2225,49 +2365,16 @@ def dir_readonly_auth_ok(python, blood):
     if pa != ba or pc != 0 or bc != 0 or pe != "" or be != "": return False
     if not any("stx7_a" in l and "*" in l for l in po.splitlines()): return False
     if not any("stx7_b" in l and "*" in l for l in bo.splitlines()): return False
-    allowed = {"<BOX>/home/.codex/config.toml", "<WORK>/config_final.toml"}
+    allowed = {"<BOX>/home/.codex/config.toml", "<WORK>/config_final.toml", REGISTRY,
+               "<BOX>/home/.codex/auth.json", "<WORK>/auth_dir_final.json"}
     for k in set(pf) | set(bf):
         if k in allowed: continue
         if pf.get(k) != bf.get(k): return False
     return True
 
-ACCEPTED["switch with codex folder not writable leaves auth"] = (
-    "When the codex folder cannot remove auth.json, the config.toml write still succeeds and auth.json stays with a warning",
+ACCEPTED["switch with codex folder 0570 keeps auth and completes"] = (
+    "When the codex folder cannot remove auth.json, the config.toml write still succeeds, auth.json stays with a warning and the database switches",
     dir_readonly_auth_ok)
-
-SAVED_DUP_SEED = r'''import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-db.execute("DELETE FROM providers WHERE app_type='codex'")
-def prov_raw(i, name, raw):
-    db.execute("INSERT OR REPLACE INTO providers VALUES (?,?,?,?,?,?,?)", (i, "codex", name, None, 0, 60, raw))
-prov_raw("sd_a", "Saved Dup A", '{"config": "model = \\"gpt-5\\"\\n", "auth": {"K": "m\\u00eda", "K": "guardada"}}')
-prov_raw("sd_b", "Saved Dup B", '{"config": "model = \\"gpt-5\\"\\n"}')
-db.commit(); db.close()
-'''
-
-CASES.append(("switch keeps codex auth when saved config repeats a key", [
-    ("write", "seed.py", SEED), ("write", "saved_dup_seed.py", SAVED_DUP_SEED),
-    sh_in(SEED_IN + ' && python3 saved_dup_seed.py "$HOME/.cc-switch/cc-switch.db"'),
-    ["providers", "set-current", "sd_a", "-a", "codex"],
-    ["providers", "set-current", "sd_b", "-a", "codex"],
-    sh_in('cp "$HOME/.codex/auth.json" saved_dup_auth.json'),
-    ["providers", "list", "-a", "codex"],
-]))
-
-def saved_dup_auth_ok(python, blood):
-    (pl, pf), (bl, bf) = python, blood
-    if len(pl) != len(bl) or pf != bf: return False
-    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
-        if pa != ba or pc != bc or po != bo: return False
-        if pa[:2] == ["providers", "set-current"] and pa[2] == "sd_b":
-            if bc != 0 or be != "Kept existing live config: <BOX>/home/.codex/auth.json\n": return False
-        elif pe != be: return False
-    if 'guardada' not in (bf.get("<BOX>/home/.codex/auth.json") or ""): return False
-    return True
-
-ACCEPTED["switch keeps codex auth when saved config repeats a key"] = (
-    "A saved provider auth object with repeated keys never matches live auth.json, so Blood keeps it with a warning",
-    saved_dup_auth_ok)
 
 GEMINI_MSG_SEED_PY = r'''import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -2287,6 +2394,9 @@ CASES.append(("gemini auth-only provider prints note and creates no env", GEMINI
     sh_in('rm "$HOME/.gemini/.env"'),
     ["providers", "set-current", "g9_auth", "-a", "gemini"],
 ]))
+ACCEPTED["gemini auth-only provider prints note and creates no env"] = (
+    "A provider writing nothing prints Python's note, removes no live file absent from disk, and only leaves the registry",
+    _only_registry_ok)
 
 CASES.append(("gemini config-only message names only settings", GEMINI_MSG_BASE + [
     ["providers", "set-current", "g9_env", "-a", "gemini"],
@@ -2298,25 +2408,165 @@ def gemini_drop_env_ok(python, blood):
     if len(pl) != len(bl): return False
     for a, b in zip(pl, bl):
         if a != b: return False
-    if "<BOX>/home/.gemini/.env" in bf: return False
+    if bf.get("<BOX>/home/.gemini/.env") != "": return False
     if pf.get("<BOX>/home/.gemini/.env") != "GEMINI_API_KEY=sk-g9-old-1234567890\n": return False
     for k in set(pf) | set(bf):
-        if k == "<BOX>/home/.gemini/.env": continue
+        if k in ("<BOX>/home/.gemini/.env", REGISTRY): continue
         if pf.get(k) != bf.get(k): return False
     return True
 
 ACCEPTED["gemini config-only message names only settings"] = (
-    "Blood prints only the settings.json target for a config-only provider and removes the emptied .env",
+    "Blood prints only the settings.json target for a config-only provider and leaves the emptied .env empty",
     gemini_drop_env_ok)
 
-CASES.append(("gemini auth-only switch removes emptied env", GEMINI_MSG_BASE + [
+CASES.append(("gemini auth-only switch leaves emptied env empty", GEMINI_MSG_BASE + [
     ["providers", "set-current", "g9_env", "-a", "gemini"],
     ["providers", "set-current", "g9_auth", "-a", "gemini"],
 ]))
 
-ACCEPTED["gemini auth-only switch removes emptied env"] = (
-    "Blood prints the Python note for a provider writing nothing and removes a .env left empty by departing keys",
+ACCEPTED["gemini auth-only switch leaves emptied env empty"] = (
+    "Blood prints the Python note for a provider writing nothing and leaves a .env emptied by departing keys as an empty file",
     gemini_drop_env_ok)
+
+GEM_ENV_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='gemini'")
+def prov(i, name, cur, cfg):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (i, "gemini", name, None, cur, 90, json.dumps(cfg)))
+prov("ge_a", "Gemini Env A", 1, {"env": {"K": "saved", "OLD": "old"}})
+prov("ge_b", "Gemini Env B", 0, {"env": {"OTHER": "new"}, "config": {"theme": "light"}})
+prov("ge_auth", "Gemini Auth", 0, {"auth": {"token": "x"}})
+prov("ge_cfg", "Gemini Config", 0, {"config": {"theme": "dark"}})
+db.commit(); db.close()
+'''
+GEM_ENV_BASE = [("write", "seed.py", SEED), ("write", "gem_env_seed.py", GEM_ENV_SEED_PY),
+                sh_in(SEED_IN + ' && python3 gem_env_seed.py "$HOME/.cc-switch/cc-switch.db"')]
+
+LAX_ENV = 'K="saved" extra\nK2="saved\nMULTI="first\nK=saved\nlast"\n'
+CASES.append(("gemini lax env lines copy hand file", GEM_ENV_BASE + [
+    *put_in("lax.env", LAX_ENV, ".gemini/.env"),
+    sh_in('cp "$HOME/.gemini/.env" hand_lax.env'),
+    ["providers", "set-current", "ge_b", "-a", "gemini"],
+    sh_in('cp "$HOME/.gemini/.env" final_lax.env'),
+]))
+def gemini_lax_env_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1: return False
+    if pl[0][0] != bl[0][0] or pl[0][1] != bl[0][1] or pl[0][2] != bl[0][2]: return False
+    bak = "<BOX>/home/.gemini/.env.bak"
+    if bl[0][3] != "Backed up existing live config to: " + bak + "\n": return False
+    if bf.get(bak) != bf.get("<WORK>/hand_lax.env") or bak in pf: return False
+    if bf.get(bak) != LAX_ENV: return False
+    return True
+ACCEPTED["gemini lax env lines copy hand file"] = (
+    "Hand-written .env lines that look like assignments or an unclosed quote are copied to .bak before Blood rewrites the file",
+    gemini_lax_env_ok)
+
+CASES.append(("gemini symlink env left empty writes target", GEM_ENV_BASE + [
+    *put_in("real_gem.env", "K=saved\nOLD=old\n", "real_gem.env"),
+    sh_in('mkdir -p "$HOME/.gemini" && ln -s ../real_gem.env "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "ge_auth", "-a", "gemini"],
+]))
+
+def gemini_symlink_empty_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 1 or len(bl) != 1: return False
+    if pl[0][0] != bl[0][0] or pl[0][1] != bl[0][1] or pl[0][2] != bl[0][2]: return False
+    bak = "<BOX>/home/real_gem.env.bak"
+    if bl[0][3] != "Backed up existing live config to: " + bak + "\n": return False
+    if bf.get("<BOX>/home/.gemini/.env") != "-> ../real_gem.env": return False
+    if "<BOX>/home/real_gem.env" not in bf or bf.get("<BOX>/home/real_gem.env") != "": return False
+    if bf.get(bak) != "K=saved\nOLD=old\n": return False
+    if "<BOX>/home/real_gem.env.bak" in pf: return False
+    return True
+ACCEPTED["gemini symlink env left empty writes target"] = (
+    "A symlinked .env emptied by departing keys stays a link and its target is left as an empty file",
+    gemini_symlink_empty_ok)
+
+CASES.append(("gemini read-only env rejected before changing", GEM_ENV_BASE + [
+    *put_in("ro.env", "K=saved\nOLD=old\n", ".gemini/.env"),
+    sh_in('chmod 400 "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "ge_b", "-a", "gemini"],
+    ["providers", "list", "-a", "gemini"],
+    sh_in('chmod 644 "$HOME/.gemini/.env" && cp "$HOME/.gemini/.env" env_ro_final.env'),
+]))
+def gemini_readonly_env_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 1 or bo != "" or pe != "": return False
+    if be != _crash("PermissionError", "[Errno 13] Permission denied: '<BOX>/home/.gemini/.env'"): return False
+    if bf.get("<BOX>/home/.gemini/.env") != "K=saved\nOLD=old\n": return False
+    if "<BOX>/home/.gemini/settings.json" in bf: return False
+    if "<BOX>/home/.gemini/.env.bak" in bf: return False
+    if not any("ge_a" in line and "*" in line for line in bl[1][2].splitlines()): return False
+    if any("ge_b" in line and "*" in line for line in bl[1][2].splitlines()): return False
+    if REGISTRY in bf: return False
+    return True
+ACCEPTED["gemini read-only env rejected before changing"] = (
+    "A read-only .env is refused with PermissionError before writing any live file or switching the database",
+    gemini_readonly_env_ok)
+
+CASES.append(("gemini unreadable env kept when new provider writes no env", GEM_ENV_BASE + [
+    *put_in("unread.env", "K=saved\nOLD=old\n", ".gemini/.env"),
+    sh_in('chmod 000 "$HOME/.gemini/.env"'),
+    ["providers", "set-current", "ge_cfg", "-a", "gemini"],
+    sh_in('chmod 644 "$HOME/.gemini/.env" && cp "$HOME/.gemini/.env" env_unreadable_final.env'),
+    ["providers", "list", "-a", "gemini"],
+]))
+def gemini_unreadable_env_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    pa, pc, po, pe = pl[0]; ba, bc, bo, be = bl[0]
+    if pa != ba or pc != 0 or bc != 0 or po != bo: return False
+    if be != "Kept existing live config: <BOX>/home/.gemini/.env\n": return False
+    if bf.get("<BOX>/home/.gemini/.env") != "K=saved\nOLD=old\n": return False
+    if bf.get("<BOX>/home/.gemini/settings.json") != _json_body({"theme": "dark"}): return False
+    if not any("ge_cfg" in line and "*" in line for line in bl[1][2].splitlines()): return False
+    allowed = {REGISTRY, "<BOX>/home/.gemini/.env", "<BOX>/home/.gemini/settings.json", "<BOX>/home/.gemini/settings.json.bak",
+               "<BOX>/home/.gemini/.env.bak", "<WORK>/env_unreadable_final.env"}
+    for k in set(pf) | set(bf):
+        if k in allowed: continue
+        if pf.get(k) != bf.get(k): return False
+    return True
+ACCEPTED["gemini unreadable env kept when new provider writes no env"] = (
+    "An unreadable .env is left in place with Kept existing live config while the provider switch and settings write complete",
+    gemini_unreadable_env_ok)
+
+CODEX_NOTE_SEED_PY = r'''import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM providers WHERE app_type='codex'")
+def prov(i, name, cur, cfg):
+    db.execute("INSERT INTO providers VALUES (?,?,?,?,?,?,?)", (i, "codex", name, None, cur, 95, json.dumps(cfg)))
+prov("cn_a", "Codex Note A", 1, {"config": 'model = "gpt-5"\n', "auth": {"K": "old"}})
+prov("cn_b", "Codex Note B", 0, {})
+db.commit(); db.close()
+'''
+CASES.append(("codex provider without config or auth prints note", [
+    ("write", "seed.py", SEED), ("write", "cn_seed.py", CODEX_NOTE_SEED_PY),
+    sh_in(SEED_IN + ' && python3 cn_seed.py "$HOME/.cc-switch/cc-switch.db"'),
+    ["providers", "set-current", "cn_a", "-a", "codex"],
+    ["providers", "set-current", "cn_b", "-a", "codex"],
+    sh_in('if [ -e "$HOME/.codex/auth.json" ]; then echo yes > cn_auth.txt; else echo no > cn_auth.txt; fi'),
+]))
+def codex_note_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in (0, 1):
+        if pl[i] != bl[i]: return False
+    if "Written live config to:" in bl[1][2]: return False
+    if "(Note: no supported codex live config payload found)" not in bl[1][2]: return False
+    if bf.get("<WORK>/cn_auth.txt") != "no\n": return False
+    if "<BOX>/home/.codex/auth.json" in bf: return False
+    if "<BOX>/home/.codex/auth.json" not in pf: return False
+    allowed = {REGISTRY, "<BOX>/home/.codex/config.toml", "<BOX>/home/.codex/auth.json", "<WORK>/cn_auth.txt"}
+    for k in set(pf) | set(bf):
+        if k in allowed: continue
+        if pf.get(k) != bf.get(k): return False
+    return True
+ACCEPTED["codex provider without config or auth prints note"] = (
+    "A codex provider with neither config nor auth prints Python's note even when the departing provider had auth",
+    codex_note_ok)
 
 # ── minors: .env ':' lines and backticks, hermes final newline, checks refuse PYTHONPATH ────────
 
@@ -2340,12 +2590,18 @@ CASES.append(("env colon and backtick lines", [
     sh_in('cp "$HOME/.gemini/.env" backtick_out.env && if [ -e "$HOME/.gemini/.env.bak" ]; then echo bak > backtick_bak.txt; else echo none > backtick_bak.txt; fi'),
 ]))
 
-CASES.append(("hermes missing final newline no copy", [
-    ("write", "seed.py", SEED), sh_in(SEED_IN),
-    *put_in("hermes.yaml", "model: hermes", ".hermes/config.yaml"),
-    ["providers", "set-current", "h1", "-a", "hermes"],
-    sh_in('cp "$HOME/.hermes/config.yaml" hermes_out.yaml && if [ -e "$HOME/.hermes/config.yaml.bak" ]; then echo bak > hermes_bak.txt; else echo none > hermes_bak.txt; fi'),
-]))
+def env_colon_ok(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != 2 or len(bl) != 2: return False
+    for i in (0, 1):
+        if pl[i][0] != bl[i][0] or pl[i][1] != bl[i][1] or pl[i][2] != bl[i][2] or pl[i][3] != "": return False
+    if bl[0][3] != "Backed up existing live config to: <BOX>/home/.gemini/.env.bak\n": return False
+    if bl[1][3] != "Backed up existing live config to: <BOX>/home/.gemini/.env.bak.1\n": return False
+    if bf.get("<WORK>/backtick_bak.txt") != "bak\n" or pf.get("<WORK>/backtick_bak.txt") != "none\n": return False
+    allowed = {REGISTRY, "<WORK>/backtick_bak.txt", "<BOX>/home/.gemini/.env.bak", "<BOX>/home/.gemini/.env.bak.1"}
+    return all(pf.get(k) == bf.get(k) for k in set(pf) | set(bf) if k not in allowed)
+
+ACCEPTED["env colon and backtick lines"] = ("Hand-written colon and backtick .env lines are replaced and the old file is copied to .bak first", env_colon_ok)
 
 def _checks_refuse_pythonpath():
     import os

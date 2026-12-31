@@ -98,12 +98,6 @@ fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> ki
         fail kit.Exit { code: 1, err: "Provider '$provider_id' not found for '$app'\n" }
     }
     let row = rows[0].clone(); let prev_rows = rows_of(mut db, "SELECT settings_config FROM providers WHERE app_type=? AND is_current=1", [kit.text(app.clone())])?
-    let old_config_dup = if prev_rows.is_empty() { false } else {
-        match field(prev_rows[0].clone(), "settings_config")? {
-            .Str(text) => json_has_dup_keys(text),
-            _ => false,
-        }
-    }
     let old_config: Option<kit.Value> = if prev_rows.is_empty() { .None } else {
         match field(prev_rows[0].clone(), "settings_config")? {
             .Str(text) => parse_config_opt(text),
@@ -111,7 +105,7 @@ fn cmd_providers_set_current(mut db: store.sqlite.Db, inv: kit.Invocation) -> ki
         }
     }
     let none: Vec<kit.Value> = []; let _ = exec_of(mut db, "UPDATE providers SET is_current=0 WHERE app_type=?", [kit.text(app.clone())])?
-    let _ = exec_of(mut db, "UPDATE providers SET is_current=1 WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?; let (out, err) = write_live_config(app.clone(), mut db, old_config, old_config_dup)?
+    let _ = exec_of(mut db, "UPDATE providers SET is_current=1 WHERE id=? AND app_type=?", [kit.text(provider_id.clone()), kit.text(app.clone())])?; let (out, err) = write_live_config(app.clone(), mut db, old_config)?
     commit_db(mut db)?
     let out = out; out.push("Switched $app to provider: ${col(field(row, "name")?)}\n")
     kit.Outcome.Done { out: out, err: err }

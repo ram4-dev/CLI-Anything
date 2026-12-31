@@ -1,0 +1,66 @@
+/// The registry of the last SHA-256 written to each live config file.
+namespace cc_switch
+fn registry_path() -> str needs { std.sys.Env } fails { kit.Fail } {
+    join_path(cc_dir()?, "live-config-sha256.json")
+}
+fn sha256_hex(raw: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(raw)) }
+fn sha256_hex_text(text: str) -> str {
+    let raw = std.bytes.of_str(text.clone())
+    sha256_hex(raw.view_of())
+}
+fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for b in std.bytes.of_str(s.clone()) {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+/// The remembered paths and hashes; missing, unreadable, damaged or another version means none.
+fn load_registry(path: str) -> kit.Dict needs { std.sys.Fs } {
+    let files = kit.Dict.new()
+    let raw = std.sys.Fs.read(path.clone()) catch { _ => return files }
+    let decoded: Option<str> = try { .Some(kit.decode_text(raw)?) } catch { _ => .None }
+    let text = match decoded { .Some(t) => t, .None => return files }
+    let parsed = match parse_config_opt(text.clone()) { .Some(v) => v, .None => return files }
+    let root: kit.Dict = match parsed { .Dict(d) => d, _ => return files }
+    let version = match root.index("version") { .Some(i) => root.values[i].clone(), .None => return files }
+    let number: i64 = match version { .Int(n) => n, _ => return files }
+    if number != 1 { return files }
+    let stored = match root.index("files") { .Some(i) => root.values[i].clone(), .None => return files }
+    let fd: kit.Dict = match stored { .Dict(d) => d, _ => return files }
+    for i in 0..fd.len() {
+        let value = fd.values[i].clone()
+        let h = match value { .Str(s) => s, _ => return kit.Dict.new() }
+        if !is_sha256_hex(h.clone()) { return kit.Dict.new() }
+        files.set(fd.keys[i].clone(), kit.text(h))
+    }
+    files
+}
+fn registry_matches(registry: kit.Dict, full: str, raw: [u8]) -> bool {
+    let hash = sha256_hex(raw)
+    match registry.index(full.clone()) {
+        .Some(i) => match registry.values[i] {
+            .Str(stored) => stored.clone() == hash,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+fn write_registry(path: str, registry: kit.Dict) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let body = "${kit.dumps(kit.dict([("version", kit.int(1)), ("files", kit.Value.Dict { dict: registry.clone() })]), .{ indent: 2 })}\n"
+    let fd = std.sys.Fs.open(path.clone(), .Truncate) catch { _ => return }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let _ = try std.sys.set_file_mode(fd, 0o600)
+    let _ = try std.sys.Fs.write_all(fd, body)
+}
+
+fn remove_if_empty(path: str) needs { std.sys.Fs } {
+    if !(kit.is_file(path.clone())) { return }
+    let raw = std.sys.Fs.read(path.clone()) catch { _ => return }
+    if raw.len() == 0 { let _ = try std.sys.Fs.remove(path) }
+}
+fn close_and_clean(move fd: std.os.Fd, path: str, existed: bool) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+    if !existed { remove_if_empty(path) }
+}
