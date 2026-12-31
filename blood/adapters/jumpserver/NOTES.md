@@ -15,7 +15,7 @@ plus pipe and pty confirmation cases).
 | `JUMPSERVER_URL`, `JUMPSERVER_USERNAME` or `JUMPSERVER_PASSWORD` set to bytes that are not UTF-8 and not overridden on the command line | — | refuses with `Error: NAME is not valid UTF-8` (or the JSON error envelope) exit 1, before any request or session write; a CLI option still overrides that variable |
 | a value placed in an API path (`asset_id`, `user_id`, `org_id`, `parent`, `execution_id`, ...) | — | escaped as one path segment: `/`, `?`, `#`, `%` and spaces are percent-encoded and `.`/`..` are double-encoded so they never change the endpoint |
 | connection and URL errors | — | userinfo is removed from URLs shown in errors and the username, password and token never appear in them; `Authorization` and `X-JMS-ORG` are dropped on a redirect to another scheme, host or port |
-| saving `session.json` | truncates the file in place; hard links see the new content | written whole through `kit.save_project`, keeps the mode and follows a final link; a read-only file is refused untouched and hard links keep the old content |
+| saving `session.json` | — | written whole with mode 0600 inside a 0700 folder, following a final link; a read-only file is refused untouched, an existing wider mode becomes 0600 and hard links keep the old content |
 | GET on 429, 500, 502, 503 or 504 | retries twice with urllib3's backoff, then raises `RetryError` | repeats the request twice immediately, then reports the same `RetryError` wording and class |
 | `--describe` | no such option: exit 2, `No such option: --describe` | prints its own description as JSON, exit 0 (checked in `ACCEPTED`) |
 
@@ -74,8 +74,8 @@ plus pipe and pty confirmation cases).
   is not tested.
 - The harness launches no programs, so the shared launch helper (#119) is not used and there are no
   PATH, child-environment or cut-output cases.
-- Session files are written with `kit.save_project` today; they will follow the shared save helper
-  (#118) when it lands. No own temporary file or atomic-write code is kept in this adapter.
+- Session files use this adapter's own atomic writer (mode 0600, folder 0700); the shared save helper
+  (#118) is not used here.
 
 ## Shared limits and things not tested
 

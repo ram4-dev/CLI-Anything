@@ -117,6 +117,74 @@ fn load_session() -> Session needs { std.sys.Fs, std.sys.Env } fails { kit.Fail 
     fail cli_error("Invalid session file $path: expected a JSON object", .None)
 }
 
+/// Follows a final link (direct, chain or broken) to the file to replace, so the link stays.
+fn session_link_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = path.clone()
+    let hops: u64 = 0
+    while true {
+        let s = std.sys.Fs.lstat(cur) catch { std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return cur.clone() }
+            fail std.sys.io(kind, path.clone())
+        } }
+        if !(s.kind is .Symlink) { return cur.clone() }
+        if hops >= 40 { fail std.sys.io(.Other(std.os.ELOOP), path.clone()) }
+        let where = std.sys.Fs.read_link(cur) catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path.clone()) }
+        cur = if where.starts_with("/") { where.clone() } else { let up = kit.parent(cur); if up.is_empty() { where.clone() } else if up == "/" { "/$where" } else { "$up/$where" } }
+        hops += 1
+    }
+    path.clone()
+}
+
+/// Private session folder: new folders are born 0700 and keep their mode if they already exist.
+fn make_session_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { return }
+    let at: u64 = 1
+    while at <= dir.len() {
+        if at < dir.len() && dir.byte(at) != '/' { at += 1; continue }
+        let step = dir[0..at].clone()
+        at += 1
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(step.clone(), 0o700)
+        match made {
+            .Ok(_) => {},
+            .Err(e) => if e.kind is .Exists {
+                if step == dir && !kit.is_dir(step.clone()) { fail std.sys.io(.Exists, step) }
+            } else { fail std.sys.io(e.kind, step) },
+        }
+    }
+}
+
+/// Writes one whole private file: the temporary is born 0600, the final file is 0600 and replaced atomically.
+fn write_session_file(full: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new = std.sys.AtomicFile.create(full.clone(), 0o600) catch { e => fail std.sys.io(e.kind, full.clone()) }
+    std.sys.AtomicFile.write_all(new, body) catch { e => { std.sys.AtomicFile.abort(move new); fail std.sys.io(e.kind, full.clone()) } }
+    let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+    std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(e.kind, full.clone()) } }
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full.clone())) catch { e => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.io(e.kind, full.clone()) } }
+}
+
+/// Saves the session whole with mode 0600 in a 0700 folder, following links, refusing read-only files and
+/// writing in place when the folder takes no new file.
+fn save_private_session(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let shown = kit.abspath(path)
+    make_session_dirs(kit.parent(shown.clone()))?
+    if path.ends_with("/") { fail std.sys.io(.IsDir, path.clone()) }
+    let full = session_link_target(shown.clone())?
+    if kit.is_dir(full.clone()) { fail std.sys.io(.IsDir, shown.clone()) }
+    if !kit.exists(full.clone()) || kit.is_file(full.clone()) {
+        if kit.exists(full.clone()) {
+            let fd = std.sys.Fs.open(full.clone(), .WriteOnly) catch { e => fail std.sys.io(e.kind, shown.clone()) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let done = try { write_session_file(full.clone(), body.clone())?; true } catch { e => if e.kind is .Denied { false } else { fail std.sys.io(e.kind, shown.clone()) } }
+        if done { return }
+    }
+    let fd = std.sys.Fs.open(full.clone(), .Truncate) catch { e => fail std.sys.io(e.kind, shown.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail std.sys.io(e.kind, shown.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail std.sys.io(e.kind, shown.clone()) }
+}
+
 fn save_session(s: Session) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let path = session_path()?
     let data = kit.dict([
@@ -126,7 +194,7 @@ fn save_session(s: Session) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail }
         ("verify_ssl", kit.boolean(s.verify_ssl)), ("timeout", s.timeout.clone()),
     ])
     let body = kit.dumps(data, .{ indent: 2 })
-    kit.save_project(path, body) catch { e => fail kit.os_fail(e) }
+    save_private_session(path, body) catch { e => fail kit.os_fail(e) }
 }
 
 fn clear_session() needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
