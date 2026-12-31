@@ -1420,8 +1420,8 @@ def links_changed_refused(python, blood):
     return pf == want_python and bf == want_blood
 
 def appearing_file_kept(python, blood):
-    """A file created while /view answers is not overwritten without --overwrite: Blood opens with O_EXCL and keeps
-    its contents, while Python truncates it. Whole text, JSON and all files are compared exactly."""
+    """Blood opens with O_EXCL and keeps a file created while /view answers without --overwrite: it fails with
+    FileExistsError. Whole text, JSON and all files are compared exactly."""
     (pl, pf), (bl, bf) = python, blood
     if len(pl) != 2 or len(bl) != 2: return False
     img = _image_bytes()
