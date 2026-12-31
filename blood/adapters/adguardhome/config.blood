@@ -236,11 +236,17 @@ fn stat_lstat_checked(raw: [u8], shown: str) -> Option<std.sys.Stat> needs { std
     .Some(st)
 }
 
+/// Waits a little while blocked on a FIFO or device, then reports whether Ctrl-C arrived.
+fn sleep_check(inv: kit.Invocation) -> bool needs { std.sys.Clock, std.sys.Poll } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    inv.interrupted()
+}
+
 enum ConfigRead { Data { bytes: Vec<u8> }, Failed, Aborted }
 
 /// Reads a config file while checking the run's Ctrl-C watcher, including a FIFO with no writer yet.
-fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } {
-    if ctrl_interrupted(ctrl) { return .Aborted }
+fn read_config_bytes(raw: [u8], inv: kit.Invocation) -> ConfigRead needs { std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    if inv.interrupted() { return .Aborted }
     let os = std.path.OsPath.from_bytes(raw)
     let special = match follow_stat_raw(raw) { .Some(st) => !(st.kind is .File), .None => false }
     if !special {
@@ -248,7 +254,7 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
         defer { std.sys.Fs.close_quiet(move fd) }
         let out = std.bytes.Bytes.new()
         while true {
-            if ctrl_interrupted(ctrl) { return .Aborted }
+            if inv.interrupted() { return .Aborted }
             let chunk = std.bytes.Bytes.with_capacity(65536)
             let failed = false
             let n: Option<u64> = try { .Some(std.sys.Fs.read_some(fd, mut chunk)?) } catch { _ => { failed = true; .None } }
@@ -262,7 +268,7 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
             }
         }
     }
-    if ctrl.ignored || ctrl_fd(ctrl) is .None {
+    if inv.ctrl_fd < 0 {
         let bytes = std.sys.Fs.read_os(os) catch { _ => return .Failed }
         return .Data { bytes }
     }
@@ -271,7 +277,7 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
     let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
     let q = match poll { .None => return .Failed, .Some(p) => p }
     defer { std.sys.Poll.close(mut q) ?? () }
-    let cfd: i32 = match ctrl_fd(ctrl) { .Some(f) => f, .None => return .Failed }
+    let cfd: i32 = inv.ctrl_fd
     let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
     let _ = std.sys.Poll.register(mut q, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => return .Failed }
     let _ = std.sys.Poll.register(mut q, raw_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) catch { _ => return .Failed }
@@ -279,7 +285,7 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
     let saw_readable = false
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     while true {
-        if ctrl_interrupted(ctrl) { return .Aborted }
+        if inv.interrupted() { return .Aborted }
         ready.clear()
         let got = std.sys.Poll.wait(mut q, mut ready, .Some(10_000_000u64)) catch { _ => return .Failed }
         let ctrl_ready = false
@@ -293,7 +299,7 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
                 if ev.hangup { file_hup = true }
             }
         }
-        if ctrl_ready && ctrl_interrupted(ctrl) { return .Aborted }
+        if ctrl_ready && inv.interrupted() { return .Aborted }
         if file_readable { saw_readable = true }
         if file_readable || (file_hup && saw_readable) {
             let chunk = std.bytes.Bytes.with_capacity(65536)
@@ -307,17 +313,17 @@ fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, s
                     if saw_readable { return .Data { bytes: out.into_vec() } }
                 } else {
                     out.push_bytes(chunk.view_of())
-                    if ctrl_interrupted(ctrl) { return .Aborted }
+                    if inv.interrupted() { return .Aborted }
                 }
             }
         } else if got > 0u64 && file_hup {
-            if ctrl_wait(ctrl, 10_000_000u64) { return .Aborted }
+            if sleep_check(inv) { return .Aborted }
         }
     }
     return .Failed
 }
 
-fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, ctrl: CtrlC) needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, inv: kit.Invocation) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { kit.Fail } {
     let os = std.path.OsPath.from_bytes(raw)
     let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(os)?) } catch { e => {
         match e.kind {
@@ -327,10 +333,10 @@ fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, ctrl: CtrlC) 
         }
     } }
     if st is .Some(_) {
-        let bytes = match read_config_bytes(raw, ctrl) {
+        let bytes = match read_config_bytes(raw, inv) {
             .Data { bytes } => bytes,
             .Failed => return,
-            .Aborted => fail kit.Fail { kind: "__aborted", message: "" },
+            .Aborted => fail kit.aborted(),
         }
         let text = kit.decode_text(bytes)?
         let file_config = kit.loads(text) catch { kit.BadJson { .. } => return }
@@ -341,13 +347,13 @@ fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, ctrl: CtrlC) 
 }
 
 /// `load_config`: defaults, then the config file, then the environment (in bytes).
-fn load_config(config_path: Option<ConfigPath>, ctrl: CtrlC) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+fn load_config(config_path: Option<ConfigPath>, inv: kit.Invocation) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Poll } fails { kit.Fail } {
     let config = default_values()
     if config_path is .Some(cp) {
-        apply_config_file(mut config, cp.raw.view_of(), cp.shown.clone(), ctrl)?
+        apply_config_file(mut config, cp.raw.view_of(), cp.shown.clone(), inv)?
     } else {
         match default_config_path_bytes() {
-            .Some(raw) => apply_config_file(mut config, raw.view_of(), display_bytes(raw.view_of()), ctrl)?,
+            .Some(raw) => apply_config_file(mut config, raw.view_of(), display_bytes(raw.view_of()), inv)?,
             .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
         }
     }
@@ -369,16 +375,16 @@ struct Settings {
 
 struct SavedPath { raw: std.bytes.Bytes, shown: str }
 
-fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } fails { kit.Fail } {
+fn save_config(s: Settings, path: Option<ConfigPath>, inv: kit.Invocation) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Poll } fails { kit.Fail } {
     let out = json_body(s)
     if path is .Some(cp) {
-        write_person_file_bytes(cp.raw.view_of(), cp.shown.clone(), out, ctrl)?
+        write_person_file_bytes(cp.raw.view_of(), cp.shown.clone(), out, inv)?
         return SavedPath { raw: bytes_from_slice(cp.raw.view_of()), shown: cp.shown.clone() }
     }
     match default_config_path_bytes() {
         .Some(raw) => {
             let shown = display_bytes(raw.view_of())
-            write_person_file_bytes(raw.view_of(), shown.clone(), out, ctrl)?
+            write_person_file_bytes(raw.view_of(), shown.clone(), out, inv)?
             SavedPath { raw, shown }
         },
         .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
@@ -528,13 +534,13 @@ fn write_in_place(raw: [u8], shown: str, body: str, truncate: bool) needs { std.
 }
 
 /// Opens a FIFO or device and writes through it while checking the run's Ctrl-C watcher.
-fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
-    if ctrl.ignored || ctrl_fd(ctrl) is .None {
+fn write_special_interruptible(raw: [u8], shown: str, body: str, inv: kit.Invocation) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { kit.Fail } {
+    if inv.ctrl_fd < 0 {
         write_in_place(raw, shown, body, false)?
         return
     }
     let f: std.os.Fd = loop {
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+        if inv.interrupted() { fail kit.aborted() }
         let attempt: Option<std.os.Fd> = try {
             .Some(std.os.open_bytes(raw, std.os.O_WRONLY | std.os.O_NONBLOCK, 0u32)?)
         } catch { e => {
@@ -542,7 +548,7 @@ fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) ne
         } }
         match attempt {
             .Some(fd) => break fd,
-            .None => { if ctrl_wait(ctrl, 10_000_000u64) { fail kit.Fail { kind: "__aborted", message: "" } } },
+            .None => { if sleep_check(inv) { fail kit.aborted() } },
         }
     }
     defer { std.sys.Fs.close_quiet(move f) }
@@ -550,7 +556,7 @@ fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) ne
     let bs: [u8] = body
     let at: u64 = 0u64
     while at < bs.len {
-        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+        if inv.interrupted() { fail kit.aborted() }
         let code: i32 = 0
         let w: Option<i64> = try {
             .Some(std.os.Libc.write(raw_fd, bs[at..bs.len])?)
@@ -559,12 +565,12 @@ fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) ne
             if n <= 0 { fail kit.os_fail(std.sys.io_of(std.os.EPIPE, shown)) }
             at += n.to_u64()
         } else if code == std.os.EAGAIN || code == std.os.EINTR {
-            if ctrl_wait(ctrl, 10_000_000u64) { fail kit.Fail { kind: "__aborted", message: "" } }
+            if sleep_check(inv) { fail kit.aborted() }
         } else {
             fail kit.os_fail(std.sys.io_of(code, shown))
         }
     }
-    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+    if inv.interrupted() { fail kit.aborted() }
 }
 
 /// The path with its existing prefix resolved by the system, keeping trailing components and `..` as written.
@@ -645,8 +651,8 @@ fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs }
 /// The target is opened `O_RDWR|O_CREAT` mode 0600, locked with `flock` and only then measured and rewritten in
 /// place, so an existing file keeps its owner, group, mode, ACLs, attributes, links and inode, and two creations of
 /// the same new path are ordered by the lock.
-fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
-    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+fn write_person_file_bytes(raw: [u8], shown: str, body: str, inv: kit.Invocation) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Poll } fails { kit.Fail } {
+    if inv.interrupted() { fail kit.aborted() }
     let parent = parent_bytes(raw)
     if !parent.is_empty() {
         make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
@@ -657,10 +663,10 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         if st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
         if st.kind is .File {
             rewrite_in_place(raw, shown, body)?
-            if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+            if inv.interrupted() { fail kit.aborted() }
             return
         }
-        write_special_interruptible(raw, shown, body, ctrl)?
+        write_special_interruptible(raw, shown, body, inv)?
         return
     }
     let raw_st = stat_lstat_checked(raw, shown)?
@@ -669,5 +675,5 @@ fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs 
         if resolve_dest_bytes(raw) is .Some(resolved) { target = resolved }
     }
     rewrite_in_place(target.view_of(), shown, body)?
-    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+    if inv.interrupted() { fail kit.aborted() }
 }

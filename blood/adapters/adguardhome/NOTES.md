@@ -32,23 +32,18 @@
 
 ## Signals
 
-One SIGINT watcher is opened at the start of the run, after checking the inherited disposition with `sigaction` without
-changing it, and stays open through every request, while the config file is read or written (a FIFO with no writer or
-reader still aborts), and while stdout is written. Ctrl-C while a request waits for headers or a slow body cancels it at
-once; Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while printing aborts before
-any further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in Python (plain and
-`--json`). Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1 (stdout is written in
-chunks when poll says it is writable). When SIGINT was already ignored when the process started, it is not watched and
-the request runs to its answer.
+Ctrl-C is the shared watcher from `kit.start_watched` (`kit/interrupt.blood`): it opens before the arguments are parsed,
+checks the inherited disposition with `sigaction` without changing it, and stays open through every request, while the
+config file is read or written (a FIFO with no writer or reader still aborts), and while output is written, including
+`--help`, `--version` and usage errors. Ctrl-C while a request waits for headers or a slow body cancels it at once;
+Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while printing aborts before any
+further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in Python (plain and `--json`).
+Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1. When SIGINT was already ignored
+when the process started, it is not watched and the request runs to its answer.
 
 SIGTERM is not watched: it ends the process as the system does (exit -15) at any point of a save, leaving the old or new config for a file of one page; a SIGTERM blocked and pending from the parent lets the save finish and exit 0, like Python.
 
-The watcher opens in the adapter body, after `kit` parses the arguments and writes `--help` or a usage error. A Ctrl-C
-in that first instant, or while `kit` writes `--help` on a full stdout, ends the process with exit 130 and no `Aborted!`;
-covering that would need the watcher opened in `kit.start`. A signal arriving between the last check and closing the
-watcher is not reported. When SIGINT was blocked (not ignored) by the parent, the watcher reads the pending signal when it
-is opened and the command aborts before any request. A signal arriving between the last check and sending a request can
-still let that request start; no run stayed hung.
+When SIGINT was blocked (not ignored) by the parent, the pending signal aborts before any request.
 
 `--json` errors from `main` are Python's: `{"error": "..."}` on stdout with exit 1 (no `type` key), or the bare message on stderr without `--json`. Like Python, `main` decides JSON by looking for the exact argument `--json` anywhere in `argv`, even when Click took it as an option's value.
 

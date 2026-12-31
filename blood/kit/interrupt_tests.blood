@@ -1,0 +1,219 @@
+namespace kit
+
+const TINY_SPEC: str = r#"{"prog": "p", "nodes": [
+  {"path": "", "group": true, "hidden": false, "help": "", "help_text": "", "usage": "U", "no_args": false, "alone": true, "loose": false, "extra": false, "help_opts": ["--help"], "params": []}]}"#
+
+fn watchers() -> u64 needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.open_count() }
+fn watching_int() -> bool needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.is_watching(.Int) }
+fn fire_int() needs { std.sys.Signals.TestControl } { std.sys.Signals.Test.inject(.Int) }
+
+fn set_sig(sig: i32, handler: u64) needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let _ = std.sys.ProcSys.linux_sigaction(sig, Option.Some(act), mut old) catch { _ => 0 }
+    } else if std.os.macos() {
+        let act = std.os.DarwinSigaction { handler, mask: 0, flags: 0 }
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let _ = std.sys.ProcSys.darwin_sigaction(sig, Option.Some(act), mut old) catch { _ => 0 }
+    }
+}
+
+/// Puts `sig` back to the default disposition and returns the handler it had, so a test does not depend on
+/// how it was started (`&` or `trap '' INT` leave SIGINT ignored).
+fn sig_to_default(sig: i32) -> u64 needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let act = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+        let _ = std.sys.ProcSys.linux_sigaction(sig, Option.Some(act), mut old) catch { _ => return 0u64 }
+        return old.handler
+    }
+    if std.os.macos() {
+        let act = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let _ = std.sys.ProcSys.darwin_sigaction(sig, Option.Some(act), mut old) catch { _ => return 0u64 }
+        return old.handler
+    }
+    0u64
+}
+
+test "one SIGINT watcher spans the body and closes at the end" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let seen = false
+        let code = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            seen = watchers() == 1u64 && watching_int()
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        let open = watchers()
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        set_sig(2, old_int)
+        set_sig(25, old_xfsz)
+        assert code == 0 && seen
+        assert open == 0u64
+        assert out == "body\n"
+    }
+}
+
+test "an injected Ctrl-C during the body prints Aborted and drops the outcome" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let code = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            fire_int()
+            .Ok(Outcome.Done { out: "never printed\n", code: 3 })
+        } })
+        let open = watchers()
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        set_sig(2, old_int)
+        set_sig(25, old_xfsz)
+        assert open == 0u64
+        assert code == 1
+        assert out == ""
+        assert err == "\nAborted!\n"
+    }
+}
+
+test "help opens one watcher and closes it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let fired = false
+        let code = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            fired = true
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        // no signal: ordinary startup opens and closes one watcher each run
+        let first_open = watchers()
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Env.Test.push_arg("--help")
+        let hcode = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            assert false
+            .Ok(Outcome.Done {})
+        } })
+        std.sys.Env.Test.clear_args()
+        let second_open = watchers()
+        set_sig(2, old_int)
+        set_sig(25, old_xfsz)
+        assert fired && code == 0 && first_open == 0u64
+        assert hcode == 0 && second_open == 0u64
+    }
+}
+
+test "kit.start opens no watcher and touches no signal" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let seen = false
+        let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = js
+            seen = watchers() == 0u64 && !watching_int() && !sig_was_ignored(2) && !sig_was_ignored(25) && !inv.interrupted()
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        let open = watchers()
+        let int_ignored = sig_was_ignored(2)
+        let xfsz_ignored_now = sig_was_ignored(25)
+        set_sig(2, old_int)
+        set_sig(25, old_xfsz)
+        assert code == 0 && seen
+        assert open == 0u64 && !int_ignored && !xfsz_ignored_now
+    }
+}
+
+test "a body that returns aborted without a pending signal prints Aborted and exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let code = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            .Err(aborted())
+        } })
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert code == 1 && out == "" && err == "\nAborted!\n"
+    }
+}
+
+test "sig_was_ignored reads the disposition with sigaction, without /proc or ps" {
+    provide { std.sys.MemFs, std.sys.ProcSys } {
+        let sig = if std.os.linux() { 10 } else { 30 }
+        set_sig(sig, std.sys.SIG_IGN)
+        defer set_sig(sig, 0u64)
+        assert sig_was_ignored(sig)
+        set_sig(sig, 0u64)
+        assert !sig_was_ignored(sig)
+    }
+}
+
+test "output chunks are large for a file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("kit-step-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${std.test.TempDir.path(dir)}/out"
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let raw = std.os.into_raw(move fd)
+        defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        assert write_step(raw) > 512u64
+    }
+}
+
+test "cancelable runs its operation and closes its watcher" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let value = 0u64
+        let code = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = js
+            let r = inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<u64, Fail> => {
+                let _ = tok
+                .Ok(42u64)
+            } })
+            match r {
+                .Ok(v) => value = v,
+                .Err(_) => (),
+            }
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        let open = watchers()
+        set_sig(2, old_int)
+        set_sig(25, old_xfsz)
+        assert code == 0 && open == 0u64
+        assert value == 42u64
+    }
+}
+
+test "the cancel watcher sleeps until done when it has a descriptor, else under 100 ms" {
+    assert cancel_wait_timeout(true) is .None
+    match cancel_wait_timeout(false) {
+        .Some(ns) => assert ns > 0u64 && ns <= 100_000_000u64,
+        .None => assert false,
+    }
+}
+
+test "start_watched ignores SIGXFSZ like Python and kit.start does not" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.ProcSys } {
+        let old_int = sig_to_default(2)
+        let old_xfsz = sig_to_default(25)
+        let code = start_watched(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        let ignored = xfsz_ignored()
+        set_sig(25, old_xfsz)
+        let plain_old = sig_to_default(25)
+        let pcode = start(TINY_SPEC, Naming { json_flag: "" }, { (inv: Invocation, js: bool) -> Result<Outcome, Fail> => {
+            let _ = inv; let _ = js
+            .Ok(Outcome.Done { out: "body\n" })
+        } })
+        let plain_ignored = xfsz_ignored()
+        set_sig(2, old_int)
+        set_sig(25, plain_old)
+        assert code == 0 && ignored
+        assert pcode == 0 && !plain_ignored
+    }
+}

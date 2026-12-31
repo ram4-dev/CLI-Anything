@@ -4,7 +4,7 @@ Package {
     entry: "minimax.main"
     ffi: Ffi {}
     deps: [
-        Dep { name: "kit", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "kit", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "net", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

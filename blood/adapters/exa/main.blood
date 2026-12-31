@@ -634,10 +634,6 @@ fn emit_warnings(s: str) -> u8 needs { std.sys.Stdio } {
     code
 }
 
-fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
-    let _ = try std.sys.Signals.close(move w)
-}
-
 /// The request itself: Exa's headers, the body, and the key named in `own_headers` so it goes only to the
 /// requested server.
 fn send_once(base: str, key: str, endpoint: str, payload: str) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
@@ -662,132 +658,18 @@ fn send_once(base: str, key: str, endpoint: str, payload: str) -> Result<net.Rep
     }
 }
 
-/// Whether SIGINT was already ignored when this process started (an agent or a script started it in the
-/// background): Click leaves it ignored and does not abort. Asking `signal()` for the old handler and
-/// putting it back works on Linux and macOS.
-fn sigint_ignored() -> bool needs { std.sys.ProcSys } {
-    let prev = std.sys.ProcSys.signal(2, std.sys.SIG_IGN)
-    if prev == std.u64.MAX { return false }
-    if prev == std.sys.SIG_IGN { return true }
-    let _ = std.sys.ProcSys.signal(2, prev)
-    false
-}
-
-enum Emit { Ok, Aborted, Failed { code: u8 } }
-
-fn direct_write(text: str) -> Emit needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out_no_sigpipe(text)?
-        .Ok
-    } catch {
-        std.sys.IoError { kind, .. } => .Failed { code: kit.write_code(kind) },
-    }
-}
-
-/// Writes stdout in chunks only when poll says it is writable, watching SIGINT so a full pipe still aborts.
-fn emit_stdout(s: str) -> Emit needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
-    let text = if std.sys.Stdio.is_tty(1) { s.clone() } else { kit.strip_ansi(s) }
-    if text.is_empty() { return .Ok }
-    if sigint_ignored() { return direct_write(text) }
-    let watch = std.sys.Signals.open([.Int]) catch { _ => return direct_write(text) }
-    let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
-    let q = match poll {
-        .None => { close_watch(move watch); return direct_write(text) },
-        .Some(p) => p,
-    }
-    let reg: bool = try {
-        std.sys.Poll.register(mut q, 1, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
-        true
-    } catch { _ => false }
-    if !reg {
-        std.sys.Poll.close(mut q) ?? ()
-        close_watch(move watch)
-        return direct_write(text)
-    }
-    let bs: [u8] = text
-    let step: u64 = if std.os.macos() { 512u64 } else { 4096u64 }
-    let at: u64 = 0u64
-    let outcome: Emit = .Ok
-    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    while at < bs.len {
-        if (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) {
-            outcome = .Aborted
-            break
-        }
-        let writable = false
-        let failed: Option<std.sys.IoError> = try {
-            let _ = std.sys.Poll.wait(mut q, mut ready, .Some(5_000_000))?
-            for i in 0..ready.len() {
-                let ev = ready[i]
-                if ev.token.raw == 1u64 && (ev.writable || ev.hangup || ev.error) { writable = true }
-            }
-            .None
-        } catch { e => .Some(e) }
-        if writable {
-            let end = if at + step < bs.len { at + step } else { bs.len }
-            let wr: Option<std.sys.IoError> = try {
-                std.sys.Stdio.write_out_no_sigpipe(bs[at..end])?
-                .None
-            } catch { e => .Some(e) }
-            match wr {
-                .Some(e) => { outcome = .Failed { code: kit.write_code(e.kind) }; break },
-                .None => { at = end },
-            }
-        }
-    }
-    std.sys.Poll.close(mut q) ?? ()
-    close_watch(move watch)
-    outcome
-}
-
-fn finish_stdout(text: str, code: u8) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
-    match emit_stdout(text) {
-        .Ok => kit.Outcome.Done { code },
-        .Aborted => kit.Outcome.Done { err: "\nAborted!\n", code: 1 },
-        .Failed { code } => kit.Outcome.Done { code },
-    }
-}
-
-/// The request on a task in a scope: a SIGINT cancels the scope and wakes the socket, leaving "Aborted!".
-/// When SIGINT was already ignored at start it is not watched, so the request runs to its answer.
-fn send_interruptible(base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+/// One request that checks Ctrl-C before it starts and is cancelled while it waits.
+fn send_interruptible(inv: kit.Invocation, base: str, key: str, endpoint: str, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
     let payload = kit.dumps(body)
-    if sigint_ignored() { return send_once(base, key, endpoint, payload) }
-    let watch = std.sys.Signals.open([.Int]) catch { e => return .Err(kit.os_fail(e)) }
-    let out: Result<net.Reply, kit.Fail> = scope {
-        let done = std.sync.WaitFlag.new()
-        let tok: std.tasks.CancelToken = std.tasks.scope_token()
-        let task = fork {
-            let reply: Result<net.Reply, kit.Fail> = send_once(base.clone(), key.clone(), endpoint.clone(), payload.clone())
-            done.notify_all()
-            reply
-        }
-        let aborted = false
-        while !done.is_set() {
-            let got = std.sys.Signals.try_recv(watch) catch { _ => .None }
-            if got is .Some(_) { aborted = true; break }
-            let waited = std.sys.Signals.wait(watch, .Some(10_000_000)) catch { _ => .None }
-            if waited is .Some(_) { aborted = true; break }
-        }
-        if !aborted && (std.sys.Signals.try_recv(watch) catch { _ => .None }) is .Some(_) { aborted = true }
-        if aborted { tok.cancel() }
-        let joined: Result<Result<net.Reply, kit.Fail>, std.tasks.NoError> = std.tasks.Task.join<Result<net.Reply, kit.Fail>, std.tasks.NoError>(move task)
-        done.close()
-        if aborted {
-            .Err(kit.Fail { kind: "Aborted", message: "" })
-        } else {
-            match joined {
-                .Ok(r) => r,
-                .Err(_) => .Err(kit.Fail { kind: "Aborted", message: "" }),
-            }
-        }
-    }
-    close_watch(move watch)
-    out
+    if inv.interrupted() { return .Err(kit.aborted()) }
+    inv.cancelable({ (tok: std.tasks.CancelToken) -> Result<net.Reply, kit.Fail> => {
+        let _ = tok
+        send_once(base.clone(), key.clone(), endpoint.clone(), payload.clone())
+    } })
 }
 
-fn api(base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
-    let reply = match send_interruptible(base, key, endpoint, body) {
+fn api(inv: kit.Invocation, base: str, key: str, endpoint: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } fails { kit.Fail } {
+    let reply = match send_interruptible(inv, base, key, endpoint, body) {
         .Ok(r) => r,
         .Err(e) => fail e,
     }
@@ -866,7 +748,7 @@ fn out_value(v: kit.Value, js: bool) -> str fails { kit.Fail } {
 }
 
 /// Connectivity check: a one-result search with no type, as `client.search("test", num_results=1)`.
-fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } fails { kit.Fail } {
     let ok = false
     let message = ""
     let warnings = ""
@@ -896,7 +778,7 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
             ("contents", kit.dict([("text", kit.dict([("maxCharacters", kit.int(10_000))]))])),
         ])
         try {
-            let raw = api(base, trimmed, "/search", body)?
+            let raw = api(inv, base, trimmed, "/search", body)?
             warnings = body_warnings(raw, "cli_anything/exa/utils/exa_backend.py", 51u64, "client.search(\"test\", num_results=1)")
             let wcode = emit_warnings(warnings.clone())
             if wcode != 0 { return kit.Outcome.Done { code: wcode } }
@@ -913,28 +795,28 @@ fn status(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std
     }
     if aborted { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
     let result = kit.dict([("ok", kit.boolean(ok)), ("message", kit.text(message))])
-    finish_stdout(out_value(result, js)?, if ok { 0 } else { 1 })
+    kit.Outcome.Done { out: out_value(result, js)?, code: if ok { 0 } else { 1 } }
 }
 
-fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } fails { kit.Fail } {
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } fails { kit.Fail } {
     match inv.path {
         "server status" => status(inv, js)?,
         "search" => {
             let key = api_key()?
             let base = base_url()
-            let raw = api(base, key, "/search", search_body(inv))?
+            let raw = api(inv, base, key, "/search", search_body(inv))?
             let warnings = body_warnings(raw, "cli_anything/exa/core/search.py", 58u64, "response = client.search(query, **kwargs)")
             let wcode = emit_warnings(warnings)
             if wcode != 0 { return kit.Outcome.Done { code: wcode } }
             let data = response_to_dict(raw, false)?
-            if js { finish_stdout(out_value(data, true)?, 0) } else { plain_outcome(data) }
+            if js { kit.Outcome.Done { out: out_value(data, true)? } } else { plain_outcome(data) }
         },
         "contents" => {
             let key = api_key()?
             let base = base_url()
-            let raw = api(base, key, "/contents", contents_body(inv))?
+            let raw = api(inv, base, key, "/contents", contents_body(inv))?
             let data = response_to_dict(raw, true)?
-            if js { finish_stdout(out_value(data, true)?, 0) } else { plain_outcome(data) }
+            if js { kit.Outcome.Done { out: out_value(data, true)? } } else { plain_outcome(data) }
         },
         _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
     }
@@ -949,46 +831,24 @@ fn plain_error_line(e: kit.Fail) -> str {
 }
 
 /// Plain results; a non-text field fails after the lines Python already printed.
-fn plain_outcome(data: kit.Value) -> kit.Outcome needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys } {
+fn plain_outcome(data: kit.Value) -> kit.Outcome {
     let (text, failure) = print_results(data)
     match failure {
-        .Some(e) => {
-            match emit_stdout(text) {
-                .Aborted => kit.Outcome.Done { err: "\nAborted!\n", code: 1 },
-                .Failed { code } => kit.Outcome.Done { code },
-                .Ok => kit.Outcome.Done { err: plain_error_line(e), code: 1 },
-            }
-        },
-        .None => finish_stdout(text, 0),
+        .Some(e) => kit.Outcome.Done { out: text, err: plain_error_line(e), code: 1 },
+        .None => kit.Outcome.Done { out: text },
     }
 }
 
-fn error_outcome(e: kit.Fail, js: bool) -> kit.Outcome needs { std.sys.Stdio } {
-    if e.kind == "Aborted" { return kit.Outcome.Done { err: "\nAborted!\n", code: 1 } }
-    let msg = if e.kind == "RuntimeError" { e.message.clone() } else { "Unexpected error: ${e.message}" }
-    if js {
-        let line = "${kit.dumps(kit.dict([("error", kit.text(msg))]))}\n"
-        try { kit.echo(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
-        return kit.Outcome.Done { code: 1 }
-    }
-    let line = plain_error_line(e)
-    try { kit.echo_err(line)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind) } }
-    kit.Outcome.Done { code: 1 }
-}
-
-fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.tasks.Tasks } {
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Poll, std.sys.ProcSys, std.sys.Fs } {
     inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
-    let result = try { run(inv, js)? } catch {
-        e => error_outcome(e, js),
-    }
-    .Ok(result)
+    try { .Ok(run(inv, js)?) } catch { kit.Fail { kind, message } => .Err(kit.Fail { kind, message }) }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(config) } {
-            kit.start(SPEC, kit.Naming { json_flag: "use_json" }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+            kit.start_watched(SPEC, kit.Naming { json_flag: "use_json", renames: [("RuntimeError", "RuntimeError")], error: "Error", unknown_error: "Error: Unexpected error", json_type: false, json_unknown_prefix: "Unexpected error: ", stderr_broken_pipe: 1 }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
         }
     }
 }

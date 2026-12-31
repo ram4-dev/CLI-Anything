@@ -40,6 +40,8 @@ pub struct Invocation {
     pub given: Vec<str>,
     /// Arguments left for a command that takes any.
     pub rest: Vec<str>,
+    /// The run's Ctrl-C watcher descriptor, or -1 when Ctrl-C is not watched (see kit/interrupt.blood).
+    pub ctrl_fd: i32 = -1,
     priv later: Option<Exit>,
 }
 
@@ -72,7 +74,7 @@ priv struct Level { hits: Vec<Hit>, loose: Vec<str>, rest: Vec<str>, help: bool 
 pub fn parse(source: str, argv: Vec<str>) -> Invocation needs { std.sys.Fs, std.sys.Env } fails { Exit } {
     let spec = std.json.decode<Spec>(source) catch { std.json.Bad { at, .. } => fail Exit { code: 70, err: "bad spec at $at\n" } }
     if argv.len() == 1 && argv[0] == "--describe" { fail Exit { code: 0, out: "${dumps(describe(spec), .{ indent: 1, ascii: false })}\n" } }
-    let inv = Invocation { prog: spec.prog.clone(), path: "", root: .Null, args: .Null, given: [], rest: [], later: .None }
+    let inv = Invocation { prog: spec.prog.clone(), path: "", root: .Null, args: .Null, given: [], rest: [], ctrl_fd: -1, later: .None }
     let top = spec.nodes[0]
     let given: Vec<str> = []
     let (root, rest) = level(spec, top, argv, mut given)?

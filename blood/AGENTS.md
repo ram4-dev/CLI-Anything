@@ -82,6 +82,12 @@ pub fn main() -> u8 {
 ```
 
 Rules that go with it:
+- Ctrl-C: `kit.start` touches no signal and no SIGXFSZ. An adapter switches to `kit.start_watched` (today only
+  `exa` and `adguardhome`) when every wait is inside `inv.cancelable({ tok => ... })` (or `read_line`/`read_text`),
+  its own watcher is gone, and it launches no programs until #119. With `start_watched`, ask `inv.interrupted()`
+  before each request, and read stdin or a FIFO with `inv.read_line()` / `inv.read_text(path)`. A save that
+  finishes after `inv.interrupted()` is kept before the `\nAborted!\n` and exit 1 that `start_watched` prints in
+  place of the outcome; output is watched until written.
 - `kit.Naming`: `json_flag` is the root option that prints JSON (`use_json`, `json_mode`); `renames` and `keep`
   are the harness's JSON names for the classes it knows, and each also covers its Python subclasses
   (`JSONDecodeError` under `ValueError`, `FileNotFoundError` under `OSError`; see `kit.python_parent`); `keep_all`

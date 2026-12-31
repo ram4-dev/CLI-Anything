@@ -74,7 +74,7 @@ for name, args, extra in cases:
     text += f"---{name} rc={p.returncode}\n" + p.stdout.decode("utf8", "replace")
 open("order.txt", "w").write(text)
 '''.replace("__RUN__", repr(str(RUN)))
-FULLPIPE = r'''import os, signal, subprocess, sys, time
+FULLPIPE = r'''import array, fcntl, os, signal, subprocess, sys, termios, time
 from pathlib import Path
 marker = Path("arrived").resolve()
 try: marker.unlink()
@@ -83,7 +83,35 @@ proc = subprocess.Popen([__RUN__, "--json", "search", "big:" + str(marker)], std
 deadline = time.time() + 15
 while not marker.exists() and time.time() < deadline:
     time.sleep(0.02)
-time.sleep(1.0)
+pending = array.array("i", [0])
+has_proc = os.path.isdir("/proc")
+def blocked_writing():
+    try:
+        state = ""
+        for line in open(f"/proc/{proc.pid}/status"):
+            if line.startswith("State:"):
+                state = line.split()[1]
+                break
+        wchan = open(f"/proc/{proc.pid}/wchan").read().strip()
+        return state in ("S", "D") and wchan not in ("", "0")
+    except OSError:
+        return False
+try:
+    capacity = fcntl.fcntl(proc.stdout.fileno(), 1032)
+except OSError:
+    capacity = None
+while proc.poll() is None and time.time() < deadline:
+    try: fcntl.ioctl(proc.stdout.fileno(), termios.FIONREAD, pending, True)
+    except OSError: pending[0] = 0
+    if pending[0] > 0:
+        if has_proc:
+            if blocked_writing():
+                break
+        elif capacity is not None and pending[0] >= capacity - 4096:
+            break
+        elif capacity is None and pending[0] >= 4096:
+            break
+    time.sleep(0.002)
 t0 = time.time()
 os.kill(proc.pid, signal.SIGINT)
 try:

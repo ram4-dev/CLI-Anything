@@ -29,6 +29,12 @@ pub struct Naming {
     unknown_error: str = "Unexpected error",
     /// An unknown class prints as Python's uncaught exception: `Traceback (most recent call last):` and its name.
     traceback: bool = false,
+    /// Whether a JSON error carries `"type"` beside `"error"`.
+    json_type: bool = true,
+    /// Prefix for an unknown class's message in JSON (empty: the message alone).
+    json_unknown_prefix: str = "",
+    /// Exit code when writing to stderr fails with a closed pipe (120, or 1 for harnesses that catch it).
+    stderr_broken_pipe: u8 = 120,
 }
 
 /// The immediate base class of a Python exception, as CPython 3.12 has it: the builtins, plus the `json`,
@@ -83,9 +89,14 @@ pub fn python_class(kind: str) -> str {
 
 /// The two lines for a failure: `(stdout, stderr)`, one of them empty.
 pub fn error_lines(n: Naming, e: Fail, js: bool) -> (str, str) {
+    if e.kind == "Aborted" { return ("", "\nAborted!\n") }
     let (kind, known) = Naming.label(n, e.kind)
     if !known && n.traceback { return crash_lines(e) }
-    if js { return ("${dumps(dict([("error", text(e.message)), ("type", text(kind))]))}\n", "") }
+    if js {
+        let msg = if known { e.message.clone() } else { "${n.json_unknown_prefix}${e.message}" }
+        if n.json_type { return ("${dumps(dict([("error", text(msg)), ("type", text(kind))]))}\n", "") }
+        return ("${dumps(dict([("error", text(msg))]))}\n", "")
+    }
     let prefix = if known { n.error.clone() } else { n.unknown_error.clone() }
     ("", "$prefix: ${e.message}\n")
 }
@@ -98,7 +109,7 @@ pub fn crash_lines(e: Fail) -> (str, str) { ("", "Traceback (most recent call la
 pub fn report(n: Naming, e: Fail, js: bool) -> u8 needs { std.sys.Stdio } {
     let (out, err) = error_lines(n, e, js)
     try { echo(out)? } catch { std.sys.IoError { kind, .. } => return write_code(kind) }
-    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return write_code(kind, true) }
+    try { echo_err(err)? } catch { std.sys.IoError { kind, .. } => return if kind is .BrokenPipe { n.stderr_broken_pipe } else { write_code(kind, true) } }
     1
 }
 
@@ -120,9 +131,72 @@ pub fn write_done(o: Outcome) -> u8 needs { std.sys.Stdio } {
     }
 }
 
+fn write_echo_watched(fd: i32, text: str, ctrl_fd: i32) -> Written needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    if text.is_empty() { return .Ok }
+    if std.sys.Stdio.is_tty(fd) || !text.contains("\x1b[") { return write_watched(fd, text, ctrl_fd) }
+    write_watched(fd, strip_ansi(text), ctrl_fd)
+}
+
+fn write_exit_watched(e: Exit, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    match write_echo_watched(1, e.out, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code, .. } => return code,
+    }
+    match write_echo_watched(2, e.err, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code, .. } => return code,
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+    e.code
+}
+
+fn write_done_watched(o: Outcome, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    match o {
+        .Done { out, raw, err, code } => {
+            match write_echo_watched(1, out, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code, .. } => return code,
+            }
+            match write_watched(1, raw, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code, .. } => return code,
+            }
+            match write_echo_watched(2, err, ctrl_fd) {
+                .Ok => (),
+                .Aborted => return write_aborted(),
+                .Failed { code, .. } => return code,
+            }
+            if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+            code
+        },
+        .Leave { exit } => write_exit_watched(exit, ctrl_fd),
+    }
+}
+
+fn write_fail_watched(n: Naming, e: Fail, js: bool, ctrl_fd: i32) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    let (out, err) = error_lines(n, e, js)
+    match write_echo_watched(1, out, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code, .. } => return code,
+    }
+    match write_echo_watched(2, err, ctrl_fd) {
+        .Ok => (),
+        .Aborted => return write_aborted(),
+        .Failed { code, broken_pipe } => return if broken_pipe { n.stderr_broken_pipe } else { code },
+    }
+    if ctrl_ready(ctrl_fd, .Some(0u64)) { return write_aborted() }
+    1
+}
+
 /// Runs a harness: the arguments, `--describe`, a bad command line, the JSON flag, then the adapter's function.
 /// A failure it returns is reported like the harness does; one the adapter catches itself goes in its `Outcome`.
-/// A failed write to stdout or stderr never leaves with 0: see `write_code`.
+/// A failed write to stdout or stderr never leaves with 0: see `write_code`. It touches no signal: an adapter that
+/// wants the shared Ctrl-C watcher uses `start_watched`.
 pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let inv = parse(spec, std.os.args()) catch { Exit { code, out, err } => return leave(Exit { code, out: out.clone(), err: err.clone() }) }
     let js = inv.root.at(naming.json_flag).truthy()
@@ -130,4 +204,65 @@ pub fn start(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outco
         .Ok(o) => write_done(o),
         .Err(e) => report(naming, e, js),
     }
+}
+
+/// Like `start`, with the run's one SIGINT watcher open from before parsing until the last byte is written, and
+/// SIGXFSZ ignored like Python. A failure the body returns is reported like the harness does; one the adapter
+/// catches itself goes in its `Outcome`. Ctrl-C prints `\nAborted!\n` and leaves 1, before any request or output
+/// it already saw, until the last byte is written. An adapter switched to it must keep every wait inside
+/// `inv.cancelable` (or `read_line`/`read_text`), and must not launch programs until #119.
+pub fn start_watched(spec: str, naming: Naming, body: (Invocation, bool) -> Result<Outcome, Fail>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Poll, std.sys.ProcSys } {
+    ignore_xfsz()
+    let ignored = sigint_ignored()
+    let watch: Option<std.sys.SignalWatcher> = if ignored { .None } else {
+        try { .Some(std.sys.Signals.open([.Int])?) } catch { _ => .None }
+    }
+    let ctrl_fd = if watch is .Some(w) {
+        match std.sys.Signals.poll_fd(w) {
+            .Some(f) => std.os.BorrowedFd.raw_fd(f),
+            .None => -1i32,
+        }
+    } else { -1i32 }
+    let before = if ctrl_fd >= 0 {
+        ctrl_ready(ctrl_fd, .Some(0u64))
+    } else if watch is .Some(w) {
+        (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+    } else { false }
+    let code: u8 = if before {
+        write_aborted()
+    } else {
+        let parsed: Result<Invocation, Exit> = try parse(spec, std.os.args())
+        match parsed {
+            .Err(exit) => write_exit_watched(exit, ctrl_fd),
+            .Ok(inv) => {
+                inv.ctrl_fd = ctrl_fd
+                let js = inv.root.at(naming.json_flag).truthy()
+                let result = body(inv, js)
+                let after_body = if ctrl_fd >= 0 {
+                    ctrl_ready(ctrl_fd, .Some(0u64))
+                } else if watch is .Some(w) {
+                    (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+                } else { false }
+                if after_body {
+                    write_aborted()
+                } else {
+                    let out_code = match result {
+                        .Ok(o) => write_done_watched(o, ctrl_fd),
+                        .Err(e) => write_fail_watched(naming, e, js, ctrl_fd),
+                    }
+                    let after_out = if ctrl_fd >= 0 {
+                        false
+                    } else if watch is .Some(w) {
+                        (std.sys.Signals.try_recv(w) catch { _ => .None }) is .Some(_)
+                    } else { false }
+                    if after_out { write_aborted() } else { out_code }
+                }
+            },
+        }
+    }
+    match watch {
+        .Some(w) => { let _ = std.sys.Signals.close(move w) catch { _ => () } },
+        .None => {},
+    }
+    code
 }

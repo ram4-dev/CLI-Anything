@@ -98,6 +98,8 @@ echo "== parity_test"; tools/parity_test.sh
 echo "== cache";  tools/db_gc_test.sh
 echo "== fuzz";  b build kitcheck.main -o dist/kitcheck; tools/py.sh python tools/fuzz_kit.py dist/kitcheck "${SEED:-1}" 2000 > dist/fuzz.log 2>&1 || { tail -40 dist/fuzz.log; echo "fuzz FAILED"; exit 1; }
 tail -1 dist/fuzz.log
+echo "== ctrlc"; tools/py.sh python tools/ctrlc_test.py > dist/ctrlc.log 2>&1 || { tail -40 dist/ctrlc.log; echo "ctrlc FAILED"; exit 1; }
+tail -1 dist/ctrlc.log
 if [ "$store_changed" = 1 ]; then
   echo "== store fuzz"; b build store.fuzzcheck.main -o dist/storecheck
   for seed in "${SEED:-1}" 27; do
