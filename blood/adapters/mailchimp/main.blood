@@ -174,7 +174,7 @@ fn quote_plus_preview(s: str) -> str {
     out
 }
 
-fn preview_add(out: Vec<(str, str)>, key: str, v: kit.Value) {
+fn preview_add(mut out: Vec<(str, str)>, key: str, v: kit.Value) {
     match v {
         .Null => (),
         .List(items) => {
@@ -197,7 +197,7 @@ fn params_preview(params: kit.Value) -> str {
     match params {
         .Str(s) => return s.clone(),
         .Dict(d) => {
-            for i in 0..d.len() { preview_add(pairs, d.keys[i].clone(), d.values[i].clone()) }
+            for i in 0..d.len() { preview_add(mut pairs, d.keys[i].clone(), d.values[i].clone()) }
         },
         _ => (),
     }
