@@ -11,6 +11,9 @@
 | malformed status line from the server | `requests.exceptions.ConnectionError` with `BadStatusLine(...)` | `requests.exceptions.ConnectionError` with net's `malformed response: ...` detail |
 | response cut after the headers arrive | `requests.exceptions.ChunkedEncodingError` with the byte counts | `requests.exceptions.ConnectionError` `('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))`; the message does not say the connection couldn't be made |
 | connection timeout | `requests.exceptions.ConnectTimeout` with `connect timeout=30` | net does not tell connect timeouts from read timeouts: reported as `requests.exceptions.ReadTimeout` with `read timeout=30` (not exercised: needs 30 s) |
+| a lone surrogate (for example `\ud800`) in `--data` or in a response | kept (`\ud800` in `--json`; printing it as plain text fails with `UnicodeEncodeError`) | `kit` turns it into U+FFFD (`\ufffd` in `--json`) |
+| a connection reset by the server | `requests.exceptions.ConnectionError` with `('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))` | `requests.exceptions.ConnectionError` with `connection lost: Connection reset by peer` |
+| a connection error after a redirect | names the final address, path included | names the address before the first redirect |
 | HTTP proxies and `~/.netrc` | requests reads `http_proxy`/`https_proxy`/`no_proxy` and `~/.netrc` | ignored: net connects directly and uses only `MAILCHIMP_API_KEY` |
 | error status with a custom reason phrase | uses the server's phrase | uses the standard `HTTPStatus` phrase (net) |
 | response body in a multibyte Asian codec, or without a charset that requests guesses | requests decodes it with `charset_normalizer`/`chardet` | net's ASCII, UTF-8, BOM UTF-16, ISO-8859-1 fallback (JSON APIs here are UTF-8) |
