@@ -796,6 +796,68 @@ CASES += [
     ("empty resource ids", [at(), *[["--json", *c] for c in EMPTY_ID_COMMANDS], ["devices", "delete", ""]]),
 ]
 
+PRIVATE_SAVE_SRC = r"""import json, os, re, shutil, stat, subprocess, sys
+from pathlib import Path
+RUN = __RUN__
+WORK = Path.cwd()
+if not sys.platform.startswith("linux") or not shutil.which("strace"):
+    Path("private-save.json").write_text(json.dumps({"skipped": "no strace on Linux"}))
+    raise SystemExit(0)
+HOME = Path(os.environ["HOME"])
+SYSCALLS = "open,openat,creat,chmod,fchmod,rename,renameat,renameat2"
+def trace(args, marker, target):
+    p = subprocess.run(["strace", "-f", "-e", "trace=" + SYSCALLS, "-s", "400", RUN, *args],
+                       cwd=WORK, env=dict(os.environ), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       preexec_fn=lambda: os.umask(0o002), timeout=40)
+    modes = []
+    for line in p.stderr.decode("utf8", "replace").splitlines():
+        m = re.search(r"\b(openat|open|creat)\((.*)\)\s+= ", line)
+        if not m: continue
+        call = m.group(2)
+        pm = re.search(r'"([^"]*)"', call)
+        if not pm or marker not in pm.group(1): continue
+        if m.group(1) == "creat":
+            mm = re.search(r",\s*([0-7]{3,5})\s*$", call)
+            if mm: modes.append(int(mm.group(1), 8))
+        elif "O_CREAT" in call:
+            mm = re.findall(r"\b([0-7]{3,5})\b", call.split(",")[-1])
+            if mm: modes.append(int(mm[-1], 8))
+    final = None
+    try: final = format(stat.S_IMODE(os.stat(HOME / target).st_mode), "o")
+    except OSError: pass
+    return {"rc": p.returncode, "creates": sorted(set(format(x, "o") for x in modes)),
+            "private": bool(modes) and all(x & 0o077 == 0 for x in modes), "final": final}
+res = {
+    "config": trace(["config", "set", "api_token", "tok-private-123456"], "/.config/cli-anything-rms/", ".config/cli-anything-rms/config.json"),
+    "session": trace(["session", "clear"], "/.cli-anything-rms/", ".cli-anything-rms/session.json"),
+}
+Path("private-save.json").write_text(json.dumps(res, indent=2, sort_keys=True))
+""".replace("__RUN__", repr(str(RUN)))
+
+def private_save_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pl != bl: return False
+    pk, bk = "<WORK>/private-save.json", "<WORK>/private-save.json"
+    if pk not in pf or bk not in bf: return False
+    pr, br = json.loads(pf[pk]), json.loads(bf[bk])
+    if br.get("skipped") or pr.get("skipped"): return br.get("skipped") == pr.get("skipped")
+    for side in ("config", "session"):
+        b = br.get(side, {})
+        if b.get("rc") != 0 or not b.get("private") or b.get("final") != "600": return False
+        if not b.get("creates") or any(m != "600" for m in b["creates"]): return False
+    if pr == br: return False
+    op = {k: v for k, v in pf.items() if k != pk}
+    ob = {k: v for k, v in bf.items() if k != bk}
+    return op == ob
+
+CASES += [
+    ("private state files are created 0600", [
+        ("write", "private-save.py", PRIVATE_SAVE_SRC),
+        ("sh", shlex.quote(sys.executable) + " private-save.py"),
+    ]),
+]
+
 ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-rms")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-rms")),
@@ -813,6 +875,7 @@ ACCEPTED = {
     "config hard link is replaced whole": ("kit.save_project replaces the file whole, breaking a hard link; Python writes through the shared inode", config_hardlink_check),
     "non-UTF-8 argument bytes": ("kit decodes arguments lossily, so a non-UTF-8 byte in an id is sent as U+FFFD percent-encoded", non_utf8_arg_check),
     "empty resource ids": ("Blood refuses an empty resource id before any request", empty_id_check),
+    "private state files are created 0600": ("Blood creates new config and session files 0600 from creation", private_save_check),
 }
 
 IO = {

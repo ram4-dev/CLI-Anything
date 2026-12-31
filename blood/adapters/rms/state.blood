@@ -66,20 +66,58 @@ fn config_load_at(path: str, saving: bool) -> kit.Value needs { std.sys.Fs } fai
     parsed
 }
 
-fn chmod_600(path: str) needs { std.sys.Fs } fails { kit.Fail } {
-    let fd = std.sys.Fs.open(path.clone(), .Read) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
-    let failed: Option<std.sys.IoError> = .None
-    let res = try { std.sys.set_file_mode(fd, 0o600)?; true } catch { e => { failed = .Some(e); false } }
+fn refuse_link_loop(path: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let fd = std.sys.Fs.open(path.clone(), .Read) catch {
+        e => {
+            if std.sys.IoKind.message(e.kind) == "Too many levels of symbolic links" {
+                fail kit.os_fail(std.sys.IoError { kind: e.kind, path: kit.abspath(path) })
+            }
+            return
+        },
+    }
     std.sys.Fs.close_quiet(move fd)
-    if failed is .Some(e) { fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() }) }
 }
 
-/// `save_config(config)`: writes indent=2 JSON through kit.save_project and chmods 0600.
+fn private_io_fail(kind: std.sys.IoKind, path: str) -> kit.Fail {
+    kit.os_fail(std.sys.IoError { kind: kind, path: path.clone() })
+}
+
+/// Writes `body` whole, the temporary created next to the target with mode 0600 from birth and renamed over the
+/// target; links are followed and an existing read-only file fails before anything is replaced. The result is 0600.
+fn save_private(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    refuse_link_loop(path)?
+    let full = kit.resolve(path)
+    let shown = kit.abspath(path)
+    kit.make_dirs(kit.parent(shown)) catch { e => fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) }
+    if kit.is_dir(full) { fail private_io_fail(.IsDir, shown.clone()) }
+    if !kit.exists(full) || kit.is_file(full) {
+        if kit.exists(full) {
+            let fd = std.sys.Fs.open(full, .WriteOnly) catch { e => fail private_io_fail(e.kind, shown.clone()) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        try {
+            let new = std.sys.AtomicFile.create(full, 0o600) catch { e => fail std.sys.IoError { kind: e.kind, path: shown.clone() } }
+            std.sys.AtomicFile.write_all(new, body) catch { e => { std.sys.AtomicFile.abort(move new); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            let (temporary, fd) = std.sys.AtomicFile.into_parts(move new)
+            std.sys.set_file_mode(fd, 0o600) catch { e => { std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(full)) catch { e => { let _ = try std.sys.Fs.remove_os(temporary); fail std.sys.IoError { kind: e.kind, path: shown.clone() } } }
+            return
+        } catch {
+            e => if !(e.kind is .Denied && kit.exists(full)) { fail kit.os_fail(std.sys.IoError { kind: e.kind, path: shown.clone() }) },
+        }
+    }
+    let fd = std.sys.Fs.open(full, .Truncate) catch { e => fail private_io_fail(e.kind, shown.clone()) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.set_file_mode(fd, 0o600) catch { e => fail private_io_fail(e.kind, shown.clone()) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail private_io_fail(e.kind, shown.clone()) }
+}
+
+/// `save_config(config)`: writes indent=2 JSON whole, 0600 from creation.
 fn config_save(v: kit.Value) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let loc = locations()?
     let body = kit.dumps(v, .{ indent: 2 })
-    kit.save_project(loc.config_file.clone(), body) catch { e => fail kit.os_fail(e) }
-    chmod_600(loc.config_file)?
+    save_private(loc.config_file.clone(), body)?
 }
 
 struct Session { file: str, last_device_id: kit.Value, history: kit.Value, preferences: kit.Value }
@@ -122,5 +160,5 @@ fn session_save(s: Session) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail }
         ("history", s.history.clone()),
         ("preferences", s.preferences.clone()),
     ]), .{ indent: 2 })
-    kit.save_project(s.file.clone(), body) catch { e => fail kit.os_fail(e) }
+    save_private(s.file.clone(), body)?
 }

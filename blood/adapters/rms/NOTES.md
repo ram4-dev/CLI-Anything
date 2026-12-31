@@ -20,7 +20,8 @@ harness's `install_requires`, pinned in `requirements.txt`).
 | `RMS_API_TOKEN` with non-ASCII Latin-1 bytes | sends the token's Latin-1 bytes in `Authorization` | `net` sends header text as UTF-8, so the server sees other bytes for those characters; the token is never printed |
 | a reply cut after sending, garbage instead of HTTP, or a reset | requests' `ConnectionError`/`ChunkedEncodingError` detail | the exit class prefix stays `requests.exceptions.*`; the detail is `net`'s (`connection closed before the response ended`, `malformed response: ...`, `connection lost: ...`) and never says it could not connect |
 | a JSON value with a lone surrogate escape (in `--data` or a reply) | kept and escaped as `\ud800`; plain output then fails encoding | `kit.loads` turns it into U+FFFD |
-| a config or session file with a hard link (`ln`) | `open("w")`/`r+` writes through the shared inode | `kit.save_project` replaces the file whole, breaking the hard link; the other name keeps the old content (pending #118) |
+| a config or session file with a hard link (`ln`) | `open("w")`/`r+` writes through the shared inode | replaced whole, breaking the hard link; the other name keeps the old content |
+| a new or replaced config or session file | — | written whole with a temporary file created 0600 and renamed over the target, and left 0600; another user cannot read it mid-save |
 | interactive mode | REPL | refused with `kit.no_repl` (exit 2) |
 | `--describe` | does not exist | Blood's own description |
 
@@ -72,11 +73,9 @@ harness's `install_requires`, pinned in `requirements.txt`).
 
 ## Pending
 
-- Shared pieces not landed yet: Ctrl-C handling and output (#117), launching programs (#119) and saving files
-  (#118). The port uses `kit.start`, `kit.save_project` and `net.send` as they are today: no signal watcher of its
-  own, no temporary files, no own write path. Ctrl-C is not tested and its behavior matches Click only as far as
-  `kit.start` gives it. `kit.save_project` replaces whole (breaking hard links; new config files get their 0600
-  mode from one `set_file_mode` after saving); #118 should cover both.
+- Shared pieces not landed yet: Ctrl-C handling and output (#133) and launching programs (#119). The port uses
+  `kit.start` and `net.send` as they are today: no signal watcher of its own. Ctrl-C is not tested and its behavior
+  matches Click only as far as `kit.start` gives it.
 - `kit.loads` replaces lone surrogate escapes with U+FFFD, and `kit` decodes non-UTF-8 arguments lossily (see the
   table above); both need the shared kit.
 
