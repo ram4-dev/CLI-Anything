@@ -31,15 +31,17 @@ fn parse_json(value: str, option: str, require_object: bool, usage: str, path: s
     parsed
 }
 
-/// One value in a URL path, percent-encoded as a single segment: `/`, `?`, `%` and dot-only values stay in it.
+/// One value in a URL path, percent-encoded as a single segment; dot-only values are sent double-encoded so the
+/// segment stays one segment.
 fn escape_segment(s: str) -> str {
+    if s == "." { return "%252E" }
+    if s == ".." { return "%252E%252E" }
     let bs: [u8] = s
-    let dot_only = s == "." || s == ".."
     let out = ""
     for i in 0..bs.len {
         let b: u8 = bs[i]
-        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '~'
-        if plain || (b == '.' && !dot_only) { out.push_byte(b) }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '~' || b == '.'
+        if plain { out.push_byte(b) }
         else {
             out.push_byte('%')
             out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
@@ -47,6 +49,34 @@ fn escape_segment(s: str) -> str {
         }
     }
     out
+}
+
+fn count_digits(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { if c >= '0' && c <= '9' { n += 1 } }
+    n
+}
+
+/// Click's conversion of an int option runs int(value), which refuses more than 4300 digits.
+fn check_int_limits(route: kit.Value, inv: kit.Invocation, usage: str, path: str) -> () needs { std.sys.Env } fails { kit.Exit } {
+    let argv = std.os.args()
+    for q in route.at("q").items() {
+        let ty = kit.Value.item(q.clone(), 3u64).as_text()
+        if ty != "int" { continue }
+        let opt = kit.Value.item(q.clone(), 1u64).as_text()
+        if !inv.given.contains(opt.clone()) { continue }
+        let flag = kit.Value.item(q.clone(), 2u64).as_text()
+        let raw = ""
+        let found = false
+        for i in 0..argv.len() {
+            let a = argv[i].clone()
+            if a == flag { if i + 1u64 < argv.len() { raw = argv[i + 1u64].clone(); found = true } }
+            else if a.starts_with("${flag}=") { raw = a[flag.len + 1u64..a.len].clone(); found = true }
+        }
+        if found && count_digits(raw) > 4300u64 {
+            fail kit.Exit { code: 2, err: "${usage}\nTry 'cli-anything-mailchimp ${path} --help' for help.\n\nError: Invalid value for '${flag}': '${raw}' is not a valid integer.\n" }
+        }
+    }
 }
 
 fn build_path(route: kit.Value, inv: kit.Invocation) -> str {
@@ -361,6 +391,7 @@ fn error_parts(reply: net.Reply) -> (kit.Value, kit.Value, kit.Value) fails { ki
 
 fn run_command(inv: kit.Invocation, js: bool, route: kit.Value) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
     let usage = route.at("u").as_text()
+    check_int_limits(route, inv, usage.clone(), inv.path.clone())?
     let params = make_params(route, inv, usage.clone(), inv.path.clone())?
     let body = make_body(route, inv, usage, inv.path.clone())?
     let api = make_client()?
