@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # py_test.sh   proves the Python that compares against Blood (tools/py.sh, and the entry points that call
-# tools/py_iso.py) sees only the standard library and the packages pinned by tools/requirements.txt, on every machine:
+# tools/py_iso.py) is the exact version set in tools/py.sh (python_version, 3.12.13) and sees only the standard library
+# and the packages pinned by tools/requirements.txt, on every machine:
+#   - it is that exact version, not another 3.12 or the system's, even with uv's preference forced to only-system;
 #   - a package planted in a virtual environment that shares the system's site-packages (what Debian's dist-packages
 #     are) is not importable from the comparison Python, active in the shell or not, neither by the process nor by a
 #     child of it (parity.py starts a harness per command), nor from a .venv in the working directory;
@@ -12,13 +14,18 @@
 #     (store/fuzz_store.py and its requirements.txt) needs to be run, without giving up the isolation.
 # The plain `uv run` that tools/py.sh replaced fails every one of these checks.
 set -euo pipefail; cd "$(dirname "$0")/.."; root="$PWD"
+python_version="$(sed -n 's/^python_version=//p' "$root/tools/py.sh")"
+case "$python_version" in ''|*[!0-9.]*) echo "tools/py.sh doesn't set python_version (got '$python_version')" >&2; exit 1 ;; esac
+export UV_PYTHON_PREFERENCE=only-managed
 tmp_base="$(python3 "$root/tools/tmpdir.py" 2>/dev/null || echo "${TMPDIR:-/tmp}")"
 box="$(mktemp -d "$tmp_base/py-test.XXXXXX")"; trap 'rm -rf "$box"' EXIT
 fail=0; ok() { echo "✔ $*"; }; bad() { echo "✖ $*"; fail=1; }
-uv venv -q --no-project --python 3.12 --system-site-packages "$box/leaky"
+if got="$("$root/tools/py.sh" python -c 'import platform; print(platform.python_version())' 2>&1)"; then got="$(printf '%s\n' "$got" | tail -1)"; else got="failed: $(printf '%s\n' "$got" | tail -1)"; fi
+[ "$got" = "$python_version" ] && ok "the comparison Python is $python_version" || bad "the comparison Python is $got, not $python_version"
+uv venv -q --no-project --python "$python_version" --system-site-packages "$box/leaky"
 printf 'VALUE = 1\n' > "$(ls -d "$box"/leaky/lib/python*/site-packages | head -1)/cli_anything_shadow.py"
 "$box/leaky/bin/python" -c 'import cli_anything_shadow' || { echo "the planted virtual environment can't see its own package"; exit 1; }
-mkdir -p "$box/proj"; uv venv -q --no-project --python 3.12 --system-site-packages "$box/proj/.venv"
+mkdir -p "$box/proj"; uv venv -q --no-project --python "$python_version" --system-site-packages "$box/proj/.venv"
 printf 'VALUE = 1\n' > "$(ls -d "$box"/proj/.venv/lib/python*/site-packages | head -1)/cli_anything_shadow.py"
 
 # run DIR SCRIPT: tools/py.sh python -c SCRIPT from DIR with the planted environment active; true when it exits 0.
@@ -34,8 +41,9 @@ bad = [p for p in sys.path if p.endswith("dist-packages") or (p.startswith(sys.b
 assert not bad, bad' && ok "dist-packages and the packages beside the interpreter stay off sys.path" || bad "sys.path holds dist-packages or packages beside the interpreter"
 run_system() { (export VIRTUAL_ENV="$box/leaky" PATH="$box/leaky/bin:$PATH" UV_PYTHON_PREFERENCE=only-system; cd "$box"; "$root/tools/py.sh" python -c "$1" >/dev/null 2>&1); }
 run_system 'import sys
+assert sys.version.split()[0] == "'"$python_version"'", sys.version
 bad = [p for p in sys.path if p.endswith("dist-packages") or (p.startswith(sys.base_prefix) and p.endswith("site-packages"))]
-assert not bad, bad' && ok "with uv forced to the system's Python, its dist-packages stay off sys.path" || bad "with uv forced to the system's Python, its dist-packages reach sys.path"
+assert not bad, bad' && ok "with uv forced to the system's Python, the managed $python_version runs and its dist-packages stay off sys.path" || bad "with uv forced to the system's Python, the managed $python_version or its clean sys.path failed"
 
 # The guard entry points call: a script re-runs itself under tools/py.sh, and stops when already there.
 cat > "$box/probe.py" <<'EOF'
