@@ -86,3 +86,15 @@ test "a read-only session file is refused untouched" {
         assert read_only_probe()?
     }
 }
+
+test "certificate errors hide internal formats and --insecure is explained" {
+    let detail = r#"tls bad certificate: Error.Cert { fault: CertError.CaAsLeaf, depth: 0 }"#
+    let url = "https://127.0.0.1:443/api/v1/authentication/auth/"
+    let plain = map_net_error(url.clone(), net.Error.Connect { detail: detail.clone() }, true)
+    let insecure = map_net_error(url.clone(), net.Error.Connect { detail: detail.clone() }, false)
+    let expired = map_net_error("https://127.0.0.1:443/x", net.Error.Connect { detail: r#"tls expired certificate: Error.Cert { fault: CertError.Expired, depth: 0 }"# }, false)
+    let clean = !plain.message.contains("Error.Cert") && !plain.message.contains("CertError") && !insecure.message.contains("Error.Cert") && !insecure.message.contains("CertError") && !expired.message.contains("Error.Cert") && !expired.message.contains("CertError")
+    let explained = insecure.message.contains("--insecure does not disable certificate verification yet (#137)") && insecure.message.contains("no connection was made")
+    let only_insecure = !plain.message.contains("--insecure") && expired.message.contains("#137")
+    assert clean && explained && only_insecure
+}

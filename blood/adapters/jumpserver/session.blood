@@ -360,17 +360,36 @@ fn url_failure(full_url: str, detail: str) -> kit.Fail {
     kit.Fail { kind: "InvalidURL", message: "Failed to parse: ${kit.str_repr(safe)}" }
 }
 
-fn map_net_error(full_url: str, move e: net.Error) -> kit.Fail {
+/// Certificate failures lose Blood's internal detail and keep only the TLS label.
+fn clean_tls_detail(detail: str) -> str {
+    if detail.starts_with("tls ") {
+        let end = detail.find(":") ?? detail.len
+        return detail[0..end].clone()
+    }
+    if detail.contains("Error.Cert") || detail.contains("CertError") { return "tls certificate error".clone() }
+    detail.clone()
+}
+
+fn map_net_error(full_url: str, move e: net.Error, verify_ssl: bool) -> kit.Fail {
     match e {
-        .Connect { detail } => kit.Fail { kind: "requests.exceptions.ConnectionError", message: connection_message(full_url, detail.clone()) },
+        .Connect { detail } => {
+            let is_tls = detail.starts_with("tls ") || detail.contains("Error.Cert") || detail.contains("CertError")
+            let cleaned = clean_tls_detail(detail.clone())
+            let message = connection_message(full_url, cleaned)
+            if is_tls && !verify_ssl {
+                message.push(" --insecure does not disable certificate verification yet (#137); no connection was made.")
+            }
+            kit.Fail { kind: "requests.exceptions.ConnectionError", message: message }
+        },
         .Timeout => kit.Fail { kind: "requests.exceptions.ReadTimeout", message: connection_message(full_url, "timed out") },
         .Other { detail } => {
+            let cleaned = clean_tls_detail(detail.clone())
             if detail.contains("invalid URL") || detail == "invalid URL: only http and https" || detail == "invalid URL: no host" || detail == "invalid URL: bad port" {
                 url_failure(full_url, detail)
             } else if detail.starts_with("connection closed") || detail.starts_with("malformed response") || detail.starts_with("connection lost") {
                 kit.Fail { kind: "requests.exceptions.ConnectionError", message: detail.clone() }
             } else {
-                kit.Fail { kind: "requests.exceptions.RequestException", message: detail.clone() }
+                kit.Fail { kind: "requests.exceptions.RequestException", message: cleaned }
             }
         },
     }
@@ -399,7 +418,7 @@ fn drop_header(headers: Vec<(str, str)>, name: str) -> Vec<(str, str)> {
 }
 
 /// Sends a request with a JSON body without ever resending it to another origin on a 307/308 redirect.
-fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: str, params: kit.Value, headers: Vec<(str, str)>, body: kit.Value) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: str, params: kit.Value, headers: Vec<(str, str)>, body: kit.Value, verify_ssl: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
     let method_now = method.clone()
     let url_now = full_url.clone()
     let params_now = params.clone()
@@ -413,7 +432,7 @@ fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: 
         }
         let sent: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
         let reply = match sent {
-            .Err(err) => fail map_net_error(shown_url.clone(), err),
+            .Err(err) => fail map_net_error(shown_url.clone(), err, verify_ssl),
             .Ok(r) => r,
         }
         let is_redirect = reply.status == 301u16 || reply.status == 302u16 || reply.status == 303u16 || reply.status == 307u16 || reply.status == 308u16
@@ -423,8 +442,8 @@ fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: 
             .Some(v) => if v.is_empty() { return reply } else { v.clone() },
             .None => return reply,
         }
-        if hops >= 30u32 { fail map_net_error(shown_url.clone(), net.Error.Other { detail: "Exceeded 30 redirects." }) }
-        let resolved = net.resolve_redirect(url_now.clone(), loc, prev_frag.clone()) catch { e => fail map_net_error(shown_url.clone(), e) }
+        if hops >= 30u32 { fail map_net_error(shown_url.clone(), net.Error.Other { detail: "Exceeded 30 redirects." }, verify_ssl) }
+        let resolved = net.resolve_redirect(url_now.clone(), loc, prev_frag.clone()) catch { e => fail map_net_error(shown_url.clone(), e, verify_ssl) }
         let next_url = resolved.0.clone()
         let next_prev = resolved.1.clone()
         let next_method = method_now.clone()
@@ -454,7 +473,7 @@ fn send_with_body(mut http: net.Session, shown_url: str, method: str, full_url: 
         }
         let sent2: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
         match sent2 {
-            .Err(err) => fail map_net_error(shown_url.clone(), err),
+            .Err(err) => fail map_net_error(shown_url.clone(), err, verify_ssl),
             .Ok(r) => return r,
         }
     }
@@ -473,7 +492,7 @@ fn api_request(mut http: net.Session, s: Session, method: str, path: str, params
     let retries: u64 = 0u64
     while true {
         let reply = if send_json {
-            send_with_body(mut http, shown_url.clone(), method.clone(), full_url.clone(), params.clone(), headers.clone(), body.clone())?
+            send_with_body(mut http, shown_url.clone(), method.clone(), full_url.clone(), params.clone(), headers.clone(), body.clone(), s.verify_ssl)?
         } else {
             let req = net.Request {
                 method: method.clone(), url: full_url.clone(), headers: headers.clone(), params: params.clone(),
@@ -481,7 +500,7 @@ fn api_request(mut http: net.Session, s: Session, method: str, path: str, params
             }
             let raw: Result<net.Reply, net.Error> = try { .Ok(http.send(req)?) } catch { e => .Err(e) }
             match raw {
-                .Err(err) => fail map_net_error(shown_url.clone(), err),
+                .Err(err) => fail map_net_error(shown_url.clone(), err, s.verify_ssl),
                 .Ok(r) => r,
             }
         }

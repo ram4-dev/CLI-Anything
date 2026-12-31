@@ -66,7 +66,9 @@ plus pipe and pty confirmation cases).
 - `user group members` and `user group create/list` share the `users/groups/` endpoints as written,
   including `members` fetching the group object itself.
 - The HTTP `timeout` field in `session.json` is stored but never passed to `requests`, so no request
-  timeout is applied on either side; `--insecure` only changes the stored `verify_ssl` field in this port.
+  timeout is applied on either side; `--insecure` only changes the stored `verify_ssl` field in this port,
+  so a certificate failure says the option does not disable verification yet (#137) and that no connection
+  was made.
 
 ## Pending
 
@@ -87,8 +89,10 @@ plus pipe and pty confirmation cases).
   error markers used through a base URL. Connection failures were tried on a closed local port and
   invalid URLs (`notaurl`, `ftp://`, `http://`, credentials in the URL); DNS failures and IPv6 were not
   compared because the shared `net` does not dial IPv6 and words its own cause differently.
-- HTTPS/TLS and `--insecure`: not tried. Blood's TLS speaks TLS 1.3 only and `net` always verifies; the
-  `verify_ssl` field in `session.json` is stored but has no effect on the request in Blood.
+- HTTPS/TLS and `--insecure`: tried only against a local HTTPS stand-in with a self-signed certificate.
+  Blood's TLS speaks TLS 1.3 only and always verifies; certificate errors hide Blood's internal detail, and
+  with `--insecure` the error adds that the option does not disable verification yet (#137) and that no
+  connection was made. No real HTTPS server was tried.
 - `HTTP(S)_PROXY` is ignored by `net`; `User-Agent` is `blood` where requests sends its own; a server
   phrase other than Python's `HTTPStatus` table reads differently through `net`.
 - Retry backoff sleeps are skipped (the requests are repeated immediately), and connection errors are
