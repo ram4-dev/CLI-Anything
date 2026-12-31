@@ -1,0 +1,49 @@
+# chromadb
+
+The harness speaks ChromaDB's v2 HTTP API (`/api/v2/heartbeat`, `/api/v2/version` and `/api/v2/tenants/default_tenant/databases/default_database/...`) with the same requests as the Python harness: `Content-Type: application/json` on every request of the session, no timeout (requests' default), the same JSON bodies and key order, and the same response reading (`raise_for_status` with requests' reason-phrase wording, `r.json()` ignoring the content-type, and the empty-body default `{"status": "ok"}` for document add and delete). Connection failures use `requests`' wording for host, port and url without userinfo (`HTTPConnectionPool(host=..., port=...): Max retries exceeded with url: ...`), and invalid host or port forms use its `Failed to parse`, `Invalid URL` and `No connection adapters were found` wording.
+
+## Different from Python on purpose
+
+| Command | Python | Blood |
+|---|---|---|
+| no subcommand | opens the interactive REPL | refused with `kit.no_repl`: one line on stderr, nothing on stdout, exit 2 |
+| `--describe` | no such option | prints commands and parameters as JSON, exit 0 |
+| collection names and ids | — | percent-encoded as one path segment; `.` and `..` are refused with `Refusing path segment '<name>'` |
+| userinfo in `--host` | — | left out of URL parse and connection errors |
+| any command | creates `~/.cli-anything-chromadb/` (the REPL history folder) at startup | writes nothing to `HOME` |
+
+### Error names
+
+- JSON flag: `use_json` (`--json`, root only).
+- In JSON: each command catches its own exceptions and prints `{"error": "..."}` on stdout, without a type and without the command prefix, exit 1.
+- In Python: the same, and in plain mode `  ✗ <prefix>: <message>` on stderr, exit 1; the prefix is `Server unreachable`, `Failed to create collection`, `Failed to list collections`, `Failed to get collection info`, `Failed to delete collection`, `Failed to add documents`, `Failed to get documents`, `Failed to delete documents`, `Failed to count documents` or `Query failed`. Click's usage errors leave 2 with the usage text.
+- Unknown class in Blood: none reaches the common envelope; command failures are the harness's own messages (plain on stderr, or `{"error": ...}` with `--json`).
+
+## Defects kept for compatibility
+
+- `--json` errors on stdout carry only the exception text, while plain errors add the command's prefix.
+- Document add and delete treat an empty 200 body as `{"status": "ok"}` (shown by `--json`); collection delete ignores the response body and reports `{"status": "deleted", "name": ...}`.
+- Document add does not check that `--id` and `--document` counts match; the server decides. Collection create parses `--metadata` and sends it only when the parsed value is truthy (so `null`, `{}`, `""` and numbers are omitted; whitespace or invalid JSON fails). Document add resolves the collection before parsing `--metadata`, so a missing collection wins.
+- Document get and query plain output index `documents` and `metadatas` by position and fail mid-print on missing or short arrays with Python's `IndexError`/`KeyError`/`TypeError` wording; query search does not validate `--n-results` (negative numbers go to the server).
+- Plain heartbeat and collection create print their success line before failing if the response is not a JSON object.
+- `--limit`, `--offset` and `--n-results` accept integers beyond 64 bits exactly; more than 4300 digits are refused at parse time with Click's usage error (`Invalid value for '--limit': '...' is not a valid integer.`, exit 2), as Python's `int()` does.
+- `--host` gets no client-side validation beyond what the network layer reports; trailing slashes are stripped before the path is added.
+
+## Remaining differences and shared limits
+
+- A response cut mid-body reports the shared network layer's wording `('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))` where Python says `('Connection broken: IncompleteRead(3 bytes read, 97 more expected)', ...)`; it is still a connection error and never says it could not connect.
+- Terminal codes that come from server data are kept in plain stdout (written raw like Python's `print`) but dropped from stderr when stderr is not a terminal, because stderr goes through `kit.echo_err`; Python's `print(..., file=sys.stderr)` keeps them.
+- A lone surrogate escape in a response string becomes U+FFFD in Blood's shared `kit.loads`; Python keeps it in JSON output and may fail encoding UTF-8 in plain output.
+- Blood's TLS speaks only TLS 1.3 and is unaudited; `https://` was not tried against a real server.
+- There is no request timeout in either harness: a server that accepts and never answers waits forever.
+
+## Pending
+
+- #117 (shared Ctrl-C and output pieces): this adapter has no signal watcher and does not test Ctrl-C. Click's `\nAborted!\n` with exit 1 during an in-flight request is not reproduced yet; the plain outcome is `kit.Outcome.Done` with `raw`/`err` and will be replaced by the shared output piece when it lands.
+- #118 and #119 do not apply: the harness edits no files and launches no programs.
+
+## Tried on the real thing
+
+Compared with the Python harness on the `blood` branch (chromadb harness unchanged since commit `ebd6101`) at Blood code commit `19407069d546507d1e3a8b959bc57d1bcaa57f85` (later commits here only update these notes), against `parity/fake_chromadb.py`, closed local ports (`127.0.0.1:1`) and the reserved name `nonexistent.invalid`: every command and option with and without `--json`, multi-step collection/document/query work, odd names (slash, dot segments, `?`, `%`, `#`, spaces, accents, emoji, `+`), odd server ids, damaged JSON and odd response shapes, 404/500 statuses, invalid and unsupported `--host` forms, userinfo in `--host`, connections closed before a response and mid-body, and stdin ignored. No request went to `localhost:8000` or the default host.
+
+The real ChromaDB server (`uvx --from chromadb chroma run`) was not run: no package was downloaded for it here. Only the stand-in server was used.
