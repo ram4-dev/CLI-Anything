@@ -1,0 +1,93 @@
+/// cli-anything-firefly-iii: direct calls to Firefly III's REST API.
+namespace firefly_iii
+
+const MISSING: str = "Error: FIREFLY_III_BASE_URL and FIREFLY_III_PAT are required\n\nUsage:\n  cli-anything-firefly-iii --base-url URL --pat TOKEN\n\nOr set environment variables:\n  export FIREFLY_III_BASE_URL=https://firefly.yourdomain.com\n  export FIREFLY_III_PAT=your-personal-access-token\n"
+
+fn run(inv: kit.Invocation, s: Server, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    let group = match (try inv.path.split_once(" ")) {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => inv.path.clone(),
+    }
+    match group {
+        "accounts" | "transactions" | "budgets" | "categories" | "tags" | "bills" => basic_cmd(inv, s, js)?,
+        "piggy-banks" | "insights" | "search" | "export" | "info" | "autocomplete" => more_cmd(inv, s, js)?,
+        "currencies" | "recurrences" | "rules" | "rule-groups" | "summary" | "webhooks" => admin_cmd(inv, s, js)?,
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+fn env_nonempty(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => b.view_of().len > 0u64,
+        .None => false,
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let opt_base = inv.root.at("base_url").as_text()
+    let opt_pat = inv.root.at("pat").as_text()
+    let has_base = !opt_base.is_empty() || env_nonempty("FIREFLY_III_BASE_URL")
+    let has_pat = !opt_pat.is_empty() || env_nonempty("FIREFLY_III_PAT")
+    if !has_base || !has_pat {
+        return .Ok(kit.Outcome.Done { err: MISSING.clone(), code: 1u8 })
+    }
+    let raw_base_pair: (str, str) = if !opt_base.is_empty() {
+        (opt_base.clone(), opt_base)
+    } else {
+        match env_base("FIREFLY_III_BASE_URL") {
+            .Some(p) => p,
+            .None => ("".clone(), "".clone()),
+        }
+    }
+    let base = trim_right_slash(raw_base_pair.0)
+    let shown_base = redact_url(trim_right_slash(raw_base_pair.1))
+    let pat: str = if !opt_pat.is_empty() {
+        match pat_from_text(opt_pat) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(kit.Fail { kind: e.kind.clone(), message: e.message.clone() }),
+        }
+    } else {
+        match env_pat("FIREFLY_III_PAT") {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => "",
+            .Err(e) => return .Err(kit.Fail { kind: e.kind.clone(), message: e.message.clone() }),
+        }
+    }
+    let s = Server { base, shown_base, pat }
+    try { let _ = validate(s.clone())? } catch {
+        kit.Fail { kind, message } => {
+            if kind == "RuntimeError" { return .Ok(kit.Outcome.Done { err: "Error: $message\n", code: 1u8 }) }
+            return .Err(kit.Fail { kind, message })
+        },
+    }
+    // ReplSkin constructs a prompt_toolkit PromptSession in the root callback: its Vt100 output shows the cursor
+    // on a terminal, and its input warns on stderr when stdin is not one. This happens after connection
+    // validation and before Click parses the subcommand.
+    if std.sys.Stdio.is_tty(1) {
+        try { kit.write_raw("\x1b[?12l\x1b[?25h")? } catch {
+            std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind) }),
+        }
+    }
+    if !std.sys.Stdio.is_tty(0) {
+        kit.echo_err("Warning: Input is not a terminal (fd=0).\n") catch {
+            std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind, true) }),
+        }
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    match check_int_limit(inv) {
+        .Some(e) => return .Ok(kit.Outcome.Leave { exit: e }),
+        .None => {},
+    }
+    try {
+        .Ok(run(inv, s, js)?)
+    } catch {
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
