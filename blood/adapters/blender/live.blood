@@ -202,6 +202,14 @@ fn live_stop(s: Session, recipe: str, root: Option<str>) -> kit.Value needs { st
 
 // ── The poller and the viewer ────────────────────────────────────────────────
 
+/// Whether the path still names the same regular file as the open descriptor (device and inode, without following a
+/// final link).
+fn same_file(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let by_path = std.sys.Fs.lstat(path) catch { _ => return false }
+    let by_fd = std.sys.Fs.stat_fd(fd) catch { _ => return false }
+    by_path.kind is .File && by_fd.kind is .File && by_path.dev == by_fd.dev && by_path.inode == by_fd.inode && by_path.inode_hi == by_fd.inode_hi
+}
+
 fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { kit.Fail } {
     let real = kit.resolve(dir)
     // Held across the launch, so the poller's first heartbeat waits until its spawn details are in the file and their
@@ -220,11 +228,18 @@ fn spawn_poller(dir: str) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.
         let old_log = if existing.at("log_path").truthy() { existing.at("log_path") } else { kit.text(log.clone()) }
         return kit.dict([("launched", kit.boolean(false)), ("pid", pid), ("command", old_command), ("log_path", old_log)])
     }
-    // Replace a missing file or link with an owned regular file first. Then let the child open the path itself with
-    // append: on macOS opening /dev/fd/N does not carry the append flag and a second poller overwrote the first log.
+    // Replace a missing file or link with an owned regular file first. On Linux the child reopens /dev/fd/N, which
+    // is the same file even if the path changes in between. On macOS opening /dev/fd/N does not carry the append
+    // flag and a second poller overwrote the first log, so the path is reopened with append while the descriptor is
+    // held open; after launching, the path must still be the file that descriptor names, or the child is stopped and
+    // the start fails.
     let log_fd = kit.open_owned(log.clone()) catch { e => fail kit.os_fail(e) }
+    let log_open = if std.os.macos() { log.clone() } else { "/dev/fd/${log_fd.borrow().raw_fd()}" }
+    let child = kit.launch(argv, .File { path: log_open, append: true }, .MergeStdout) catch { e => { std.sys.Fs.close_quiet(move log_fd); fail e } }
+    let log_changed = if std.os.macos() { !same_file(log.clone(), log_fd) } else { false }
+    if log_changed { let _ = try { child.stop()? } catch { _ => false } }
     std.sys.Fs.close_quiet(move log_fd)
-    let child = kit.launch(argv, .File { path: log.clone(), append: true }, .MergeStdout) catch { e => fail e }
+    if log_changed { fail kit.runtime_error("Live preview poller log changed while starting: ${kit.str_repr(log)}") }
     let pid = kit.int(child.pid.to_i64())
     kit.merge_updates(real, kit.dict([("poller", kit.dict([("pid", pid.clone()), ("running", kit.boolean(true)), ("spawned_at", kit.text(kit.now_utc())), ("command", command.clone()), ("log_path", kit.text(log)), ("process_start", kit.text(child.start.clone())), ("process_start_pid", kit.int(child.pid.to_i64()))]))]))?
     kit.dict([("launched", kit.boolean(true)), ("pid", move pid), ("command", move command), ("log_path", kit.text(log))])
