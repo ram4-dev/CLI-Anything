@@ -60,7 +60,7 @@ the Python `CostDollars` dataclass text) and the same `ExaWarning` lines on stde
 
 ## Signals
 
-Ctrl-C is the run's single watcher from `kit.start` (`kit/interrupt.blood`): a request checks `inv.interrupted()`
+Ctrl-C is the run's single watcher from `kit.start_watched` (`kit/interrupt.blood`): a request checks `inv.interrupted()`
 before it starts and `inv.cancelable` cancels it while it waits. Ctrl-C while a request waits for headers or a slow
 body, or while stdout is blocked on a full pipe (and also while writing `--help`, `--version` or a usage error),
 leaves `\nAborted!\n` on stderr and exits 1, like Click in Python (plain and `--json`; also `server status`).

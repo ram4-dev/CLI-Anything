@@ -32,17 +32,13 @@
 
 ## Signals
 
-Ctrl-C is the shared watcher from `kit.start` (`kit/interrupt.blood`): it opens before the arguments are parsed,
+Ctrl-C is the shared watcher from `kit.start_watched` (`kit/interrupt.blood`): it opens before the arguments are parsed,
 checks the inherited disposition with `sigaction` without changing it, and stays open through every request, while the
 config file is read or written (a FIFO with no writer or reader still aborts), and while output is written, including
 `--help`, `--version` and usage errors. Ctrl-C while a request waits for headers or a slow body cancels it at once;
 Ctrl-C between two requests aborts before the next request is sent; Ctrl-C before or while printing aborts before any
-further output. In every case it prints `
-Aborted!
-` on stderr and exits 1, like Click in Python (plain and `--json`).
-Ctrl-C while stdout is blocked on a full pipe also leaves `
-Aborted!
-` and exits 1. When SIGINT was already ignored
+further output. In every case it prints `\nAborted!\n` on stderr and exits 1, like Click in Python (plain and `--json`).
+Ctrl-C while stdout is blocked on a full pipe also leaves `\nAborted!\n` and exits 1. When SIGINT was already ignored
 when the process started, it is not watched and the request runs to its answer.
 
 SIGTERM is not watched: it ends the process as the system does (exit -15) at any point of a save, leaving the old or new config for a file of one page; a SIGTERM blocked and pending from the parent lets the save finish and exit 0, like Python.
