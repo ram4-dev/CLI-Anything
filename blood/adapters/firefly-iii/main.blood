@@ -1,0 +1,145 @@
+/// cli-anything-firefly-iii: direct calls to Firefly III's REST API.
+namespace firefly_iii
+
+const MISSING: str = "Error: FIREFLY_III_BASE_URL and FIREFLY_III_PAT are required\n\nUsage:\n  cli-anything-firefly-iii --base-url URL --pat TOKEN\n\nOr set environment variables:\n  export FIREFLY_III_BASE_URL=https://firefly.yourdomain.com\n  export FIREFLY_III_PAT=your-personal-access-token\n"
+
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b.view_of())),
+        .None => .None,
+    }
+}
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    match env_text(name) { .Some(v) => v, .None => "" }
+}
+
+fn trim_right_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+struct Server { base: str, pat: str }
+
+fn headers(pat: str) -> Vec<(str, str)> {
+    [("Authorization", "Bearer $pat"), ("Accept", "application/json"), ("Content-Type", "application/json")]
+}
+
+fn connection_message(base: str, detail: str, validate: bool) -> str {
+    let retry = if detail.contains("refused") || detail.contains("Refused") { "Connection refused" } else { detail }
+    if validate {
+        return "Cannot connect to Firefly III instance: $base\nPlease ensure:\n1. Firefly III instance is running\n2. Base URL is correct\n3. Network connection is normal"
+    }
+    "Cannot connect to Firefly III instance: $base"
+}
+
+fn send(s: Server, method: str, endpoint: str, params: kit.Value, body: kit.Value, seconds: u64, validate: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let req = net.Request {
+        method: method.clone(), url: "${s.base}/api/v1$endpoint", headers: headers(s.pat.clone()),
+        params: params.clone(), json: body.clone(), timeout_ms: seconds * 1000, own_headers: ["Authorization"],
+    }
+    net.send(req) catch {
+        net.Error.Connect { detail } => fail kit.runtime_error(connection_message(s.base.clone(), detail.clone(), validate)),
+        net.Error.Timeout => fail kit.runtime_error("Request timeout, please check network connection"),
+        net.Error.Other { detail } => fail kit.runtime_error(detail),
+    }
+}
+
+fn validate(s: Server) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let reply = send(s, "GET", "/about", .Null, .Null, 10u64, true)?
+    if !(reply.status >= 200u16 && reply.status < 400u16) {
+        if reply.status == 401u16 { fail kit.runtime_error("Authentication failed: Personal Access Token is invalid\nPlease generate a new PAT in Firefly III Options > Profile > OAuth") }
+        fail kit.runtime_error("HTTP Error ${reply.status}: ${reply.text}")
+    }
+    .Null
+}
+
+/// The harness's `output(data)`: indented JSON, or its small human-readable shape.
+fn output(data: kit.Value, js: bool) -> str fails { kit.Fail } {
+    if js { return "${kit.dumps(data, .{ indent: 2u64, ascii: false })}\n" }
+    let out = ""
+    match data {
+        .Dict(_) => {
+            if kit.contains(data, "data")? {
+                let items = kit.member(data, "data")?
+                if items is .List(_) {
+                    for item in items.items() {
+                        let attrs = kit.get(item, "attributes", kit.dict([]))?
+                        let fallback = kit.get(item, "id")?
+                        let name = kit.get(attrs, "name", fallback)?
+                        let idv = if item.has("id") { item.at("id") } else { kit.text("N/A") }
+                        out.push("  ${kit.show(idv)}: ${kit.show(name)}\n")
+                    }
+                } else {
+                    let attrs = kit.get(items, "attributes", kit.dict([]))?
+                    if !(attrs is .Dict(_)) { fail kit.no_attribute(attrs, "items") }
+                    if attrs is .Dict(d) { for i in 0..d.len() { out.push("  ${d.keys[i]}: ${kit.show(d.values[i])}\n") } }
+                }
+            } else if kit.contains(data, "meta")? {
+                let meta = kit.get(data, "meta", kit.dict([]))?
+                let pag = kit.get(meta, "pagination", kit.dict([]))?
+                let total = kit.get(pag, "total", kit.text("N/A"))?
+                out.push("  Total: ${kit.show(total)}\n")
+            } else if data is .Dict(d) {
+                for i in 0..d.len() { out.push("  ${d.keys[i]}: ${kit.show(d.values[i])}\n") }
+            }
+        },
+        .List(_) => { for item in data.items() { out.push("  - ${kit.show(item)}\n") } },
+        _ => { out.push("  ${kit.show(data)}\n") },
+    }
+    out
+}
+
+fn run(inv: kit.Invocation, s: Server, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    match inv.path {
+        "accounts list" => {
+            let params = kit.dict([("limit", inv.args.at("limit")), ("page", inv.args.at("page"))])
+            let t = inv.text("type")
+            if t != "all" { params.set("type", kit.text(t)) }
+            let reply = send(s, "GET", "/accounts", params, .Null, 30u64, false)?
+            if !(reply.status >= 200u16 && reply.status < 400u16) { fail kit.runtime_error("HTTP Error ${reply.status}: ${reply.text}") }
+            let data = kit.loads(reply.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+            kit.Outcome.Done { out: output(data, js)? }
+        },
+        "" => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+        _ => kit.Outcome.Leave { exit: kit.no_repl(inv.prog) },
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let opt_base = inv.root.at("base_url").as_text()
+    let opt_pat = inv.root.at("pat").as_text()
+    let base = if !opt_base.is_empty() { opt_base } else { env_or_empty("FIREFLY_III_BASE_URL") }
+    let pat = if !opt_pat.is_empty() { opt_pat } else { env_or_empty("FIREFLY_III_PAT") }
+    if base.is_empty() || pat.is_empty() {
+        return .Ok(kit.Outcome.Done { err: MISSING.clone(), code: 1u8 })
+    }
+    let s = Server { base: trim_right_slash(base), pat }
+    try { let _ = validate(s)? } catch {
+        kit.Fail { kind, message } => {
+            if kind == "RuntimeError" { return .Ok(kit.Outcome.Done { err: "Error: $message\n", code: 1u8 }) }
+            return .Err(kit.Fail { kind, message })
+        },
+    }
+    // ReplSkin constructs a prompt_toolkit PromptSession in the root callback, which warns on stderr when stdin
+    // is not a terminal. It happens after connection validation and before Click parses the subcommand.
+    if !std.sys.Stdio.is_tty(0) {
+        kit.echo_err("Warning: Input is not a terminal (fd=0).\n") catch {
+            std.sys.IoError { kind, .. } => return .Ok(kit.Outcome.Done { code: kit.write_code(kind, true) }),
+        }
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(run(inv, s, js)?)
+    } catch {
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "use_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}
