@@ -753,6 +753,49 @@ CASES += [
     ("non-UTF-8 argument bytes", [at(), ["--json", "companies", "get", "id\udcff"]]),
 ]
 
+
+EMPTY_ID_COMMANDS = [
+    ["devices", "delete", ""], ["companies", "delete", ""], ["users", "delete", ""],
+    ["tags", "delete", ""], ["alerts", "delete", ""], ["alerts", "configs", "delete", ""],
+    ["remote-access", "delete", ""], ["logs", "delete", ""], ["files", "delete", ""],
+    ["reports", "delete", ""], ["reports", "templates", "delete", ""], ["hotspots", "delete", ""],
+    ["smtp", "delete", ""],
+    ["devices", "get", ""], ["companies", "get", ""], ["users", "get", ""], ["tags", "get", ""],
+    ["alerts", "get", ""], ["alerts", "configs", "get", ""], ["configs", "get", ""],
+    ["remote-access", "get", ""], ["logs", "get", ""], ["location", "get", ""],
+    ["location", "history", ""], ["files", "get", ""], ["reports", "get", ""],
+    ["reports", "templates", "get", ""], ["hotspots", "get", ""], ["passwords", "get", ""],
+    ["smtp", "get", ""],
+    ["devices", "update", ""], ["companies", "update", "", "--name", "x"],
+    ["users", "update", "", "--role", "viewer"], ["tags", "update", "", "--name", "x"],
+    ["alerts", "configs", "update", "", "--data", '{"x": 1}'],
+    ["configs", "update", "", "--data", '{"x": 1}'],
+    ["reports", "templates", "update", "", "--data", '{"x": 1}'],
+    ["hotspots", "update", "", "--name", "x"], ["passwords", "update", "", "--password", "x"],
+    ["smtp", "update", "", "--host", "h"],
+]
+
+def empty_id_check(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or len(bl) != len(EMPTY_ID_COMMANDS) + 1: return False
+    for (pa, pc, po, pe), (ba, bc, bo, be) in zip(pl, bl):
+        if pa != ba: return False
+        if "--json" in ba:
+            if bc != 1 or be != "": return False
+            try: env = json.loads(bo)
+            except Exception: return False
+            if env != {"error": "Resource id must not be empty", "type": "ValueError"}: return False
+            if "meta" in bo: return False
+        else:
+            if bc != 1 or bo != "" or be != "Error: Resource id must not be empty\n": return False
+    for k in bf:
+        if ".cli-anything-rms/" in k or ".config/cli-anything-rms" in k: return False
+    return True
+
+CASES += [
+    ("empty resource ids", [at(), *[["--json", *c] for c in EMPTY_ID_COMMANDS], ["devices", "delete", ""]]),
+]
+
 ACCEPTED = {
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-rms")),
     "--describe": ("Blood answers its own description; Python has no such option", answers_describe("cli-anything-rms")),
@@ -769,6 +812,7 @@ ACCEPTED = {
     "base URL credentials in errors": ("Blood reports a URL without its userinfo in parse errors", base_credentials_check),
     "config hard link is replaced whole": ("kit.save_project replaces the file whole, breaking a hard link; Python writes through the shared inode", config_hardlink_check),
     "non-UTF-8 argument bytes": ("kit decodes arguments lossily, so a non-UTF-8 byte in an id is sent as U+FFFD percent-encoded", non_utf8_arg_check),
+    "empty resource ids": ("Blood refuses an empty resource id before any request", empty_id_check),
 }
 
 IO = {

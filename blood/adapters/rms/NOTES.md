@@ -10,6 +10,7 @@ harness's `install_requires`, pinned in `requirements.txt`).
 | Situation | Python | Blood |
 |---|---|---|
 | a resource id in a path (`devices get/delete/update`, `location history`, `logs get`, ...) | — | escaped as one path segment; `/`, `?`, `#`, `%`, spaces and non-ASCII are percent-encoded and `.`/`..` are double-encoded so they never change the endpoint |
+| an empty resource id (`devices delete ""`, any get, update or delete, `location history`, ...) | — | refused before any request with `Resource id must not be empty`; it never reaches the collection URL |
 | a token with CR, LF or another control character (in `--token`, config or `RMS_API_TOKEN`) | — | refused before any request with `Invalid header value`; the value is not repeated |
 | `RMS_API_BASE` parse errors (`MissingSchema`, `InvalidSchema`, `InvalidURL`) | — | the URL is reported without its userinfo; connection and timeout errors also omit it |
 | a config file that cannot be read or parsed right before saving (`config set`) | — | refused with `Error: Config file ... refusing to overwrite it`, file untouched; a directory or invalid UTF-8 fails as Python's own traceback; chmod-000 file is refused the same clear way |

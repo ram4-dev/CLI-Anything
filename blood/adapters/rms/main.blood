@@ -66,7 +66,7 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let tok = token_header(res)?
             let s = session_load(true)?
             let id = inv.text("device_id")
-            let result = api_get("/devices/${path_segment(id.clone())}", .Null, tok)?
+            let result = api_get("/devices/${path_segment(id.clone())?}", .Null, tok)?
             let updated = Session { file: s.file, last_device_id: kit.text(id.clone()), history: s.history, preferences: s.preferences }
             session_save(updated)?
             respond(result, "Device $id", js)
@@ -82,18 +82,18 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let tags = inv.texts("tag")
             if !tags.is_empty() { body.set("tags", kit.list(tags.map({ t => kit.text(t) }))) }
             let data = kit.Value.Dict { dict: body }
-            let result = api_put("/devices/${path_segment(id.clone())}", data, tok)?
+            let result = api_put("/devices/${path_segment(id.clone())?}", data, tok)?
             respond(result, "Updated device $id", js)
         },
         "devices delete" => {
             let tok = auth_token(inv)?
             let id = inv.text("device_id")
-            let result = api_delete("/devices/${path_segment(id.clone())}", tok)?
+            let result = api_delete("/devices/${path_segment(id.clone())?}", tok)?
             respond(result, "Deleted device $id", js)
         },
         // ── companies ──
         "companies list" => { let tok = auth_token(inv)?; let r = api_get("/companies", params_paging(inv, false), tok)?; respond(r, "Companies", js) },
-        "companies get" => { let tok = auth_token(inv)?; let id = inv.text("company_id"); let r = api_get("/companies/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Company $id", js) },
+        "companies get" => { let tok = auth_token(inv)?; let id = inv.text("company_id"); let r = api_get("/companies/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Company $id", js) },
         "companies create" => {
             let tok = auth_token(inv)?
             let name = inv.text("name")
@@ -106,13 +106,13 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("companies update".clone(), "COMPANY_ID".clone()) }
             let tok = auth_token(inv)?
-            let r = api_put("/companies/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
+            let r = api_put("/companies/${path_segment(id.clone())?}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated company $id", js)
         },
-        "companies delete" => { let tok = auth_token(inv)?; let id = inv.text("company_id"); let r = api_delete("/companies/${path_segment(id.clone())}", tok)?; respond(r, "Deleted company $id", js) },
+        "companies delete" => { let tok = auth_token(inv)?; let id = inv.text("company_id"); let r = api_delete("/companies/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted company $id", js) },
         // ── users ──
         "users list" => { let tok = auth_token(inv)?; let r = api_get("/users", params_paging(inv, false), tok)?; respond(r, "Users", js) },
-        "users get" => { let tok = auth_token(inv)?; let id = inv.text("user_id"); let r = api_get("/users/${path_segment(id.clone())}", .Null, tok)?; respond(r, "User $id", js) },
+        "users get" => { let tok = auth_token(inv)?; let id = inv.text("user_id"); let r = api_get("/users/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "User $id", js) },
         "users invite" => {
             let tok = auth_token(inv)?
             let email = inv.text("email")
@@ -128,13 +128,13 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             match has_text(inv.opt_text("role")) { .Some(s) => body.set("role", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("users update".clone(), "USER_ID".clone()) }
             let tok = auth_token(inv)?
-            let r = api_put("/users/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
+            let r = api_put("/users/${path_segment(id.clone())?}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated user $id", js)
         },
-        "users delete" => { let tok = auth_token(inv)?; let id = inv.text("user_id"); let r = api_delete("/users/${path_segment(id.clone())}", tok)?; respond(r, "Deleted user $id", js) },
+        "users delete" => { let tok = auth_token(inv)?; let id = inv.text("user_id"); let r = api_delete("/users/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted user $id", js) },
         // ── tags ──
         "tags list" => { let tok = auth_token(inv)?; let r = api_get("/tags", params_paging(inv, false), tok)?; respond(r, "Tags", js) },
-        "tags get" => { let tok = auth_token(inv)?; let id = inv.text("tag_id"); let r = api_get("/tags/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Tag $id", js) },
+        "tags get" => { let tok = auth_token(inv)?; let id = inv.text("tag_id"); let r = api_get("/tags/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Tag $id", js) },
         "tags create" => { let tok = auth_token(inv)?; let name = inv.text("name"); let r = api_post("/tags", kit.dict([("name", kit.text(name.clone()))]), tok)?; respond(r, "Created tag: $name", js) },
         "tags update" => {
             let id = inv.text("tag_id")
@@ -142,26 +142,26 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("tags update".clone(), "TAG_ID".clone()) }
             let tok = auth_token(inv)?
-            let r = api_put("/tags/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
+            let r = api_put("/tags/${path_segment(id.clone())?}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated tag $id", js)
         },
-        "tags delete" => { let tok = auth_token(inv)?; let id = inv.text("tag_id"); let r = api_delete("/tags/${path_segment(id.clone())}", tok)?; respond(r, "Deleted tag $id", js) },
+        "tags delete" => { let tok = auth_token(inv)?; let id = inv.text("tag_id"); let r = api_delete("/tags/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted tag $id", js) },
         // ── alerts ──
         "alerts list" => { let tok = auth_token(inv)?; let r = api_get("/device_alerts", params_paging(inv, true), tok)?; respond(r, "Alerts", js) },
-        "alerts get" => { let tok = auth_token(inv)?; let id = inv.text("alert_id"); let r = api_get("/device_alerts/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Alert $id", js) },
-        "alerts delete" => { let tok = auth_token(inv)?; let id = inv.text("alert_id"); let r = api_delete("/device_alerts/${path_segment(id.clone())}", tok)?; respond(r, "Deleted alert $id", js) },
+        "alerts get" => { let tok = auth_token(inv)?; let id = inv.text("alert_id"); let r = api_get("/device_alerts/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Alert $id", js) },
+        "alerts delete" => { let tok = auth_token(inv)?; let id = inv.text("alert_id"); let r = api_delete("/device_alerts/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted alert $id", js) },
         "alerts configs list" => { let tok = auth_token(inv)?; let r = api_get("/device_alert_configurations", params_paging(inv, false), tok)?; respond(r, "Alert configurations", js) },
-        "alerts configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_alert_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Alert config $id", js) },
+        "alerts configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_alert_configurations/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Alert config $id", js) },
         "alerts configs create" => { let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_post("/device_alert_configurations", data, tok)?; respond(r, "Created alert configuration", js) },
-        "alerts configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_alert_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated alert config $id", js) },
-        "alerts configs delete" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_delete("/device_alert_configurations/${path_segment(id.clone())}", tok)?; respond(r, "Deleted alert config $id", js) },
+        "alerts configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_alert_configurations/${path_segment(id.clone())?}", data, tok)?; respond(r, "Updated alert config $id", js) },
+        "alerts configs delete" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_delete("/device_alert_configurations/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted alert config $id", js) },
         // ── configs ──
         "configs list" => { let tok = auth_token(inv)?; let r = api_get("/device_configurations", params_paging(inv, true), tok)?; respond(r, "Device configurations", js) },
-        "configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Config $id", js) },
-        "configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_configurations/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated config $id", js) },
+        "configs get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/device_configurations/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Config $id", js) },
+        "configs update" => { let id = inv.text("config_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/device_configurations/${path_segment(id.clone())?}", data, tok)?; respond(r, "Updated config $id", js) },
         // ── remote-access ──
         "remote-access list" => { let tok = auth_token(inv)?; let r = api_get("/device_remote_access", params_paging(inv, true), tok)?; respond(r, "Remote access sessions", js) },
-        "remote-access get" => { let tok = auth_token(inv)?; let id = inv.text("session_id"); let r = api_get("/device_remote_access/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Session $id", js) },
+        "remote-access get" => { let tok = auth_token(inv)?; let id = inv.text("session_id"); let r = api_get("/device_remote_access/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Session $id", js) },
         "remote-access create" => {
             let tok = auth_token(inv)?
             let device = inv.text("device_id")
@@ -173,21 +173,21 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let r = api_post("/device_remote_access", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Created remote access session", js)
         },
-        "remote-access delete" => { let tok = auth_token(inv)?; let id = inv.text("session_id"); let r = api_delete("/device_remote_access/${path_segment(id.clone())}", tok)?; respond(r, "Deleted session $id", js) },
+        "remote-access delete" => { let tok = auth_token(inv)?; let id = inv.text("session_id"); let r = api_delete("/device_remote_access/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted session $id", js) },
         // ── logs ──
         "logs list" => { let tok = auth_token(inv)?; let r = api_get("/device_logs", params_paging(inv, true), tok)?; respond(r, "Device logs", js) },
-        "logs get" => { let tok = auth_token(inv)?; let id = inv.text("log_id"); let r = api_get("/device_logs/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Log $id", js) },
-        "logs delete" => { let tok = auth_token(inv)?; let id = inv.text("log_id"); let r = api_delete("/device_logs/${path_segment(id.clone())}", tok)?; respond(r, "Deleted log $id", js) },
+        "logs get" => { let tok = auth_token(inv)?; let id = inv.text("log_id"); let r = api_get("/device_logs/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Log $id", js) },
+        "logs delete" => { let tok = auth_token(inv)?; let id = inv.text("log_id"); let r = api_delete("/device_logs/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted log $id", js) },
         // ── location ──
-        "location get" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_location/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Location for device $id", js) },
-        "location history" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_location/${path_segment(id.clone())}/history", params_paging(inv, false), tok)?; respond(r, "Location history for device $id", js) },
+        "location get" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_location/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Location for device $id", js) },
+        "location history" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_location/${path_segment(id.clone())?}/history", params_paging(inv, false), tok)?; respond(r, "Location history for device $id", js) },
         // ── credits ──
         "credits list" => { let tok = auth_token(inv)?; let r = api_get("/credits", params_paging(inv, false), tok)?; respond(r, "Credits", js) },
         "credits transfer" => { let tok = auth_token(inv)?; let code = inv.text("code"); let r = api_post("/credits", kit.dict([("code", kit.text(code))]), tok)?; respond(r, "Credit transfer", js) },
         "credits codes" => { let tok = auth_token(inv)?; let r = api_get("/credit_transfer_codes", params_paging(inv, false), tok)?; respond(r, "Transfer codes", js) },
         // ── files ──
         "files list" => { let tok = auth_token(inv)?; let r = api_get("/files", params_paging(inv, false), tok)?; respond(r, "Files", js) },
-        "files get" => { let tok = auth_token(inv)?; let id = inv.text("file_id"); let r = api_get("/files/${path_segment(id.clone())}", .Null, tok)?; respond(r, "File $id", js) },
+        "files get" => { let tok = auth_token(inv)?; let id = inv.text("file_id"); let r = api_get("/files/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "File $id", js) },
         "files upload" => {
             let file_path = inv.text("file_path")
             ensure_upload_readable(file_path.clone())?
@@ -197,10 +197,10 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let r = api_call("POST".clone(), "/files", .Null, .Null, [part], 60_000u64, tok)?
             respond(r, "Uploaded $file_path", js)
         },
-        "files delete" => { let tok = auth_token(inv)?; let id = inv.text("file_id"); let r = api_delete("/files/${path_segment(id.clone())}", tok)?; respond(r, "Deleted file $id", js) },
+        "files delete" => { let tok = auth_token(inv)?; let id = inv.text("file_id"); let r = api_delete("/files/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted file $id", js) },
         // ── reports ──
         "reports list" => { let tok = auth_token(inv)?; let r = api_get("/reports", params_paging(inv, false), tok)?; respond(r, "Reports", js) },
-        "reports get" => { let tok = auth_token(inv)?; let id = inv.text("report_id"); let r = api_get("/reports/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Report $id", js) },
+        "reports get" => { let tok = auth_token(inv)?; let id = inv.text("report_id"); let r = api_get("/reports/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Report $id", js) },
         "reports create" => {
             let tok = auth_token(inv)?
             let template = inv.text("template_id")
@@ -210,15 +210,15 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             let r = api_post("/reports", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Created report", js)
         },
-        "reports delete" => { let tok = auth_token(inv)?; let id = inv.text("report_id"); let r = api_delete("/reports/${path_segment(id.clone())}", tok)?; respond(r, "Deleted report $id", js) },
+        "reports delete" => { let tok = auth_token(inv)?; let id = inv.text("report_id"); let r = api_delete("/reports/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted report $id", js) },
         "reports templates list" => { let tok = auth_token(inv)?; let r = api_get("/report_templates", params_paging(inv, false), tok)?; respond(r, "Report templates", js) },
-        "reports templates get" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_get("/report_templates/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Template $id", js) },
+        "reports templates get" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_get("/report_templates/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Template $id", js) },
         "reports templates create" => { let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_post("/report_templates", data, tok)?; respond(r, "Created report template", js) },
-        "reports templates update" => { let id = inv.text("template_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/report_templates/${path_segment(id.clone())}", data, tok)?; respond(r, "Updated template $id", js) },
-        "reports templates delete" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_delete("/report_templates/${path_segment(id.clone())}", tok)?; respond(r, "Deleted template $id", js) },
+        "reports templates update" => { let id = inv.text("template_id"); let data = parse_json_option(inv, "data_json")?; let tok = auth_token(inv)?; let r = api_put("/report_templates/${path_segment(id.clone())?}", data, tok)?; respond(r, "Updated template $id", js) },
+        "reports templates delete" => { let tok = auth_token(inv)?; let id = inv.text("template_id"); let r = api_delete("/report_templates/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted template $id", js) },
         // ── hotspots ──
         "hotspots list" => { let tok = auth_token(inv)?; let r = api_get("/device_hotspots", params_paging(inv, true), tok)?; respond(r, "Hotspots", js) },
-        "hotspots get" => { let tok = auth_token(inv)?; let id = inv.text("hotspot_id"); let r = api_get("/device_hotspots/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Hotspot $id", js) },
+        "hotspots get" => { let tok = auth_token(inv)?; let id = inv.text("hotspot_id"); let r = api_get("/device_hotspots/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Hotspot $id", js) },
         "hotspots create" => {
             let tok = auth_token(inv)?
             let device = inv.text("device_id")
@@ -232,12 +232,12 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             match has_text(inv.opt_text("name")) { .Some(s) => body.set("name", kit.text(s)), .None => {} }
             if body.is_empty() { fail usage_no_fields("hotspots update".clone(), "HOTSPOT_ID".clone()) }
             let tok = auth_token(inv)?
-            let r = api_put("/device_hotspots/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
+            let r = api_put("/device_hotspots/${path_segment(id.clone())?}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated hotspot $id", js)
         },
-        "hotspots delete" => { let tok = auth_token(inv)?; let id = inv.text("hotspot_id"); let r = api_delete("/device_hotspots/${path_segment(id.clone())}", tok)?; respond(r, "Deleted hotspot $id", js) },
+        "hotspots delete" => { let tok = auth_token(inv)?; let id = inv.text("hotspot_id"); let r = api_delete("/device_hotspots/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted hotspot $id", js) },
         // ── passwords ──
-        "passwords get" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_passwords/${path_segment(id.clone())}", .Null, tok)?; respond(r, "Password for device $id", js) },
+        "passwords get" => { let tok = auth_token(inv)?; let id = inv.text("device_id"); let r = api_get("/device_passwords/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "Password for device $id", js) },
         "passwords update" => {
             let id = inv.text("device_id")
             let password = inv.opt_text("password")
@@ -249,12 +249,12 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             }
             if chosen.is_empty() { fail kit.runtime_error("Provide --password or --password-stdin") }
             let tok = auth_token(inv)?
-            let r = api_put("/device_passwords/${path_segment(id.clone())}", kit.dict([("password", kit.text(chosen))]), tok)?
+            let r = api_put("/device_passwords/${path_segment(id.clone())?}", kit.dict([("password", kit.text(chosen))]), tok)?
             respond(r, "Updated password for device $id", js)
         },
         // ── smtp ──
         "smtp list" => { let tok = auth_token(inv)?; let r = api_get("/smtp_configurations", params_paging(inv, false), tok)?; respond(r, "SMTP configurations", js) },
-        "smtp get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/smtp_configurations/${path_segment(id.clone())}", .Null, tok)?; respond(r, "SMTP config $id", js) },
+        "smtp get" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_get("/smtp_configurations/${path_segment(id.clone())?}", .Null, tok)?; respond(r, "SMTP config $id", js) },
         "smtp create" => {
             let host = inv.text("host")
             let password = inv.opt_text("password")
@@ -281,10 +281,10 @@ fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sy
             if !chosen.is_empty() { body.set("password", kit.text(chosen)) }
             if body.is_empty() { fail usage_no_fields("smtp update".clone(), "CONFIG_ID".clone()) }
             let tok = auth_token(inv)?
-            let r = api_put("/smtp_configurations/${path_segment(id.clone())}", kit.Value.Dict { dict: body }, tok)?
+            let r = api_put("/smtp_configurations/${path_segment(id.clone())?}", kit.Value.Dict { dict: body }, tok)?
             respond(r, "Updated SMTP config $id", js)
         },
-        "smtp delete" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_delete("/smtp_configurations/${path_segment(id.clone())}", tok)?; respond(r, "Deleted SMTP config $id", js) },
+        "smtp delete" => { let tok = auth_token(inv)?; let id = inv.text("config_id"); let r = api_delete("/smtp_configurations/${path_segment(id.clone())?}", tok)?; respond(r, "Deleted SMTP config $id", js) },
         // ── auth ──
         "auth test" => auth_test(inv, js)?,
         "auth status" => auth_status(inv, js)?,

@@ -207,9 +207,10 @@ fn quote_segment(s: str) -> str {
     out
 }
 
-/// One path segment, escaped whole. Dot-only segments are double-encoded so URL dot-segment removal cannot turn
-/// them into a different endpoint.
-fn path_segment(s: str) -> str {
+/// One path segment, escaped whole. An empty id is refused; dot-only segments are double-encoded so URL dot-segment
+/// removal cannot turn them into a different endpoint.
+fn path_segment(s: str) -> str fails { kit.Fail } {
+    if s.is_empty() { fail kit.value_error("Resource id must not be empty") }
     let q = quote_segment(s)
     if q == "." || q == ".." { return q.replace(".", "%252E") }
     q
