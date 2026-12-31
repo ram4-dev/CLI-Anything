@@ -1,0 +1,303 @@
+/// The ChromaDB v2 HTTP client of cli-anything-chromadb, with requests' wording on failures.
+namespace chromadb
+
+const TENANT_DB: str = "/api/v2/tenants/default_tenant/databases/default_database"
+
+struct Backend { base_url: str, session: net.Session }
+
+fn rstrip_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// One path segment, percent-encoded so a name never adds a segment, a query or a traversal.
+fn encode_segment(s: str) -> str fails { kit.Fail } {
+    if s == "." || s == ".." { fail kit.value_error("Refusing path segment ${kit.str_repr(s)}") }
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_scalar(b.to_u32()) }
+        else {
+            out.push("%")
+            out.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+            out.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+fn make_backend(inv: kit.Invocation) -> Backend needs { std.sys.Random } fails { kit.Fail } {
+    let base = rstrip_slash(inv.root.at("host").as_text())
+    let session = net.Session.new() catch { e => fail kit.Fail { kind: "OSError", message: kit.os_error(e) } }
+    session.set_header("Content-Type", "application/json")
+    Backend { base_url: base, session }
+}
+
+/// The URL pieces requests shows in a connection error, with no userinfo.
+fn message_url(full: str) -> (str, str, str, str) {
+    let url = net.requote_uri(full)
+    let sep = url.find("://") ?? 0u64
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let rest = if sep + 3u64 <= url.len() { url[sep + 3u64..url.len()].clone() } else { "" }
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rb.len].clone()
+    let hostport = match (try authority.rsplit_once("@")) {
+        .Ok(p) => p.after.clone(),
+        .Err(_) => authority.clone(),
+    }
+    let host_raw: str = ""
+    let port_raw: str = ""
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len - 1u64
+        host_raw = hostport[1u64..close].clone()
+        let after = hostport[close + 1u64..hostport.len].clone()
+        if after.starts_with(":") { port_raw = after[1u64..after.len()].clone() }
+    } else {
+        match (try hostport.split_once(":")) {
+            .Ok(p) => { host_raw = p.before.clone(); port_raw = p.after.clone() }
+            .Err(_) => host_raw = hostport.clone(),
+        }
+    }
+    let host = std.text.ascii_lower_str(host_raw)
+    let default_port = if scheme == "https" { "443" } else { "80" }
+    let port = if port_raw.is_empty() { default_port.clone() } else {
+        let digits: [u8] = port_raw
+        let trimmed: u64 = 0u64
+        while trimmed + 1u64 < digits.len && digits[trimmed] == '0' { trimmed += 1u64 }
+        port_raw[trimmed..port_raw.len].clone()
+    }
+    let before_frag = match (try tail.split_once("#")) {
+        .Ok(p) => p.before.clone(),
+        .Err(_) => tail.clone(),
+    }
+    let (path_part, query_part): (str, str) = match (try before_frag.split_once("?")) {
+        .Ok(p) => (p.before.clone(), p.after.clone()),
+        .Err(_) => (before_frag.clone(), ""),
+    }
+    let path = if path_part.is_empty() { "/".clone() } else { path_part.clone() }
+    let target = if query_part.is_empty() { path } else { "$path?$query_part" }
+    (scheme, host, port, target)
+}
+
+/// The URL as requests prints it in a schema/parse error, with no userinfo.
+fn plain_url(full: str) -> str {
+    let at = full.find("://") catch { std.NotFound { .. } => return full.clone() }
+    let rest_start = at + 3u64
+    let rest = full[rest_start..full.len].clone()
+    let rb: [u8] = rest
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    let auth = rest[0..auth_end].clone()
+    match (try auth.rsplit_once("@")) {
+        .Err(_) => full.clone(),
+        .Ok(p) => "${full[0..rest_start]}${p.after.clone()}${rest[auth_end..rb.len].clone()}",
+    }
+}
+
+fn connect_message(base: str, endpoint: str, detail: str) -> str {
+    let (scheme, host, port, target) = message_url("$base$endpoint")
+    let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+    let cause: str = if detail.contains("refused") || detail.contains("Refused") {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: [Errno ${if std.os.macos() { "61" } else { "111" }}] Connection refused\")"
+    } else if detail.contains("cannot resolve") {
+        let reason = if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }
+        "NameResolutionError(\"${kind}Connection(host='$host', port=$port): Failed to resolve '$host' ($reason)\")"
+    } else {
+        "NewConnectionError(\"${kind}Connection(host='$host', port=$port): Failed to establish a new connection: $detail\")"
+    }
+    "${kind}ConnectionPool(host='$host', port=$port): Max retries exceeded with url: $target (Caused by $cause)"
+}
+
+fn has_scheme(url: str) -> bool {
+    let b0 = url.byte(0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) { return false }
+    let i: u64 = 1u64
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == ':' { return true }
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    false
+}
+
+fn scheme_of(url: str) -> str {
+    let sep = url.find(":") catch { std.NotFound { .. } => return "" }
+    std.text.ascii_lower_str(url[0..sep].clone())
+}
+
+/// The authority between `://` and the path, with no userinfo, and whether `://` was there.
+fn raw_authority(shown: str) -> (str, str) {
+    let at = shown.find("://") catch { std.NotFound { .. } => return ("", "") }
+    let start = at + 3u64
+    let rest = shown[start..shown.len].clone()
+    let rb: [u8] = rest
+    let end: u64 = loop (i: u64 = 0u64) {
+        if i >= rb.len { break rb.len }
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' { break i }
+        continue(i + 1u64)
+    }
+    (rest[0..end].clone(), "yes")
+}
+
+fn port_is_over(port: str) -> bool {
+    let digits: [u8] = port
+    if digits.is_empty() { return false }
+    let n: u64 = 0u64
+    for i in 0..digits.len {
+        let b = digits[i]
+        if b < '0' || b > '9' { return false }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    n > 65535u64
+}
+
+fn invalid_url_message(full: str, detail: str) -> str {
+    let shown = plain_url(full)
+    if detail == "invalid URL: only http and https" {
+        return "No connection adapters were found for ${kit.str_repr(shown)}"
+    }
+    if detail == "invalid URL: no host" {
+        return "Invalid URL ${kit.str_repr(shown)}: No host supplied"
+    }
+    let (authority, has_slashes) = raw_authority(shown)
+    if detail == "invalid URL" {
+        if has_scheme(shown) {
+            let scheme = scheme_of(shown)
+            if scheme == "http" || scheme == "https" {
+                if has_slashes == "yes" && !authority.is_empty() {
+                    return "Failed to parse: ${kit.str_repr(authority)} is not a valid host or port"
+                }
+                return "Invalid URL ${kit.str_repr(shown)}: No host supplied"
+            }
+            return "No connection adapters were found for ${kit.str_repr(shown)}"
+        }
+        return "Invalid URL ${kit.str_repr(shown)}: No scheme supplied. Perhaps you meant https://$shown?"
+    }
+    if detail == "invalid URL: bad port" {
+        let hostport = authority.clone()
+        let port_part = hostport.clone()
+        if hostport.starts_with("[") {
+            let close = hostport.find("]") catch { std.NotFound { .. } => return "Failed to parse: ${kit.str_repr(hostport)} is not a valid host or port" }
+            let after = hostport[close + 1u64..hostport.len].clone()
+            if after.starts_with(":") { port_part = after[1u64..after.len].clone() }
+            else { port_part = "" }
+        } else {
+            match (try hostport.split_once(":")) {
+                .Ok(p) => port_part = p.after.clone(),
+                .Err(_) => port_part = "",
+            }
+        }
+        if port_is_over(port_part) { return "Failed to parse: ${shown}" }
+        return "Failed to parse: ${kit.str_repr(hostport)} is not a valid host or port"
+    }
+    if detail == "invalid URL: invalid character in host" {
+        let host = authority.clone()
+        match (try host.split_once(":")) {
+            .Ok(p) => host = p.before.clone(),
+            .Err(_) => {},
+        }
+        for i in 0..host.len {
+            let b = host.byte(i)
+            if b <= 32 || b == 127 || b == '/' || b == '?' || b == '#' || b == 92 || b == 64 || b == 124 {
+                let ch = kit.str_repr(std.text.from_scalar(b.to_u32()))
+                return "Failed to parse: Host ${kit.str_repr(host)} contains invalid character $ch"
+            }
+        }
+        return "Failed to parse: ${kit.str_repr(host)} is not a valid host or port"
+    }
+    "Failed to parse: ${shown}"
+}
+
+fn send_error(e: net.Error, base: str, endpoint: str) -> kit.Fail {
+    match e {
+        net.Error.Connect { detail } => kit.Fail { kind: "ConnectionError", message: connect_message(base, endpoint, detail) },
+        net.Error.Timeout => {
+            let (scheme, host, port, _) = message_url("$base$endpoint")
+            let kind = if scheme == "https" { "HTTPS" } else { "HTTP" }
+            kit.Fail { kind: "Timeout", message: "${kind}ConnectionPool(host='$host', port=$port): Read timed out." }
+        },
+        net.Error.Other { detail } => {
+            if detail.starts_with("connection closed before the response ended") {
+                kit.Fail { kind: "ConnectionError", message: "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))" }
+            } else if detail.starts_with("connection lost: ") || detail.starts_with("malformed response: ") {
+                kit.Fail { kind: "ConnectionError", message: "('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))" }
+            } else if detail.starts_with("invalid URL") {
+                kit.Fail { kind: "RequestException", message: invalid_url_message("$base$endpoint", detail.clone()) }
+            } else {
+                kit.Fail { kind: "RequestException", message: detail.clone() }
+            }
+        },
+    }
+}
+
+/// Python's requests dumps JSON with allow_nan=False; Blood's shared dumper prints NaN and Infinity.
+fn check_json_finite(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Float(x) => if !std.f64.is_finite(x) {
+            fail kit.Fail { kind: "ValueError", message: "Out of range float values are not JSON compliant: ${kit.float_repr(x)}" }
+        },
+        .List(items) => for item in items { check_json_finite(item.clone())? },
+        .Dict(d) => for i in 0..d.keys.len() { check_json_finite(d.values[i].clone())? },
+        _ => (),
+    }
+}
+
+fn request(mut b: Backend, method: str, path: str, body: Option<kit.Value>, json_body: bool) -> net.Reply needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    if json_body {
+        match body.clone() {
+            .Some(v) => check_json_finite(v)?,
+            .None => {},
+        }
+    }
+    let req = net.Request {
+        method: method.clone(),
+        url: "${b.base_url}$path",
+        json: if json_body { match body { .Some(v) => v.clone(), .None => kit.dict([]) } } else { .Null },
+    }
+    let reply = b.session.send(req) catch { e => fail send_error(e, b.base_url.clone(), path.clone()) }
+    reply.raise_for_status() catch { kit.Fail { kind, message } => fail kit.Fail { kind, message } }
+    reply
+}
+
+fn json_of(reply: net.Reply) -> kit.Value fails { kit.Fail } {
+    kit.loads(reply.text) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+}
+
+fn get_json(mut b: Backend, path: str) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let r = request(mut b, "GET", path, .None, false)?
+    json_of(r)?
+}
+
+fn post_json(mut b: Backend, path: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let r = request(mut b, "POST", path, .Some(body.clone()), true)?
+    json_of(r)?
+}
+
+fn post_json_or_ok(mut b: Backend, path: str, body: kit.Value) -> kit.Value needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let r = request(mut b, "POST", path, .Some(body.clone()), true)?
+    if r.text.is_empty() { return kit.dict([("status", kit.text("ok"))]) }
+    json_of(r)?
+}
+
+fn delete_ok(mut b: Backend, path: str) needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let _ = request(mut b, "DELETE", path, .None, false)?
+    ()
+}

@@ -1,0 +1,116 @@
+/// The ReplSkin messages of cli-anything-chromadb, plain when stdout isn't a terminal.
+namespace chromadb
+
+const RESET: str = "\x1b[0m"
+const BOLD: str = "\x1b[1m"
+const CYAN: str = "\x1b[38;5;80m"
+const ACCENT: str = "\x1b[38;5;75m"
+const WHITE: str = "\x1b[97m"
+const GRAY: str = "\x1b[38;5;245m"
+const DARK_GRAY: str = "\x1b[38;5;240m"
+const LIGHT_GRAY: str = "\x1b[38;5;250m"
+const GREEN: str = "\x1b[38;5;78m"
+const RED: str = "\x1b[38;5;196m"
+const BLUE: str = "\x1b[38;5;75m"
+
+fn env_set(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => !b.is_empty(),
+        .None => false,
+    }
+}
+
+fn color_on() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return false }
+    if env_set("NO_COLOR") { return false }
+    if env_set("CLI_ANYTHING_NO_COLOR") { return false }
+    true
+}
+
+fn c(code: str, text: str, colored: bool) -> str {
+    if colored { "$code$text$RESET" } else { text.clone() }
+}
+
+fn skin_success(message: str, colored: bool) -> str {
+    let icon = c("$GREEN$BOLD", "✓", colored)
+    let body = c(GREEN, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_error(message: str, colored: bool) -> str {
+    let icon = c("$RED$BOLD", "✗", colored)
+    let body = c(RED, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_info(message: str, colored: bool) -> str {
+    let icon = c(BLUE, "●", colored)
+    let body = c(LIGHT_GRAY, message, colored)
+    "  $icon $body\n"
+}
+
+fn skin_hint(message: str, colored: bool) -> str {
+    "  ${c(DARK_GRAY, message, colored)}\n"
+}
+
+fn skin_status(label: str, value: str, colored: bool) -> str {
+    let lbl = c(GRAY, "  $label:", colored)
+    let val = c(WHITE, " $value", colored)
+    "$lbl$val\n"
+}
+
+fn skin_section(title: str, colored: bool) -> str {
+    let out = "\n"
+    out.push("  ${c("$ACCENT$BOLD", title, colored)}\n")
+    let rule = std.text.repeat("─", title.char_count())
+    out.push("  ${c(DARK_GRAY, rule, colored)}\n")
+    out
+}
+
+fn pad_cell(text: str, width: u64) -> str {
+    let t = kit.first_chars(text, width)
+    let n = t.char_count()
+    if n >= width { t } else { "$t${std.text.repeat(" ", width - n)}" }
+}
+
+fn skin_table(headers: Vec<str>, rows: Vec<Vec<str>>, colored: bool) -> str {
+    if headers.is_empty() { return "" }
+    let widths: Vec<u64> = []
+    for h in headers {
+        let n = h.char_count()
+        widths.push(if n > 40u64 { 40u64 } else { n })
+    }
+    for row in rows {
+        for i in 0..row.len() {
+            if i < widths.len() {
+                let n = row[i].char_count()
+                let capped = if n > 40u64 { 40u64 } else { n }
+                if capped > widths[i] { widths[i] = capped }
+            }
+        }
+    }
+    let header_cells: Vec<str> = []
+    for i in 0..headers.len() {
+        header_cells.push(c("$CYAN$BOLD", pad_cell(headers[i], widths[i]), colored))
+    }
+    let sep = c(DARK_GRAY, " │ ", colored)
+    let out = "  ${std.text.join(header_cells, sep)}\n"
+    let dashes: Vec<str> = []
+    for w in widths { dashes.push(std.text.repeat("─", w)) }
+    let scope = std.text.join(dashes, "───")
+    out.push("${c(DARK_GRAY, "  $scope", colored)}\n")
+    for row in rows {
+        let cells: Vec<str> = []
+        for i in 0..row.len() {
+            if i < widths.len() {
+                cells.push(c(LIGHT_GRAY, pad_cell(row[i], widths[i]), colored))
+            }
+        }
+        out.push("  ${std.text.join(cells, sep)}\n")
+    }
+    out
+}
+
+fn json_error_out(message: str) -> str {
+    "${kit.dumps(kit.dict([("error", kit.text(message))]), .{ indent: 2 })}\n"
+}

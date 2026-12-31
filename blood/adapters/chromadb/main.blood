@@ -1,0 +1,653 @@
+/// cli-anything-chromadb: collections, documents and semantic search over ChromaDB's v2 HTTP API.
+///
+/// Collection names and ids are percent-encoded as one path segment. Userinfo in --host is left out of errors.
+namespace chromadb
+
+fn preview_value(doc: kit.Value, hard: u64) -> str fails { kit.Fail } {
+    if !doc.truthy() { return "" }
+    let n = kit.size(doc)?
+    if n > hard {
+        if doc is .Str(s) { return "${kit.first_chars(s, hard)}..." }
+        if doc is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
+        if doc is .Dict(_) { fail kit.Fail { kind: "KeyError", message: "slice(None, $hard, None)" } }
+    }
+    if doc is .Str(s) { s.clone() } else { kit.show(doc) }
+}
+
+/// The collection id as Python's f-string would write it: any JSON value, not only text.
+fn resolve_collection_id(mut b: Backend, name: str) -> str needs { http.Client, std.sys.Clock } fails { kit.Fail } {
+    let info = get_json(mut b, "$TENANT_DB/collections/${encode_segment(name)?}")?
+    let id = kit.member(info, "id")?
+    kit.show(id)
+}
+
+fn outcome_of(out: str, err: str, code: u8) -> kit.Outcome { kit.Outcome.Done { raw: out.clone(), err: err.clone(), code } }
+
+fn fail_in(prefix: str, message: str, js: bool, colored: bool) -> (str, str, u8) {
+    if js { (json_error_out(message), "", 1) } else { ("", skin_error("$prefix: $message", colored), 1) }
+}
+
+fn digit_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len { let b = s.byte(i); if b >= '0' && b <= '9' { n += 1u64 } }
+    n
+}
+
+fn option_known(path: str, opt: str) -> bool {
+    match path {
+        "collection create" => opt == "--name" || opt == "--metadata",
+        "collection delete" => opt == "--name",
+        "document add" => opt == "--collection" || opt == "--id" || opt == "--document" || opt == "--metadata",
+        "document count" => opt == "--collection",
+        "document delete" => opt == "--collection" || opt == "--id",
+        "document get" => opt == "--collection" || opt == "--id" || opt == "--limit" || opt == "--offset",
+        "query search" => opt == "--collection" || opt == "--text" || opt == "--n-results",
+        _ => false,
+    }
+}
+
+fn option_int(path: str, opt: str) -> bool {
+    if path == "document get" { return opt == "--limit" || opt == "--offset" }
+    if path == "query search" { return opt == "--n-results" }
+    false
+}
+
+fn known_path(path: str) -> bool {
+    match path {
+        "collection create" | "collection delete" | "collection info" | "collection list"
+        | "document add" | "document count" | "document delete" | "document get"
+        | "query search" | "server heartbeat" | "server version" => true,
+        _ => false,
+    }
+}
+
+/// Click's int() refuses more than 4300 digits before any command runs; kit's parser accepts them.
+/// Reproduces Click's order: options convert in first-seen order using their last value, after parsing,
+/// and an unknown option or --help still wins over conversion.
+fn huge_int_usage(args: Vec<str>) -> Option<kit.Exit> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { i += 1u64; break }
+        if a == "--help" { return .None }
+        if a == "--json" { i += 1u64; continue }
+        if a == "--host" { if i + 1u64 >= args.len() { return .None }; i += 2u64; continue }
+        if a.starts_with("--host=") { i += 1u64; continue }
+        if a.starts_with("-") && a.len() > 1u64 { return .None }
+        break
+    }
+    if i >= args.len() { return .None }
+    let group = args[i].clone()
+    i += 1u64
+    let path = group.clone()
+    let leaf = ""
+    if group == "collection" || group == "document" || group == "query" || group == "server" {
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--help" { return .None }
+            if a == "--" { i += 1u64; if i < args.len() { leaf = args[i].clone(); i += 1u64 }; break }
+            if !a.starts_with("-") || a.len() < 2u64 { leaf = a.clone(); i += 1u64; break }
+            return .None
+        }
+        if leaf.is_empty() { return .None }
+        path = "$group $leaf"
+    }
+    if !known_path(path.clone()) { return .None }
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return .None }
+        if a == "--help" { return .None }
+        if !a.starts_with("-") || a.len() < 2u64 { return .None }
+        let name = a.clone()
+        let inline: Option<str> = .None
+        if (try a.split_once("=")) is .Ok(p) { name = p.before.clone(); inline = .Some(p.after.clone()) }
+        if name == "--help" { return .None }
+        if !option_known(path.clone(), name.clone()) { return .None }
+        let value = ""
+        if inline is .Some(v) { value = v; i += 1u64 }
+        else {
+            if i + 1u64 >= args.len() { return .None }
+            value = args[i + 1u64].clone()
+            i += 2u64
+        }
+        let found = false
+        for k in 0..names.len() {
+            if names[k] == name { values[k] = value.clone(); found = true; break }
+        }
+        if !found { names.push(name.clone()); values.push(value.clone()) }
+    }
+    for k in 0..names.len() {
+        if option_int(path.clone(), names[k].clone()) {
+            if kit.parse_int(values[k].clone()) is .None { return .None }
+            if digit_count(values[k].clone()) > 4300u64 {
+                let label = names[k].clone()
+                let raw = values[k].clone()
+                let msg = "Usage: cli-anything-chromadb $path [OPTIONS]\nTry 'cli-anything-chromadb $path --help' for help.\n\nError: Invalid value for '$label': ${kit.str_repr(raw)} is not a valid integer.\n"
+                return .Some(kit.Exit { code: 2, err: msg })
+            }
+        }
+    }
+    .None
+}
+
+fn run(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let colored = color_on()
+    match inv.path {
+        "server heartbeat" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            try {
+                let b = make_backend(inv)?
+                let result = get_json(mut b, "/api/v2/heartbeat")?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else {
+                    out.push(skin_success("ChromaDB server is alive", colored))
+                    let hb = kit.get(result, "nanosecond_heartbeat", result.clone())?
+                    out.push(skin_status("Heartbeat", kit.show(hb), colored))
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Server unreachable", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "server version" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            try {
+                let b = make_backend(inv)?
+                let result = get_json(mut b, "/api/v2/version")?
+                if js { out.push(kit.dumps(kit.dict([("version", result)]), .{ indent: 2 })); out.push("\n") }
+                else { out.push(skin_status("Version", kit.show(result), colored)) }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Server unreachable", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "collection list" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            try {
+                let b = make_backend(inv)?
+                let collections = get_json(mut b, "$TENANT_DB/collections")?
+                if js { out.push(kit.dumps(collections, .{ indent: 2 })); out.push("\n") }
+                else if !collections.truthy() { out.push(skin_info("No collections found.", colored)) }
+                else {
+                    let rows: Vec<Vec<str>> = []
+                    for c in kit.each(collections)? {
+                        let name = kit.get(c, "name", kit.text("?"))?
+                        let cid = kit.get(c, "id", kit.text("?"))?
+                        let meta = kit.or_value(kit.get(c, "metadata")?, kit.dict([]))
+                        rows.push([kit.show(name), kit.show(cid), kit.dumps(meta)])
+                    }
+                    out.push(skin_table(["Name", "ID", "Metadata"], rows, colored))
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to list collections", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "collection create" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let name = inv.text("name")
+            let metadata = inv.text("metadata")
+            try {
+                let d = kit.Dict.new()
+                d.set("name", kit.text(name.clone()))
+                let parsed: Option<kit.Value> = if !metadata.is_empty() { .Some(kit.loads(metadata) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }) } else { .None }
+                match parsed {
+                    .Some(meta) => if meta.truthy() { d.set("metadata", meta.clone()) },
+                    .None => {}
+                }
+                let b = make_backend(inv)?
+                let result = post_json(mut b, "$TENANT_DB/collections", kit.Value.Dict { dict: d })?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else {
+                    out.push(skin_success("Collection '$name' created", colored))
+                    let id = kit.get(result, "id", kit.text("?"))?
+                    out.push(skin_status("ID", kit.show(id), colored))
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to create collection", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "collection delete" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let name = inv.text("name")
+            try {
+                let b = make_backend(inv)?
+                let seg = encode_segment(name.clone())?
+                delete_ok(mut b, "$TENANT_DB/collections/$seg")?
+                if js {
+                    out.push(kit.dumps(kit.dict([("status", kit.text("deleted")), ("name", kit.text(name.clone()))]), .{ indent: 2 }))
+                    out.push("\n")
+                } else { out.push(skin_success("Collection '$name' deleted", colored)) }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to delete collection", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "collection info" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let name = inv.text("name")
+            try {
+                let b = make_backend(inv)?
+                let seg = encode_segment(name.clone())?
+                let info = get_json(mut b, "$TENANT_DB/collections/$seg")?
+                if js { out.push(kit.dumps(info, .{ indent: 2 })); out.push("\n") }
+                else {
+                    out.push(skin_section("Collection: $name", colored))
+                    let id = kit.get(info, "id", kit.text("?"))?
+                    out.push(skin_status("ID", kit.show(id), colored))
+                    let nm = kit.get(info, "name", kit.text("?"))?
+                    out.push(skin_status("Name", kit.show(nm), colored))
+                    let meta = kit.or_value(kit.get(info, "metadata")?, kit.dict([]))
+                    out.push(skin_status("Metadata", kit.dumps(meta), colored))
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to get collection info", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "document add" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let collection = inv.text("collection")
+            let doc_ids = inv.texts("doc_ids")
+            let documents = inv.texts("documents")
+            let metadatas = inv.texts("metadatas")
+            try {
+                let b = make_backend(inv)?
+                let collection_id = resolve_collection_id(mut b, collection.clone())?
+                let seg = encode_segment(collection_id)?
+                let d = kit.Dict.new()
+                d.set("ids", kit.texts(doc_ids.clone()))
+                d.set("documents", kit.texts(documents.clone()))
+                if !metadatas.is_empty() {
+                    let parsed: Vec<kit.Value> = []
+                    for m in metadatas {
+                        parsed.push(kit.loads(m) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } })
+                    }
+                    d.set("metadatas", kit.list(parsed))
+                }
+                let result = post_json_or_ok(mut b, "$TENANT_DB/collections/$seg/add", kit.Value.Dict { dict: d })?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else { out.push(skin_success("Added ${doc_ids.len()} document(s) to '$collection'", colored)) }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to add documents", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "document get" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let collection = inv.text("collection")
+            let doc_ids = inv.texts("doc_ids")
+            let limit = inv.args.at("limit")
+            let offset = inv.args.at("offset")
+            try {
+                let b = make_backend(inv)?
+                let collection_id = resolve_collection_id(mut b, collection.clone())?
+                let seg = encode_segment(collection_id)?
+                let d = kit.Dict.new()
+                if !doc_ids.is_empty() { d.set("ids", kit.texts(doc_ids.clone())) }
+                if !limit.is_null() { d.set("limit", limit.clone()) }
+                if !offset.is_null() { d.set("offset", offset.clone()) }
+                let result = post_json(mut b, "$TENANT_DB/collections/$seg/get", kit.Value.Dict { dict: d })?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else {
+                    let ids = kit.get(result, "ids", kit.list([]))?
+                    let docs = kit.get(result, "documents", kit.list([]))?
+                    let metas = kit.get(result, "metadatas", kit.list([]))?
+                    if !ids.truthy() { out.push(skin_info("No documents found.", colored)) }
+                    else {
+                        let rows: Vec<Vec<str>> = []
+                        let items = kit.each(ids.clone())?
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            let doc_id = items[i].clone()
+                            let doc = kit.nth(docs.clone(), i.to_i64())?
+                            let doc_text = preview_value(doc, 80u64)?
+                            let meta_s = "{}"
+                            if metas.truthy() {
+                                let mlen = kit.size(metas.clone())?
+                                if i < mlen {
+                                    let mv = kit.nth(metas.clone(), i.to_i64())?
+                                    meta_s = kit.dumps(mv)
+                                }
+                            }
+                            rows.push([kit.show(doc_id), doc_text, meta_s])
+                            i += 1u64
+                        }
+                        out.push(skin_table(["ID", "Document (preview)", "Metadata"], rows, colored))
+                        let n = kit.size(ids.clone())?
+                        out.push(skin_info("Showing $n document(s)", colored))
+                    }
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to get documents", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "document delete" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let collection = inv.text("collection")
+            let doc_ids = inv.texts("doc_ids")
+            try {
+                let b = make_backend(inv)?
+                let collection_id = resolve_collection_id(mut b, collection.clone())?
+                let seg = encode_segment(collection_id)?
+                let result = post_json_or_ok(mut b, "$TENANT_DB/collections/$seg/delete", kit.dict([("ids", kit.texts(doc_ids.clone()))]))?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else { out.push(skin_success("Deleted ${doc_ids.len()} document(s) from '$collection'", colored)) }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to delete documents", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "document count" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let collection = inv.text("collection")
+            try {
+                let b = make_backend(inv)?
+                let collection_id = resolve_collection_id(mut b, collection.clone())?
+                let seg = encode_segment(collection_id)?
+                let count = post_json(mut b, "$TENANT_DB/collections/$seg/count", kit.dict([]))?
+                if js {
+                    out.push(kit.dumps(kit.dict([("collection", kit.text(collection.clone())), ("count", count.clone())]), .{ indent: 2 }))
+                    out.push("\n")
+                } else {
+                    out.push(skin_status("Collection", collection.clone(), colored))
+                    out.push(skin_status("Documents", kit.show(count), colored))
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Failed to count documents", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        "query search" => {
+            let out = ""
+            let err = ""
+            let code: u8 = 0
+            let collection = inv.text("collection")
+            let text = inv.text("text")
+            let n_results = inv.args.at("n_results")
+            try {
+                let b = make_backend(inv)?
+                let collection_id = resolve_collection_id(mut b, collection.clone())?
+                let seg = encode_segment(collection_id)?
+                let body = kit.dict([("query_texts", kit.texts([text.clone()])), ("n_results", n_results)])
+                let result = post_json(mut b, "$TENANT_DB/collections/$seg/query", body)?
+                if js { out.push(kit.dumps(result, .{ indent: 2 })); out.push("\n") }
+                else {
+                    out.push(skin_section("Search: \"$text\" in $collection", colored))
+                    let empty = kit.list([kit.list([])])
+                    let ids_list = kit.nth(kit.get(result.clone(), "ids", empty.clone())?, 0)?
+                    let docs_list = kit.nth(kit.get(result.clone(), "documents", empty.clone())?, 0)?
+                    let dists_list = kit.nth(kit.get(result.clone(), "distances", empty.clone())?, 0)?
+                    let metas_list = kit.nth(kit.get(result.clone(), "metadatas", empty.clone())?, 0)?
+                    if !ids_list.truthy() { out.push(skin_info("No results found.", colored)) }
+                    else {
+                        let items = kit.each(ids_list.clone())?
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            let doc_id = items[i].clone()
+                            let distance: kit.Value = if i < (kit.size(dists_list.clone())?) {
+                                kit.nth(dists_list.clone(), i.to_i64())?
+                            } else { kit.text("?") }
+                            let doc: kit.Value = if i < (kit.size(docs_list.clone())?) {
+                                kit.nth(docs_list.clone(), i.to_i64())?
+                            } else { kit.text("") }
+                            let meta: kit.Value = if i < (kit.size(metas_list.clone())?) {
+                                kit.nth(metas_list.clone(), i.to_i64())?
+                            } else { kit.dict([]) }
+                            out.push(skin_info("[${i + 1u64}] ${kit.show(doc_id)}  (distance: ${kit.show(distance)})", colored))
+                            if meta.truthy() { out.push(skin_hint("    metadata: ${kit.dumps(meta)}", colored)) }
+                            let preview = preview_value(doc, 120u64)?
+                            if !preview.is_empty() { out.push(skin_hint("    $preview", colored)) }
+                            out.push("\n")
+                            i += 1u64
+                        }
+                        let n = kit.size(ids_list.clone())?
+                        out.push(skin_info("$n result(s) returned", colored))
+                    }
+                }
+            } catch {
+                kit.Fail { message, .. } => { let (o, e, c) = fail_in("Query failed", message, js, colored); if js { out = o }; err = e; code = c }
+            }
+            .Ok(outcome_of(out, err, code))
+        },
+        _ => .Ok(kit.Outcome.Leave { exit: kit.no_repl(inv.prog) }),
+    }
+}
+
+fn valid_utf8_bytes(b: std.bytes.Bytes) -> bool {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s.is_some()
+}
+
+fn bytes_text(b: std.bytes.Bytes) -> Option<str> {
+    let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    s
+}
+
+/// An environment value as UTF-8 text, or None when unset or not UTF-8.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(b) {
+        let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+        if s is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Click's boolean conversion of CHROMADB_CLI_USE_JSON; None when the value is not a boolean.
+fn env_truthy(raw: str) -> Option<bool> {
+    let low = kit.lower(kit.strip(raw.clone()))
+    if low.is_empty() || low == "0" || low == "false" || low == "f" || low == "no" || low == "n" || low == "off" { return .Some(false) }
+    if low == "1" || low == "true" || low == "t" || low == "yes" || low == "y" || low == "on" { return .Some(true) }
+    .None
+}
+
+/// Whether a root option appears before the command word.
+fn root_option_given(args: Vec<str>, opt: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return false }
+        if a == "--host" {
+            if opt == "--host" { return true }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--host=") {
+            if opt == "--host" { return true }
+            i += 1u64
+            continue
+        }
+        if a == "--json" {
+            if opt == "--json" { return true }
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1u64 { i += 1u64; continue }
+        return false
+    }
+    false
+}
+
+/// Whether root help is asked before any command, which Click answers before converting options.
+fn root_help_given(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { return false }
+        if a == "--help" { return true }
+        if a == "--host" { i += 2u64; continue }
+        if a.starts_with("--host=") || (a.starts_with("-") && a.len() > 1u64) { i += 1u64; continue }
+        return false
+    }
+    false
+}
+
+/// The command words before the leaf command's options, as far as the arguments name one.
+fn command_path(args: Vec<str>) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { i += 1u64; break }
+        if a == "--host" { i += 2u64; continue }
+        if a.starts_with("--host=") || (a.starts_with("-") && a.len() > 1u64) { i += 1u64; continue }
+        break
+    }
+    if i >= args.len() { return "" }
+    let first = args[i].clone()
+    if first == "collection" || first == "document" || first == "query" || first == "server" {
+        let j = i + 1u64
+        while j < args.len() && args[j].starts_with("-") && args[j].len() > 1u64 { j += 1u64 }
+        if j < args.len() { return "$first ${args[j]}" }
+        return first
+    }
+    first
+}
+
+/// CHROMADB_CLI_<COMMAND>_<OPTION>: the prefix Click's auto_envvar_prefix gives a subcommand's options.
+fn path_env_prefix(path: str) -> str {
+    let out = "CHROMADB_CLI_"
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == ' ' { out.push("_") }
+        else if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) }
+        else { out.push_byte(b) }
+    }
+    out.push("_")
+    out
+}
+
+fn error_exit(message: str, js: bool) -> kit.Exit needs { std.sys.Env, std.sys.Stdio } {
+    if js { kit.Exit { code: 1, out: json_error_out(message), err: "" } }
+    else { kit.Exit { code: 1, err: skin_error(message, color_on()) } }
+}
+
+/// Click's auto_envvar_prefix="CHROMADB_CLI" for the root options: inject their values first so the CLI wins.
+fn prepared_args(args: Vec<str>) -> Result<Vec<str>, kit.Exit> needs { std.sys.Env, std.sys.Stdio } {
+    let json_cli = root_option_given(args.clone(), "--json")
+    let root_help = root_help_given(args.clone())
+    let any_help = args.contains("--help")
+    let host_b = std.sys.Env.var_bytes("CHROMADB_CLI_HOST")
+    let json_b = std.sys.Env.var_bytes("CHROMADB_CLI_USE_JSON")
+    let out: Vec<str> = []
+    let env_json = false
+    let json_invalid_raw: Option<str> = .None
+    if !json_cli {
+        if json_b is .Some(jb) {
+            if valid_utf8_bytes(jb) {
+                let raw = bytes_text(jb) ?? ""
+                match env_truthy(raw.clone()) {
+                    .Some(true) => { env_json = true },
+                    .Some(false) => {},
+                    .None => if !root_help { json_invalid_raw = .Some(raw) },
+                }
+            } else if !root_help {
+                return .Err(error_exit("Environment variable CHROMADB_CLI_USE_JSON is not valid UTF-8", false))
+            }
+        }
+    }
+    let js = json_cli || env_json
+    let host_text: Option<str> = .None
+    let host_bad = false
+    if host_b is .Some(hb) {
+        if valid_utf8_bytes(hb) { host_text = bytes_text(hb) }
+        else { host_bad = true }
+    }
+    if host_bad && !root_option_given(args.clone(), "--host") && !root_help && !any_help {
+        return .Err(error_exit("Environment variable CHROMADB_CLI_HOST is not valid UTF-8", js))
+    }
+    if json_invalid_raw is .Some(raw) {
+        let msg = "Usage: cli-anything-chromadb [OPTIONS] COMMAND [ARGS]...\nTry 'cli-anything-chromadb --help' for help.\n\nError: Invalid value for '--json': ${kit.str_repr(raw)} is not a valid boolean. Recognized values: , 0, 1, f, false, n, no, off, on, t, true, y, yes\n"
+        return .Err(kit.Exit { code: 2, err: msg })
+    }
+    if host_text is .Some(host) {
+        if !host.is_empty() { out.push("--host"); out.push(host) }
+    }
+    if env_json { out.push("--json") }
+    if !root_help && !any_help {
+        let path = command_path(args.clone())
+        if path.contains(" ") {
+            let prefix = path_env_prefix(path.clone())
+            for e in std.sys.Env.vars_bytes() {
+                if e.value.is_empty() { continue }
+                let key: Option<str> = try std.text.from_utf8_slice(e.key.view_of())
+                if key is .Some(k) {
+                    if k.starts_with(prefix.clone()) {
+                        if !valid_utf8_bytes(e.value) {
+                            return .Err(error_exit("Environment variable $k is not valid UTF-8", js))
+                        }
+                        return .Err(error_exit("Subcommand environment variables are not supported yet: $k", js))
+                    }
+                }
+            }
+        }
+    }
+    for a in args { out.push(a.clone()) }
+    .Ok(out)
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    run(inv, js)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw = std.os.args_bytes()
+        let args: Vec<str> = []
+        let bad = false
+        let json_hint = false
+        for b in raw {
+            let s: Option<str> = try std.text.from_utf8_slice(b.view_of())
+            if s is .Some(v) {
+                if v == "--json" { json_hint = true }
+                args.push(v)
+            } else { bad = true }
+        }
+        if bad {
+            let js = json_hint || (env_text("CHROMADB_CLI_USE_JSON") is .Some(rawj) && env_truthy(rawj) is .Some(true))
+            return kit.leave(error_exit("Argument is not valid UTF-8", js))
+        }
+        let args = match prepared_args(args) {
+            .Ok(a) => a,
+            .Err(e) => return kit.leave(e),
+        }
+        match huge_int_usage(args.clone()) {
+            .Some(e) => return kit.leave(e),
+            .None => {},
+        }
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            let naming = kit.Naming { json_flag: "use_json" }
+            let inv = kit.parse(SPEC, args) catch { kit.Exit { code, out, err } => return kit.leave(kit.Exit { code, out: out.clone(), err: err.clone() }) }
+            let js = inv.root.at("use_json").truthy()
+            match serve(inv, js) {
+                .Ok(o) => kit.write_done(o),
+                .Err(e) => kit.report(naming, e, js),
+            }
+        }
+    }
+}
