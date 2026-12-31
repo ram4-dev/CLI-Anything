@@ -1,0 +1,234 @@
+/// Source commands: add, remove, duplicate, set, transform, list.
+namespace obs_studio
+
+const SOURCE_TYPES: str = r#"{
+ "video_capture": {"label": "Video Capture Device", "category": "video", "default_settings": {"device": "", "resolution": "1920x1080", "fps": 30}},
+ "display_capture": {"label": "Display Capture", "category": "video", "default_settings": {"display": 0, "capture_cursor": true}},
+ "window_capture": {"label": "Window Capture", "category": "video", "default_settings": {"window": "", "capture_cursor": true}},
+ "image": {"label": "Image", "category": "media", "default_settings": {"file": "", "unload_when_hidden": true}},
+ "media": {"label": "Media Source", "category": "media", "default_settings": {"local_file": "", "looping": false, "restart_on_activate": true}},
+ "browser": {"label": "Browser Source", "category": "web", "default_settings": {"url": "", "width": 800, "height": 600, "css": ""}},
+ "text": {"label": "Text (FreeType 2)", "category": "text", "default_settings": {"text": "", "font": "Sans Serif", "size": 36, "color": "\u0023FFFFFF"}},
+ "color": {"label": "Color Source", "category": "utility", "default_settings": {"color": "\u0023000000", "width": 1920, "height": 1080}},
+ "audio_input": {"label": "Audio Input Capture", "category": "audio", "default_settings": {"device": ""}},
+ "audio_output": {"label": "Audio Output Capture", "category": "audio", "default_settings": {"device": ""}},
+ "group": {"label": "Group", "category": "utility", "default_settings": {"items": []}},
+ "scene": {"label": "Scene", "category": "utility", "default_settings": {"scene_name": ""}}
+}"#
+const SOURCE_NAMES_SORTED: str = "audio_input, audio_output, browser, color, display_capture, group, image, media, scene, text, video_capture, window_capture"
+
+fn source_types() -> kit.Value { kit.lit(SOURCE_TYPES) }
+
+/// `_get_scene_sources`: the scene's index, the scene and its sources list.
+fn fetch_sources(project: kit.Value, scene_index: kit.Value) -> (u64, kit.Value, kit.Value) fails { kit.Fail } {
+    let scenes = kit.get(project, "scenes", kit.list([]))?
+    let (scene_at, scene0) = item_at(scenes, scene_index, "scene")?
+    let scene = scene0
+    let sources = setdefault(mut scene, "sources", kit.list([]))?
+    (scene_at, scene, sources)
+}
+
+fn store_sources(mut project: kit.Value, scene_at: u64, scene: kit.Value, sources: kit.Value) fails { kit.Fail } {
+    let sc = scene.clone()
+    kit.put(mut sc, "sources", sources.clone())?
+    kit.put_item(mut project, "scenes", scene_at, sc)
+}
+
+fn dict_update(mut base: kit.Value, extra: kit.Value) fails { kit.Fail } {
+    if !(base is .Dict(_)) { fail kit.no_attribute(base, "update") }
+    if extra is .Dict(d) {
+        for i in 0..d.len() { base.set(d.keys[i], d.values[i].clone()) }
+    }
+}
+
+fn add_source(mut project: kit.Value, source_type: str, scene_index: kit.Value, name: Option<str>, position: Option<kit.Value>, size: Option<kit.Value>, visible: bool, settings: Option<kit.Value>) -> kit.Value fails { kit.Fail } {
+    let types = source_types()
+    if !types.has(source_type) {
+        fail kit.value_error("Unknown source type: $source_type. Valid: $SOURCE_NAMES_SORTED")
+    }
+    let (scene_at, scene, sources) = fetch_sources(project.clone(), scene_index)?
+    let info = types.at(source_type)
+    let label = kit.get(info.clone(), "label", kit.text(""))?
+    let wanted = match name { .Some(n) => n, .None => label.as_text() }
+    let unique = unique_name(wanted, sources.clone())?
+    let default_settings = kit.get(info, "default_settings", kit.dict([]))?
+    let src = kit.dict([
+        ("id", kit.int(0)), ("name", kit.text(unique)), ("type", kit.text(source_type)),
+        ("visible", kit.boolean(true)), ("locked", kit.boolean(false)),
+        ("position", kit.dict([("x", kit.int(0)), ("y", kit.int(0))])),
+        ("size", kit.dict([("width", kit.int(1920)), ("height", kit.int(1080))])),
+        ("crop", kit.dict([("top", kit.int(0)), ("bottom", kit.int(0)), ("left", kit.int(0)), ("right", kit.int(0))])),
+        ("rotation", kit.int(0)), ("opacity", kit.float(1.0)), ("filters", kit.list([])),
+        ("settings", default_settings),
+    ])
+    let id = generate_id(sources.clone())?
+    src.set("id", id)
+    src.set("visible", kit.boolean(visible))
+    if position is .Some(pos) {
+        if pos.truthy() { src.set("position", validate_position(pos)?) }
+    }
+    if size is .Some(sz) {
+        if sz.truthy() { src.set("size", validate_size(sz)?) }
+    }
+    if settings is .Some(extra) {
+        if extra.truthy() {
+            let base = kit.get(src.clone(), "settings", kit.dict([]))?
+            dict_update(mut base, extra)?
+            src.set("settings", move base)
+        }
+    }
+    list_append(mut sources, src.clone())?
+    store_sources(mut project, scene_at, scene, sources)?
+    src
+}
+
+fn remove_source(mut project: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (scene_at, scene, sources) = fetch_sources(project.clone(), scene_index)?
+    let (at, _source) = item_at(sources.clone(), source_index, "source")?
+    let removed = list_pop(mut sources, at)?
+    store_sources(mut project, scene_at, scene, sources)?
+    removed
+}
+
+fn duplicate_source(mut project: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (scene_at, scene, sources) = fetch_sources(project.clone(), scene_index)?
+    let (_at, original) = item_at(sources.clone(), source_index, "source")?
+    let dup = original.clone()
+    let id = generate_id(sources.clone())?
+    kit.put(mut dup, "id", id)?
+    let base = kit.member(original, "name")?
+    let name = unique_name(name_with_suffix(base, " (Copy)")?, sources.clone())?
+    kit.put(mut dup, "name", kit.text(name))?
+    list_append(mut sources, dup.clone())?
+    store_sources(mut project, scene_at, scene, sources)?
+    dup
+}
+
+fn set_source_property(mut project: kit.Value, source_index: kit.Value, prop: str, value: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (scene_at, scene, sources) = fetch_sources(project.clone(), scene_index)?
+    let (at, source0) = item_at(sources.clone(), source_index, "source")?
+    let source = source0
+    let valid_props: Vec<str> = ["name", "visible", "locked", "opacity", "rotation"]
+    if !valid_props.contains(prop) {
+        fail kit.value_error("Unknown source property: $prop. Valid: name, visible, locked, opacity, rotation")
+    }
+    if prop == "visible" || prop == "locked" {
+        let b = if value is .Str(s) {
+            let low = kit.lower(s)
+            low == "true" || low == "1" || low == "yes"
+        } else { value.truthy() }
+        kit.put(mut source, prop.clone(), kit.boolean(b))?
+    } else if prop == "opacity" {
+        let opacity = validate_range(value, 0.0, 1.0, "Opacity")?
+        kit.put(mut source, "opacity", opacity)?
+    } else if prop == "rotation" {
+        let x = kit.to_float(value)?
+        kit.put(mut source, "rotation", kit.float(x))?
+    } else {
+        kit.put(mut source, "name", kit.text(kit.show(value)))?
+    }
+    let updated = sources
+    if updated is .List(_) {
+        let items = updated.items()
+        items[at] = source.clone()
+        updated = kit.list(move items)
+    }
+    store_sources(mut project, scene_at, scene, updated)?
+    source
+}
+
+fn merged_crop(source: kit.Value, crop: kit.Value) -> kit.Value fails { kit.Fail } {
+    let raw = kit.get(source, "crop", kit.Value.Null)?
+    let base = kit.dict([])
+    if raw.truthy() {
+        if raw is .Dict(_) { base = raw } else if raw is .List(_) {
+            let idx: u64 = 0
+            for item in kit.each(raw)? {
+                if !(item is .List(_) || item is .Str(_) || item is .Dict(_)) {
+                    fail kit.type_error("cannot convert dictionary update sequence element #$idx to a sequence")
+                }
+                let elements = kit.each(item)?
+                if elements.len() != 2 { fail kit.value_error("dictionary update sequence element #$idx has length ${elements.len()}; 2 is required") }
+                base.set(kit.show(elements[0].clone()), elements[1].clone())
+                idx += 1
+            }
+        } else if raw is .Str(_) {
+            fail kit.value_error("dictionary update sequence element #0 has length 1; 2 is required")
+        } else {
+            fail kit.type_error("'${kit.type_name(raw)}' object is not iterable")
+        }
+    }
+    if crop is .Dict(d) {
+        for i in 0..d.len() { base.set(d.keys[i], d.values[i].clone()) }
+    }
+    validate_crop(base)?
+}
+
+fn transform_source(mut project: kit.Value, source_index: kit.Value, scene_index: kit.Value, position: Option<kit.Value>, size: Option<kit.Value>, crop: Option<kit.Value>, rotation: Option<f64>) -> kit.Value fails { kit.Fail } {
+    let (scene_at, scene, sources) = fetch_sources(project.clone(), scene_index)?
+    let (at, source0) = item_at(sources.clone(), source_index, "source")?
+    let source = source0
+    let new_pos: Option<kit.Value> = .None
+    if position is .Some(pos) {
+        if pos.truthy() {
+            let src_pos = kit.member(source.clone(), "position")?
+            let px = kit.member(src_pos.clone(), "x")?
+            let x = kit.get(pos.clone(), "x", px)?
+            let py = kit.member(src_pos, "y")?
+            let y = kit.get(pos, "y", py)?
+            new_pos = .Some(validate_position(kit.dict([("x", x), ("y", y)]))?)
+        }
+    }
+    let new_size: Option<kit.Value> = .None
+    if size is .Some(sz) {
+        if sz.truthy() {
+            let src_size = kit.member(source.clone(), "size")?
+            let sw = kit.member(src_size.clone(), "width")?
+            let w = kit.get(sz.clone(), "width", sw)?
+            let sh = kit.member(src_size, "height")?
+            let h = kit.get(sz, "height", sh)?
+            new_size = .Some(validate_size(kit.dict([("width", w), ("height", h)]))?)
+        }
+    }
+    let new_crop: Option<kit.Value> = .None
+    if crop is .Some(cr) {
+        if cr.truthy() { new_crop = .Some(merged_crop(source.clone(), cr)?) }
+    }
+    let new_rot: Option<f64> = .None
+    if rotation is .Some(r) {
+        let rot = finite_number(kit.float(r), "Rotation")?
+        new_rot = .Some(kit.to_float(rot)?)
+    }
+    if new_pos is .Some(v) { source.set("position", v) }
+    if new_size is .Some(v) { source.set("size", v) }
+    if new_crop is .Some(v) { source.set("crop", v) }
+    if new_rot is .Some(v) { source.set("rotation", kit.float(v)) }
+    let updated = sources
+    if updated is .List(_) {
+        let items = updated.items()
+        items[at] = source.clone()
+        updated = kit.list(move items)
+    }
+    store_sources(mut project, scene_at, scene, updated)?
+    source
+}
+
+fn list_sources(project: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let (_scene_at, _scene, sources) = fetch_sources(project, scene_index)?
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for s in kit.each(sources)? {
+        rows.push(kit.dict([
+            ("index", kit.uint(i)),
+            ("id", kit.get(s.clone(), "id", kit.uint(i))?),
+            ("name", kit.get(s.clone(), "name", kit.text("Source $i"))?),
+            ("type", kit.get(s.clone(), "type", kit.text("unknown"))?),
+            ("visible", kit.get(s.clone(), "visible", kit.boolean(true))?),
+            ("locked", kit.get(s.clone(), "locked", kit.boolean(false))?),
+            ("position", kit.get(s.clone(), "position", kit.dict([("x", kit.int(0)), ("y", kit.int(0))]))?),
+            ("size", kit.get(s, "size", kit.dict([("width", kit.int(0)), ("height", kit.int(0))]))?),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}

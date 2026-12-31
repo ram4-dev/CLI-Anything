@@ -1,0 +1,86 @@
+/// Scene commands: add, remove, duplicate, set-active, list.
+namespace obs_studio
+
+fn get_scenes(mut project: kit.Value) -> kit.Value fails { kit.Fail } {
+    setdefault(mut project, "scenes", kit.list([]))?
+}
+
+fn add_scene(mut project: kit.Value, name: str) -> kit.Value fails { kit.Fail } {
+    let scenes = get_scenes(mut project)?
+    let unique = unique_name(name, scenes.clone())?
+    let id = generate_id(scenes.clone())?
+    let scene = kit.dict([("id", id), ("name", kit.text(unique)), ("sources", kit.list([]))])
+    list_append(mut scenes, scene.clone())?
+    project.set("scenes", move scenes)
+    scene
+}
+
+fn remove_scene(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let scenes = get_scenes(mut project)?
+    let (at, _scene) = item_at(scenes.clone(), index.clone(), "scene")?
+    if kit.size(scenes.clone())? <= 1 {
+        fail kit.value_error("Cannot remove the last scene. At least one scene must exist.")
+    }
+    let removed = list_pop(mut scenes, at)?
+    let active = kit.get(project.clone(), "active_scene", kit.int(0))?
+    let n = kit.size(scenes.clone())?
+    if py_ge(active.clone(), kit.uint(n))? {
+        project.set("active_scene", kit.int(n.to_i64() - 1))
+    } else if py_gt(active.clone(), index)? {
+        project.set("active_scene", sub_one(active)?)
+    }
+    project.set("scenes", move scenes)
+    removed
+}
+
+fn duplicate_scene(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let scenes = get_scenes(mut project)?
+    let (_at, original) = item_at(scenes.clone(), index, "scene")?
+    let dup = original.clone()
+    let id = generate_id(scenes.clone())?
+    kit.put(mut dup, "id", id)?
+    let base = kit.member(original.clone(), "name")?
+    let name = unique_name(name_with_suffix(base, " (Copy)")?, scenes.clone())?
+    kit.put(mut dup, "name", kit.text(name))?
+    let sources = kit.get(dup.clone(), "sources", kit.list([]))?
+    let is_list = sources is .List(_)
+    let changed: Vec<kit.Value> = []
+    let i: u64 = 0
+    for src in kit.each(sources)? {
+        let s = src.clone()
+        kit.put(mut s, "id", kit.uint(i))?
+        changed.push(s)
+        i += 1
+    }
+    if is_list { kit.put(mut dup, "sources", kit.list(move changed))? }
+    list_append(mut scenes, dup.clone())?
+    project.set("scenes", move scenes)
+    dup
+}
+
+fn set_active_scene(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let scenes = get_scenes(mut project)?
+    let (_at, scene) = item_at(scenes, index.clone(), "scene")?
+    let name = kit.member(scene, "name")?
+    project.set("active_scene", index.clone())
+    kit.dict([("active_scene", name), ("index", index.clone())])
+}
+
+fn list_scenes(project: kit.Value) -> kit.Value fails { kit.Fail } {
+    let p = project.clone()
+    let scenes = get_scenes(mut p)?
+    let active = kit.get(project.clone(), "active_scene", kit.int(0))?
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for s in kit.each(scenes)? {
+        rows.push(kit.dict([
+            ("index", kit.uint(i)),
+            ("id", kit.get(s.clone(), "id", kit.uint(i))?),
+            ("name", kit.get(s.clone(), "name", kit.text("Scene $i"))?),
+            ("source_count", kit.uint(kit.size(kit.get(s, "sources", kit.list([]))?)?)),
+            ("active", kit.boolean(kit.equal(kit.uint(i), active.clone()))),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}

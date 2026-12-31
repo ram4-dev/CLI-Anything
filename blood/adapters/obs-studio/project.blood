@@ -1,0 +1,325 @@
+/// The scene collection file, its session, saving rules and project commands.
+namespace obs_studio
+
+fn valid_encoders() -> Vec<str> { let v: Vec<str> = ["x264", "x265", "nvenc", "qsv", "amd", "svt-av1"]; v }
+const DEFAULT_PROJECT_VERSION: str = "1.0"
+
+struct Session {
+    project: kit.Value = kit.Value.Null,
+    path: Option<str> = .None,
+    modified: bool = false,
+}
+
+fn Session.has_project(s: Session) -> bool { !s.project.is_null() }
+
+fn Session.need(s: Session) -> kit.Value fails { kit.Fail } {
+    if s.project.is_null() { fail kit.runtime_error("No project loaded. Use 'project new' or 'project open' first.") }
+    s.project.clone()
+}
+
+/// Called where Python's `snapshot` runs a mutation.
+fn Session.touch(mut s: Session) {
+    if !s.project.is_null() { s.modified = true }
+}
+
+fn Session.file(s: Session) -> Option<str> {
+    match s.path { .Some(p) => if !p.is_empty() { .Some(p.clone()) } else { .None }, .None => .None }
+}
+
+fn Session.set(mut s: Session, project: kit.Value, path: Option<str>) {
+    s.project = project.clone()
+    s.path = path.clone()
+    s.modified = false
+}
+
+/// Python's json decoder refuses any integer of more than 4300 digits while reading.
+fn check_json_ints(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Big { digits } => {
+            let body = if digits.starts_with("-") { digits[1..digits.len()].clone() } else { digits.clone() }
+            if body.len() > 4300 {
+                fail kit.value_error("Exceeds the limit (4300 digits) for integer string conversion: value has ${body.len()} digits; use sys.set_int_max_str_digits() to increase the limit")
+            }
+        },
+        .List(items) => for x in items { check_json_ints(x)? },
+        .Dict(d) => for x in d.values { check_json_ints(x)? },
+        _ => (),
+    }
+}
+
+/// Mirror of `open_project`.
+fn open_project(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
+    if !kit.exists(path) { fail kit.not_found("Project file not found: $path") }
+    let raw = kit.read_text(path)?
+    let project = kit.loads(raw) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    check_json_ints(project.clone())?
+    if !kit.contains(project.clone(), "version")? || !kit.contains(project.clone(), "scenes")? {
+        fail kit.value_error("Invalid OBS project file: $path")
+    }
+    project
+}
+
+fn valid_encoder(encoder: str) -> bool {
+    for e in valid_encoders() { if e == encoder { return true } }
+    false
+}
+
+/// Mirror of `create_project`; width, height and fps are exact Python ints.
+fn create_project(name: str, width: kit.Value, height: kit.Value, fps: kit.Value, encoder: str)
+    -> kit.Value needs { std.sys.Clock } fails { kit.Fail } {
+    if kit.less(width.clone(), kit.int(1))? || kit.less(height.clone(), kit.int(1))? {
+        fail kit.value_error("Resolution must be positive: ${kit.show(width)}x${kit.show(height)}")
+    }
+    if kit.less(fps.clone(), kit.int(1))? { fail kit.value_error("FPS must be positive: ${kit.show(fps)}") }
+    if !valid_encoder(encoder) {
+        fail kit.value_error("Invalid encoder: $encoder. Valid: ${std.text.join(valid_encoders(), ", ")}")
+    }
+    let created = kit.now_iso()
+    let modified = kit.now_iso()
+    let settings = kit.dict([
+        ("output_width", width.clone()), ("output_height", height.clone()), ("fps", fps.clone()),
+        ("video_bitrate", kit.int(6000)), ("audio_bitrate", kit.int(160)), ("encoder", kit.text(encoder)),
+    ])
+    let scenes = kit.list([kit.dict([("id", kit.int(0)), ("name", kit.text("Scene")), ("sources", kit.list([]))])])
+    let transitions = kit.list([
+        kit.dict([("name", kit.text("Cut")), ("type", kit.text("cut")), ("duration", kit.int(0))]),
+        kit.dict([("name", kit.text("Fade")), ("type", kit.text("fade")), ("duration", kit.int(300))]),
+    ])
+    kit.dict([
+        ("version", kit.text(DEFAULT_PROJECT_VERSION)),
+        ("name", kit.text(name)),
+        ("settings", move settings),
+        ("scenes", move scenes),
+        ("transitions", move transitions),
+        ("active_scene", kit.int(0)),
+        ("audio_sources", kit.list([])),
+        ("streaming", kit.dict([("service", kit.text("twitch")), ("server", kit.text("auto")), ("key", kit.text(""))])),
+        ("recording", kit.dict([("path", kit.text("./recordings/")), ("format", kit.text("mkv")), ("quality", kit.text("high"))])),
+        ("metadata", kit.dict([("created", kit.text(created)), ("modified", kit.text(modified)), ("software", kit.text("obs-cli 1.0"))])),
+    ])
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    sa.dev == sb.dev && sa.inode == sb.inode
+}
+
+/// Refuses to replace an existing regular file that is not the project's own file.
+fn refuse_existing(path: str, own: Option<str>) needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return }
+    if !(st.kind is .File) { return }
+    if own is .Some(base) { if same_file(path, base) { return } }
+    fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $path" }
+}
+
+/// Maps an I/O failure as CPython reports it: a write to a full device has no path, and a failure on the target
+/// itself names the path as given (Python opens that name).
+fn file_fail(e: std.sys.IoError, given: str, shown: str) -> kit.Fail {
+    let full = match e.kind { .Other { code } => code == 28, _ => false }
+    if full { return kit.Fail { kind: "OSError", message: "[Errno 28] No space left on device" } }
+    let blamed = if e.path == shown { given.clone() } else { e.path }
+    kit.os_fail(std.sys.IoError { kind: e.kind, path: blamed })
+}
+
+/// Saves a regular target through kit.save_project.
+fn save_file(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = kit.abspath(path)
+    kit.save_project(path, body) catch { e => fail file_fail(e, path.clone(), shown) }
+}
+
+/// Python's `open(path, "w")` over a path that may have `..`: after `makedirs(abspath(dirname))`, the kernel still
+/// walks the literal name, so a missing or non-folder component before `..` fails with that literal path.
+fn check_raw_parent(path: str) needs { std.sys.Fs } fails { kit.Fail } {
+    let parts = path.split("/")
+    if parts.len() <= 1 { return }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let comp = parts[i].clone()
+        i += 1
+        if comp.is_empty() || comp == "." { continue }
+        if prefix.is_empty() { prefix = comp } else if prefix == "/" { prefix = "/$comp" } else { prefix = "$prefix/$comp" }
+        let result: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix.clone()))?) } catch { e => {
+            if e.kind is .NotFound { fail kit.os_fail(std.sys.IoError { kind: .NotFound, path: path.clone() }) }
+            fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() })
+        } }
+        if result is .Some(st) {
+            if !(st.kind is .Dir) { fail kit.os_fail(std.sys.IoError { kind: .NotDir, path: path.clone() }) }
+        }
+    }
+}
+
+/// Python's `open(path, "w")`: folders first (the normalized path), then the literal path walked by the kernel.
+fn save_new_file(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = kit.abspath(path)
+    let parent = kit.parent(shown.clone())
+    if !parent.is_empty() { kit.make_dirs(parent) catch { e => fail file_fail(e, path.clone(), shown.clone()) } }
+    if !path.ends_with("/") { check_raw_parent(path.clone())? }
+    save_file(path, body)?
+}
+
+/// Mirror of `proj_mod.save_project(project, path)`: updates modified, writes unsorted JSON.
+fn save_project_new(mut project: kit.Value, path: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let meta = kit.member(project.clone(), "metadata")?
+    kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
+    project.set("metadata", move meta)
+    save_new_file(path, kit.dumps(project.clone(), .{ indent: 2 }))?
+}
+
+/// Mirror of `_locked_save_json`: unsorted? no, sorted keys, in-place semantics through kit.save_project.
+fn write_session(project: kit.Value, path: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    let meta = kit.member(project.clone(), "metadata")?
+    kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
+    let p = project.clone()
+    p.set("metadata", move meta)
+    let body = kit.dumps(p, .{ indent: 2, sort_keys: true })
+    let shown = kit.abspath(path)
+    let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?) } catch { e => {
+        if !(e.kind is .NotFound) { fail file_fail(e, path.clone(), shown.clone()) }
+        .None
+    } }
+    if found is .Some(st) {
+        if st.kind is .Other {
+            let mode = st.mode & 0o170000
+            if mode == 0o020000 { fail kit.Fail { kind: "OSError", message: "[Errno 22] Invalid argument" } }
+            if mode == 0o010000 { fail kit.Fail { kind: "UnsupportedOperation", message: "File or stream is not seekable." } }
+        }
+        save_file(path, body)?
+    } else {
+        save_new_file(path, body)?
+    }
+}
+
+/// Mirror of `Session.save_session`: target is path or the project's own file.
+fn Session.save(mut s: Session, path: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
+    if s.project.is_null() { fail kit.runtime_error("No project to save.") }
+    let target: Option<str> = .None
+    if path is .Some(p) { if !p.is_empty() { target = .Some(p.clone()) } }
+    if target.is_none() { if s.path is .Some(p) { if !p.is_empty() { target = .Some(p.clone()) } } }
+    let .Some(save_path) = target else { fail kit.value_error("No save path specified.") }
+    refuse_existing(save_path.clone(), s.file())?
+    write_session(s.project.clone(), save_path.clone())?
+    s.path = .Some(save_path.clone())
+    s.modified = false
+    save_path
+}
+
+/// Mirror of `Session.status`.
+fn Session.status(s: Session) -> kit.Value fails { kit.Fail } {
+    let name = if s.project.is_null() { kit.Value.Null } else { kit.get(s.project.clone(), "name", kit.text("untitled"))? }
+    kit.dict([
+        ("has_project", kit.boolean(!s.project.is_null())),
+        ("project_path", match s.path { .Some(p) => kit.text(p), .None => .Null }),
+        ("modified", kit.boolean(s.modified)),
+        ("undo_count", kit.int(0)),
+        ("redo_count", kit.int(0)),
+        ("project_name", name),
+    ])
+}
+
+fn active_scene_name(project: kit.Value, scenes: kit.Value) -> kit.Value fails { kit.Fail } {
+    let active = kit.get(project.clone(), "active_scene", kit.int(0))?
+    let n = kit.size(scenes.clone())?
+    if !kit.less(active.clone(), kit.uint(n))? { return kit.text("None") }
+    let scene = py_item(scenes, active)?
+    kit.member(scene, "name")?
+}
+
+/// Python's `obj[index]` for the active scene selection, with its own errors.
+fn py_item(obj: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    match obj {
+        .List(_) => match index {
+            .Int(n) => kit.nth(obj, n)?,
+            .Bool(b) => kit.nth(obj, if b { 1 } else { 0 })?,
+            .Big(d) => {
+                let parsed: Option<i64> = try std.num.parse_i64(d.clone())
+                match parsed {
+                    .Some(n) => kit.nth(obj, n)?,
+                    .None => fail kit.index_error("cannot fit 'int' into an index-sized integer"),
+                }
+            },
+            _ => fail kit.type_error("list indices must be integers or slices, not ${kit.type_name(index)}"),
+        },
+        .Str(_) => match index {
+            .Int(n) => kit.nth(obj, n)?,
+            .Bool(b) => kit.nth(obj, if b { 1 } else { 0 })?,
+            _ => fail kit.type_error("string indices must be integers, not '${kit.type_name(index)}'"),
+        },
+        .Dict(_) => match index {
+            .Int(n) => kit.nth(obj, n)?,
+            .Bool(b) => kit.nth(obj, if b { 1 } else { 0 })?,
+            _ => fail kit.key_error(kit.show(index)),
+        },
+        _ => fail kit.type_error("'${kit.type_name(obj)}' object is not subscriptable"),
+    }
+}
+
+fn total_sources(scenes: kit.Value) -> kit.Value fails { kit.Fail } {
+    let total: i64 = 0
+    for scene in kit.each(scenes)? {
+        let sources = kit.get(scene, "sources", kit.list([]))?
+        total += kit.size(sources)?.to_i64()
+    }
+    kit.int(total)
+}
+
+fn scene_counts(scenes: kit.Value) -> kit.Value fails { kit.Fail } {
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for s in kit.each(scenes)? {
+        rows.push(kit.dict([
+            ("id", kit.get(s.clone(), "id", kit.uint(i))?),
+            ("name", kit.get(s.clone(), "name", kit.text("Scene $i"))?),
+            ("source_count", kit.uint(kit.size(kit.get(s, "sources", kit.list([]))?)?)),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}
+
+/// Mirror of `get_project_info`.
+fn project_info(project: kit.Value) -> kit.Value fails { kit.Fail } {
+    let settings = kit.get(project.clone(), "settings", kit.dict([]))?
+    let scenes = kit.get(project.clone(), "scenes", kit.list([]))?
+    let transitions = kit.get(project.clone(), "transitions", kit.list([]))?
+    let audio_sources = kit.get(project.clone(), "audio_sources", kit.list([]))?
+    let streaming = kit.get(project.clone(), "streaming", kit.dict([]))?
+    let recording = kit.get(project.clone(), "recording", kit.dict([]))?
+    let total = total_sources(scenes.clone())?
+    let active_name = active_scene_name(project.clone(), scenes.clone())?
+    let out_settings = kit.dict([
+        ("resolution", kit.text("${kit.show(kit.get(settings.clone(), "output_width", kit.int(1920))?)}x${kit.show(kit.get(settings.clone(), "output_height", kit.int(1080))?)}")),
+        ("fps", kit.get(settings.clone(), "fps", kit.int(30))?),
+        ("encoder", kit.get(settings.clone(), "encoder", kit.text("x264"))?),
+        ("video_bitrate", kit.get(settings.clone(), "video_bitrate", kit.int(6000))?),
+        ("audio_bitrate", kit.get(settings, "audio_bitrate", kit.int(160))?),
+    ])
+    let counts = kit.dict([
+        ("scenes", kit.uint(kit.size(scenes.clone())?)),
+        ("total_sources", total),
+        ("transitions", kit.uint(kit.size(transitions)?)),
+        ("audio_sources", kit.uint(kit.size(audio_sources)?)),
+    ])
+    kit.dict([
+        ("name", kit.get(project.clone(), "name", kit.text("untitled"))?),
+        ("version", kit.get(project.clone(), "version", kit.text("unknown"))?),
+        ("settings", out_settings),
+        ("counts", counts),
+        ("active_scene", active_name),
+        ("scenes", scene_counts(scenes)?),
+        ("streaming", kit.dict([
+            ("service", kit.get(streaming.clone(), "service", kit.text("twitch"))?),
+            ("server", kit.get(streaming, "server", kit.text("auto"))?),
+        ])),
+        ("recording", kit.dict([
+            ("path", kit.get(recording.clone(), "path", kit.text("./recordings/"))?),
+            ("format", kit.get(recording.clone(), "format", kit.text("mkv"))?),
+            ("quality", kit.get(recording, "quality", kit.text("high"))?),
+        ])),
+        ("metadata", kit.get(project, "metadata", kit.dict([]))?),
+    ])
+}

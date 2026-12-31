@@ -1,0 +1,219 @@
+/// Filter commands: add, remove, set, list, list-available.
+namespace obs_studio
+
+const FILTER_TYPES: str = r#"{
+ "color_correction": {"label": "Color Correction", "category": "video", "params": {"gamma": {"type": "float", "default": 0.0, "min": -3.0, "max": 3.0}, "contrast": {"type": "float", "default": 0.0, "min": -4.0, "max": 4.0}, "brightness": {"type": "float", "default": 0.0, "min": -1.0, "max": 1.0}, "saturation": {"type": "float", "default": 0.0, "min": -1.0, "max": 5.0}, "hue_shift": {"type": "float", "default": 0.0, "min": -180.0, "max": 180.0}, "opacity": {"type": "float", "default": 1.0, "min": 0.0, "max": 1.0}}},
+ "chroma_key": {"label": "Chroma Key", "category": "video", "params": {"key_color_type": {"type": "str", "default": "green", "values": ["green", "blue", "magenta", "custom"]}, "similarity": {"type": "int", "default": 400, "min": 1, "max": 1000}, "smoothness": {"type": "int", "default": 80, "min": 1, "max": 1000}, "spill": {"type": "int", "default": 100, "min": 1, "max": 1000}}},
+ "color_key": {"label": "Color Key", "category": "video", "params": {"key_color": {"type": "str", "default": "\u002300FF00"}, "similarity": {"type": "int", "default": 400, "min": 1, "max": 1000}, "smoothness": {"type": "int", "default": 80, "min": 1, "max": 1000}}},
+ "lut": {"label": "Apply LUT", "category": "video", "params": {"path": {"type": "str", "default": ""}, "amount": {"type": "float", "default": 1.0, "min": 0.0, "max": 1.0}}},
+ "image_mask": {"label": "Image Mask/Blend", "category": "video", "params": {"path": {"type": "str", "default": ""}, "type": {"type": "str", "default": "alpha", "values": ["alpha", "blend"]}}},
+ "crop_pad": {"label": "Crop/Pad", "category": "video", "params": {"top": {"type": "int", "default": 0, "min": 0, "max": 8192}, "bottom": {"type": "int", "default": 0, "min": 0, "max": 8192}, "left": {"type": "int", "default": 0, "min": 0, "max": 8192}, "right": {"type": "int", "default": 0, "min": 0, "max": 8192}}},
+ "scroll": {"label": "Scroll", "category": "video", "params": {"speed_x": {"type": "float", "default": 0.0, "min": -5000.0, "max": 5000.0}, "speed_y": {"type": "float", "default": 0.0, "min": -5000.0, "max": 5000.0}, "loop": {"type": "bool", "default": true}}},
+ "sharpen": {"label": "Sharpen", "category": "video", "params": {"sharpness": {"type": "float", "default": 0.08, "min": 0.0, "max": 1.0}}},
+ "noise_suppress": {"label": "Noise Suppression", "category": "audio", "params": {"method": {"type": "str", "default": "rnnoise", "values": ["rnnoise", "speex", "nvafx"]}, "suppress_level": {"type": "int", "default": -30, "min": -60, "max": 0}}},
+ "gain": {"label": "Gain", "category": "audio", "params": {"db": {"type": "float", "default": 0.0, "min": -30.0, "max": 30.0}}},
+ "compressor": {"label": "Compressor", "category": "audio", "params": {"ratio": {"type": "float", "default": 10.0, "min": 1.0, "max": 32.0}, "threshold": {"type": "float", "default": -18.0, "min": -60.0, "max": 0.0}, "attack": {"type": "int", "default": 6, "min": 1, "max": 500}, "release": {"type": "int", "default": 60, "min": 1, "max": 1000}, "output_gain": {"type": "float", "default": 0.0, "min": -30.0, "max": 30.0}}},
+ "noise_gate": {"label": "Noise Gate", "category": "audio", "params": {"open_threshold": {"type": "float", "default": -26.0, "min": -96.0, "max": 0.0}, "close_threshold": {"type": "float", "default": -32.0, "min": -96.0, "max": 0.0}, "attack": {"type": "int", "default": 25, "min": 1, "max": 500}, "hold": {"type": "int", "default": 200, "min": 1, "max": 1000}, "release": {"type": "int", "default": 150, "min": 1, "max": 1000}}},
+ "limiter": {"label": "Limiter", "category": "audio", "params": {"threshold": {"type": "float", "default": -6.0, "min": -60.0, "max": 0.0}, "release": {"type": "int", "default": 60, "min": 1, "max": 1000}}}
+}"#
+const FILTER_NAMES_SORTED: str = "chroma_key, color_correction, color_key, compressor, crop_pad, gain, image_mask, limiter, lut, noise_gate, noise_suppress, scroll, sharpen"
+
+fn filter_types() -> kit.Value { kit.lit(FILTER_TYPES) }
+
+struct FilterPlace {
+    scene_at: u64,
+    scene: kit.Value,
+    sources: kit.Value,
+    source_at: u64,
+    source: kit.Value,
+    filters: kit.Value,
+}
+
+fn open_source(project: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> FilterPlace fails { kit.Fail } {
+    let scenes = kit.get(project, "scenes", kit.list([]))?
+    let (scene_at, scene0) = item_at(scenes, scene_index, "scene")?
+    let scene = scene0
+    let sources = kit.get(scene.clone(), "sources", kit.list([]))?
+    let (source_at, source0) = item_at(sources.clone(), source_index, "source")?
+    let source = source0
+    let filters = setdefault(mut source, "filters", kit.list([]))?
+    FilterPlace { scene_at, scene, sources, source_at, source, filters }
+}
+
+fn save_filters(mut project: kit.Value, place: FilterPlace, filters: kit.Value) fails { kit.Fail } {
+    let source = place.source.clone()
+    kit.put(mut source, "filters", filters.clone())?
+    let sources = place.sources.clone()
+    if sources is .List(_) {
+        let items = sources.items()
+        items[place.source_at] = source
+        let updated = kit.list(move items)
+        let scene = place.scene.clone()
+        kit.put(mut scene, "sources", updated)?
+        kit.put_item(mut project, "scenes", place.scene_at, scene)
+    } else { fail kit.no_attribute(sources, "append") }
+}
+
+fn validate_filter_params(filter_type: str, params: kit.Value) -> kit.Value fails { kit.Fail } {
+    let types = filter_types()
+    let spec = kit.member(types, filter_type)?
+    let param_specs = kit.member(spec, "params")?
+    let unknown: Vec<str> = []
+    if params is .Dict(d) {
+        for i in 0..d.len() { if !param_specs.has(d.keys[i]) { unknown.push(d.keys[i].clone()) } }
+    } else {
+        kit.hashable(params)?;
+        // `.keys()` on a non-dict would fail in Python; only dicts come from the CLI
+        fail kit.no_attribute(params, "keys")
+    }
+    if !unknown.is_empty() {
+        fail kit.value_error("Unknown parameters for $filter_type: ${std.text.join(unknown, ", ")}")
+    }
+    let result = kit.dict([])
+    if param_specs is .Dict(ps) {
+        for i in 0..ps.len() {
+            let pname = ps.keys[i].clone()
+            let pspec = ps.values[i].clone()
+            if params.has(pname) {
+                let raw = params.at(pname)
+                let ptype = kit.get(pspec.clone(), "type", kit.text(""))?.as_text()
+                if ptype == "float" {
+                    let x = kit.to_float(raw)?
+                    let val = if pspec.has("min") && pspec.has("max") {
+                        validate_range(kit.float(x), kit.to_float(pspec.at("min"))?, kit.to_float(pspec.at("max"))?, pname)?
+                    } else { kit.float(x) }
+                    result.set(pname, val)
+                } else if ptype == "int" {
+                    let val = kit.to_int(raw)?
+                    if pspec.has("min") && pspec.has("max") {
+                        let lo = pspec.at("min")
+                        let hi = pspec.at("max")
+                        if kit.less(val.clone(), lo.clone())? || kit.more(val.clone(), hi.clone())? {
+                            fail kit.value_error("$pname must be between ${kit.show(lo)} and ${kit.show(hi)}, got ${kit.show(val)}")
+                        }
+                    }
+                    result.set(pname, val)
+                } else if ptype == "str" {
+                    let val = kit.show(raw)
+                    if pspec.has("values") {
+                        let allowed = pspec.at("values")
+                        let ok = false
+                        for v in kit.each(allowed.clone())? { if v.as_text() == val { ok = true } }
+                        if !ok { fail kit.value_error("$pname must be one of ${kit.repr(allowed)}, got $val") }
+                    }
+                    result.set(pname, kit.text(val))
+                } else if ptype == "bool" {
+                    let b = if raw is .Str(s) {
+                        let low = kit.lower(s)
+                        low == "true" || low == "1" || low == "yes"
+                    } else { raw.truthy() }
+                    result.set(pname, kit.boolean(b))
+                } else { result.set(pname, raw) }
+            } else {
+                result.set(pname, kit.get(pspec, "default", kit.Value.Null)?)
+            }
+        }
+    }
+    result
+}
+
+fn add_filter(mut project: kit.Value, filter_type: str, source_index: kit.Value, scene_index: kit.Value, name: Option<str>, params: kit.Value) -> kit.Value fails { kit.Fail } {
+    let types = filter_types()
+    if !types.has(filter_type) {
+        fail kit.value_error("Unknown filter type: $filter_type. Valid: $FILTER_NAMES_SORTED")
+    }
+    let place = open_source(project.clone(), source_index, scene_index)?
+    let label = kit.get(types.at(filter_type), "label", kit.text(""))?
+    let wanted = match name { .Some(n) => n, .None => label.as_text() }
+    let unique = unique_name(wanted, place.filters.clone())?
+    let validated = validate_filter_params(filter_type, params)?
+    let id = generate_id(place.filters.clone())?
+    let filt = kit.dict([
+        ("id", id), ("name", kit.text(unique)), ("type", kit.text(filter_type)),
+        ("enabled", kit.boolean(true)), ("params", validated),
+    ])
+    list_append(mut place.filters, filt.clone())?
+    let filters_new = place.filters.clone()
+    save_filters(mut project, place, filters_new)?
+    filt
+}
+
+fn remove_filter(mut project: kit.Value, filter_index: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let place = open_source(project.clone(), source_index, scene_index)?
+    let (at, _f) = item_at(place.filters.clone(), filter_index, "filter")?
+    let removed = list_pop(mut place.filters, at)?
+    let filters_new = place.filters.clone()
+    save_filters(mut project, place, filters_new)?
+    removed
+}
+
+fn set_filter_param(mut project: kit.Value, filter_index: kit.Value, param: str, value: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let place = open_source(project.clone(), source_index, scene_index)?
+    let (at, filt0) = item_at(place.filters.clone(), filter_index, "filter")?
+    let filt = filt0.clone()
+    let filter_type_value = kit.member(filt.clone(), "type")?
+    let .Str(filter_type) = filter_type_value else {
+        kit.hashable(filter_type_value.clone())?
+        fail kit.value_error("Unknown filter type: ${kit.show(filter_type_value)}")
+    }
+    let types = filter_types()
+    if !types.has(filter_type) {
+        fail kit.value_error("Unknown filter type: ${kit.show(kit.text(filter_type))}")
+    }
+    let spec = types.at(filter_type)
+    let param_specs = kit.member(spec, "params")?
+    if !param_specs.has(param) {
+        let keys = if param_specs is .Dict(d) { std.text.join(d.keys, ", ") } else { "" }
+        fail kit.value_error("Unknown parameter '$param' for filter type '$filter_type'. Valid: $keys")
+    }
+    let validated = validate_filter_params(filter_type, kit.dict([(param.clone(), value.clone())]))?
+    let fparams = kit.member(filt.clone(), "params")?
+    let chosen = kit.member(validated, param)?
+    kit.put(mut fparams, param, chosen)?
+    kit.put(mut filt, "params", fparams)?
+    let filters = place.filters.clone()
+    if filters is .List(_) {
+        let items = filters.items()
+        items[at] = filt.clone()
+        filters = kit.list(move items)
+    }
+    save_filters(mut project, place, filters)?
+    filt
+}
+
+fn list_filters(project: kit.Value, source_index: kit.Value, scene_index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let place = open_source(project, source_index, scene_index)?
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for f in kit.each(place.filters)? {
+        rows.push(kit.dict([
+            ("index", kit.uint(i)),
+            ("id", kit.get(f.clone(), "id", kit.uint(i))?),
+            ("name", kit.get(f.clone(), "name", kit.text("Filter $i"))?),
+            ("type", kit.get(f.clone(), "type", kit.text("unknown"))?),
+            ("enabled", kit.get(f, "enabled", kit.boolean(true))?),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}
+
+fn list_available_filters(category: str) -> kit.Value {
+    let types = filter_types()
+    let rows: Vec<kit.Value> = []
+    if types is .Dict(d) {
+        for i in 0..d.len() {
+            let name = d.keys[i].clone()
+            let spec = d.values[i].clone()
+            if !category.is_empty() && spec.at("category").as_text() != category { continue }
+            let params = if spec.at("params") is .Dict(p) { p.keys } else { [] }
+            rows.push(kit.dict([
+                ("name", kit.text(name)),
+                ("label", spec.at("label")),
+                ("category", spec.at("category")),
+                ("params", kit.texts(params)),
+            ]))
+        }
+    }
+    kit.list(move rows)
+}

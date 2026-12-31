@@ -1,0 +1,209 @@
+/// Shared helpers: Python's numbers, names, ids and errors over kit.Value.
+namespace obs_studio
+
+/// Python `value!r`, used in the harness's own messages.
+fn repr(value: kit.Value) -> str { kit.repr(value) }
+
+/// `_finite_number`: exact ints stay ints, strings are read as int then float, bools and non-finite refused.
+fn finite_number(value: kit.Value, name: str) -> kit.Value fails { kit.Fail } {
+    if value is .Bool(_) { fail kit.value_error("$name must be a finite number, got ${repr(value)}") }
+    if value is .Int(_) || value is .Big(_) { return value.clone() }
+    if value is .Float(x) {
+        if !std.f64.is_finite(x) { fail kit.value_error("$name must be a finite number, got ${repr(value)}") }
+        return value.clone()
+    }
+    if value is .Str(_) {
+        let as_int: Option<kit.Value> = try { .Some(kit.to_int(value.clone())?) } catch { _ => .None }
+        if as_int is .Some(n) { return n }
+    }
+    let as_float: Option<f64> = try { .Some(kit.to_float(value.clone())?) } catch { _ => .None }
+    let .Some(x) = as_float else { fail kit.value_error("$name must be a finite number, got ${repr(value)}") }
+    if !std.f64.is_finite(x) { fail kit.value_error("$name must be a finite number, got ${repr(value)}") }
+    kit.float(x)
+}
+
+/// `_finite_int`: exact ints stay ints, floats truncate, strings parse as int, bools and junk refused.
+fn finite_int(value: kit.Value, name: str) -> kit.Value fails { kit.Fail } {
+    if value is .Bool(_) { fail kit.value_error("$name must be a finite integer, got ${repr(value)}") }
+    if value is .Int(_) || value is .Big(_) { return value.clone() }
+    if value is .Float(x) {
+        if !std.f64.is_finite(x) { fail kit.value_error("$name must be a finite integer, got ${repr(value)}") }
+        return kit.trunc(value)
+    }
+    let as_int: Option<kit.Value> = try { .Some(kit.to_int(value.clone())?) } catch { _ => .None }
+    let .Some(n) = as_int else { fail kit.value_error("$name must be a finite integer, got ${repr(value)}") }
+    n
+}
+
+/// `validate_range(value, min_val, max_val, name)`: Python's float() then the range check.
+fn validate_range(value: kit.Value, min_val: f64, max_val: f64, name: str) -> kit.Value fails { kit.Fail } {
+    let x = kit.to_float(value)?
+    if !std.f64.is_finite(x) { fail kit.value_error("$name must be a finite number, got ${kit.float_repr(x)}") }
+    if x < min_val || x > max_val {
+        fail kit.value_error("$name must be between ${kit.float_repr(min_val)} and ${kit.float_repr(max_val)}, got ${kit.float_repr(x)}")
+    }
+    kit.float(x)
+}
+
+fn validate_position(pos: kit.Value) -> kit.Value fails { kit.Fail } {
+    let x = finite_number(kit.get(pos, "x", kit.int(0))?, "Position x")?
+    let y = finite_number(kit.get(pos, "y", kit.int(0))?, "Position y")?
+    kit.dict([("x", x), ("y", y)])
+}
+
+fn validate_size(size: kit.Value) -> kit.Value fails { kit.Fail } {
+    let w = finite_int(kit.get(size, "width", kit.int(1920))?, "Size width")?
+    let h = finite_int(kit.get(size, "height", kit.int(1080))?, "Size height")?
+    if kit.less(w.clone(), kit.int(1))? { fail kit.value_error("Width must be positive, got ${kit.show(w)}") }
+    if kit.less(h.clone(), kit.int(1))? { fail kit.value_error("Height must be positive, got ${kit.show(h)}") }
+    kit.dict([("width", w), ("height", h)])
+}
+
+fn validate_crop(crop: kit.Value) -> kit.Value fails { kit.Fail } {
+    let result = kit.dict([])
+    for key in ["top", "bottom", "left", "right"] {
+        let val = finite_int(kit.get(crop, key, kit.int(0))?, "Crop $key")?
+        if kit.less(val.clone(), kit.int(0))? { fail kit.value_error("Crop $key must be non-negative, got ${kit.show(val)}") }
+        result.set(key, move val)
+    }
+    result
+}
+
+/// `project.setdefault(key, fallback)` over a mutable dict.
+fn setdefault(mut v: kit.Value, key: str, fallback: kit.Value) -> kit.Value fails { kit.Fail } {
+    if !(v is .Dict(_)) { fail kit.no_attribute(v, "setdefault") }
+    if v.has(key) { return v.at(key) }
+    v.set(key, fallback.clone())
+    v.at(key)
+}
+
+/// `get_item(items, index, label)`: the checked index (u64) and the item at it.
+fn item_at(items: kit.Value, index: kit.Value, label: str) -> (u64, kit.Value) fails { kit.Fail } {
+    if !items.truthy() { fail kit.value_error("No ${label}s exist.") }
+    let n = kit.size(items)?
+    let neg = kit.less(index.clone(), kit.int(0))?
+    let too_high = !kit.less(index.clone(), kit.uint(n))?
+    if neg || too_high { fail kit.index_error("$label index ${kit.show(index)} out of range (0-${n - 1})") }
+    let at = index.as_i64().to_u64()
+    (at, kit.nth(items, at.to_i64())?)
+}
+
+fn add_int_text(digits: str) -> kit.Value {
+    let big = (std.bigint.BigInt.parse(digits) ?? std.bigint.BigInt.zero()).add(std.bigint.BigInt.one())
+    let text = std.bigint.BigInt.to_str(big)
+    let parsed: Option<i64> = try std.num.parse_i64(text.clone())
+    match parsed { .Some(n) => kit.int(n), .None => kit.Value.Big { digits: text } }
+}
+
+fn add_one(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Bool(b) => kit.int(if b { 2 } else { 1 }),
+        .Float(x) => kit.float(x + 1.0),
+        .Int(n) => add_int_text("$n"),
+        .Big(d) => add_int_text(d.clone()),
+        .Str(_) => fail kit.type_error("can only concatenate str (not \"int\") to str"),
+        .List(_) => fail kit.type_error("can only concatenate list (not \"int\") to list"),
+        _ => fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(v)}' and 'int'"),
+    }
+}
+
+/// `max(item.get("id", 0) for item in items) + 1`, or 0 when empty.
+fn generate_id(items: kit.Value) -> kit.Value fails { kit.Fail } {
+    let values: Vec<kit.Value> = []
+    for item in kit.each(items)? {
+        values.push(kit.get(item, "id", kit.int(0))?)
+    }
+    if values.is_empty() { return kit.int(0) }
+    let best = values[0].clone()
+    for i in 1..values.len() {
+        if kit.more(values[i].clone(), best.clone())? { best = values[i].clone() }
+    }
+    add_one(best)?
+}
+
+fn name_in(values: Vec<kit.Value>, name: str) -> bool {
+    for v in values { if kit.equal(v, kit.text(name)) { return true } }
+    false
+}
+
+/// `unique_name(name, items, key)`: appends .001, .002... until free.
+fn unique_name(name: str, items: kit.Value, key: str = "name") -> str fails { kit.Fail } {
+    let existing: Vec<kit.Value> = []
+    for item in kit.each(items)? {
+        let val = kit.get(item, key, kit.text(""))?
+        kit.hashable(val.clone())?
+        existing.push(move val)
+    }
+    if !name_in(existing.clone(), name) { return name.clone() }
+    let i: i64 = 1
+    while true {
+        let digits = "$i"
+        let pad = if digits.len() >= 3 { "" } else { std.text.repeat("0", 3 - digits.len()) }
+        let candidate = "$name.$pad$digits"
+        if !name_in(existing.clone(), candidate.clone()) { return candidate }
+        i += 1
+    }
+    name.clone()
+}
+
+/// Python's `int(v)` when reading `key=value` options; a ValueError leaves the text as it was.
+fn option_number(s: str) -> kit.Value {
+    if s.contains(".") {
+        match kit.parse_float(s) { .Some(x) => kit.float(x), .None => kit.text(s) }
+    } else {
+        match kit.parse_int(s) {
+            .Some(kit.Value.Big { digits }) => {
+                let body = if digits.starts_with("-") { digits[1..digits.len()].clone() } else { digits.clone() }
+                if body.len() > 4300 { kit.text(s) } else { kit.Value.Big { digits } }
+            },
+            .Some(v) => v,
+            .None => kit.text(s),
+        }
+    }
+}
+
+/// Python concatenation of a name with a suffix: refuses what Python refuses.
+fn name_with_suffix(base: kit.Value, suffix: str) -> str fails { kit.Fail } {
+    if base is .Str(s) { return "$s$suffix" }
+    if base is .List(_) { fail kit.type_error("can only concatenate list (not \"str\") to list") }
+    fail kit.type_error("unsupported operand type(s) for +: '${kit.type_name(base)}' and 'str'")
+}
+
+fn list_append(mut v: kit.Value, item: kit.Value) fails { kit.Fail } {
+    if !(v is .List(_)) { fail kit.no_attribute(v, "append") }
+    v.push(item.clone())
+}
+
+fn list_pop(mut v: kit.Value, at: u64) -> kit.Value fails { kit.Fail } {
+    if !(v is .List(_)) { fail kit.no_attribute(v, "pop") }
+    match v.remove_item(at) { .Some(x) => x, .None => fail kit.index_error("pop index out of range") }
+}
+
+/// Python's `a >= b`, false for NaN.
+fn py_ge(a: kit.Value, b: kit.Value) -> bool fails { kit.Fail } {
+    let more = try { kit.more(a.clone(), b.clone())? } catch { kit.Fail { kind, message } => {
+        if kind == "TypeError" { fail kit.type_error("'>=' not supported between instances of '${kit.type_name(a)}' and '${kit.type_name(b)}'") }
+        fail kit.Fail { kind, message }
+    } }
+    if more { return true }
+    kit.equal(a, b)
+}
+
+/// Python's `a > b`, false for NaN.
+fn py_gt(a: kit.Value, b: kit.Value) -> bool fails { kit.Fail } { kit.more(a, b)? }
+
+/// Python's `a - 1` for the values a project may hold.
+fn sub_one(v: kit.Value) -> kit.Value fails { kit.Fail } {
+    match v {
+        .Int(n) => kit.int(n - 1),
+        .Bool(b) => kit.int(if b { 0 } else { -1 }),
+        .Float(x) => kit.float(x - 1.0),
+        .Big(d) => {
+            let big = (std.bigint.BigInt.parse(d) ?? std.bigint.BigInt.zero()).sub(std.bigint.BigInt.one())
+            let text = std.bigint.BigInt.to_str(big)
+            let parsed: Option<i64> = try std.num.parse_i64(text.clone())
+    match parsed { .Some(n) => kit.int(n), .None => kit.Value.Big { digits: text } }
+        },
+        _ => fail kit.type_error("unsupported operand type(s) for -: '${kit.type_name(v)}' and 'int'"),
+    }
+}

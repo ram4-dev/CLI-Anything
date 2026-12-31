@@ -1,0 +1,95 @@
+/// Transition commands: add, remove, set-active, duration, list.
+namespace obs_studio
+
+const TRANSITION_TYPES: str = r#"{
+ "cut": {"label": "Cut", "default_duration": 0},
+ "fade": {"label": "Fade", "default_duration": 300},
+ "swipe": {"label": "Swipe", "default_duration": 500},
+ "slide": {"label": "Slide", "default_duration": 500},
+ "stinger": {"label": "Stinger", "default_duration": 1000},
+ "fade_to_color": {"label": "Fade to Color", "default_duration": 300},
+ "luma_wipe": {"label": "Luma Wipe", "default_duration": 500}
+}"#
+const TRANSITION_NAMES_SORTED: str = "cut, fade, fade_to_color, luma_wipe, slide, stinger, swipe"
+
+fn transition_types() -> kit.Value { kit.lit(TRANSITION_TYPES) }
+
+fn get_transitions(mut project: kit.Value) -> kit.Value fails { kit.Fail } {
+    setdefault(mut project, "transitions", kit.list([]))?
+}
+
+fn add_transition(mut project: kit.Value, transition_type: str, name: Option<str>, duration: Option<kit.Value>) -> kit.Value fails { kit.Fail } {
+    let types = transition_types()
+    if !types.has(transition_type) {
+        fail kit.value_error("Unknown transition type: $transition_type. Valid: $TRANSITION_NAMES_SORTED")
+    }
+    let spec = types.at(transition_type)
+    let transitions = get_transitions(mut project)?
+    let label = spec.at("label").as_text()
+    let wanted = match name { .Some(n) => n, .None => label }
+    let unique = unique_name(wanted, transitions.clone())?
+    let dur = kit.Value.Null
+    if duration is .Some(d) { dur = d.clone() } else { dur = spec.at("default_duration") }
+    if kit.less(dur.clone(), kit.int(0))? {
+        fail kit.value_error("Duration must be non-negative: ${kit.show(dur)}")
+    }
+    let trans = kit.dict([("name", kit.text(unique)), ("type", kit.text(transition_type)), ("duration", dur)])
+    list_append(mut transitions, trans.clone())?
+    project.set("transitions", move transitions)
+    trans
+}
+
+fn remove_transition(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let transitions = get_transitions(mut project)?
+    let (at, _t) = item_at(transitions.clone(), index, "transition")?
+    if kit.size(transitions.clone())? <= 1 {
+        fail kit.value_error("Cannot remove the last transition. At least one must exist.")
+    }
+    let removed = list_pop(mut transitions, at)?
+    project.set("transitions", move transitions)
+    removed
+}
+
+fn set_duration(mut project: kit.Value, index: kit.Value, duration: kit.Value) -> kit.Value fails { kit.Fail } {
+    let transitions = get_transitions(mut project)?
+    let (at, trans0) = item_at(transitions.clone(), index, "transition")?
+    if kit.less(duration.clone(), kit.int(0))? {
+        fail kit.value_error("Duration must be non-negative: ${kit.show(duration)}")
+    }
+    let trans = trans0.clone()
+    kit.put(mut trans, "duration", duration.clone())?
+    if transitions is .List(_) {
+        let items = transitions.items()
+        items[at] = trans.clone()
+        transitions = kit.list(move items)
+    }
+    project.set("transitions", move transitions)
+    trans.clone()
+}
+
+fn set_active_transition(mut project: kit.Value, index: kit.Value) -> kit.Value fails { kit.Fail } {
+    let transitions = get_transitions(mut project)?
+    let (_at, trans) = item_at(transitions, index.clone(), "transition")?
+    let name = kit.member(trans, "name")?
+    project.set("active_transition", index.clone())
+    kit.dict([("active_transition", name), ("index", index.clone())])
+}
+
+fn list_transitions(project: kit.Value) -> kit.Value fails { kit.Fail } {
+    let p = project.clone()
+    let transitions = get_transitions(mut p)?
+    let active = kit.get(project.clone(), "active_transition", kit.int(0))?
+    let rows: Vec<kit.Value> = []
+    let i: u64 = 0
+    for t in kit.each(transitions)? {
+        rows.push(kit.dict([
+            ("index", kit.uint(i)),
+            ("name", kit.get(t.clone(), "name", kit.text("Transition $i"))?),
+            ("type", kit.get(t.clone(), "type", kit.text("cut"))?),
+            ("duration", kit.get(t.clone(), "duration", kit.int(0))?),
+            ("active", kit.boolean(kit.equal(kit.uint(i), active.clone()))),
+        ]))
+        i += 1
+    }
+    kit.list(move rows)
+}
