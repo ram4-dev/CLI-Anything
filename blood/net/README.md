@@ -122,7 +122,8 @@ From `pkg/http`:
   otherwise `Response`; a timeout on an upload the server never reads may arrive as `Response`, and
   pkg/http reports a TCP connect timeout and a TLS handshake timeout alike, so both are `Connect`.
   A transport drop during the TLS handshake is `Tls` when pkg/http labels it
-  (`socket error during TLS handshake`); `ClientFetch` can report such a drop as `Response`.
+  (`socket error during TLS handshake`); with either `Client.Reactor` or `ClientFetch` such a
+  drop can also be reported as `Response`.
 - `IncompleteRead` counts differ from `requests` in two cases: a cut chunked body reports
   `net`'s total decoded bytes read (where `http.client` reports the bytes of the unfinished chunk
   and how many more it expected, for example `3 bytes read, 13 more expected`), and a cut gzip
