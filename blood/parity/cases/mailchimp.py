@@ -91,6 +91,21 @@ PATH_STEPS = []
 for _v, _p, _q, _d in PATH_VALUES:
     PATH_STEPS += both("lists", "get", _v)
 
+# The key suffix must be letters and digits.
+SUFFIX_GROUPS = [("testkey-US8", "ok")] + [
+    ("testkey-" + suffix, "bad") for suffix in [
+        "us/1", "us#1", "us?1", "us:1", "us@1", "us 1", "us\n1", "usñ", "u_s", ".", "", "abc\udcff",
+    ]
+] + [("nodash", "nodash")]
+SUFFIX_STEPS = []
+SUFFIX_RUNS = []
+for _key, _kind in SUFFIX_GROUPS:
+    SUFFIX_STEPS.append(("env", {"MAILCHIMP_API_KEY": _key}))
+    for _js in (False, True):
+        SUFFIX_STEPS.append(["--json", "ping"] if _js else ["ping"])
+        SUFFIX_RUNS.append((_key, _kind, _js))
+SUFFIX_STEPS.append(("env", {"MAILCHIMP_API_KEY": "testkey-us1"}))
+
 CASES = [
     ("first commands", [
         *both("ping"),
@@ -228,12 +243,11 @@ CASES = [
         *both("lists", "get", "401body"),
         ("env", {"MAILCHIMP_API_KEY": "testkey-us1"}),
     ]),
+    ("key suffix", SUFFIX_STEPS),
     ("key errors", [
         ("env", {"MAILCHIMP_API_KEY": ""}), *both("ping"),
         ("env", {"MAILCHIMP_API_KEY": "nodash"}), *both("ping"),
-        ("env", {"MAILCHIMP_API_KEY": "abc-"}), *both("ping"),
         ("env", {"MAILCHIMP_API_KEY": "😀-us1"}), *both("ping"),
-        ("env", {"MAILCHIMP_API_KEY": "abc-\udcff"}), *both("ping"),
         ("env", {"MAILCHIMP_API_KEY": "\udcff-us1"}), *both("ping"),
         ("env", {"MAILCHIMP_API_KEY": "testkey-us1"}),
     ]),
@@ -269,6 +283,34 @@ def paths_escaped(python, blood):
         if differs and po == bo:
             return False
         if not differs and po != bo:
+            return False
+    return True
+
+
+BAD_SUFFIX = "Error: MAILCHIMP_API_KEY must include the data-centre suffix, e.g. 'abc123-us8'.\n"
+BAD_SUFFIX_CHARS = "Error: MAILCHIMP_API_KEY data-centre suffix must be letters and digits, e.g. 'abc123-us8'.\n"
+
+
+def suffix_letters_and_digits(python, blood):
+    (pl, pf), (bl, bf) = python, blood
+    if pf != bf or len(pl) != len(bl) or len(pl) != len(SUFFIX_RUNS):
+        return False
+    for (pa, pc, po, pe), (ba, bc, bo, be), (key, kind, js) in zip(pl, bl, SUFFIX_RUNS):
+        if pa != ba:
+            return False
+        if kind == "ok":
+            if bc != 0 or (pc, po, pe) != (bc, bo, be):
+                return False
+            continue
+        if kind == "nodash":
+            if bc != 1 or bo != "" or be != BAD_SUFFIX or (pc, po, pe) != (bc, bo, be):
+                return False
+            continue
+        if bc != 1 or bo != "" or be != BAD_SUFFIX_CHARS:
+            return False
+        if key in be or "testkey" in be:
+            return False
+        if (pc, po, pe) == (bc, bo, be):
             return False
     return True
 
@@ -338,6 +380,7 @@ ACCEPTED = {
     "--describe": ("Blood answers --describe with its own description; Python's Click has no such option", answers_describe("cli-anything-mailchimp")),
     "interactive mode": ("Blood refuses the interactive mode (kit.no_repl, exit 2) where Python opens the REPL", interactive_not_ported("cli-anything-mailchimp")),
     "paths": ("Blood sends each path value as one percent-encoded segment", paths_escaped),
+    "key suffix": ("The suffix of the key must be letters and digits; Blood refuses any other before any request without showing the key", suffix_letters_and_digits),
     "key errors": ("Blood reports keys it cannot encode without repeating them", key_errors_no_repeat),
     "cuts and slow": ("Blood reports a malformed or cut response with net's detail", cut_and_malformed),
 }

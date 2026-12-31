@@ -11,6 +11,7 @@ const GREEN: str = "\x1b[38;5;78m"
 const RED: str = "\x1b[38;5;196m"
 const MISSING_KEY: str = "MAILCHIMP_API_KEY is not set. Export it before use: export MAILCHIMP_API_KEY=<key>-<dc>"
 const BAD_SUFFIX: str = "MAILCHIMP_API_KEY must include the data-centre suffix, e.g. 'abc123-us8'."
+const BAD_SUFFIX_CHARS: str = "MAILCHIMP_API_KEY data-centre suffix must be letters and digits, e.g. 'abc123-us8'."
 
 /// The last line of a JSONDecodeError without its `: line N column N (char N)` tail: Python's `exc.msg`.
 fn json_msg(message: str) -> str {
@@ -137,8 +138,13 @@ fn make_client() -> Api needs { std.sys.Env } fails { kit.Fail, kit.Exit } {
     for i in 0..bs.len { if bs[i] == '-' { dash = (i + 1u64).to_i64() } }
     if dash < 0 { fail kit.Exit { code: 1, err: "Error: ${BAD_SUFFIX}\n" } }
     let from = dash.to_u64()
-    let dc = raw.to_str_range(from, bs.len) catch { _ => fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "Failed to parse: Name is not a valid IDNA label" } }
-    if dc.is_empty() || dc == "." { fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "URL has an invalid label." } }
+    let suffix_ok = from < bs.len
+    for i in from..bs.len {
+        let b: u8 = bs[i]
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { suffix_ok = false }
+    }
+    if !suffix_ok { fail kit.Exit { code: 1, err: "Error: ${BAD_SUFFIX_CHARS}\n" } }
+    let dc = raw.to_str_range(from, bs.len) catch { _ => fail kit.Exit { code: 1, err: "Error: ${BAD_SUFFIX_CHARS}\n" } }
     let key = raw.to_str() catch { _ => fail latin1_key_error() }
     for c in key.chars() { if c > 255u32 { fail latin1_key_error() } }
     let base = match std.sys.Env.var_bytes("MAILCHIMP_BASE_URL") {

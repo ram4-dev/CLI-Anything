@@ -5,7 +5,8 @@
 | Command | Python | Blood |
 |---|---|---|
 | path arguments (every command with a path parameter) | — | each value is percent-encoded as a single segment: `/`, `?`, `#`, spaces, `%` and non-ASCII bytes become `%XX` (`%` as `%25`); a value that is exactly `.` or `..` goes as `%252E` or `%252E%252E`, so the segment stays one segment in the URL |
-| API key with characters outside Latin-1, or invalid UTF-8 in the key or data-centre suffix | — | refused before any request with `UnicodeEncodeError` or `requests.exceptions.InvalidURL`; the message never repeats any part of the key |
+| API key data-centre suffix | — | the suffix of the key must be letters and digits; any other is refused before any request with a clear error that never shows the key |
+| API key with characters outside Latin-1 | — | refused before any request with `UnicodeEncodeError`; the message never repeats any part of the key |
 | `MAILCHIMP_BASE_URL` | does not exist: always `https://{dc}.api.mailchimp.com/3.0` | optional API base replacing that prefix; unset uses the default; empty, blank or non-UTF-8 is refused with `requests.exceptions.InvalidURL` before any request and never falls back to the default server |
 | malformed status line from the server | `requests.exceptions.ConnectionError` with `BadStatusLine(...)` | `requests.exceptions.ConnectionError` with net's `malformed response: ...` detail |
 | response cut after the headers arrive | `requests.exceptions.ChunkedEncodingError` with the byte counts | `requests.exceptions.ConnectionError` `('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))`; the message does not say the connection couldn't be made |
@@ -29,7 +30,7 @@
 - An empty `--data` or `--extra-params` is treated as absent; `--extra-params` entries replace query options with the same name, keeping the original key position; `--extra-params` must be a JSON object while `--data` may be any JSON value (`null` sends no body, `0`/`false`/`""`/`[]` are sent as JSON).
 - Error bodies: a non-JSON body becomes the status reason phrase plus its first 200 characters; a JSON body that is not an object crashes with `AttributeError` (`'list' object has no attribute 'get'`); a missing `title` falls back to the reason phrase, a missing `detail` to empty, and `null` values print as `None` / `null`.
 - A `204` on POST returns `{}` (plain prints nothing); a `204` on GET/PATCH/PUT, or any successful non-JSON body, crashes with `requests.exceptions.JSONDecodeError`; DELETE ignores the answer body and prints `Deleted.` (plain or JSON).
-- The data-centre suffix is everything after the last `-`; a key without `-` is the missing-suffix error, an empty suffix is `requests.exceptions.InvalidURL` (`URL has an invalid label.`). A key with Latin-1 characters (for example `clé-us1`) is sent byte-for-byte with Basic auth (`anystring` as user).
+- The data-centre suffix is everything after the last `-`; a key without `-` is the missing-suffix error. A key with Latin-1 characters (for example `clé-us1`) is sent byte-for-byte with Basic auth (`anystring` as user).
 - `--json` must appear before the subcommand; `--version` prints `cli-anything-mailchimp, version 0.1.0` and wins over the rest of the command line; `ping` with no subcommand runs `ping list`; every other group with no subcommand prints its help and exits 2.
 - Successful redirects are followed as requests does (30 hops, POST to GET on 301/302/303, `Authorization` dropped on a host/scheme/port change); 30 redirects give `requests.exceptions.TooManyRedirects: Exceeded 30 redirects.`
 - Timeouts are 30 s for the request, as `_DEFAULT_TIMEOUT`; no retries.
