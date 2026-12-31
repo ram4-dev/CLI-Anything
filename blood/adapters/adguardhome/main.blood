@@ -1,0 +1,275 @@
+/// cli-anything-adguardhome: AdGuardHome's REST API from the command line.
+///
+/// Configuration and environment variables (AGH_HOST, AGH_PORT, AGH_USERNAME, AGH_PASSWORD) are read as bytes:
+/// a non-empty value is never taken as absent. Passwords never appear in outputs or errors.
+namespace adguardhome
+
+/// The commands, the common startup and main of cli-anything-adguardhome.
+namespace adguardhome
+
+fn run(inv: kit.Invocation, st: Settings, ctrl: CtrlC) -> str needs { http.Client, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll, std.tasks.Tasks } fails { kit.Fail, kit.Exit } {
+    let js = st.as_json
+    match inv.path {
+        "config show" => {
+            output(kit.dict([
+                ("host", shown_host_value(st.host)), ("port", st.port.clone()), ("username", st.username.clone()),
+                ("password", kit.text(if st.password.truthy() { "***" } else { "" })),
+            ]), js)
+        },
+        "config save" => {
+            let saved = save_config(st, st.config_path, ctrl)?
+            if js {
+                let out = "{"
+                out.push_scalar(10)
+                out.push("  ")
+                out.push_scalar(34)
+                out.push("saved")
+                out.push_scalar(34)
+                out.push(": ")
+                out.push(json_path_text(saved.raw.view_of()))
+                out.push_scalar(10)
+                out.push_scalar(125)
+                out.push_scalar(10)
+                out
+            } else {
+                output(kit.dict([("saved", kit.text(saved.shown))]), false)
+            }
+        },
+        "config test" => {
+            let c = make_client(st, ctrl)?
+            let data = get(mut c, "/status")?
+            let base = kit.dict([("connected", bool_val(true)), ("host", shown_host_value(st.host)), ("port", st.port.clone())])
+            output(spread(base, data)?, js)
+        },
+        "server status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/status")?, js) },
+        "server version" => { let c = make_client(st, ctrl)?; output(get(mut c, "/version")?, js) },
+        "server restart" => {
+            let c = make_client(st, ctrl)?
+            let data = post_empty(mut c, "/restart")?
+            output(or_fallback(data, kit.dict([("restarted", bool_val(true))])), js)
+        },
+        "filter list" => { let c = make_client(st, ctrl)?; output(get(mut c, "/filtering/status")?, js) },
+        "filter status" => {
+            let c = make_client(st, ctrl)?
+            let data = get(mut c, "/filtering/status")?
+            let filters = dget(data.clone(), "filters", kit.list([]))?
+            output(kit.dict([("enabled", dget(data, "enabled", .Null)?), ("filters_count", kit.int(length(filters)?))]), js)
+        },
+        "filter toggle" => {
+            let on = inv.text("state") == "on"
+            let c = make_client(st, ctrl)?
+            let current = get(mut c, "/filtering/status")?
+            let interval = dget(current, "interval", kit.int(24))?
+            let data = post(mut c, "/filtering/config", kit.dict([("enabled", bool_val(on)), ("interval", interval)]))?
+            output(or_fallback(data, kit.dict([("filtering_enabled", bool_val(on))])), js)
+        },
+        "filter add" => {
+            let c = make_client(st, ctrl)?
+            let url = inv.text("url")
+            let name = inv.text("name")
+            let data = post(mut c, "/filtering/add_url", kit.dict([("name", kit.text(name.clone())), ("url", kit.text(url.clone())), ("whitelist", bool_val(inv.flag("whitelist")))]))?
+            output(or_fallback(data, kit.dict([("added", bool_val(true)), ("url", kit.text(url)), ("name", kit.text(name))])), js)
+        },
+        "filter remove" => {
+            let c = make_client(st, ctrl)?
+            let url = inv.text("url")
+            let data = post(mut c, "/filtering/remove_url", kit.dict([("url", kit.text(url.clone())), ("whitelist", bool_val(inv.flag("whitelist")))]))?
+            output(or_fallback(data, kit.dict([("removed", bool_val(true)), ("url", kit.text(url))])), js)
+        },
+        "filter enable" | "filter disable" => {
+            let on = inv.path == "filter enable"
+            let c = make_client(st, ctrl)?
+            let url = inv.text("url")
+            let name = inv.text("name")
+            let data = post(mut c, "/filtering/set_url", kit.dict([
+                ("url", kit.text(url.clone())),
+                ("data", kit.dict([("name", kit.text(name)), ("url", kit.text(url.clone())), ("enabled", bool_val(on))])),
+                ("whitelist", bool_val(inv.flag("whitelist"))),
+            ]))?
+            let fallback = kit.dict([(if on { "enabled" } else { "disabled" }, bool_val(true)), ("url", kit.text(url))])
+            output(or_fallback(data, fallback), js)
+        },
+        "filter refresh" => {
+            let c = make_client(st, ctrl)?
+            let data = post(mut c, "/filtering/refresh", kit.dict([("whitelist", bool_val(inv.flag("whitelist")))]))?
+            output(or_fallback(data, kit.dict([("refreshed", bool_val(true))])), js)
+        },
+        "blocking parental status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/parental/status")?, js) },
+        "blocking parental enable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/parental/enable")?, kit.dict([("enabled", bool_val(true))])), js) },
+        "blocking parental disable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/parental/disable")?, kit.dict([("disabled", bool_val(true))])), js) },
+        "blocking safebrowsing status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/safebrowsing/status")?, js) },
+        "blocking safebrowsing enable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/safebrowsing/enable")?, kit.dict([("enabled", bool_val(true))])), js) },
+        "blocking safebrowsing disable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/safebrowsing/disable")?, kit.dict([("disabled", bool_val(true))])), js) },
+        "blocking safesearch status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/safesearch/status")?, js) },
+        "blocking safesearch enable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/safesearch/enable")?, kit.dict([("enabled", bool_val(true))])), js) },
+        "blocking safesearch disable" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/safesearch/disable")?, kit.dict([("disabled", bool_val(true))])), js) },
+        "blocked-services list" => { let c = make_client(st, ctrl)?; output(get(mut c, "/blocked_services/get")?, js) },
+        "blocked-services set" => {
+            let c = make_client(st, ctrl)?
+            let services = inv.texts("services")
+            let data = post(mut c, "/blocked_services/set", kit.dict([("ids", kit.texts(services.clone()))]))?
+            output(or_fallback(data, kit.dict([("set", kit.texts(services))])), js)
+        },
+        "clients list" => { let c = make_client(st, ctrl)?; output(get(mut c, "/clients")?, js) },
+        "clients add" => {
+            let c = make_client(st, ctrl)?
+            let name = inv.text("name")
+            let ip = inv.text("ip")
+            let body = kit.dict([
+                ("name", kit.text(name.clone())), ("ids", kit.list([kit.text(ip)])),
+                ("use_global_settings", bool_val(true)), ("filtering_enabled", bool_val(true)),
+                ("parental_enabled", bool_val(false)), ("safebrowsing_enabled", bool_val(false)),
+                ("safesearch_enabled", bool_val(false)), ("use_global_blocked_services", bool_val(true)),
+            ])
+            let data = post(mut c, "/clients/add", body)?
+            output(or_fallback(data, kit.dict([("added", bool_val(true)), ("name", kit.text(name))])), js)
+        },
+        "clients remove" => {
+            let c = make_client(st, ctrl)?
+            let name = inv.text("name")
+            let data = post(mut c, "/clients/delete", kit.dict([("name", kit.text(name.clone()))]))?
+            output(or_fallback(data, kit.dict([("removed", bool_val(true)), ("name", kit.text(name))])), js)
+        },
+        "clients show" => {
+            let c = make_client(st, ctrl)?
+            let name = inv.text("name")
+            let data = get(mut c, "/clients")?
+            let all_clients = if data is .Dict(_) { dget(data, "clients", kit.list([]))? } else { kit.list([]) }
+            let found = kit.Value.Null
+            for cl in kit.each(all_clients)? {
+                if kit.get(cl, "name", .Null)? == kit.text(name.clone()) { found = cl.clone(); break }
+            }
+            let result = if found.truthy() { found } else { kit.dict([("error", kit.text("Client '$name' not found"))]) }
+            output(result, js)
+        },
+        "stats show" => { let c = make_client(st, ctrl)?; output(get(mut c, "/stats")?, js) },
+        "stats reset" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/stats_reset")?, kit.dict([("reset", bool_val(true))])), js) },
+        "stats config" => {
+            let c = make_client(st, ctrl)?
+            let interval = inv.args.at("interval")
+            let data = if !interval.is_null() { post(mut c, "/stats_config", kit.dict([("interval", interval)]))? } else { get(mut c, "/stats_config")? }
+            output(data, js)
+        },
+        "log show" => {
+            let c = make_client(st, ctrl)?
+            let params = kit.dict([("limit", inv.args.at("limit")), ("offset", inv.args.at("offset"))])
+            output(get_with(mut c, "/querylog", params)?, js)
+        },
+        "log config" => {
+            let c = make_client(st, ctrl)?
+            let enabled = inv.args.at("enabled")
+            let interval = inv.args.at("interval")
+            let data = if !enabled.is_null() || !interval.is_null() {
+                let current = get(mut c, "/querylog_config")?
+                let eff_enabled = if !enabled.is_null() { enabled } else { dget(current.clone(), "enabled", bool_val(true))? }
+                let eff_interval = if !interval.is_null() { interval } else { dget(current, "interval", kit.int(90))? }
+                post(mut c, "/querylog_config", kit.dict([("enabled", eff_enabled), ("interval", eff_interval), ("anonymize_client_ip", bool_val(false))]))?
+            } else { get(mut c, "/querylog_config")? }
+            output(data, js)
+        },
+        "log clear" => { let c = make_client(st, ctrl)?; output(or_fallback(post_empty(mut c, "/querylog_clear")?, kit.dict([("cleared", bool_val(true))])), js) },
+        "rewrite list" => { let c = make_client(st, ctrl)?; output(get(mut c, "/rewrite/list")?, js) },
+        "rewrite add" => {
+            let c = make_client(st, ctrl)?
+            let domain = inv.text("domain")
+            let answer = inv.text("answer")
+            let data = post(mut c, "/rewrite/add", kit.dict([("domain", kit.text(domain.clone())), ("answer", kit.text(answer.clone()))]))?
+            output(or_fallback(data, kit.dict([("added", bool_val(true)), ("domain", kit.text(domain)), ("answer", kit.text(answer))])), js)
+        },
+        "rewrite remove" => {
+            let c = make_client(st, ctrl)?
+            let domain = inv.text("domain")
+            let answer = inv.text("answer")
+            let data = post(mut c, "/rewrite/delete", kit.dict([("domain", kit.text(domain.clone())), ("answer", kit.text(answer))]))?
+            output(or_fallback(data, kit.dict([("removed", bool_val(true)), ("domain", kit.text(domain))])), js)
+        },
+        "dhcp status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/dhcp/status")?, js) },
+        "dhcp leases" => { let c = make_client(st, ctrl)?; output(get(mut c, "/dhcp/leases")?, js) },
+        "dhcp add-static" => {
+            let c = make_client(st, ctrl)?
+            let mac = inv.text("mac")
+            let ip = inv.text("ip")
+            let body = kit.dict([("mac", kit.text(mac.clone())), ("ip", kit.text(ip.clone())), ("hostname", kit.text(inv.text("hostname")))])
+            let data = post(mut c, "/dhcp/add_static_lease", body)?
+            output(or_fallback(data, kit.dict([("added", bool_val(true)), ("mac", kit.text(mac)), ("ip", kit.text(ip))])), js)
+        },
+        "dhcp remove-static" => {
+            let c = make_client(st, ctrl)?
+            let mac = inv.text("mac")
+            let ip = inv.text("ip")
+            let body = kit.dict([("mac", kit.text(mac.clone())), ("ip", kit.text(ip)), ("hostname", kit.text(inv.text("hostname")))])
+            let data = post(mut c, "/dhcp/remove_static_lease", body)?
+            output(or_fallback(data, kit.dict([("removed", bool_val(true)), ("mac", kit.text(mac))])), js)
+        },
+        "tls status" => { let c = make_client(st, ctrl)?; output(get(mut c, "/tls/status")?, js) },
+        _ => fail kit.no_repl(inv.prog),
+    }
+}
+
+/// `if "--json" in sys.argv`: main's own check, before Click's flag (a `--json` used as a value counts too).
+fn json_in_argv() -> bool needs { std.sys.Env } {
+    for a in std.os.args() { if a == "--json" { return true } }
+    false
+}
+
+/// main's `except (RuntimeError, RequestException)`: `{"error": ...}` on stdout with --json, else the text on stderr.
+fn reported(message: str, raw_json: bool) -> kit.Outcome {
+    if raw_json { kit.Outcome.Done { out: "${kit.dumps(kit.dict([("error", kit.text(message))]))}\n", code: 1 } }
+    else { kit.Outcome.Done { err: "$message\n", code: 1 } }
+}
+
+fn serve_inner(inv: kit.Invocation, js: bool, ctrl: CtrlC) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.os.Libc, std.tasks.Tasks } {
+    let raw_json = json_in_argv()
+    let given_config = inv.root.at("config_path")
+    let config_path: Option<ConfigPath> = if given_config is .Str(given) { if given.is_empty() { .None } else { .Some(given_config_path(given)) } } else { .None }
+    if config_path is .Some(cp) {
+        if exists_raw(cp.raw.view_of()) && !path_readable_raw(cp.raw.view_of()) {
+            let message = "Usage: ${inv.prog} [OPTIONS] COMMAND [ARGS]...\nTry '${inv.prog} --help' for help.\n\nError: Invalid value for '--config': Path ${kit.str_repr(cp.shown)} is not readable.\n"
+            return .Ok(kit.Outcome.Leave { exit: kit.Exit { code: 2, err: message } })
+        }
+    }
+    // The root callback runs before Click checks the subcommand's options.
+    let cfg = try { load_config(config_path, ctrl)? } catch {
+        kit.Fail { kind, message } => {
+            if kind == "__aborted" { return .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 }) }
+            if kind == "RuntimeError" || kind == "HTTPError" { return .Ok(reported(message, raw_json)) }
+            return .Err(kit.Fail { kind, message })
+        },
+    }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    let use_https = if inv.root.at("use_https").truthy() { kit.boolean(true) } else { cfg.at("https") }
+    let st = Settings {
+        host: kit.or_value(inv.root.at("host"), cfg.at("host")),
+        port: kit.or_value(inv.root.at("port"), cfg.at("port")),
+        username: kit.or_value(inv.root.at("username"), cfg.at("username")),
+        password: kit.or_value(inv.root.at("password"), cfg.at("password")),
+        use_https, as_json: js, config_path,
+    }
+    try {
+        .Ok(finish_stdout(ctrl, run(inv, st, ctrl)?))
+    } catch {
+        kit.Fail { kind, message } => {
+            if kind == "__aborted" {
+                .Ok(kit.Outcome.Done { err: "\nAborted!\n", code: 1 })
+            } else if kind == "RuntimeError" || kind == "HTTPError" || kind == "RequestException" {
+                .Ok(reported(message, raw_json))
+            } else {
+                .Err(kit.Fail { kind, message })
+            }
+        },
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks } {
+    let ctrl = ctrl_start()
+    let out = serve_inner(inv, js, ctrl)
+    ctrl_close(move ctrl)
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        kit.start(SPEC, kit.Naming { json_flag: "as_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+    }
+}

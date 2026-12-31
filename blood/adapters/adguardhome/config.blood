@@ -1,0 +1,673 @@
+/// Configuration and settings for cli-anything-adguardhome.
+namespace adguardhome
+
+const DEFAULT_HOST: str = "localhost"
+const DEFAULT_PORT: i64 = 3000
+
+/// A value from the configuration dict (a config file holds JSON of any type) as Python's `str()` shows it.
+fn py_str(v: kit.Value) -> str { kit.show(v) }
+
+fn bytes_from_str(s: str) -> std.bytes.Bytes { std.text.into_bytes(s.clone()) }
+
+fn bytes_from_slice(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+fn display_bytes(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+/// `str(Path(given))` on the raw bytes: drops empty segments and "." (but a lone "." stays), keeping "..".
+fn path_bytes(given: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if given.len() == 0 { return out }
+    let whole = given[0] == 47
+    let tail = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let first = true
+    while at < given.len() {
+        while at < given.len() && given[at] == 47 { at += 1 }
+        let start = at
+        while at < given.len() && given[at] != 47 { at += 1 }
+        let len = at - start
+        if len > 0 && !(len == 1 && given[start] == 46) {
+            if !first { tail.push_byte(47) }
+            first = false
+            tail.push_bytes(given[start..at])
+        }
+    }
+    if whole { out.push_byte(47) }
+    if tail.is_empty() {
+        if !whole { out.push_byte(46) }
+        return out
+    }
+    out.push_bytes(tail.view_of())
+    out
+}
+
+fn parent_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = raw.len()
+    while at > 0 {
+        at -= 1
+        if raw[at] == 47 {
+            if at == 0 { out.push_byte(47) } else { out.push_bytes(raw[0..at]) }
+            return out
+        }
+    }
+    out
+}
+
+fn basename_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at = raw.len()
+    while at > 0 {
+        at -= 1
+        if raw[at] == 47 {
+            out.push_bytes(raw[at + 1..raw.len()])
+            return out
+        }
+    }
+    out.push_bytes(raw)
+    out
+}
+
+struct ConfigPath { raw: std.bytes.Bytes, shown: str }
+
+fn make_config_path(move raw: std.bytes.Bytes) -> ConfigPath {
+    let shown = display_bytes(raw.view_of())
+    ConfigPath { raw, shown }
+}
+
+/// The raw bytes of the `--config` argument the person gave: inv.root already decoded it lossily, so find
+/// the matching OS argument again and keep its bytes.
+fn raw_config_arg(logical: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    let raw = std.os.args_bytes()
+    let found: Option<std.bytes.Bytes> = .None
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i].view_of()
+        let d = display_bytes(b)
+        if d.len() >= 9 && d.starts_with("--config=") {
+            if d[9..d.len()] == logical { found = .Some(bytes_from_slice(b[9..b.len()])) }
+        } else if d == "--config" && i + 1 < raw.len() {
+            let nb = raw[i + 1].view_of()
+            if display_bytes(nb) == logical { found = .Some(bytes_from_slice(nb)) }
+        }
+        i += 1
+    }
+    found
+}
+
+fn given_config_path(given: str) -> ConfigPath needs { std.sys.Env } {
+    let raw_arg = match raw_config_arg(given) {
+        .Some(b) => b,
+        .None => bytes_from_str(given),
+    }
+    make_config_path(path_bytes(raw_arg.view_of()))
+}
+
+fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    s.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+    s.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+    s
+}
+
+fn exists_raw(raw: [u8]) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw)) catch { _ => return false }
+    let _ = st
+    true
+}
+
+fn is_dir_raw(raw: [u8]) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw)) catch { _ => return false }
+    st.kind is .Dir
+}
+
+fn make_dirs_bytes(raw: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_dir_raw(raw) { return }
+    let pending: Vec<std.bytes.Bytes> = []
+    let cur = bytes_from_slice(raw)
+    let searching = true
+    while searching {
+        let tried = bytes_from_slice(cur.view_of())
+        let made = true
+        let again = false
+        std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(tried.view_of())) catch {
+            std.sys.IoError { kind, .. } => {
+                made = false
+                if kind is .Exists {
+                    if !is_dir_raw(tried.view_of()) { fail std.sys.IoError { kind: .Exists, path: display_bytes(tried.view_of()) } }
+                } else if kind is .NotFound {
+                    pending.push(bytes_from_slice(cur.view_of()))
+                    let parent = parent_bytes(cur.view_of())
+                    if parent.view_of().len() == cur.view_of().len() {
+                        fail std.sys.IoError { kind: .NotFound, path: display_bytes(tried.view_of()) }
+                    }
+                    cur = parent
+                    again = true
+                } else {
+                    fail std.sys.IoError { kind, path: display_bytes(tried.view_of()) }
+                }
+            }
+        }
+        if made { break }
+        if !again { break }
+    }
+    while !pending.is_empty() {
+        let step = pending.pop() ?? bytes_from_str(".")
+        std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(step.view_of())) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists && is_dir_raw(step.view_of())) {
+                    fail std.sys.IoError { kind, path: display_bytes(step.view_of()) }
+                }
+            }
+        }
+    }
+}
+
+/// `click.Path(readable=True)` for a path that exists: whether the effective user may read it.
+fn path_readable_raw(raw: [u8]) -> bool needs { std.os.Libc } {
+    let name = basename_bytes(raw)
+    if name.is_empty() {
+        let d = std.os.DirFd.open_dir_bytes(raw) catch { _ => return false }
+        std.os.DirFd.close_quiet(move d)
+        return true
+    }
+    let parent = parent_bytes(raw)
+    let dir = if parent.is_empty() { bytes_from_str(".") } else { parent }
+    let d = std.os.DirFd.open_dir_bytes(dir.view_of()) catch { _ => return false }
+    let ok = d.access_bytes(name.view_of(), 4)
+    std.os.DirFd.close_quiet(move d)
+    ok
+}
+
+/// The default path, `Path.home() / ".config" / "cli-anything-adguardhome.json"`, in raw bytes.
+fn default_config_path_bytes() -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    let home: Option<std.bytes.Bytes> = match std.sys.Env.var_bytes("HOME") {
+        .Some(b) => if b.view_of().len() == 0 { .Some(bytes_from_str("/")) } else { .Some(b) },
+        .None => .None,
+    }
+    match home {
+        .Some(h) => {
+            let joined = std.bytes.Bytes.new()
+            joined.push_bytes(h.view_of())
+            joined.push_str("/.config/cli-anything-adguardhome.json")
+            .Some(path_bytes(joined.view_of()))
+        },
+        .None => .None,
+    }
+}
+
+/// A value read from an environment variable, in bytes; `None` only when unset or empty.
+fn env_bytes(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(b) => if b.view_of().len() == 0 { .None } else { .Some(b) },
+        .None => .None,
+    }
+}
+
+fn default_values() -> kit.Value {
+    kit.dict([
+        ("host", kit.text(DEFAULT_HOST)), ("port", kit.int(DEFAULT_PORT)),
+        ("username", kit.text("")), ("password", kit.text("")), ("https", kit.boolean(false)),
+    ])
+}
+
+fn follow_stat_raw(raw: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw))
+    st
+}
+fn stat_follow_checked(raw: [u8], shown: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(raw)) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
+    .Some(st)
+}
+
+fn stat_lstat_checked(raw: [u8], shown: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { kit.Fail } {
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_bytes(raw)) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail kit.os_fail(std.sys.io(e.kind, shown))
+    } }
+    .Some(st)
+}
+
+enum ConfigRead { Data { bytes: Vec<u8> }, Failed, Aborted }
+
+/// Reads a config file while checking the run's Ctrl-C watcher, including a FIFO with no writer yet.
+fn read_config_bytes(raw: [u8], ctrl: CtrlC) -> ConfigRead needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } {
+    if ctrl_interrupted(ctrl) { return .Aborted }
+    let os = std.path.OsPath.from_bytes(raw)
+    let special = match follow_stat_raw(raw) { .Some(st) => !(st.kind is .File), .None => false }
+    if !special {
+        let fd = std.sys.Fs.open_os(os, .Read) catch { _ => return .Failed }
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let out = std.bytes.Bytes.new()
+        while true {
+            if ctrl_interrupted(ctrl) { return .Aborted }
+            let chunk = std.bytes.Bytes.with_capacity(65536)
+            let failed = false
+            let n: Option<u64> = try { .Some(std.sys.Fs.read_some(fd, mut chunk)?) } catch { _ => { failed = true; .None } }
+            if failed { return .Failed }
+            match n {
+                .Some(k) => {
+                    if k == 0u64 { return .Data { bytes: out.into_vec() } }
+                    out.push_bytes(chunk.view_of())
+                },
+                .None => return .Failed,
+            }
+        }
+    }
+    if ctrl.ignored || ctrl_fd(ctrl) is .None {
+        let bytes = std.sys.Fs.read_os(os) catch { _ => return .Failed }
+        return .Data { bytes }
+    }
+    let fd = std.sys.Fs.open_os(os, .ReadNonBlock) catch { _ => return .Failed }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let q = match poll { .None => return .Failed, .Some(p) => p }
+    defer { std.sys.Poll.close(mut q) ?? () }
+    let cfd: i32 = match ctrl_fd(ctrl) { .Some(f) => f, .None => return .Failed }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let _ = std.sys.Poll.register(mut q, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => return .Failed }
+    let _ = std.sys.Poll.register(mut q, raw_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) catch { _ => return .Failed }
+    let out = std.bytes.Bytes.new()
+    let saw_readable = false
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while true {
+        if ctrl_interrupted(ctrl) { return .Aborted }
+        ready.clear()
+        let got = std.sys.Poll.wait(mut q, mut ready, .Some(10_000_000u64)) catch { _ => return .Failed }
+        let ctrl_ready = false
+        let file_readable = false
+        let file_hup = false
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 1u64 { ctrl_ready = true }
+            if ev.token.raw == 2u64 {
+                if ev.readable { file_readable = true }
+                if ev.hangup { file_hup = true }
+            }
+        }
+        if ctrl_ready && ctrl_interrupted(ctrl) { return .Aborted }
+        if file_readable { saw_readable = true }
+        if file_readable || (file_hup && saw_readable) {
+            let chunk = std.bytes.Bytes.with_capacity(65536)
+            let failed = false
+            let gotn: Option<u64> = try { .Some(std.sys.Fs.read_some(fd, mut chunk)?) } catch { e => {
+                if e.kind is .WouldBlock { .None } else { failed = true; .None }
+            } }
+            if failed { return .Failed }
+            if gotn is .Some(k) {
+                if k == 0u64 {
+                    if saw_readable { return .Data { bytes: out.into_vec() } }
+                } else {
+                    out.push_bytes(chunk.view_of())
+                    if ctrl_interrupted(ctrl) { return .Aborted }
+                }
+            }
+        } else if got > 0u64 && file_hup {
+            if ctrl_wait(ctrl, 10_000_000u64) { return .Aborted }
+        }
+    }
+    return .Failed
+}
+
+fn apply_config_file(mut config: kit.Value, raw: [u8], shown: str, ctrl: CtrlC) needs { std.sys.Fs, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(os)?) } catch { e => {
+        match e.kind {
+            .NotFound | .NotDir => .None,
+            .Other { code } => if code == 40 || code == 9 { .None } else { fail kit.os_fail(std.sys.io(e.kind, shown.clone())) },
+            _ => fail kit.os_fail(std.sys.io(e.kind, shown.clone())),
+        }
+    } }
+    if st is .Some(_) {
+        let bytes = match read_config_bytes(raw, ctrl) {
+            .Data { bytes } => bytes,
+            .Failed => return,
+            .Aborted => fail kit.Fail { kind: "__aborted", message: "" },
+        }
+        let text = kit.decode_text(bytes)?
+        let file_config = kit.loads(text) catch { kit.BadJson { .. } => return }
+        for key in ["host", "port", "username", "password", "https"] {
+            if kit.contains(file_config, key)? { config.set(key, kit.member(file_config, key)?) }
+        }
+    }
+}
+
+/// `load_config`: defaults, then the config file, then the environment (in bytes).
+fn load_config(config_path: Option<ConfigPath>, ctrl: CtrlC) -> kit.Value needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Poll } fails { kit.Fail } {
+    let config = default_values()
+    if config_path is .Some(cp) {
+        apply_config_file(mut config, cp.raw.view_of(), cp.shown.clone(), ctrl)?
+    } else {
+        match default_config_path_bytes() {
+            .Some(raw) => apply_config_file(mut config, raw.view_of(), display_bytes(raw.view_of()), ctrl)?,
+            .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
+        }
+    }
+    if env_bytes("AGH_HOST") is .Some(b) { config.set("host", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    if env_bytes("AGH_PORT") is .Some(b) {
+        let port_text = std.text.from_utf8_lossy(b.view_of())
+        config.set("port", kit.to_int(kit.text(port_text))?)
+    }
+    if env_bytes("AGH_USERNAME") is .Some(b) { config.set("username", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    if env_bytes("AGH_PASSWORD") is .Some(b) { config.set("password", kit.text(std.text.from_utf8_lossy(b.view_of()))) }
+    config
+}
+
+/// What the root callback holds.
+struct Settings {
+    host: kit.Value, port: kit.Value, username: kit.Value, password: kit.Value, use_https: kit.Value,
+    as_json: bool, config_path: Option<ConfigPath>,
+}
+
+struct SavedPath { raw: std.bytes.Bytes, shown: str }
+
+fn save_config(s: Settings, path: Option<ConfigPath>, ctrl: CtrlC) -> SavedPath needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } fails { kit.Fail } {
+    let out = json_body(s)
+    if path is .Some(cp) {
+        write_person_file_bytes(cp.raw.view_of(), cp.shown.clone(), out, ctrl)?
+        return SavedPath { raw: bytes_from_slice(cp.raw.view_of()), shown: cp.shown.clone() }
+    }
+    match default_config_path_bytes() {
+        .Some(raw) => {
+            let shown = display_bytes(raw.view_of())
+            write_person_file_bytes(raw.view_of(), shown.clone(), out, ctrl)?
+            SavedPath { raw, shown }
+        },
+        .None => fail kit.runtime_error("HOME is not set and no home directory is available"),
+    }
+}
+
+/// Python's json.dumps string for a filesystem path: invalid bytes become surrogate escapes.
+fn json_path_text(raw: [u8]) -> str {
+    let out = ""
+    out.push_scalar(34)
+    let chunk = ""
+    let at: u64 = 0
+    while at < raw.len {
+        let b = raw[at]
+        if b < 128 {
+            chunk.push_scalar(b.to_u32())
+            at += 1
+            continue
+        }
+        let need: u64 = if b >= 0xc2 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf5 { 4 } else { 0 }
+        let ok = false
+        if need > 0 && at + need <= raw.len {
+            let s: Option<str> = try std.text.from_utf8_slice(raw[at..at + need])
+            if s is .Some(cs) {
+                chunk.push(cs)
+                at += need
+                ok = true
+            }
+        }
+        if !ok {
+            if !chunk.is_empty() {
+                let enc = kit.dumps(kit.text(chunk.clone()))
+                out.push(enc[1..enc.len - 1].clone())
+                chunk = ""
+            }
+            out.push_scalar(92); out.push_scalar(117); out.push_scalar(100); out.push_scalar(99)
+            out.push(hex2(b))
+            at += 1
+        }
+    }
+    if !chunk.is_empty() {
+        let enc = kit.dumps(kit.text(chunk.clone()))
+        out.push(enc[1..enc.len - 1].clone())
+    }
+    out.push_scalar(34)
+    out
+}
+
+fn json_body(s: Settings) -> str {
+    let data = kit.dict([
+        ("host", s.host.clone()), ("port", s.port.clone()), ("username", s.username.clone()),
+        ("password", s.password.clone()), ("https", s.use_https.clone()),
+    ])
+    kit.dumps(data, .{ indent: 2 })
+}
+
+/// Puts the saved bytes back at the start of the file and returns it to its old length. Best effort: a file whose old
+/// bytes were not kept (larger than one page) can only get its length back.
+fn restore_old(fd: std.os.Fd, old_len: u64, backup: std.bytes.Bytes) needs { std.sys.Fs } {
+    if !backup.is_empty() {
+        let _ = try std.sys.Fs.write_at(fd, 0, backup.view_of())
+    }
+    let _ = try std.sys.Fs.truncate(fd, old_len)
+}
+
+/// Rewrites a regular file in place without ever truncating its old bytes first: under an exclusive lock it keeps the
+/// old bytes in memory when they fit in one page, grows the file to the new length with spaces, writes the new body
+/// padded with spaces in one call from the start, then truncates to the new length. A failed grow or write restores
+/// the old bytes and length, except that a short write that already carried the whole new body only truncates to it.
+fn rewrite_in_place(raw: [u8], shown: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let fd = std.sys.Fs.open_mode_os(os, .ReadWriteCreate, 0o600) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let old_len = std.sys.Fs.size(fd) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    let body_bytes = bytes_from_str(body)
+    let new_len = body_bytes.view_of().len
+    let backup = std.bytes.Bytes.new()
+    if old_len > 0 && old_len <= 4096 {
+        let old = std.sys.Fs.read_exact_at(fd, 0, old_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+        backup.push_bytes(old.view_of())
+    }
+    if new_len > old_len && old_len > 0 {
+        let grow = new_len - old_len
+        let pad = std.bytes.Bytes.with_capacity(grow)
+        let i: u64 = 0
+        while i < grow { pad.push_byte(32u8); i += 1 }
+        let wrote = true
+        let fail_kind: std.sys.IoKind = .Other { code: std.os.EFBIG }
+        try {
+            let n = std.sys.Fs.write_at(fd, old_len, pad.view_of())?
+            if n != grow { wrote = false }
+        } catch { e => { wrote = false; fail_kind = e.kind } }
+        if !wrote {
+            let _ = try std.sys.Fs.truncate(fd, old_len)
+            fail kit.os_fail(std.sys.io(fail_kind, shown))
+        }
+    }
+    let total = if new_len > old_len { new_len } else { old_len }
+    let padded = std.bytes.Bytes.with_capacity(total)
+    padded.push_bytes(body_bytes.view_of())
+    while padded.len() < total { padded.push_byte(32u8) }
+    std.os.Fd.lseek(fd, 0, 0) catch { e => {
+        restore_old(fd, old_len, backup)
+        fail kit.os_fail(std.sys.io_of(e.code, shown))
+    } }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let data = padded.view_of()
+    let failed = false
+    let write_code: i32 = 0
+    let n: i64 = 0
+    try { n = std.os.Libc.write(raw_fd, data)?; () } catch { e => { failed = true; write_code = e.code } }
+    if failed {
+        restore_old(fd, old_len, backup)
+        fail kit.os_fail(std.sys.io_of(write_code, shown))
+    }
+    let truncated = false
+    let wrote = if n > 0 { n.to_u64() } else { 0u64 }
+    if n < 0 || wrote != data.len {
+        if n >= 0 && wrote >= new_len {
+            // Only padding was left: the new body is already whole at the start of the file.
+            std.sys.Fs.truncate(fd, new_len) catch { e => {
+                restore_old(fd, old_len, backup)
+                fail kit.os_fail(std.sys.io(e.kind, shown))
+            } }
+            truncated = true
+        } else {
+            restore_old(fd, old_len, backup)
+            fail kit.os_fail(std.sys.io(.Other { code: std.os.EFBIG }, shown))
+        }
+    }
+    if !truncated && new_len < total {
+        std.sys.Fs.truncate(fd, new_len) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    }
+    try { let _ = std.os.Libc.fsync(raw_fd)?; () } catch { e => fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+}
+
+fn write_in_place(raw: [u8], shown: str, body: str, truncate: bool) needs { std.sys.Fs } fails { kit.Fail } {
+    let os = std.path.OsPath.from_bytes(raw)
+    let fd = if truncate {
+        std.sys.Fs.open_os(os, .Truncate) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    } else {
+        std.sys.Fs.open_os(os, .WriteOnly) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, body) catch { e => fail kit.os_fail(std.sys.io(e.kind, shown)) }
+}
+
+/// Opens a FIFO or device and writes through it while checking the run's Ctrl-C watcher.
+fn write_special_interruptible(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
+    if ctrl.ignored || ctrl_fd(ctrl) is .None {
+        write_in_place(raw, shown, body, false)?
+        return
+    }
+    let f: std.os.Fd = loop {
+        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+        let attempt: Option<std.os.Fd> = try {
+            .Some(std.os.open_bytes(raw, std.os.O_WRONLY | std.os.O_NONBLOCK, 0u32)?)
+        } catch { e => {
+            if e.code == 6 { .None } else { fail kit.os_fail(std.sys.io_of(e.code, shown)) }
+        } }
+        match attempt {
+            .Some(fd) => break fd,
+            .None => { if ctrl_wait(ctrl, 10_000_000u64) { fail kit.Fail { kind: "__aborted", message: "" } } },
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move f) }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(f))
+    let bs: [u8] = body
+    let at: u64 = 0u64
+    while at < bs.len {
+        if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+        let code: i32 = 0
+        let w: Option<i64> = try {
+            .Some(std.os.Libc.write(raw_fd, bs[at..bs.len])?)
+        } catch { e => { code = e.code; .None } }
+        if w is .Some(n) {
+            if n <= 0 { fail kit.os_fail(std.sys.io_of(std.os.EPIPE, shown)) }
+            at += n.to_u64()
+        } else if code == std.os.EAGAIN || code == std.os.EINTR {
+            if ctrl_wait(ctrl, 10_000_000u64) { fail kit.Fail { kind: "__aborted", message: "" } }
+        } else {
+            fail kit.os_fail(std.sys.io_of(code, shown))
+        }
+    }
+    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+}
+
+/// The path with its existing prefix resolved by the system, keeping trailing components and `..` as written.
+fn loose_resolve_str(path: str) -> str needs { std.sys.Fs } {
+    let raw = bytes_from_str(path)
+    let full = std.bytes.Bytes.new()
+    if raw.view_of().len() > 0 && raw.view_of()[0] == 47 {
+        full.push_bytes(raw.view_of())
+    } else {
+        let cwd = std.sys.Fs.resolve(".") ?? "."
+        full.push_str(cwd)
+        if cwd != "/" { full.push_byte(47) }
+        full.push_bytes(raw.view_of())
+    }
+    let head = bytes_from_slice(full.view_of())
+    let tail = std.bytes.Bytes.new()
+    while true {
+        let head_s = match (try std.text.from_utf8_slice(head.view_of())) {
+            .Ok(s) => s,
+            .Err(_) => return display_bytes(full.view_of()),
+        }
+        match (try std.sys.Fs.resolve(head_s)) {
+            .Ok(real) => {
+                if tail.is_empty() { return real }
+                if real == "/" { return display_bytes(tail.view_of()) }
+                let out = real
+                out.push(display_bytes(tail.view_of()))
+                return out
+            },
+            .Err(_) => {},
+        }
+        let parent = parent_bytes(head.view_of())
+        if parent.view_of().len() == head.view_of().len() { return display_bytes(full.view_of()) }
+        let next_tail = std.bytes.Bytes.new()
+        next_tail.push_byte(47)
+        next_tail.push_bytes(basename_bytes(head.view_of()).view_of())
+        next_tail.push_bytes(tail.view_of())
+        tail = next_tail
+        head = parent
+    }
+    display_bytes(full.view_of())
+}
+
+/// Follows a link chain by the system, including a dangling final link; none on an invalid or cyclic chain.
+fn resolve_dest_bytes(raw: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let cur = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let hops: u64 = 0
+    while hops < 40u64 {
+        let is_link = match (try std.sys.Fs.stat_os(std.path.OsPath.from_str(cur))) {
+            .Ok(st) => st.kind is .Symlink,
+            .Err(_) => false,
+        }
+        if !is_link { break }
+        let target = match (try std.sys.Fs.read_link(cur)) {
+            .Ok(t) => t,
+            .Err(_) => return .None,
+        }
+        if target.starts_with("/") {
+            cur = target
+        } else {
+            let raw_cur = bytes_from_str(cur)
+            let base = display_bytes(parent_bytes(raw_cur.view_of()).view_of())
+            if base.is_empty() { cur = target }
+            else if base == "/" { cur = "/$target" }
+            else { cur = "$base/$target" }
+        }
+        hops += 1
+    }
+    if hops >= 40u64 { return .None }
+    let resolved = loose_resolve_str(cur)
+    .Some(bytes_from_slice(resolved))
+}
+
+/// Writes through the path as the system resolves it: literal `~`, `..` through links, a link's target, a FIFO.
+/// The target is opened `O_RDWR|O_CREAT` mode 0600, locked with `flock` and only then measured and rewritten in
+/// place, so an existing file keeps its owner, group, mode, ACLs, attributes, links and inode, and two creations of
+/// the same new path are ordered by the lock.
+fn write_person_file_bytes(raw: [u8], shown: str, body: str, ctrl: CtrlC) needs { std.os.Libc, std.sys.Fs, std.sys.Signals } fails { kit.Fail } {
+    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+    let parent = parent_bytes(raw)
+    if !parent.is_empty() {
+        make_dirs_bytes(parent.view_of()) catch { std.sys.IoError { kind, path } => fail kit.os_fail(std.sys.io(kind, path)) }
+    }
+    let os = std.path.OsPath.from_bytes(raw)
+    let follow = stat_follow_checked(raw, shown)?
+    if follow is .Some(st) {
+        if st.kind is .Dir { fail kit.os_fail(std.sys.io(.IsDir, shown)) }
+        if st.kind is .File {
+            rewrite_in_place(raw, shown, body)?
+            if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+            return
+        }
+        write_special_interruptible(raw, shown, body, ctrl)?
+        return
+    }
+    let raw_st = stat_lstat_checked(raw, shown)?
+    let target = bytes_from_slice(raw)
+    if raw_st is .Some(st) && st.kind is .Symlink {
+        if resolve_dest_bytes(raw) is .Some(resolved) { target = resolved }
+    }
+    rewrite_in_place(target.view_of(), shown, body)?
+    if ctrl_interrupted(ctrl) { fail kit.Fail { kind: "__aborted", message: "" } }
+}
