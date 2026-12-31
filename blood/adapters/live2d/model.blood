@@ -274,8 +274,10 @@ fn backup_stamp() -> str needs { std.sys.Clock } {
 }
 
 fn copy_file(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let bytes = read_bytes(src)?
-    std.sys.Fs.write(dest, bytes) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, dest) }
+    let _ = std.sys.Fs.copy_file_with(src, dest, std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
+        std.sys.IoError { kind, .. } => fail io_fail(kind, dest),
+    }
+    ()
 }
 
 fn snapshot_backup(model_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kit.Fail } {
@@ -349,12 +351,13 @@ fn restore_backup(model_path: str, backup_name: Option<str>) -> str needs { std.
 }
 
 fn copy_restore(src: str, dest: str) -> () needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
-    let bytes = read_bytes(src)?
-    // The model is text; write it with the file rules of kit.
-    let text: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
-    if text is .Some(t) {
-        kit.save_project(dest, t.clone()) catch { std.sys.IoError { kind, path: p } => fail io_fail(kind, p) }
-        return
+    if kit.is_file(dest.clone()) {
+        // A read-only model fails like Python's open for writing and stays untouched.
+        let fd = std.sys.Fs.open(dest.clone(), .WriteOnly) catch { std.sys.IoError { kind, .. } => fail io_fail(kind, dest.clone()) }
+        std.sys.Fs.close_quiet(move fd)
     }
-    fail kit.Fail { kind: "UnicodeDecodeError", message: "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte" }
+    let _ = std.sys.Fs.copy_file_with(src, dest.clone(), std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve }) catch {
+        std.sys.IoError { kind, .. } => fail io_fail(kind, dest.clone()),
+    }
+    ()
 }
