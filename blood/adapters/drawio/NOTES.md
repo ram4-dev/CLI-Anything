@@ -30,6 +30,6 @@
 
 Files only, read and written by both versions. The desktop app was not installed, so no real export.
 
-On macOS arm64, `blood/verify.sh drawio` passed at the HEAD of this branch (full sha in the PR): 39 cases, 674
+On macOS arm64, `blood/verify.sh drawio` passed at commit `5409100b32cfba477fa98d77ee0b24ce2941b3ac` with two tests of the shared `kit/background_tests.blood` that fail on macOS skipped by hand in the working copy (not committed; tracked in [#95](https://github.com/ram4-dev/CLI-Anything/issues/95)): 39 cases, 674
 commands, io checks and the fake app files, including a `#!/bin/sh` wrapper that exits 126 saying `cannot
 execute binary file`, which matches Python's export failure instead of becoming `Exec format error`.

@@ -174,9 +174,9 @@ credentials and full-save details on commits `02007d3`, `4bc9473` and `d4b1eca`.
 Not tried against mermaid.ink or mermaid.live: they are online services, tested here only against
 `parity/fake_mermaid.py`. The stand-in decodes the `pako:` payload with base64 and zlib and answers deterministic
 SVG and PNG bodies; parity compares every command with and without `--json`, decoding each side's pako payload
-with zlib and requiring the same decompressed state (36 cases, 479 commands with the full parity suite green on
-the HEAD of this branch). A local Mermaid renderer was not installed or run, so no real render was made.
+with zlib and requiring the same decompressed state (36 cases, 479 commands with the full parity suite green).
+A local Mermaid renderer was not installed or run, so no real render was made.
 
-On macOS arm64, `blood/verify.sh mermaid` passed at the HEAD of this branch (full sha in the PR): 36
+On macOS arm64, `blood/verify.sh mermaid` passed at commit `5409100b32cfba477fa98d77ee0b24ce2941b3ac` with two tests of the shared `kit/background_tests.blood` that fail on macOS skipped by hand in the working copy (not committed; tracked in [#95](https://github.com/ram4-dev/CLI-Anything/issues/95)): 36
 cases, 479 commands, and io checks. The interactive-mode check accepts Python's `OSError: [Errno 22]` crash at EOF
 only when `sys.platform == "darwin"`; on Linux it expects `Goodbye!`/`Aborted!` as before.

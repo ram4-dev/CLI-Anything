@@ -133,7 +133,7 @@ a temperature, message or address error (both checked in `ACCEPTED`), a config o
 Ctrl-C while printing a large answer or a long session history (`Aborted!`, exit 1), and the environment
 variables read as bytes (unit tests in `env_tests.blood`).
 
-Ran on Linux at the HEAD of this branch (full sha in the PR): `blood/verify.sh novita` and `blood/parity/run.sh
+Ran on Linux at commit `5409100b32cfba477fa98d77ee0b24ce2941b3ac`: `blood/verify.sh novita` and `blood/parity/run.sh
 novita` (50 cases, all green; `--describe`, the interactive mode, the two Ctrl-C-during-save cases, the bad-base
 stream error-order case and the two non-ASCII-key cases under `ACCEPTED`). The error-order cases pair a missing
 key with non-finite temperatures, `--max-tokens` outside 64 bits, broken, non-UTF-8 or non-object config files and
@@ -148,7 +148,7 @@ The config/session order, body-serialization order (saved non-finite messages be
 in `stream` are compared; `httpx base with nan in stream` checks that a non-finite temperature is reported before
 the address error for `httpx://`.
 
-On macOS arm64, `blood/verify.sh novita` passed at the HEAD of this branch (full sha in the PR): 50 cases, 444
+On macOS arm64, `blood/verify.sh novita` passed at commit `5409100b32cfba477fa98d77ee0b24ce2941b3ac` with two tests of the shared `kit/background_tests.blood` that fail on macOS skipped by hand in the working copy (not committed; tracked in [#95](https://github.com/ram4-dev/CLI-Anything/issues/95)): 50 cases, 444
 commands, and io checks; `/dev/full` is absent so `io_test.py` ran the closed-pipe checks only.
 
 Not tested: the 60-second request timeout (parity can't wait a minute per case); TLS to the real host (Blood's TLS
