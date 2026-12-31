@@ -54,7 +54,8 @@ expected, empty scenes/transitions/audio lists, wrong `active_scene`, broken `me
 - Shared `kit` JSON handling (#121) is not in yet: a lone surrogate read from a project (`"\ud800"`) becomes U+FFFD,
   so any save rewrites it that way in untouched fields where Python keeps the escape; a JSON nested 100,000 levels
   crashes Blood with SIGSEGV where Python exits 1; a project nested 2,000 levels makes a mutating command fail in
-  Python (`RecursionError: maximum recursion depth exceeded`, nothing saved) while Blood saves it.
+  Python (`RecursionError: maximum recursion depth exceeded`, nothing saved) while Blood saves it (probed by hand on
+  commit `bf2464f7592b39b464cc97422cf5cf747dddce56`).
 - Ctrl-C (#133) and output handling (#117) are not hand-written and not tested here; there is no signal watcher of its own.
   A failed write to stdout or stderr never exits 0, checked by `tools/io_test.py` (generic `plain`/`json`/`bad`, commit
   `3feb985e73509b609b3e262ad6f6fe1f44259b17`).
@@ -63,6 +64,6 @@ expected, empty scenes/transitions/audio lists, wrong `active_scene`, broken `me
 ## Tried on the real thing
 
 The real OBS Studio application was not available on this machine; only the JSON scene collections were tried.
-Parity covers every command with and without `--json`, with 27 cases and 2,156 commands green on commit
-`12d370d966e8f76fe7259e3e5190f03e73043edf`; `blood/verify.sh obs-studio` was run there with `heavy-turn --mem 2G` on
-the HEAD reported in the PR.
+Parity covers every command with and without `--json`, with 31 cases and 2,887 commands green on commit
+`31b8be1acd28c987e2332c48526985f96ce5a57b`; `blood/verify.sh obs-studio` was run with `heavy-turn --mem 2G` on
+the final HEAD reported in the PR.
