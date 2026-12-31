@@ -1,0 +1,406 @@
+/// cli-anything-mailchimp: Mailchimp Marketing API v3.0 from the command line, as the Python harness speaks it.
+namespace mailchimp
+
+const VERSION: str = "0.1.0"
+const USER_AGENT: str = "cli-anything-mailchimp/0.1.0"
+const DEFAULT_TIMEOUT_MS: u64 = 30_000
+const GRAY: str = "\x1b[38;5;245m"
+const WHITE: str = "\x1b[97m"
+const RESET: str = "\x1b[0m"
+const GREEN: str = "\x1b[38;5;78m"
+const RED: str = "\x1b[38;5;196m"
+const MISSING_KEY: str = "MAILCHIMP_API_KEY is not set. Export it before use: export MAILCHIMP_API_KEY=<key>-<dc>"
+const BAD_SUFFIX: str = "MAILCHIMP_API_KEY must include the data-centre suffix, e.g. 'abc123-us8'."
+
+/// The last line of a JSONDecodeError without its `: line N column N (char N)` tail: Python's `exc.msg`.
+fn json_msg(message: str) -> str {
+    let at = message.rfind(": line ") catch { _ => return message.clone() }
+    message[0..at].clone()
+}
+
+fn usage_error(usage: str, path: str, option: str, detail: str) -> kit.Exit {
+    kit.Exit { code: 2, err: "${usage}\nTry 'cli-anything-mailchimp ${path} --help' for help.\n\nError: Invalid value for ${option}: ${detail}\n" }
+}
+
+fn parse_json(value: str, option: str, require_object: bool, usage: str, path: str) -> kit.Value fails { kit.Exit } {
+    let parsed = match (try kit.loads(value)) {
+        .Ok(v) => v,
+        .Err(kit.BadJson { message }) => fail usage_error(usage, path, option, "must be valid JSON (${json_msg(message)})"),
+    }
+    if require_object && !(parsed is .Dict(_)) { fail usage_error(usage, path, option, "must be a JSON object") }
+    parsed
+}
+
+/// One value in a URL path, percent-encoded as a single segment: `/`, `?`, `%` and dot-only values stay in it.
+fn escape_segment(s: str) -> str {
+    let bs: [u8] = s
+    let dot_only = s == "." || s == ".."
+    let out = ""
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '~'
+        if plain || (b == '.' && !dot_only) { out.push_byte(b) }
+        else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+fn build_path(route: kit.Value, inv: kit.Invocation) -> str {
+    let out = ""
+    for seg in route.at("s").items() {
+        let kind = kit.Value.item(seg.clone(), 0u64).as_text()
+        let val = kit.Value.item(seg.clone(), 1u64)
+        if kind == "l" { out.push(val.as_text()) }
+        else { out.push(escape_segment(inv.text(val.as_text()))) }
+    }
+    out
+}
+
+fn make_params(route: kit.Value, inv: kit.Invocation, usage: str, path: str) -> kit.Value fails { kit.Exit } {
+    let out = kit.Dict.new()
+    for q in route.at("q").items() {
+        let api = kit.Value.item(q.clone(), 0u64).as_text()
+        let opt = kit.Value.item(q.clone(), 1u64).as_text()
+        let v = inv.args.at(opt)
+        if !v.is_null() { out.set(api, v) }
+    }
+    let extra_text = inv.args.at("extra_params").as_text()
+    if !extra_text.is_empty() {
+        let extra = parse_json(extra_text, "--extra-params", true, usage, path)?
+        if extra is .Dict(ed) {
+            for i in 0..ed.len() { out.set(ed.keys[i].clone(), ed.values[i].clone()) }
+        }
+    }
+    kit.Value.Dict { dict: move out }
+}
+
+fn make_body(route: kit.Value, inv: kit.Invocation, usage: str, path: str) -> kit.Value fails { kit.Exit } {
+    let body = kit.Value.Null
+    if route.at("d").truthy() {
+        let raw = inv.args.at("data")
+        if !raw.is_null() {
+            let s = raw.as_text()
+            if !s.is_empty() { body = parse_json(s, "--data", false, usage, path)? }
+        }
+    }
+    body
+}
+
+struct Api { key: str, base: str }
+
+fn latin1_key_error() -> kit.Fail {
+    kit.Fail { kind: "UnicodeEncodeError", message: "'latin-1' codec can't encode the characters of MAILCHIMP_API_KEY: ordinal not in range(256)" }
+}
+
+fn make_client() -> Api needs { std.sys.Env } fails { kit.Fail, kit.Exit } {
+    let raw = match std.sys.Env.var_bytes("MAILCHIMP_API_KEY") {
+        .Some(b) => b,
+        .None => fail kit.Exit { code: 1, err: "Error: ${MISSING_KEY}\n" },
+    }
+    if raw.is_empty() { fail kit.Exit { code: 1, err: "Error: ${MISSING_KEY}\n" } }
+    let bs = raw.view_of()
+    let dash: i64 = -1
+    for i in 0..bs.len { if bs[i] == '-' { dash = (i + 1u64).to_i64() } }
+    if dash < 0 { fail kit.Exit { code: 1, err: "Error: ${BAD_SUFFIX}\n" } }
+    let from = dash.to_u64()
+    let dc = raw.to_str_range(from, bs.len) catch { _ => fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "Failed to parse: Name is not a valid IDNA label" } }
+    if dc.is_empty() || dc == "." { fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "URL has an invalid label." } }
+    let key = raw.to_str() catch { _ => fail latin1_key_error() }
+    for c in key.chars() { if c > 255u32 { fail latin1_key_error() } }
+    let base = match std.sys.Env.var_bytes("MAILCHIMP_BASE_URL") {
+        .None => "https://${dc}.api.mailchimp.com/3.0",
+        .Some(b) => {
+            if b.is_empty() { fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "MAILCHIMP_BASE_URL is empty" } }
+            let s = b.to_str() catch { _ => fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "MAILCHIMP_BASE_URL is not valid UTF-8" } }
+            let trimmed = s.clone()
+            while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len - 1u64].clone() }
+            if trimmed.is_empty() { fail kit.Fail { kind: "requests.exceptions.InvalidURL", message: "MAILCHIMP_BASE_URL is empty" } }
+            trimmed
+        },
+    }
+    Api { key: key, base: base }
+}
+
+// ── URLs for error messages ─────────────────────────────────────────────────
+
+fn quote_plus_preview(s: str) -> str {
+    let bs: [u8] = s
+    let out = ""
+    for i in 0..bs.len {
+        let b: u8 = bs[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) }
+        else if b == ' ' { out.push_byte('+') }
+        else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+        }
+    }
+    out
+}
+
+fn preview_add(out: Vec<(str, str)>, key: str, v: kit.Value) {
+    match v {
+        .Null => (),
+        .List(items) => {
+            for item in items {
+                match item {
+                    .Null => (),
+                    .List(inner) => for x in inner { out.push((key.clone(), kit.show(x))) },
+                    .Dict(d) => for k in d.keys { out.push((key.clone(), k.clone())) },
+                    other => out.push((key.clone(), kit.show(other))),
+                }
+            }
+        },
+        .Dict(d) => for k in d.keys { out.push((key.clone(), k.clone())) },
+        other => out.push((key.clone(), kit.show(other))),
+    }
+}
+
+fn params_preview(params: kit.Value) -> str {
+    let pairs: Vec<(str, str)> = []
+    match params {
+        .Str(s) => return s.clone(),
+        .Dict(d) => {
+            for i in 0..d.len() { preview_add(pairs, d.keys[i].clone(), d.values[i].clone()) }
+        },
+        _ => (),
+    }
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(quote_plus_preview(pairs[i].0.clone()))
+        out.push("=")
+        out.push(quote_plus_preview(pairs[i].1.clone()))
+    }
+    out
+}
+
+struct UrlParts { scheme: str, host: str, port: u16, path: str }
+
+fn url_parts(url: str) -> UrlParts {
+    let sep = url.find("://") catch { _ => return UrlParts { scheme: "", host: "", port: 0u16, path: url.clone() } }
+    let scheme = std.text.ascii_lower_str(url[0..sep].clone())
+    let rest = url[sep + 3u64..url.len].clone()
+    let slash = rest.find("/") catch { _ => rest.len }
+    let authority = rest[0..slash].clone()
+    let path = if slash < rest.len { rest[slash..rest.len].clone() } else { "/".clone() }
+    let after_user = match (try authority.rfind("@")) {
+        .Ok(at) => authority[at + 1u64..authority.len].clone(),
+        .Err(_) => authority.clone(),
+    }
+    let host = after_user.clone()
+    let port_raw = ""
+    match (try after_user.rfind(":")) {
+        .Ok(at) => {
+            host = after_user[0..at].clone()
+            port_raw = after_user[at + 1u64..after_user.len].clone()
+        },
+        .Err(_) => (),
+    }
+    let default_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let port = if port_raw.is_empty() { default_port } else {
+        let n = std.num.parse_u64(port_raw) catch { _ => return UrlParts { scheme: scheme.clone(), host: std.text.ascii_lower_str(host), port: default_port, path: path.clone() } }
+        n.to_u16()
+    }
+    UrlParts { scheme: scheme, host: std.text.ascii_lower_str(host), port: port, path: path }
+}
+
+fn target_of(url: str, params: kit.Value) -> str {
+    let p = url_parts(url)
+    let q = params_preview(params)
+    if q.is_empty() { p.path } else { "${p.path}?${q}" }
+}
+
+fn connect_message(url: str, detail: str) -> str {
+    let p = url_parts(url)
+    let kind = if p.scheme == "https" { "HTTPS" } else { "HTTP" }
+    let cause = if detail.contains("refused") || detail.contains("Refused") {
+        let errno = if std.os.macos() { "61" } else { "111" }
+        "NewConnectionError(\"${kind}Connection(host='${p.host}', port=${p.port}): Failed to establish a new connection: [Errno ${errno}] Connection refused\")"
+    } else if detail.contains("cannot resolve") {
+        let reason = if std.os.macos() { "[Errno 8] nodename nor servname provided, or not known" } else { "[Errno -2] Name or service not known" }
+        "NameResolutionError(\"${kind}Connection(host='${p.host}', port=${p.port}): Failed to resolve '${p.host}' (${reason})\")"
+    } else {
+        "NewConnectionError(\"${kind}Connection(host='${p.host}', port=${p.port}): Failed to establish a new connection: ${detail}\")"
+    }
+    "${kind}ConnectionPool(host='${p.host}', port=${p.port}): Max retries exceeded with url: ${p.path} (Caused by ${cause})"
+}
+
+fn timeout_message(url: str) -> str {
+    let p = url_parts(url)
+    let kind = if p.scheme == "https" { "HTTPS" } else { "HTTP" }
+    "${kind}ConnectionPool(host='${p.host}', port=${p.port}): Read timed out. (read timeout=30)"
+}
+
+fn other_error(detail: str) -> kit.Fail {
+    if detail == "connection closed before the response ended" {
+        return kit.Fail { kind: "requests.exceptions.ConnectionError", message: "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))" }
+    }
+    if detail.starts_with("Exceeded ") {
+        return kit.Fail { kind: "requests.exceptions.TooManyRedirects", message: detail.clone() }
+    }
+    if detail == "invalid URL" {
+        return kit.Fail { kind: "requests.exceptions.InvalidURL", message: detail.clone() }
+    }
+    kit.Fail { kind: "requests.exceptions.ConnectionError", message: detail.clone() }
+}
+
+fn send_request(c: Api, method: str, path: str, params: kit.Value, body: kit.Value) -> Result<net.Reply, kit.Fail> needs { http.Client, std.sys.Clock } {
+    let rel = if path.starts_with("/") { path[1u64..path.len].clone() } else { path.clone() }
+    let url = "${c.base}/${rel}"
+    let request = net.Request {
+        method: method.clone(),
+        url: url.clone(),
+        headers: [("User-Agent", USER_AGENT.clone())],
+        params: params.clone(),
+        json: body.clone(),
+        auth: net.Auth.Basic { username: "anystring", password: c.key.clone() },
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+    match (try net.send(request)) {
+        .Ok(reply) => .Ok(reply),
+        .Err(net.Error.Connect { detail }) => .Err(kit.Fail { kind: "requests.exceptions.ConnectionError", message: connect_message(url.clone(), detail) }),
+        .Err(net.Error.Timeout) => .Err(kit.Fail { kind: "requests.exceptions.ReadTimeout", message: timeout_message(url.clone()) }),
+        .Err(net.Error.Other { detail }) => .Err(other_error(detail)),
+    }
+}
+
+fn read_json(reply: net.Reply) -> kit.Value fails { kit.Fail } {
+    match (try kit.loads(reply.text)) {
+        .Ok(v) => v,
+        .Err(kit.BadJson { message }) => fail kit.Fail { kind: "requests.exceptions.JSONDecodeError", message: message.clone() },
+    }
+}
+
+// ── Output ──────────────────────────────────────────────────────────────────
+
+fn print_dict(v: kit.Value, indent: u64) -> str {
+    let out = ""
+    if v is .Dict(d) {
+        let prefix = std.text.repeat(" ", indent)
+        for i in 0..d.len() {
+            let key = "${GRAY}${d.keys[i]}:${RESET}"
+            let item = d.values[i].clone()
+            match item {
+                .Dict(_) => { out.push("${prefix}${key}\n"); out.push(print_dict(item, indent + 2u64)) },
+                .List(xs) => out.push("${prefix}${key} [${xs.len()} items]\n"),
+                other => out.push("${prefix}${key} ${WHITE}${kit.show(other)}${RESET}\n"),
+            }
+        }
+    }
+    out
+}
+
+fn print_list(v: kit.Value, indent: u64) -> str {
+    let out = ""
+    if v is .List(items) {
+        let prefix = std.text.repeat(" ", indent)
+        for item in items {
+            if item is .Dict(_) { out.push(print_dict(item.clone(), indent)); out.push("\n") }
+            else { out.push("${prefix}${kit.show(item)}\n") }
+        }
+    }
+    out
+}
+
+fn out_text(data: kit.Value, js: bool) -> str {
+    if js { return "${kit.dumps(data.clone(), .{ indent: 2 })}\n" }
+    match data {
+        .Dict(_) => print_dict(data, 2u64),
+        .List(_) => print_list(data, 2u64),
+        other => "${kit.show(other)}\n",
+    }
+}
+
+fn ok_text(message: str, js: bool) -> str {
+    if js {
+        let payload = kit.dict([("ok", kit.boolean(true)), ("message", kit.text(message.clone()))])
+        return "${kit.dumps(payload, .{ indent: 2 })}\n"
+    }
+    "  ${GREEN}✓${RESET} ${message}\n"
+}
+
+fn error_text(status: u16, title: kit.Value, detail: kit.Value, raw: kit.Value, js: bool) -> str {
+    if js {
+        let shown_title = kit.show(title)
+        let shown_detail = kit.show(detail)
+        let data = if raw.truthy() { raw } else { kit.dict([]) }
+        let payload = kit.dict([("ok", kit.boolean(false)), ("message", kit.text("${shown_title}: ${shown_detail}")), ("data", data)])
+        return "${kit.dumps(payload, .{ indent: 2 })}\n"
+    }
+    let out = "  ${RED}✗${RESET} HTTP ${status}: ${kit.show(title)}\n"
+    if detail.truthy() { out.push("    ${kit.show(detail)}\n") }
+    out
+}
+
+fn err_outcome(text: str) -> kit.Outcome needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? } catch { std.sys.IoError { kind, .. } => return kit.Outcome.Done { code: kit.write_code(kind, true) } }
+    kit.Outcome.Done { code: 1 }
+}
+
+fn error_parts(reply: net.Reply) -> (kit.Value, kit.Value, kit.Value) fails { kit.Fail } {
+    let parsed = match (try kit.loads(reply.text)) {
+        .Ok(v) => v,
+        .Err(_) => return (kit.text(reply.reason), kit.text(kit.first_chars(reply.text.clone(), 200u64)), kit.dict([])),
+    }
+    if parsed is .Dict(d) {
+        let title = if d.has("title") { kit.Value.at(parsed.clone(), "title") } else { kit.text(reply.reason) }
+        let detail = if d.has("detail") { kit.Value.at(parsed.clone(), "detail") } else { kit.text("") }
+        return (title, detail, parsed)
+    }
+    fail kit.no_attribute(parsed, "get")
+}
+
+// ── Commands ────────────────────────────────────────────────────────────────
+
+fn run_command(inv: kit.Invocation, js: bool, route: kit.Value) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    let usage = route.at("u").as_text()
+    let params = make_params(route, inv, usage.clone(), inv.path.clone())?
+    let body = make_body(route, inv, usage, inv.path.clone())?
+    let api = make_client()?
+    let path = build_path(route, inv)
+    let method = route.at("m").as_text()
+    let reply = send_request(api, method.clone(), path, params, body)?
+    if !(reply.status < 400u16) {
+        let (title, detail, raw) = error_parts(reply.clone())?
+        let text = error_text(reply.status, title, detail, raw, js)
+        return err_outcome(text)
+    }
+    if method == "delete" { return kit.Outcome.Done { raw: ok_text("Deleted.", js) } }
+    let result = if method == "post" && reply.status == 204u16 { kit.dict([]) } else { read_json(reply.clone())? }
+    kit.Outcome.Done { raw: out_text(result, js) }
+}
+
+fn run(inv: kit.Invocation, js: bool) -> kit.Outcome needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kit.Fail, kit.Exit } {
+    if inv.path.is_empty() { return kit.Outcome.Leave { exit: kit.no_repl(inv.prog) } }
+    let table = kit.loads(ROUTES) ?? .Null
+    let key = if inv.path == "ping" { "ping list".clone() } else { inv.path.clone() }
+    if !table.has(key) { return kit.Outcome.Leave { exit: kit.no_repl(inv.prog) } }
+    run_command(inv, js, table.at(key))?
+}
+
+fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if inv.root.at("version").truthy() { return .Ok(kit.Outcome.Done { out: "cli-anything-mailchimp, version ${VERSION}\n" }) }
+    inv.ready() catch { e => return .Ok(kit.Outcome.Leave { exit: e }) }
+    try {
+        .Ok(run(inv, js)?)
+    } catch {
+        kit.Fail { kind, message } => .Err(kit.Fail { kind, message }),
+        kit.Exit { code, out, err } => .Ok(kit.Outcome.Leave { exit: kit.Exit { code, out: out.clone(), err: err.clone() } }),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, http.ClientFetch(config) } {
+            kit.start(SPEC, kit.Naming { json_flag: "use_json", traceback: true }, { (inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail> => serve(inv, js) })
+        }
+    }
+}
