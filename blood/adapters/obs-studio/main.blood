@@ -424,7 +424,7 @@ fn huge_int_error(inv: kit.Invocation) -> Option<kit.Exit> {
 fn naming() -> kit.Naming {
     kit.Naming { json_flag: "use_json", error: "Error", traceback: true, renames: [
         ("FileNotFoundError", "file_not_found"), ("FileExistsError", "file_exists"),
-    ], keep: ["ValueError", "IndexError", "RuntimeError", "JSONDecodeError", "UnicodeDecodeError"] }
+    ], keep: ["ValueError", "IndexError", "RuntimeError", "JSONDecodeError", "UnicodeDecodeError", "UnsupportedOperation"] }
 }
 
 fn serve(inv: kit.Invocation, js: bool) -> Result<kit.Outcome, kit.Fail>

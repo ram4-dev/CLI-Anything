@@ -32,11 +32,27 @@ fn Session.set(mut s: Session, project: kit.Value, path: Option<str>) {
     s.modified = false
 }
 
+/// Python's json decoder refuses any integer of more than 4300 digits while reading.
+fn check_json_ints(v: kit.Value) fails { kit.Fail } {
+    match v {
+        .Big { digits } => {
+            let body = if digits.starts_with("-") { digits[1..digits.len()].clone() } else { digits.clone() }
+            if body.len() > 4300 {
+                fail kit.value_error("Exceeds the limit (4300 digits) for integer string conversion: value has ${body.len()} digits; use sys.set_int_max_str_digits() to increase the limit")
+            }
+        },
+        .List(items) => for x in items { check_json_ints(x)? },
+        .Dict(d) => for x in d.values { check_json_ints(x)? },
+        _ => (),
+    }
+}
+
 /// Mirror of `open_project`.
 fn open_project(path: str) -> kit.Value needs { std.sys.Fs } fails { kit.Fail } {
     if !kit.exists(path) { fail kit.not_found("Project file not found: $path") }
     let raw = kit.read_text(path)?
     let project = kit.loads(raw) catch { kit.BadJson { message } => fail kit.Fail { kind: "JSONDecodeError", message: message.clone() } }
+    check_json_ints(project.clone())?
     if !kit.contains(project.clone(), "version")? || !kit.contains(project.clone(), "scenes")? {
         fail kit.value_error("Invalid OBS project file: $path")
     }
@@ -97,13 +113,50 @@ fn refuse_existing(path: str, own: Option<str>) needs { std.sys.Fs } fails { kit
     fail kit.Fail { kind: "FileExistsError", message: "Output already exists: $path" }
 }
 
-/// Saves through kit.save_project, blaming the path as given when the target itself fails (Python opens that name).
+/// Maps an I/O failure as CPython reports it: a write to a full device has no path, and a failure on the target
+/// itself names the path as given (Python opens that name).
+fn file_fail(e: std.sys.IoError, given: str, shown: str) -> kit.Fail {
+    let full = match e.kind { .Other { code } => code == 28, _ => false }
+    if full { return kit.Fail { kind: "OSError", message: "[Errno 28] No space left on device" } }
+    let blamed = if e.path == shown { given.clone() } else { e.path }
+    kit.os_fail(std.sys.IoError { kind: e.kind, path: blamed })
+}
+
+/// Saves a regular target through kit.save_project.
 fn save_file(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
     let shown = kit.abspath(path)
-    kit.save_project(path, body) catch { e => {
-        let blamed = if e.path == shown { path.clone() } else { e.path }
-        fail kit.os_fail(std.sys.IoError { kind: e.kind, path: blamed })
-    } }
+    kit.save_project(path, body) catch { e => fail file_fail(e, path.clone(), shown) }
+}
+
+/// Python's `open(path, "w")` over a path that may have `..`: after `makedirs(abspath(dirname))`, the kernel still
+/// walks the literal name, so a missing or non-folder component before `..` fails with that literal path.
+fn check_raw_parent(path: str) needs { std.sys.Fs } fails { kit.Fail } {
+    let parts = path.split("/")
+    if parts.len() <= 1 { return }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let comp = parts[i].clone()
+        i += 1
+        if comp.is_empty() || comp == "." { continue }
+        if prefix.is_empty() { prefix = comp } else if prefix == "/" { prefix = "/$comp" } else { prefix = "$prefix/$comp" }
+        let result: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix.clone()))?) } catch { e => {
+            if e.kind is .NotFound { fail kit.os_fail(std.sys.IoError { kind: .NotFound, path: path.clone() }) }
+            fail kit.os_fail(std.sys.IoError { kind: e.kind, path: path.clone() })
+        } }
+        if result is .Some(st) {
+            if !(st.kind is .Dir) { fail kit.os_fail(std.sys.IoError { kind: .NotDir, path: path.clone() }) }
+        }
+    }
+}
+
+/// Python's `open(path, "w")`: folders first (the normalized path), then the literal path walked by the kernel.
+fn save_new_file(path: str, body: str) needs { std.sys.Fs, std.sys.Env } fails { kit.Fail } {
+    let shown = kit.abspath(path)
+    let parent = kit.parent(shown.clone())
+    if !parent.is_empty() { kit.make_dirs(parent) catch { e => fail file_fail(e, path.clone(), shown.clone()) } }
+    if !path.ends_with("/") { check_raw_parent(path.clone())? }
+    save_file(path, body)?
 }
 
 /// Mirror of `proj_mod.save_project(project, path)`: updates modified, writes unsorted JSON.
@@ -112,7 +165,7 @@ fn save_project_new(mut project: kit.Value, path: str)
     let meta = kit.member(project.clone(), "metadata")?
     kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
     project.set("metadata", move meta)
-    save_file(path, kit.dumps(project.clone(), .{ indent: 2 }))?
+    save_new_file(path, kit.dumps(project.clone(), .{ indent: 2 }))?
 }
 
 /// Mirror of `_locked_save_json`: unsorted? no, sorted keys, in-place semantics through kit.save_project.
@@ -122,7 +175,22 @@ fn write_session(project: kit.Value, path: str)
     kit.put(mut meta, "modified", kit.text(kit.now_iso()))?
     let p = project.clone()
     p.set("metadata", move meta)
-    save_file(path, kit.dumps(p, .{ indent: 2, sort_keys: true }))?
+    let body = kit.dumps(p, .{ indent: 2, sort_keys: true })
+    let shown = kit.abspath(path)
+    let found: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?) } catch { e => {
+        if !(e.kind is .NotFound) { fail file_fail(e, path.clone(), shown.clone()) }
+        .None
+    } }
+    if found is .Some(st) {
+        if st.kind is .Other {
+            let mode = st.mode & 0o170000
+            if mode == 0o020000 { fail kit.Fail { kind: "OSError", message: "[Errno 22] Invalid argument" } }
+            if mode == 0o010000 { fail kit.Fail { kind: "UnsupportedOperation", message: "File or stream is not seekable." } }
+        }
+        save_file(path, body)?
+    } else {
+        save_new_file(path, body)?
+    }
 }
 
 /// Mirror of `Session.save_session`: target is path or the project's own file.

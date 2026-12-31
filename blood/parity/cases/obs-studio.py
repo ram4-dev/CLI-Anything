@@ -1,6 +1,6 @@
 """OBS scene collections are JSON files; commands edit a project given by --project or opened with project new -o."""
 import json
-from _checks import interactive_not_ported
+from _checks import interactive_not_ported, answers_describe
 
 BINARY = "head"
 COMMON_MASKS = []
@@ -158,6 +158,25 @@ CASES = [
         ("sh", "ln -s roto.json brokenlink.json"), ["project", "new", "-o", "brokenlink.json"], ["--json", "project", "new", "-o", "brokenlink.json"]]),
 ]
 
+def dev_stdout_check(python, blood):
+    """kit.save_project cannot write /dev/stdout yet (Pending #118): Python's open(w) writes the project there."""
+    (pl, pf), (bl, bf) = python, blood
+    if len(pl) != len(bl) or len(pl) != 3: return False
+    for i, ((pa, pc, po, pe), (ba, bc, bo, be)) in enumerate(zip(pl, bl)):
+        if pa != ba: return False
+        if i == 0:
+            if (pc, po, pe) != (bc, bo, be): return False
+        else:
+            if pc != 0 or bc != 1 or pe != "": return False
+            if po == "" or '"version": "1.0"' not in po: return False
+            if "--json" in pa:
+                want = '{"error": "[Errno 2] No such file or directory: \'/dev/stdout\'", "type": "file_not_found"}\n'
+                if bo != want or be != "": return False
+            else:
+                if "Created project: untitled" not in po: return False
+                if bo != "" or be != "Error: [Errno 2] No such file or directory: '/dev/stdout'\n": return False
+    return pf == bf
+
 def overwrite_check(python, blood):
     """Blood refuses to overwrite an existing regular file (project new -o and project save to another file),
     leaves it as it was, and keeps saving the project's own file through its links."""
@@ -182,11 +201,97 @@ def overwrite_check(python, blood):
     if set(pf) != set(bf): return False
     return all(pf[k] == bf[k] for k in pf)
 
+def _mkproj(**over):
+    base = {"version": "1.0", "name": "P",
+        "settings": {"output_width": 1920, "output_height": 1080, "fps": 30, "video_bitrate": 6000, "audio_bitrate": 160, "encoder": "x264"},
+        "scenes": [{"id": 0, "name": "S", "sources": []}],
+        "transitions": [{"name": "Cut", "type": "cut", "duration": 0}],
+        "active_scene": 0, "audio_sources": [],
+        "streaming": {"service": "twitch", "server": "auto", "key": ""},
+        "recording": {"path": "./recordings/", "format": "mkv", "quality": "high"},
+        "metadata": {"created": "x", "modified": "y", "software": "obs-cli 1.0"}}
+    base.update(over)
+    return json.dumps(base)
+
+READ_CMDS = [("project", "info"), ("project", "json"), ("scene", "list"), ("source", "list"), ("filter", "list"), ("audio", "list"),
+    ("transition", "list"), ("output", "info"), ("session", "status")]
+MUT_CMDS = [("scene", "add"), ("scene", "remove", "0"), ("scene", "duplicate", "0"), ("scene", "set-active", "0"),
+    ("source", "add", "color"), ("source", "remove", "0"), ("source", "duplicate", "0"), ("source", "set", "0", "name", "x"),
+    ("source", "set", "0", "visible", "1"), ("source", "set", "0", "opacity", "0.5"),
+    ("source", "transform", "0", "-p", "1,2", "--size", "3x4", "--crop", "0,0,0,0", "-r", "1"),
+    ("filter", "add", "gain"), ("filter", "set", "0", "db", "1"), ("filter", "remove", "0"),
+    ("audio", "add"), ("audio", "remove", "0"), ("audio", "volume", "0", "1"), ("audio", "mute", "0"),
+    ("transition", "add", "fade"), ("transition", "remove", "0"), ("transition", "set-active", "0"), ("transition", "duration", "0", "1"),
+    ("output", "streaming", "--service", "youtube"), ("output", "recording", "--format", "mp4"), ("output", "settings", "--fps", "30")]
+
+def _broken_steps(texts, cmds):
+    steps = []
+    for text in texts:
+        steps.append(("write", "p.json", text))
+        for c in cmds:
+            steps.append(["--dry-run", *P, *c])
+            steps.append(["--dry-run", "--json", *P, *c])
+    return steps
+
+_BROKEN_A = [_mkproj(settings=None), _mkproj(settings=[]), _mkproj(scenes=None), _mkproj(scenes={"a": 1}), _mkproj(scenes=5), _mkproj(scenes="ab"),
+    _mkproj(scenes=[1, None, "x", {}, {"id": "a", "name": 5, "sources": None}]), _mkproj(scenes=[{"id": 0, "name": "S", "sources": None}]),
+    _mkproj(scenes=[{"id": 0, "name": "S", "sources": "ab"}]), _mkproj(scenes=[{"id": 0, "name": "S", "sources": {"a": 1}}]),
+    _mkproj(scenes=[{"id": 0, "name": "S", "sources": [1, None, "x", {}]}])]
+_BROKEN_B = [_mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "position": "x", "size": {"width": "12", "height": True}, "crop": {"top": "-1", "bottom": 1.5, "left": False, "right": "x"}, "rotation": "z", "opacity": "x", "filters": None, "settings": None}]}]),
+    _mkproj(scenes=[{"id": 0, "name": "S", "sources": [{"id": 0, "name": "A", "type": "color", "filters": {"a": 1}}, {"id": 1, "name": "B", "type": "color", "filters": "ab"}, {"id": 2, "name": "C", "type": "color", "filters": [1, None, {"id": "x", "type": "gain", "params": None}, {"type": "nope"}]}]}]),
+    _mkproj(transitions=None), _mkproj(transitions={"a": 1}), _mkproj(transitions=[1, None, {}, {"name": 5, "type": "cut", "duration": "x"}]),
+    _mkproj(audio_sources=None), _mkproj(audio_sources=[1, None, {}, {"id": "x", "name": 5, "volume": "x", "muted": 1, "monitor": 2, "type": False}]),
+    _mkproj(streaming=None, recording=None), _mkproj(streaming=[], recording=5), _mkproj(streaming={"service": 5, "server": [], "key": 5}, recording={"path": 5, "format": [], "quality": {}}),
+    _mkproj(active_scene=1), _mkproj(active_scene=-1), _mkproj(active_scene=1.5), _mkproj(active_scene="0"), _mkproj(active_scene=None), _mkproj(active_scene=True),
+    _mkproj(name=5, version=None, metadata=[]), _mkproj(metadata=None), _mkproj(metadata={"created": 1})]
+
+CASES += [
+    ("broken project members A", _broken_steps(_BROKEN_A, READ_CMDS)),
+    ("broken project members B", _broken_steps(_BROKEN_B, READ_CMDS)),
+    ("broken project mutations A", _broken_steps(_BROKEN_A[:6], MUT_CMDS)),
+    ("broken project mutations B", _broken_steps(_BROKEN_B[:10], MUT_CMDS)),
+    ("autosave failures warn", [NEW, P + ["scene", "add", "-n", "A"],
+        ("write", "p.json", _mkproj(metadata=None)), P + ["scene", "add", "-n", "B"], ["--json", *P, "scene", "add", "-n", "C"],
+        ("write", "p.json", _mkproj(metadata=[])), P + ["scene", "add", "-n", "D"], ["--json", *P, "scene", "add", "-n", "E"],
+        ("write", "p.json", '{"version": "1.0", "name": "x", "settings": {}, "scenes": [{"id": 0, "name": "S", "sources": []}]}'),
+        P + ["scene", "add", "-n", "F"], ["--json", *P, "scene", "add", "-n", "G"],
+        ("write", "p.json", _mkproj(metadata={"created": 1})), P + ["scene", "add", "-n", "H"], ["--json", *P, "scene", "add", "-n", "I"]]),
+    ("paths and devices", [NEW, ("sh", "mkdir copia; ln -s p.json link.json"),
+        ["--dry-run", "--project", "p.json", "project", "save", "copia"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "copia"],
+        ["--dry-run", "--project", "p.json", "project", "save", "copia/"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "copia/"],
+        ["--dry-run", "--project", "p.json", "project", "save", "./p.json"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "sub/../p.json"],
+        ["--dry-run", "--project", "p.json", "project", "save", "link.json"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "link.json"],
+        ["project", "new", "-o", "~/tilde.json"], ["--json", "project", "new", "-o", "~/tilde2.json"],
+        ["project", "new", "-o", "sub/../dos.json"], ["project", "new", "-o", ""], ["--json", "project", "new", "-o", ""],
+        ["project", "new", "-o", "/dev/null"], ["--json", "project", "new", "-o", "/dev/null"],
+        ["--project", "p.json", "project", "save", "/dev/null"], ["--json", "--project", "p.json", "project", "save", "/dev/null"],
+        ["--dry-run", "--project", "p.json", "project", "save", "/dev/full"], ["--dry-run", "--json", "--project", "p.json", "project", "save", "/dev/full"],
+        ["--project", "p.json", "project", "save", "/dev/stdout"], ["--json", "--project", "p.json", "project", "save", "/dev/stdout"],
+        ("sh", "mkfifo tubo; (cat tubo > tubo.out & echo $! > tubo.pid)"),
+        ["project", "new", "-o", "tubo"],
+        ("sh", "i=0; while [ $i -lt 200 ] && [ \"$(grep -c version tubo.out 2>/dev/null)\" != \"1\" ]; do i=$((i+1)); sleep 0.05; done; kill $(cat tubo.pid) 2>/dev/null || true; rm -f tubo.pid"),
+        ["--project", "p.json", "project", "save", "tubo"], ["--json", "--project", "p.json", "project", "save", "tubo"]]),
+    ("dev stdout target", [NEW, ["project", "new", "-o", "/dev/stdout"], ["--json", "project", "new", "-o", "/dev/stdout"]]),
+    ("--describe", [["--describe"]]),
+    ("json huge int", [("write", "p.json", '{"version": "1.0", "scenes": [], "x": ' + "9" * 4301 + '}'), ("write", "q.json", '{"version": "1.0", "scenes": [{"id": 0, "name": "S", "sources": [], "big": -' + "9" * 4301 + '}]}')]
+        + both("project", "open", "p.json") + both("--project", "p.json", "project", "info") + both("project", "open", "q.json")
+        + [("write", "r.json", '{"version": "1.0", "scenes": [], "x": ' + "9" * 4300 + '}'), ["--project", "r.json", "project", "json"], ["--json", "--project", "r.json", "project", "json"]]),
+    ("option forms and empty values", [NEW, P + ["project", "new", "-n", "", "-h", "720", "-w", "1280", "-n", "otra"],
+        ["project", "new", "-n", "ñ\n🗺\t\"q\"", "-o", "q.json"], P + ["scene", "add", "--name", ""], P + ["scene", "add", "-n", "x", "-n", "y"],
+        P + ["audio", "add", "-n", "", "-d", "", "-v", "0"], P + ["transition", "add", "fade", "-n", ""], P + ["filter", "add", "gain", "-n", ""],
+        P + ["source", "add", "color", "-n", "", "-p", "1,2", "--size", "3x4"],
+        ("stdin", "texto por stdin\n"), P + ["scene", "list"], ["--json", *P, "scene", "list"],
+        ("stdin", None), ["--project", "q.json", "--json", "project", "info"],
+        ["--json", P + ["project", "info"]] if False else ["--json", "--project", "q.json", "project", "info"]]),
+]
+
 ACCEPTED = {
+    "--describe": ("Blood answers --describe with its own description; Python's Click has no such option", answers_describe("cli-anything-obs-studio")),
     "interactive": (
         "Blood refuses the interactive mode and has no repl command",
         interactive_not_ported("cli-anything-obs-studio"),
     ),
+    "dev stdout target": ("kit.save_project cannot write /dev/stdout yet (Pending #118); Python writes the project there", dev_stdout_check),
     "read-only and overwrite": (
         "Blood refuses to overwrite existing regular files, and keeps the project's own file working through links",
         overwrite_check,
